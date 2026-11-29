@@ -57,6 +57,7 @@ export async function residentRouterHost(t, decide, options = {}) {
     ctx.on('tools/result',(execution,result)=>results.push({name:execution.name,sessionId:execution.agent?.id,result}))
     for(const channelId of options.channelIds??['resident-fixture'])ctx.channels.registerTransport(channelId, {
       capabilities:options.transportCapabilities,
+      ...options.correctionTransport,
       ...(options.privatePeer?{privatePeer:options.privatePeer}:{}),
       ...(options.sendFile?{sendFile:options.sendFile}:{}),
       ...(options.readbackFile?{readbackFile:options.readbackFile}:{}),

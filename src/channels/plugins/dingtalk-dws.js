@@ -100,6 +100,23 @@ export async function apply(ctx,config={},dependencies={}){
       if(status.result?.sendStatus!=='SUCCESS'||conversationId!==envelope.conversationId||!messageId)return undefined
       return {messageId,conversationId,identity:'send-receipt',mentionVerification:'unavailable',observedAt:new Date().toISOString()}
     },
+    correctionIdentity:()=>readyBound&&!closed?config.binding.actorId:undefined,
+    readCorrectionTarget:async(envelope,_notification,{messageId})=>{
+      requireSend();assertTarget(envelope.conversationId,envelope.type)
+      if(config.writesAuthorized!==true)throw failure('DINGTALK_CHANNEL_DISABLED')
+      const current=await adapter.readMessage(envelope.conversationId,messageId)
+      if((current.senderOpenDingTalkId??current.senderId)!==config.binding.actorId)throw failure('DINGTALK_CORRECTION_AUTHOR_MISMATCH')
+      return true
+    },
+    correctMessage:async(envelope,_notification,{action,messageId,text})=>{
+      requireSend();assertTarget(envelope.conversationId,envelope.type)
+      if(config.writesAuthorized!==true)throw failure('DINGTALK_CHANNEL_DISABLED')
+      if(action==='edit')return adapter.editMessage({groupId:envelope.conversationId,messageId,text,atOpenDingTalkIds:envelope.recipientIds,atAll:envelope.atAll})
+      const response=await adapter.recallMessage(messageId),ack=response.data??response
+      if(response.ok===false||ack.recallStatus!=='SUCCESS'&&ack.result?.recallStatus!=='SUCCESS'&&ack.success!==true&&ack.result?.success!==true)
+        throw failure('DINGTALK_RECALL_UNCONFIRMED')
+      return {messageId,conversationId:envelope.conversationId,recalled:true}
+    },
     sendFile:(envelope,notification,file)=>{
       requireSend();assertTarget(envelope.conversationId,envelope.type)
       if(envelope.type!=='chat')return notifications.sendFile(typed(notification,envelope),file)

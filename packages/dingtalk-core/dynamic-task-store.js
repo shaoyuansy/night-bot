@@ -2542,6 +2542,9 @@ export async function openDynamicTaskStore({ dbPath, instanceId, initialize = fa
         value=taskMilestoneView(task,m?.notificationId?get('dynamic_notifications',m.notificationId,true):null)??null
       }
       else if (q.kind === 'notification.get') value = get('dynamic_notifications', q.notificationId, true)
+      else if (q.kind === 'notification.by-message-id') value = all('dynamic_notifications',
+        "WHERE json_extract(body,'$.receipt.messageId')=? AND json_extract(body,'$.state')='delivered' LIMIT 2",
+        [text(q.messageId,'messageId')])
       else if (q.kind === 'notification.list') value = (q.taskId ? taskRows('dynamic_notifications', q.taskId) : all('dynamic_notifications')).filter(item => (!q.taskId || item.taskId === q.taskId) && (!q.groupId || item.payload?.conversationId === q.groupId) && (!q.state || item.state === q.state))
       else if (q.kind === 'legacy.list') value = all('dynamic_legacy_blockers')
       else if (q.kind === 'resource.list') value = db.prepare('SELECT resource_key AS resourceKey,holder FROM dynamic_resource_locks ORDER BY resource_key').all()

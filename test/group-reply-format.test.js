@@ -30,7 +30,7 @@ test('长正文交给原DWS出口时只在完整payload末尾有署名', () => {
   const text = format({ summary: '长消息正文。\n'.repeat(10000), signature: 'Ada Support' }).text
   const adapter = createDwsAdapter({ runner: { run: async () => { throw new Error('no external send') } } })
   const args = adapter.compileGroupReply({ ...format({ summary: text, signature: 'Ada Support' }), idempotencyKey: 'long-reply' })
-  assert.equal(args[args.indexOf('--content') + 1], text)
+  assert.equal(args[args.indexOf('--content') + 1], '<@od-sender>\n\n'+text)
   assert.equal(text.match(/Ada Support/gu).length, 1)
 })
 
@@ -91,7 +91,7 @@ test('uses the existing DWS quote and mention protocol without unsupported forma
   assert.equal(args[args.indexOf('--ref-msg-id') + 1], 'm-original')
   assert.equal(args[args.indexOf('--ref-sender') + 1], 'od-sender')
   assert.equal(args[args.indexOf('--at-open-dingtalk-ids') + 1], 'od-sender')
-  assert.equal(args[args.indexOf('--content') + 1], format().text)
+  assert.equal(args[args.indexOf('--content') + 1], '<@od-sender>\n\n'+format().text)
 })
 
 
