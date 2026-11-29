@@ -1091,3 +1091,108 @@ test('three-session source review checks the team before the real Router reply i
   assert.deepEqual(notices[0].payload.teamReview.evidence,[evidence])
   assert.deepEqual(h.sent.map(row=>[row.text,row.replyToMessageId]),[['独立复核两份记录，合计 117。',message.messageId]])
 })
+
+test('a background Router can update and forget an existing memory without a human message',{timeout:nativeTestTimeout(45000)},async t=>{
+ const {hash}=await import('../src/memory/format.js'),scope={kind:'bot',id:hash('bot:shared')}
+ const topic='projects',key='obsolete-procedure',outcomes=[]
+ let step=0
+ const h=await residentRouterHost(t,body=>{
+   const router=requestEnvelope(body,'Router 请求：')
+   if(!router||lastCall(body)==='resident_router_settle')return {text:'Done'}
+   if(!router.events.some(event=>event.kind==='router.self-check'))return settle(router)
+   assert.ok(router.events.every(event=>!event.source))
+   if(step++)outcomes.push(JSON.parse(body.messages.at(-1).content))
+   if(step===1)return call('resident_memory_remember',{operationId:'revise-background-memory',topic,key,expectedRevision:1,content:{summary:'Use a readback before reporting completion.',why:'Submission alone does not verify receipt.',howToApply:'Read the stored result before confirming.'}})
+   if(step===2&&outcomes[0]?.persisted)return call('resident_memory_forget',{operationId:'drop-background-memory',topic,key,expectedRevision:2})
+   return settle(router)
+ },{config:{globalRouter:true}})
+ await h.host.ctx.memory.store.remember(scope,{topic,key,text:'Initial procedure.',source:{sessionId:'seed',messageId:'seed'}})
+ await h.service.routerSelfCheck(Date.now())
+ const {nextAt}=await h.query('router.self-check.clock')
+ await h.service.routerSelfCheck(nextAt)
+ await h.service.whenIdle()
+ assert.equal(outcomes[0]?.persisted,true,JSON.stringify(outcomes))
+ assert.equal(outcomes[0].entry.revision,2)
+ assert.match(outcomes[0].entry.text,/Use a readback/)
+ assert.equal(outcomes[1]?.persisted,true,JSON.stringify(outcomes))
+ assert.equal((await h.host.ctx.memory.store.read(scope,{topic,key})).entries.length,0)
+ await h.restart();await h.service.whenIdle()
+ assert.equal((await h.host.ctx.memory.store.read(scope,{topic,key})).entries.length,0)
+})
+
+test('self-check maintains installed Skills and the shared knowledge catalog without a fresh message',{timeout:nativeTestTimeout(60000)},async t=>{
+ const {atomicWrite}=await import('../src/runtime/files.js'),{readFile}=await import('node:fs/promises')
+ const data={},results=[]
+ const {memoryScope}=await import('../src/memory/scope.js'),scope=memoryScope({actorId:'fixture-reader'})
+ const skill='fixture-maintained',learnedKey='fixture-self-check',actions=[
+   ()=>call('resident_skill_query',{inventory:true,key:skill}),
+   ()=>call('resident_skill_mutate',{action:'upsert',operationId:'skill-stale',installedId:data.skill.id,expectedSha256:'0'.repeat(64),body:'Should not replace the file.'}),
+   ()=>call('resident_skill_mutate',{action:'upsert',operationId:'skill-update',installedId:data.skill.id,expectedSha256:data.skill.revision,body:'Check the active agenda before starting.'}),
+   ()=>call('resident_skill_query',{inventory:true,key:skill}),
+   ()=>call('resident_skill_mutate',{action:'delete',operationId:'skill-remove',installedId:data.skill.id,expectedSha256:data.updated.revision}),
+   ()=>call('resident_knowledge_mutate',{action:'update',operationId:'knowledge-update',id:data.article.id,expectedVersion:1,body:'Read the current agenda only.',indexPath:['Current']}),
+   ()=>call('resident_knowledge_query',{action:'read',id:data.article.id}),
+   ()=>call('resident_knowledge_mutate',{action:'withdraw',operationId:'knowledge-remove',id:data.article.id,expectedVersion:2}),
+   ()=>call('resident_skill_mutate',{action:'upsert',operationId:'learned-create',key:learnedKey,expectedRevision:0,steps:['Check the dated agenda.'],reason:'The dated agenda is the authoritative source.',applicability:'Check agenda revisions'}),
+   ()=>call('resident_skill_mutate',{action:'upsert',operationId:'learned-edit',key:learnedKey,expectedRevision:1,body:'Check the published agenda date.'}),
+ ]
+ const h=await residentRouterHost(t,async body=>{
+   if(requestText(body).join(String.fromCharCode(10)).includes('NIGHT_BOT_MEMORY_MAINTENANCE_INDEX')){
+     const {items}=JSON.parse(body.messages.findLast(message=>message.role==='user').content)
+     if(items.some(row=>row.key===learnedKey&&row.origin==='router'))data.indexedLearned=true
+     return {text:JSON.stringify({groups:[],deferred:[]})}
+   }
+   const router=requestEnvelope(body,'Router 请求：')
+   if(!router||lastCall(body)==='resident_router_settle')return {text:'Done'}
+   if(!router.events.some(event=>event.kind==='router.self-check'))return settle(router)
+   if(lastCall(body)){
+     const raw=body.messages.at(-1).content
+     let value;try{value=JSON.parse(raw)}catch{value={error:raw}}
+     results.push(value)
+     if(results.length===1)data.skill=value.items?.[0]
+     if(results.length===4){data.updated=value.items?.[0];const loaded=await h.host.ctx.skills.get(skill,{scope:data.viewer.agent,cwd:h.host.ctx.runtimePaths.workspaces});data.loadedBody=loaded?.content}
+     if(results.length===9)data.creationSource=(await h.host.ctx.reflection.readSkills(scope,{key:learnedKey})).entries[0]?.source
+     if(value.ok===false&&results.length!==2||value.error||results.length===1&&!data.skill||results.length===4&&!data.updated)return settle(router)
+   }
+   return actions[results.length]?.()??settle(router)
+ },{config:{globalRouter:true}})
+ const paths=h.host.ctx.runtimePaths
+ const installed=join(paths.skills,skill,'SKILL.md'),resource=join(paths.skills,skill,'references','fixture.txt')
+ await atomicWrite(installed,'---\nname: '+skill+'\ndescription: Check agenda\n---\nOld agenda instructions.\n')
+ await atomicWrite(resource,'Retained resource')
+ h.host.ctx.skills.invalidateCache()
+ data.viewer=await h.agent('fixture-reader',{actorId:'fixture-reader'})
+ const operate=(args,requestId)=>h.service.sharedOperator(args,{requestId}).result
+ data.article=operate({action:'publish',kind:'knowledge',name:'Fixture agenda',body:'Use the old agenda.',indexPath:['Old']},'fixture-seed')
+ await h.service.routerSelfCheck(Date.now())
+ const {nextAt}=await h.query('router.self-check.clock')
+ await h.service.routerSelfCheck(nextAt)
+ await h.service.whenIdle()
+ assert.equal(results.length,actions.length,JSON.stringify(results))
+ assert.equal(results[1].code,'SKILL_MAINTENANCE_REVISION_CONFLICT')
+ assert.equal(results[2].persisted,true);assert.equal(data.updated.body,'Check the active agenda before starting.')
+ assert.equal(data.loadedBody,data.updated.body)
+ assert.equal(results[4].persisted,true)
+ assert.equal((await h.host.ctx.skills.list({scope:data.viewer.agent,cwd:paths.workspaces})).some(row=>row.name===skill),false)
+ assert.equal(await readFile(resource,'utf8'),'Retained resource')
+ assert.equal(results[5].version,2);assert.equal(results[6].body,'Read the current agenda only.')
+ assert.equal(results[7].status,'withdrawn')
+ assert.equal(results[8].persisted,true);assert.equal(results[9].persisted,true)
+ const [learned]= (await h.host.ctx.reflection.readSkills(scope,{key:learnedKey})).entries
+ assert.equal(learned.active,true);assert.equal(learned.revision,2);assert.ok(learned.source.routerEventIds.length)
+ assert.deepEqual(learned.source,data.creationSource);assert.equal(learned.source.quoteSha256,undefined)
+ assert.ok(operate({action:'audit',id:data.article.id},'fixture-audit').records.some(row=>row.action==='update'&&row.actor===GLOBAL_ROUTER_SESSION&&row.source.events[0].kind==='router.self-check'))
+ for(const version of [1,2])assert.throws(()=>operate({action:'read',id:data.article.id,version},'old-'+version),{code:'SHARED_WITHDRAWN'})
+ await h.restart();await h.service.whenIdle()
+ assert.throws(()=>operate({action:'read',id:data.article.id},'cold-read'),{code:'SHARED_WITHDRAWN'})
+ const viewer=await h.agent('fixture-cold-reader',{actorId:'fixture-reader'})
+ const loaded=await h.host.ctx.skills.get('learned-'+learnedKey,{scope:viewer.agent,cwd:paths.workspaces})
+ assert.match(loaded?.content??'',/Check the published agenda date\./)
+ assert.equal((await h.host.ctx.skills.list({cwd:paths.workspaces})).some(row=>row.name===skill),false)
+ const nextOccurrence=(await h.query('router.self-check.clock')).nextAt
+ await h.service.routerSelfCheck(nextOccurrence);await h.service.whenIdle();await h.host.ctx.reflection.whenIdle()
+ const latest=await h.host.ctx.reflection.maintenance.state()
+ assert.equal(latest.lastSelfCheckAt,nextOccurrence);assert.equal(latest.status,'unchanged');assert.equal(data.indexedLearned,true)
+ assert.equal((await h.host.ctx.reflection.readSkills(scope,{key:learnedKey})).entries[0]?.active,true)
+ assert.deepEqual(h.sent,[])
+})

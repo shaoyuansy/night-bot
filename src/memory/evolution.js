@@ -44,7 +44,7 @@ export async function recordUsage(store, scope, counter, {provenance,entries,ski
 
 // Keep availability aligned with the memory read window used by the real catalog.
 export const learnedSkillSupported = (skill, entries) => skill.origin==='router'
-  ? typeof skill.source?.messageId==='string'&&typeof skill.source?.sessionId==='string'&&/^[a-f0-9]{64}$/.test(skill.source.actor)&&/^[a-f0-9]{64}$/.test(skill.source.quoteSha256)
+  ? typeof skill.source?.messageId==='string'&&typeof skill.source?.sessionId==='string'&&/^[a-f0-9]{64}$/.test(skill.source.actor)&&(/^[a-f0-9]{64}$/.test(skill.source.quoteSha256)||(Array.isArray(skill.source.routerEventIds)&&skill.source.routerEventIds.length>0&&skill.source.routerEventIds.every(id=>typeof id==='string'&&id.length>0)))
   : (skill.supports ?? []).some(row => entries.some(entry => entry.key === row.memoryKey))
 
 /** Host-only projection from authenticated reader scopes. No global scan and no

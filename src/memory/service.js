@@ -1,6 +1,7 @@
 import {STANDING_TOPIC,STANDING_POLICY,TRIAGE_MEMORY_POLICY,instructionSources} from './standing-instructions.js'
 import {renderMemoryIndex} from './tools.js'
-import {reconcileCompletion} from './reconciliation.js'
+import {reconcileCompletion,reconcileMemory} from './reconciliation.js'
+import {inspectRouterSkills,maintainInstalledSkill} from './skill-inventory.js'
 import {InstalledSkillPrevious} from './installed-previous.js'
 import {inspectEvolutionItem} from './evolution-content.js'
 import {migrateSharedMemory} from './shared-migration.js'
@@ -16,7 +17,7 @@ import {join} from 'node:path'
 import {MarkdownMemoryStore} from './store.js'
 import {bindingSchema,memoryScope,readableScopes} from './scope.js'
 import {messageText,parseCommand,authorizes,durablePreferenceRequest} from './commands.js'
-import {checkedText,temporary,hash,buildMemoryContext,buildRouterMemory} from './format.js'
+import {checkedText,temporary,hash,buildMemoryContext,buildRouterMemory,isStructuredMemory} from './format.js'
 import {failure,readRegular,atomicWrite,withLock,privateDirectory} from '../runtime/files.js'
 import {deepFreeze} from '../native-values.js'
 
@@ -212,6 +213,7 @@ export default class NativeMemory extends Service {
     context.validate=async()=>{await validate();this.channelSourceContext(original);for(const item of evidenceSources)this.channelSourceContext(item);await this.writeContext(agent,args,context)}
     const instructionScope=standing?{kind:'actor',id:hash(original.actorId)}:undefined
     const metadataOnly=editingIndex&&args.memory===undefined
+    if(metadataOnly){const {entries}=await this.store.read(memoryScope(context.binding),args);if(entries[0]&&!isStructuredMemory(entries[0].text))throw failure('MEMORY_STRUCTURE_REQUIRED')}
     const prepared=action==='remember'?(standing?{text:checkedText(args.instruction.text),instructionScope}:metadataOnly?{}:buildRouterMemory(args.memory,{actor:hash(original.actorId),message:context.message,sources:evidenceSources})):{}
     const result=await this.mutate(agent,{...args,...prepared,action,sourceMessageId:context.message.id},context)
     if(!result.ok||result.persisted===false)return result
@@ -231,11 +233,36 @@ export default class NativeMemory extends Service {
     return {...result,revision:saved.revision,...action==='remember'?{entry:row?{...entry,title:row.title,indexSummary:row.summary,path:row.path}:entry}:{},persisted:true,kind:'night-memory-result',scopeToken:scope.kind+'/'+scope.id}
   }
   async reconcileCompletion(agent,proof,args,validate){return reconcileCompletion(this,agent,proof,args,validate)}
-  async readSkills(agent,args){return this.host.get('reflection').readSkills(await this.scope(agent,{}),args)}
+  async routerWriteScope(agent,args,validate){
+    await validate()
+    if(!await this.binding(agent)||await this.officialActors.get(agent).authorizeWrite?.(agent,args)!==true)throw failure('MEMORY_READ_ONLY')
+    return memoryScope({actorId:this.actorId(agent)},{},true)
+  }
+  async maintainRouterMemory(agent,proof,args,validate){
+    const check=()=>this.routerWriteScope(agent,args,validate),scope=await check()
+    const {operationId,topic,key,expectedRevision,decision,title,indexSummary,content}=args
+    const reconciliation={id:hash(operationId),inputHash:hash(JSON.stringify({topic,key,expectedRevision,decision,title,indexSummary,content:content&&[content.summary,content.why,content.howToApply]}))}
+    const source={sessionId:this.actorId(agent),messageId:operationId,actor:scope.actor}
+    const result=await reconcileMemory(this,scope,args,{check,reconciliation,source,provenance:{routerMaintenance:proof},router:true})
+    if(result.persisted&&!result.duplicate)this.contexts.get(agent)?.memoryChanged.add(topic)
+    return result
+  }
+  async maintainRouterSkill(agent,proof,args,validate){
+    const check=()=>this.routerWriteScope(agent,args,validate),scope=await check()
+    if(args.installedId!==undefined)return maintainInstalledSkill(this.host,args,proof,check)
+    if(!Number.isSafeInteger(args.expectedRevision)||args.expectedRevision<0)throw failure('REFLECTION_REVISION_REQUIRED')
+    const result=await this.host.get('reflection').mutateSkill(scope,{...args,directBodyEdit:true,model:agent.options,signal:agent.lifecycle.signal,source:{sessionId:proof.sessionId,messageId:args.operationId,actor:scope.actor,routerEventIds:proof.events.map(event=>event.id)},provenance:{routerMaintenance:proof},validate:check})
+    if(result.persisted&&!result.duplicate)this.contexts.get(agent)?.memoryChanged.add(undefined)
+    return result
+  }
+  async readSkills(agent,args){
+    const scope=await this.scope(agent,{})
+    return args.inventory?inspectRouterSkills(this.host.runtimePaths,this.config?.skillDirs??[],args.key):this.host.get('reflection').readSkills(scope,args)
+  }
   async mutateChannelSkill(agent,original,args,validate){
     const context=this.channelSourceContext(original)
     const {scope,source}=await this.writeContext(agent,args,context)
-    const result=await this.host.get('reflection').mutateSkill(scope,{...args,model:agent.options,signal:agent.lifecycle.signal,source:{...source,actor:scope.actor},provenance:context.provenance,validate:async()=>{await validate();this.channelSourceContext(original);await this.writeContext(agent,args,context)}})
+    const result=await this.host.get('reflection').mutateSkill(scope,{...args,directBodyEdit:true,model:agent.options,signal:agent.lifecycle.signal,source:{...source,actor:scope.actor},provenance:context.provenance,validate:async()=>{await validate();this.channelSourceContext(original);await this.writeContext(agent,args,context)}})
     if(result.persisted&&!result.duplicate)this.contexts.get(agent)?.memoryChanged.add(undefined)
     return result
   }

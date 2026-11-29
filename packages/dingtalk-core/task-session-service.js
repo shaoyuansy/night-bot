@@ -461,6 +461,31 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
     return shared.verifyImport(result)
   }
   function sharedAttribution(source,task){return {sourceId:source.sourceId,version:source.version,taskId:task.taskId}}
+  async function routerMaintainShared(agent,proof,args,validate){
+    if(!shared)fail('SHARED_UNAVAILABLE')
+    const principal={actorId:agent.id,conversationId:proof.conversationId}
+    const {operationId,file,...request}=args
+    let bytes,verifyFile
+    if(file){
+      if(request.action!=='update'||!file.path.startsWith('work/'))fail('SHARED_INVALID')
+      const task=await requireTask(file.taskId)
+      const origin=task.metadata?.authorizationSourceId??(task.sourceRefs?.length===1?task.sourceRefs[0]:undefined)
+      if(task.groupId!==proof.conversationId||!origin||!task.ownerActorId)fail('SHARED_FORBIDDEN')
+      const original=await sharedCurrentSource(origin,proof.conversationId,task.ownerActorId)
+      verifyFile=async()=>{
+        await sharedCurrentSource(origin,proof.conversationId,task.ownerActorId,original.version)
+        if(!reportedWorkFile(await requireTask(task.taskId),original,file.requirementRevision,file.path))fail('SHARED_REPORTED_FILE_UNAVAILABLE')
+      }
+      await verifyFile()
+      const material=await readSharedWorkFile(task,file.path)
+      bytes=material.bytes;request.fileName=material.fileName;request.kind='file'
+    }
+    await verifyFile?.()
+    await validate()
+    if(operationId&&ctx.get('permissionPresets')?.authorizeMemoryWrite(agent)!==true)fail('SHARED_FORBIDDEN')
+    const {result,duplicate}=shared.execute(principal,request,{source:{kind:'router-maintenance',...proof,...file?{file}:{}},operation:operationId,bytes,patchExisting:request.action==='update'})
+    return {...result,ok:true,...operationId?{persisted:true}:{},...duplicate?{duplicate:true}:{}}
+  }
   async function taskSharedResource(binding,args,signal){
     if(!shared||!await currentTask(binding))fail('SHARED_UNAVAILABLE')
     const task=await requireTask(binding.taskId)
@@ -1302,7 +1327,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
     return registerResidentRouterTools(agentCtx,binding,{
     query,command,responsibilityFor,followUpGrantActive,correctMessage,startLookup:args=>readonlyLookups.submit(args),
     ...binding.global?{startSelfCheck:args=>readonlyLookups.submit({...args,operationId:'self-check-review:'+hash([args.selfCheckEventId,[...args.taskIds].sort()])}),learnFromSelfCheck,continueStandaloneSelfCheck}:{},
-    applyTaskAction:applyDirectTaskAction,importShared:shared?importReportedWorkFile:undefined,forwardShared:(source,exec,validate)=>routerForwardShared(source,binding,exec,validate),prepareReply:(args,exec)=>{if([...platformPages.values()].some(page=>page.consumed<page.total))fail('platform_task_pages_unread');return prepareDirectReply(args,exec)},
+    applyTaskAction:applyDirectTaskAction,maintainShared:shared?routerMaintainShared:undefined,importShared:shared?importReportedWorkFile:undefined,forwardShared:(source,exec,validate)=>routerForwardShared(source,binding,exec,validate),prepareReply:(args,exec)=>{if([...platformPages.values()].some(page=>page.consumed<page.total))fail('platform_task_pages_unread');return prepareDirectReply(args,exec)},
     platformQuery:async(groupId,args)=>{
       const key=JSON.stringify([args.state??'all',args.day??null,args.limit??50])
       let snapshot=platformPages.get(key)

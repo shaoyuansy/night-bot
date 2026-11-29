@@ -73,7 +73,7 @@ the private installation directory.
 
 ## Router 直接维护 Skill
 
-`resident_skill_query` 读取共享 learned Skill 的版本、来源和适用性；指定 key 时返回步骤和理由。`resident_skill_mutate` 通过 upsert/delete 执行短维护，必须绑定本批完整原话、作者和消息版本，使用稳定 operationId，更新或删除前应提供读回的 expectedRevision。步骤、理由和适用性继续拒绝已知秘密；key 只能是受管名称，不接受路径，也不覆盖用户安装模板。Router 记录的当前认证消息作为独立来源，不要求制造任务/experience；任务复盘产生的 Skill 仍必须有保留的任务经验支持。
+`resident_skill_query` 读取 learned Skill 和版本。`resident_skill_mutate` 用稳定 `operationId` 和已读的 `expectedRevision` 直接维护，无需本批人工原话、先写 experience 或等待复盘。Host 绑定当前 Router 事件、检查秘密并保留原来源。
 
 复用 evolution 共享锁、state.json、previous 快照、learned provider 和冷启重建。状态与幂等回执先原子提交，再发布并回读派生 SKILL.md；派生失败返回 `REFLECTION_WRITE_UNCONFIRMED, committed:true`，重试仍失败时不能声称保存。重试只重建当前版本的派生文件，不重放旧创建或删除操作。删除保留单调版本，重建同名 Skill 不重置为版本 1；查询已删除 key 可获得当前墓碑版本。operationId 重用不同输入或 expectedRevision 过期均明确拒绝。
 
@@ -85,7 +85,7 @@ Skill 说明何时适用、要达到什么目标、主要环节、遇到不同�
 
 同一事实有稳定权威入口时，保留可用的查询指针；旧聊天、过程文件和工具输出只是证据，并非权威入口。不要把一次性执行流程、业务快照或临时流水写成 Skill；业务快照若有追溯价值或用户明确要求，应单独保存为有时间和范围的历史记录。猜测的方法、未经验证的绕过、秘密和一次授权不沉淀。新任务候选使用 guidance，正文仍必须经实际 creator 生成；Router 现有 steps 参数代表主要环节候选，不是机械执行清单。既有持久化重试和历史 Skill 不被批量改写，无证据判断或适用性缺失的新 Skill 在生成前省略。
 
-已有受管 Skill 可通过同一个 `resident_skill_mutate` upsert 更新：`newKey` 改调用名称，`description` 改索引中的触发说明，`body` 提供希望修订的 Markdown 正文。字段可以独立传入，须指定当前 `key`、`expectedRevision` 和稳定的 `operationId`。只改名称或说明时不重新生成正文；改正文仍须实际加载内置 creator 并校验生成结果。改名时不覆盖已有目标；旧名称与加载结果失效，重启以当前已提交版本修复派生文件。安装 Skill 不受此工具写入。用户交办更新已安装的业务 Skill 时，由 Work 识别当前实际加载的条目，沿现有文件权限和版本检查编辑原文件、读回确认。查不到 learned 条目不等于没有安装；不另建同义 Skill。安装项未经授权、目标不明确或写后无法读回时，如实说明。内置 Skill 仍随发行版维护，自检不修改安装项。
+已有受管 Skill 的 `newKey`、`description` 和 `body` 可以独立修改；精确编辑直接提交，只在新稿使用内置 `skill-creator`。`resident_skill_query(inventory=true)` 盘点安装项；Router 可按 `installedId` 和原文件 SHA 修改当前 Bot 自有安装 Skill，或只撤下加载入口。保留脚本、素材和原审计；仓库内置、其它实例及外部配置目录不纳入。后台自动整理仍只改受管 learned 项。
 
 ## 事件与周期维护
 
@@ -95,13 +95,13 @@ Skill 说明何时适用、要达到什么目标、主要环节、遇到不同�
 
 先看记忆条目的读取/搜索及受管 Skill 的加载次数和最后使用时间；各自从开始记录的时间算起，没有早期数据不等于零次。少用只提示复核，罕见但关键且仍有效的条目保留；确认重复就合并，确认过时且无独有价值再清理，适用范围说不清的用已有证据补清「何时用、何时不用」。不自动改写已记录的明确偏好、长期指令或安装者维护的 Skill。维护不对渠道发送消息。
 
-维护先向无工具模型提供索引、版本和计数/时间白名单，模型随后只收到选中的相关组正文及必要经验。已知凭据格式和显式过期条目本地处理，不把其正文或 usage provenance 发给模型。模型可提出 delete、merge、split、update 或 deferred；无充分证据可不改，不以长期未用为删除理由。这里只管理共享记忆、候选和受管 learned Skill，不改用户安装模板。
+维护先向无工具模型提供索引、版本、结构是否合格、适用主体、Skill 来源类型及使用信息；模型随后只收到选中的相关组正文与仍有效的经验。确认结构不合格的 Router 普通记忆由 Host 识别，不交给模型投票。对于已经确认是同一用途的 Router 学习 Skill，允许跨原消息合并并保留各自来源；不同适用条件不能仅靠低频或标题相似合并。已知凭据格式和显式过期条目本地处理，不把其正文或 usage provenance 发给模型。模型可提出 delete、merge、split、update 或 deferred；无充分证据可不改，不以长期未用为删除理由。这里只管理共享记忆、候选和受管 learned Skill，不改用户安装模板。
 
 慢推理和实际 creator 生成不占 evolution 共享发布锁。提交时复核完整 evolution 指纹与记忆 revision；并发 Router、复盘或遗忘变化使旧计划整批拒绝。记忆、技能状态/派生文件、review 与维护水位/收据复用严格 redo journal 原子提交；中断后先恢复，不重新执行已提交计划。无业务变化的水位更新不增加记忆 revision。结构化正文保留主体及证据；候选不晋升，普通记忆不变为长期指令，不跨主体合并，长期指令不能由维护模型改写或丢失原条件。
 
 撤销推进 Skill 墓碑版本；保留原来源、previous 与生成收据，旧幂等操作不能复活被替换版本。合并经验时，被吸收条目的 Skill 支持关系和已结单复盘指向保留的条目，不改 Skill 正文或版本。自检不自动拆分仍被 Skill 引用的经验，因为无法唯一决定引用应指向哪条新经验。维护撤销经验时，如果派生 Skill 因此失去最后的有效支持，同一份维护回执分别记录撤销的经验和 Skill，并用经验条目 ID 串联；仍有有效支持的 Skill 保留。经验撤销使用实际 reflection memoryKey 并推进遗忘代次，档案回调失败进入现有 archivePending。旧技能文件不物理删除，以免影响运行中工作；有效状态和历史加载授权以当前 state 为准。秘密来源的原始审计、Pi 历史、已有离线备份不承诺安全擦除。
 
-`memory_status.review` 显示 enabled、running、nextDueAt、lastRunId、status、code、deferredCount。持久水位位于 evolution/maintenance.json，每次收据位于 evolution/maintenance/<runId>.json，保留动作、来源版本和前后 hash，不重复保存正文。维护推理沿用 Pi 路由的传输限制和流空闲超时。索引和计划的 `deferred` 均为简短原因字符串数组；不合规的 JSON 或结构分别记为 `MEMORY_MAINTENANCE_INDEX_INVALID`、`MEMORY_MAINTENANCE_PLAN_INVALID`，整批不应用，不在回执中保存模型原文。失败、取消和提交不确定分别报告；Host 关闭取消并排空维护。开启定时器或读取索引不等于完成一次现有数据的完整实质复盘；本变更不增加渠道手动维护 API，也未执行真实 Bot 历史清理。
+`memory_status.review` 显示 enabled、running、nextDueAt、lastRunId、status、code、deferredCount。持久水位位于 evolution/maintenance.json，每次收据位于 evolution/maintenance/<runId>.json，保留动作、来源版本和前后 hash，不重复保存正文。维护推理沿用 Pi 路由的传输限制和流空闲超时。索引和计划的 `deferred` 均为简短原因字符串数组；不合规的 JSON 或结构分别记为 `MEMORY_MAINTENANCE_INDEX_INVALID`、`MEMORY_MAINTENANCE_PLAN_INVALID`，模型计划不应用，不在回执中保存模型原文；若周期自检已识别出可由 Host 判定的清理项，仍按版本核对后提交，收据为 `applied-cleanup-only` 并保留模型失败代码。失败、取消和提交不确定分别报告；Host 关闭取消并排空维护。开启定时器或读取索引不等于完成一次现有数据的完整实质复盘；本变更不增加渠道手动维护 API，也未执行真实 Bot 历史清理。
 
 ## Durability, failures and forgetting
 

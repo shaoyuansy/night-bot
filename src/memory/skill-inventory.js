@@ -1,11 +1,12 @@
 import {boundedRead} from './previous.js'
-import {lstat,readdir} from 'node:fs/promises'
+import {lstat,readdir,rename} from 'node:fs/promises'
 import {join,resolve,relative,dirname,basename} from 'node:path'
 import {parseFrontmatter} from '@earendil-works/pi-coding-agent'
-import {failure} from '../runtime/files.js'
+import {atomicWrite,failure,readRegular,withLock} from '../runtime/files.js'
 import {inside} from '../runtime/paths.js'
 import {parseSkillFrontmatter} from '../native-skill-filesystem.js'
-import {hash} from './format.js'
+import {checkedText,checkedTextWithLimit,containsSecret,hash} from './format.js'
+import {parseDocument} from 'yaml'
 export const contentVersion=(content,provider)=>{let body=provider==='learned'?content.replace(/^NIGHT_LEARNED_SCOPE=[^\n]*\n?/gm,''):content;try{body=parseFrontmatter(body).body}catch{}return hash(body.replaceAll('\r\n','\n').trim())}
 export const skillIdentity=({name,provider,path,installRoot})=>hash(JSON.stringify([provider,name,path&&installRoot&&inside(installRoot,path)?'install:'+relative(installRoot,path).split('\\').join('/'):path??null]))
 export function botSkillRoots(paths,extra=[]){return [...new Set([paths.skills,paths.agentsHome&&join(paths.agentsHome,'skills'),paths.harnessHome&&join(paths.harnessHome,'skills'),...extra.map(path=>resolve(paths.installRoot,path))].filter(Boolean))]}
@@ -39,4 +40,66 @@ export async function installedSkills(paths,extra=[],{onContent}={}){
   await walk(root,0)
  }
  return {items,issues:[...new Set(issues)],complete:issues.length===0}
+}
+
+const ownedRoots=paths=>paths.mode==='portable'?botSkillRoots(paths).filter(root=>inside(paths.config,root)):[]
+export async function inspectRouterSkills(paths,extra,key){
+ const rows=new Map(),owned=ownedRoots(paths)
+ const {items,complete}=await installedSkills(paths,extra,{onContent:(item,file)=>{
+  if(key===item.name&&!containsSecret(file.text)){const parsed=parseSkillFrontmatter(file.text);if(parsed)rows.set(item.id,{body:parsed.content,description:parsed.description})}
+ }})
+ return {complete,items:items.filter(item=>!key||item.name===key).map(({location,...item})=>({...item,...rows.get(item.id),editable:owned.some(root=>inside(root,resolve(paths.installRoot,location)))&&item.status!=='invalid'}))}
+}
+
+export async function maintainInstalledSkill(host,args,proof,validate){
+ const {installedId:id,expectedSha256,action,operationId}=args,paths=host.runtimePaths
+ if(!/^[a-f0-9]{64}$/.test(id)||!/^[a-f0-9]{64}$/.test(expectedSha256)||!['upsert','delete'].includes(action)
+  ||[args.key,args.expectedRevision,args.newKey,args.steps,args.reason,args.applicability].some(value=>value!==undefined)
+  ||(action==='upsert')!==(args.body!==undefined||args.description!==undefined))throw failure('SKILL_MAINTENANCE_INVALID')
+ const description=args.description===undefined?undefined:checkedText(args.description)
+ const body=args.body===undefined?undefined:checkedTextWithLimit(args.body,24000)
+ if(body&&(/^---(?:\r?\n|$)/.test(body)||/NIGHT_LEARNED_SCOPE=/.test(body)))throw failure('SKILL_MAINTENANCE_INVALID')
+ const directory=join(paths.state,'router-skill-maintenance'),receiptPath=join(directory,id+'.json'),operation=hash(operationId)
+ const input=hash(JSON.stringify([action,expectedSha256,description,body]))
+ return withLock(join(directory,id+'.lock'),async()=>{
+  await validate()
+  const records=JSON.parse(await readRegular(receiptPath)??'{}'),known=records[operation]
+  if(known?.input!==undefined&&known.input!==input)throw failure('SKILL_MAINTENANCE_OPERATION_CONFLICT')
+  if(known?.result)return {...known.result,duplicate:true}
+  const roots=ownedRoots(paths)
+  let selected
+  await installedSkills(paths,[],{onContent:(item,file)=>{if(item.id===id&&item.status!=='invalid')selected={item,file}}})
+  const target=selected?.file.path??(known&&resolve(paths.installRoot,known.location)),root=target&&roots.find(root=>inside(root,target))
+  if(!root)throw failure('SKILL_MAINTENANCE_NOT_OWNED')
+  const read=async path=>{await pathSafe(path,root,paths.installRoot);return (await boundedRead(path,undefined,{root:paths.installRoot}))?.text}
+  const withdrawn=target+'.withdrawn-'+operation,original=await read(target)
+  let next,revision=known?.revision
+  if(!known){
+   if(original===undefined||hash(original)!==expectedSha256)throw failure('SKILL_MAINTENANCE_REVISION_CONFLICT')
+   if(Object.values(records).some(record=>!record.result))throw failure('SKILL_MAINTENANCE_UNCONFIRMED')
+   if(containsSecret(original))throw failure('MEMORY_SECRET_REFUSED')
+   if(action==='upsert'){
+    const match=/^(---\r?\n)([\s\S]*?)(\r?\n---\r?\n)([\s\S]*)$/.exec(original)
+    if(!match)throw failure('SKILL_MAINTENANCE_INVALID')
+    let header=match[2]
+    if(description!==undefined){const doc=parseDocument(header);if(doc.errors.length)throw failure('SKILL_MAINTENANCE_INVALID');doc.set('description',description);header=doc.toString().trimEnd()}
+    next=match[1]+header+match[3]+(body===undefined?match[4]:body+String.fromCharCode(10))
+    if(parseSkillFrontmatter(next)?.name!==selected.item.name)throw failure('SKILL_MAINTENANCE_INVALID')
+    revision=hash(next)
+   }else if(await read(withdrawn)!==undefined)throw failure('SKILL_MAINTENANCE_UNCONFIRMED')
+   records[operation]={input,proof,location:selected.item.location,revision}
+   await atomicWrite(receiptPath,JSON.stringify(records))
+   await validate()
+   if(await read(target)!==original)throw failure('SKILL_MAINTENANCE_REVISION_CONFLICT')
+   if(action==='delete')await rename(target,withdrawn)
+   else await atomicWrite(target,next)
+  }
+  const saved=await read(target)
+  if(action==='delete'?saved!==undefined||hash(await read(withdrawn)??'')!==expectedSha256:saved===undefined||hash(saved)!==revision)throw Object.assign(failure('SKILL_MAINTENANCE_UNCONFIRMED'),{committed:true})
+  host.get('skills').invalidateCache()
+  const result={ok:true,persisted:true,action,installedId:id,active:action!=='delete',...revision?{revision}:{}}
+  records[operation].result=result
+  try{await atomicWrite(receiptPath,JSON.stringify(records))}catch(cause){throw Object.assign(failure('SKILL_MAINTENANCE_UNCONFIRMED'),{cause,committed:true})}
+  return result
+ })
 }

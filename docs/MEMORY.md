@@ -158,7 +158,7 @@ No automatic external notification is sent on a background error.
 
 已认证渠道中，Router 依据完整语境判断哪些事实、偏好或方法值得保留、需要纠正或应当删除。渠道消息直接进入 Router；Host 不再通过固定句首、授权关键词或临时性词表重复判定 Router 的语义决定。背景之后才出现“请你记住”、没有特定请求句式的可复用事实，均可由 Router 决定保存。当前用户明确要求保留已核实的日期快照时，不因聊天中曾经出现就拒绝；快照以原始证据界定时间、对象和范围。用户说法不自动成为独立核验，引用、任务结果和交接也不能冒充当前认证人类来源。
 
-Router 用 `resident_memory_remember` 新增或更新，使用 `resident_memory_forget` 删除。两者都必须提供当前 sourceId/messageVersion、topic/key 及完整准确的 sourceQuote；删除原话不必包含内部 key。更新、删除前按需读回并传 expectedRevision，版本不匹配失败。新增/更新提供结构化 `memory`，不再传入逐字原话作为 text。Router 结合当前消息、引用及必要的同会话背景消解指代，保留对象、条件、链接、限制及时间范围，围绕一个可复用主题直接写清结论、决定或偏好，以及有证据的原因、适用办法与边界；不把“让我记住”的会话过程、承诺或任务流水当记忆，也不补造原因。提炼后的内容应当脱离原会话也能理解。Host 将正文渲染为三段，三项都必须提供：
+Router 用 `resident_memory_remember` 新增或更新，使用 `resident_memory_forget` 删除。普通条目以 `topic/key`、`expectedRevision` 和稳定 `operationId` 直接写入；有核实依据就可以在正常渠道、任务完成或两小时自检中维护，无需新人工消息。直接写正文用 `content`；提炼当前人类消息用 `memory`，并提供 `sourceId/messageVersion/sourceQuote` 及来源证据。Router 结合当前消息、引用及必要的同会话背景消解指代，保留对象、条件、链接、限制及时间范围，围绕一个可复用主题直接写清结论、决定或偏好，以及有证据的原因、适用办法与边界；不把“让我记住”的会话过程、承诺或任务流水当记忆，也不补造原因。提炼后的内容应当脱离原会话也能理解。Host 将正文渲染为三段，三项都必须提供：
 
 - **Summary**（summary）：写同类任务认得出的场景和具体结论、动作或偏好，消解指代，保留必要对象与链接。
 - **Why**（why）：仅写来源支持的原因；没有说明原因就如实写未说明，不编造解释或推测。
@@ -166,17 +166,17 @@ Router 用 `resident_memory_remember` 新增或更新，使用 `resident_memory_
 
 不再展开 Model observation、Hypothesis、Possible direct path、Evidence 四个正文标题，也不保存新的推测字段。证据仍由 evidence 提供 id、source（message/quote）、承载消息 sourceId/messageVersion 与逐字 quote；Host 回查同会话来源，绑定原生消息 ID、可取得的作者和摘录哈希。必须有一项 message 证据保留当前完整原话；历史和引用仅作背景，不成为维护授权。证据保存在 context 元数据中，不在正文重复展示原话或内部 ID。
 
-新 Router 结构保存为 context.version=3，与三段正文共同校验。单字段继续受既有 2048 字符校验，结构化正文保留已有 64 KiB 存储边界；不截断证据来压缩正文，通用逐字记忆限制不变。正文、适用说明和证据均拒绝已知秘密。v1、v2 及无 context 的旧条目原样读取，不自动改写历史；旧四维中的推测只作为历史内容保留，不作为新写入格式。来源存在不能证明陈述属实或摘要正确。任务复盘的新经验也采用三段，证据 ID 保留在任务 review 中，见 [SELF-EVOLUTION](SELF-EVOLUTION.md)。
+新 Router 结构保存为 context.version=3，与三段正文共同校验。单字段继续受既有 2048 字符校验，结构化正文保留已有 64 KiB 存储边界；不截断证据来压缩正文，通用逐字记忆限制不变。正文、适用说明和证据均拒绝已知秘密。历史仍兼容读取。两小时整理只清理可确认由 Router 保存、正文不合格的普通条目；人类长期指令、通用工具保存的原话型记忆和来源不明条目不按格式删除。可依据现有证据先用当前版本修复，不自动补造原因。来源存在不能证明陈述属实或摘要正确。任务复盘的新经验也采用三段，证据 ID 保留在任务 review 中，见 [SELF-EVOLUTION](SELF-EVOLUTION.md)。
 
 此权限只属于当前来源绑定的 Router 端口；普通 task/generic 记忆工具仍执行既有明确授权、临时内容和候选接受规则，不整体放开群组写权限。结构化命令保持不变。
 
 共享可读性、来源作者与适用对象分开：Router 在 memory.appliesTo 指明 actor（个人偏好）或 context（项目/业务场景）及 description。actor 的身份由 Host 绑定原提出者，不能由模型指定；召回返回 matching-subject 或 reference-only。context 不绑定为作者个人偏好，召回返回 context-dependent，由模型匹配当前任务与场景，不自动成为全 Bot 默认或项目权限。Router 按当前接纳来源、原作者及版本生成适用的 sourceMessageIds，多人批次不能整批套用。同一 Router 后续换发送者，即使记忆版本没变，旧工具结果也重新投影。没有主体/场景的历史原话只作参考，不能默认为所有人的行为规则。当前明确交付要求优先；“未要求不额外附报告”不能扩成禁止成果文件、其他附件或内部验收证据。
 
-Host 只允许当前已接纳且未结清批次中的原来源，回查当前版本、已认证参与者和渠道消息事实；写入归因于原发送者，不能自选 actor/scope/path，不整体放开群 Router 的 `groupWrite`。只读执行权限仍拒绝写入。事务提交后回读核对正文、结构化内容、作者及原消息；重复来源也必须确认当前结构与本次请求一致，不能把旧记录冒充已更新的适用范围。只有 `ok:true,persisted:true` 才能答复已经保存；失败不伪装成功。保存的 accepted 条目进入 Bot 共享记忆，其他已认证会话可按需读取，冷启动不依赖原 Router 摘要。
+Host 核对当前 Router、未结清的已接纳批次、目标及修订。自主维护归因于 Router 和本批事件，保留旧条目的原来源与适用对象；人工路径才归因于经过原文及版本校验的作者。只读轮次和普通 Work 不获得 Router 写能力。事务提交后核对持久结果，仅在 `ok:true,persisted:true` 时确认。
 
-普通记忆可通过 `resident_memory_remember` 单独修改 `title`（名称）或 `indexSummary`（一行适用场景和结论），也可与完整 `memory` 正文同次更新；改索引时须提供读到的条目 `expectedRevision`（新建为 0）。仅改索引不重写正文或撤销已有学习 Skill，条目 ID、内部 key 和直接链接不变。`resident_memory_reconcile` 的 update 同样支持改索引，并保留真实完成事件的来源边界。正式 Router 可按当前批次的核实结果修订相关原条目；已覆盖或无关的条目保持原版本。完成事件只提供证据，不触发自动复盘，也不能冒充用户授权。索引文案只写入 Markdown 索引，不在事务元数据中另存一份。
+普通记忆可通过 `resident_memory_remember` 单独修改 `title`（名称）或 `indexSummary`（一行适用场景和结论），也可与完整 `content` 或人工证据对应的 `memory` 正文同次更新；改索引时须提供读到的条目 `expectedRevision`（新建为 0）。仅改索引要求现有正文合格，不重写正文或撤销已有学习 Skill，条目 ID、内部 key 和直接链接不变。`resident_memory_reconcile` 的 update 同样支持改索引，并保留真实完成事件的来源边界。正式 Router 可按当前批次的核实结果修订相关原条目；已覆盖或无关的条目保持原版本。完成事件只提供证据，不触发自动复盘，也不能冒充用户授权。索引文案只写入 Markdown 索引，不在事务元数据中另存一份。
 
-这是 Router 决策驱动的短维护，不触发空任务，不强制同时创建记忆与 Skill，也不把整个 Router JSON 包转换为真人输入。Skill 由 `resident_skill_query` 读取目标/版本，经 `resident_skill_mutate` 新增、更新或删除，只操作受管共享 learned 命名空间；无需先写 experience 或等待任务复盘，详见 [SELF-EVOLUTION](SELF-EVOLUTION.md)。历史已消费消息不自动回填、回复不自动重放。升级须按安装运维流程排空并重启，不直接编辑 Markdown、SQLite 或 Pi journal。 upsert 的步骤、理由及适用范围是候选输入，Host 必须经内置 `skill-creator` 的实际加载与模型生成后才能发布；生成证据与正式版本一并保存，失败不走旧直接拼装。
+这是 Router 直接完成的短维护，不触发空任务，也不要求同时创建记忆与 Skill。Skill 的版本维护见 [SELF-EVOLUTION](SELF-EVOLUTION.md)。历史记录、原消息和 Pi journal 不回填、不重放。
 
 ## 独立长期行为指令
 
