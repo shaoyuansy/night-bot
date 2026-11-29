@@ -7,7 +7,7 @@ import {randomUUID} from 'node:crypto'
 import {privateDirectory,atomicWrite,withLock,failure} from '../runtime/files.js'
 import {mapIndependentReads} from '../runtime/parallel-read.js'
 import {measuredMemoryLock} from './lock-observation.js'
-import {hash,label,checkedText,checkedTextWithLimit,encodeTopic,decodeTopic,checkedMemoryContext,memoryContextText,renderRouterMemory,renderMemoryContent} from './format.js'
+import {hash,label,checkedText,checkedTextWithLimit,encodeTopic,decodeTopic,checkedMemoryContext,memoryContextText,renderRouterMemory,checkedMemoryContent,isStructuredMemory,memoryTextDigests} from './format.js'
 import {LAYOUT_VERSION,buildLayeredWrites,decodeRootIndex,decodeLegacyRootIndex,decodeCategoryIndex,renderIndex,decodeEntry,entrySourceReference,categoryPath,entryPath,sourcePath,entrySummary} from './layered-format.js'
 
 const withoutPrevious=({previous,...entry})=>entry
@@ -250,8 +250,8 @@ export class MarkdownMemoryStore {
     if(preserveBody&&(!editingIndex||expectedRevision===0||context!==undefined||content!==undefined))throw failure('MEMORY_TEXT_INVALID')
     if(topic===STANDING_TOPIC){if(candidate||content||context)throw failure('MEMORY_INSTRUCTION_WRITE_FORBIDDEN');instructionScope=checkedInstructionScope(instructionScope)}else if(instructionScope!==undefined)throw failure('MEMORY_INSTRUCTION_SCOPE_INVALID')
     if(context!==undefined)context=checkedMemoryContext(context)
-    const structured=context?.version===2||context?.version===3||content!==undefined
-    if(content!==undefined&&text!==renderMemoryContent(content))throw failure('MEMORY_CONTEXT_CONTENT_CHANGED')
+    const structured=context?.version===2||context?.version===3||content!==undefined||typeof text==='string'&&isStructuredMemory(text)
+    if(content!==undefined&&text!==checkedMemoryContent(content))throw failure('MEMORY_CONTEXT_CONTENT_CHANGED')
     if(!preserveBody){
       text=structured?checkedTextWithLimit(text,CONTENT_LIMIT):checkedText(text)
       if(structured&&Buffer.byteLength(text)>CONTENT_LIMIT)throw failure('MEMORY_TEXT_INVALID')
@@ -272,16 +272,16 @@ export class MarkdownMemoryStore {
       if(expectedRevision!==undefined&&(prior?.revision??0)!==expectedRevision)throw failure('MEMORY_REVISION_CONFLICT')
       if(preserveBody&&(!prior||!active(prior,this.now())))throw failure('MEMORY_NOT_FOUND')
       if(preserveBody){text=prior.text;context=prior.context}
-      if(candidate&&(s.meta.forgotten.includes(hash(text))||topicState.entries.some(e=>e.key===key)))return {ok:false,code:'MEMORY_CANDIDATE_SUPPRESSED'}
+      if(candidate&&(memoryTextDigests(text).some(value=>s.meta.forgotten.includes(value))||topicState.entries.some(e=>e.key===key)))return {ok:false,code:'MEMORY_CANDIDATE_SUPPRESSED'}
       const expiry=expiresAt??(prior&&active(prior,this.now())?prior.expiresAt:undefined)
       const now=new Date(this.now()).toISOString(),entry={id:prior?.id??randomUUID(),key,...candidate?{topic}: {},text,...context?{context}:{},...effectiveInstructionScope?{instructionScope:effectiveInstructionScope}:{},revision:(prior?.revision??0)+1,scope:scope.kind,createdAt:prior?.createdAt??now,updatedAt:now,source:{sessionId:source.sessionId,messageId:source.messageId,observedAt:source.observedAt??now,...source.quoteSha256?{quoteSha256:source.quoteSha256}:{},actor:scope.actor},...(provenance?{provenance:structuredClone(provenance)}:{}),origins:[...new Map([...(prior?.origins??[]),...prior?.provenance?[prior.provenance]:[],...provenance?[provenance]:[]].map(value=>[JSON.stringify(value),value])).values()].slice(-32),...expiry?{expiresAt:expiry}:{}}
       if(prior)entry.previous=preserveBody?prior.previous:contentSnapshot(prior.text,prior.revision,prior.updatedAt)
       originSource??=prior?.originSource??(editingIndex||topic===STANDING_TOPIC?prior?.source:undefined)
       if(originSource)entry.originSource={sessionId:originSource.sessionId,messageId:originSource.messageId,observedAt:originSource.observedAt,quoteSha256:originSource.quoteSha256,actor:originSource.actor}
-      if(prior){entries.splice(entries.indexOf(prior),1);if(prior.text!==text)s.meta.forgotten.push(hash(prior.text))}
+      if(prior){entries.splice(entries.indexOf(prior),1);if(prior.text!==text)s.meta.forgotten.push(...memoryTextDigests(prior.text))}
       entries.push(entry)
       if(!candidate){
-        s.topics.set(topic,topicState);s.candidates=s.candidates.filter(e=>e.topic!==topic||e.key!==key);s.meta.forgotten=s.meta.forgotten.filter(h=>h!==hash(text))
+        s.topics.set(topic,topicState);s.candidates=s.candidates.filter(e=>e.topic!==topic||e.key!==key);const current=memoryTextDigests(text);s.meta.forgotten=s.meta.forgotten.filter(value=>!current.includes(value))
         if(s.indexEntries){
           const path=entryPath(topic,key),row=prior&&s.indexEntries.find(r=>r.id===prior.id)
           const customSummary=indexSummary!==undefined||row?.customSummary===true||!!(row&&row.summary!==entrySummary(prior))
@@ -304,7 +304,7 @@ export class MarkdownMemoryStore {
       const entries=s.topics.get(topic)?.entries??[],prior=entries.find(e=>e.key===key)
       if(topic===STANDING_TOPIC&&(!Number.isSafeInteger(expectedRevision)||expectedRevision<0))throw failure('MEMORY_INSTRUCTION_REVISION_REQUIRED')
       if(expectedRevision!==undefined&&(prior?.revision??0)!==expectedRevision)throw failure('MEMORY_REVISION_CONFLICT')
-      for(const entry of [...entries,...s.candidates])if(entry.key===key&&(!entry.topic||entry.topic===topic))s.meta.forgotten.push(hash(entry.text))
+      for(const entry of [...entries,...s.candidates])if(entry.key===key&&(!entry.topic||entry.topic===topic))s.meta.forgotten.push(...memoryTextDigests(entry.text))
       if(prior)entries.splice(entries.indexOf(prior),1)
       s.candidates=s.candidates.filter(e=>e.topic!==topic||e.key!==key)
       if(reconciliation){s.meta.reconciliations??={};s.meta.reconciliations[reconciliation.id]={inputHash:reconciliation.inputHash,revision:prior?.revision,...provenance?{source,provenance}:{}};}

@@ -4,11 +4,12 @@ import {readFile} from 'node:fs/promises'
 import {join} from 'node:path'
 import {channelMessage,eventually,requestEnvelope,requestText,residentRouterHost} from './fixtures/resident-router-host.js'
 import {memoryScope} from '../src/memory/scope.js'
-import {hash} from '../src/memory/format.js'
+import {hash,renderLiteralMemory,checkedMemoryContent} from '../src/memory/format.js'
 import {recordUsage} from '../src/memory/evolution.js'
 import {atomicWrite} from '../src/runtime/files.js'
 
 const scope=memoryScope({actorId:'host'})
+const merged={summary:'只用于已核验的 CSV 表头。',why:'有明确的表头核验证据。',howToApply:'不适用于 XLSX。'}
 const reply=value=>({text:JSON.stringify(value)})
 const input=body=>JSON.parse(body.messages.findLast(row=>row.role==='user').content)
 test('two-hour Router wake curates shared memory and learned skills once, without blocking Router or replay on restart',{timeout:45000},async t=>{
@@ -31,7 +32,7 @@ test('two-hour Router wake curates shared memory and learned skills once, withou
    planCalls++
    const {items}=input(body),id=key=>items.find(row=>row.key===key).id
    return reply({actions:[
-    {kind:'memory',operation:'merge',sources:[id('original'),id('duplicate')],evidence:[id('original'),id('duplicate')],reason:'明确生效条件',outputs:[{topic:'experience',key:'original',text:'只用于已核验的 CSV 表头；不适用于 XLSX。'}]},
+    {kind:'memory',operation:'merge',sources:[id('original'),id('duplicate')],evidence:[id('original'),id('duplicate')],reason:'明确生效条件',outputs:[{topic:'experience',key:'original',content:merged}]},
     {kind:'skill',operation:'delete',sources:[id('redundant')],evidence:[id('redundant'),id('rare-but-valid')],reason:'与已保留的可用 Skill 完全重复',outputs:[]},
     {kind:'skill',operation:'merge',sources:[id('router-copy'),id('router-guide')],evidence:[id('router-copy'),id('router-guide')],reason:'同一触发条件、同一方法和边界',outputs:[{key:'router-guide',guidance:'当且仅当只核对 CSV 表头时，逐列核对原目录，确认列名及顺序。不要用于 XLSX。',reason:'同一 CSV 验证方法',applicability:'核对 CSV 表头，不用于 XLSX',evidenceBacked:true}]},
    ],deferred:[]})
@@ -43,9 +44,9 @@ test('two-hour Router wake curates shared memory and learned skills once, withou
  },{config:{globalRouter:true}})
  const reflection=h.host.ctx.reflection,m=reflection.maintenance,store=h.host.ctx.memory.store
  for(const [topic,key,text]of [['experience','original','只用于已核验的 CSV 表头。'],['experience','duplicate','只用于已核验的 CSV 表头。'],['preferences','keep-preference','关键场景仍要确认版本。']])
-  await store.remember(scope,{topic,key,text,source:{sessionId:'fixture',messageId:key}})
+  await store.remember(scope,{topic,key,text:renderLiteralMemory(text),source:{sessionId:'fixture',messageId:key}})
  await store.remember(scope,{topic:'projects',key:'legacy-router-bad',text:'没有结构的旧 Router 记忆。',source:{sessionId:'router-global-v1',messageId:'legacy'}})
- await store.remember(scope,{topic:'standing-instructions',key:'keep-real-rule',text:'汇总务必写明日期。',instructionScope:{kind:'actor',id:scope.actor},expectedRevision:0,source:{sessionId:'router-global-v1',messageId:'original-rule'}})
+ await store.remember(scope,{topic:'standing-instructions',key:'keep-real-rule',text:renderLiteralMemory('汇总务必写明日期。'),instructionScope:{kind:'actor',id:scope.actor},expectedRevision:0,source:{sessionId:'router-global-v1',messageId:'original-rule'}})
  const initial=await reflection.state(scope)
  for(const key of ['rare-but-valid','redundant','absorbed-only'])initial.skills[key]={active:true,steps:['核查 CSV 表头'],reason:'已核验证据',applicability:'CSV 检查',revision:1,updatedAt:new Date().toISOString(),supports:[{taskId:'fixture',memoryKey:'original'}]}
  const skillBody='已独立核查的 Skill 正文'
@@ -74,10 +75,10 @@ test('two-hour Router wake curates shared memory and learned skills once, withou
  }finally{hold.resolve()}
  await reflection.whenIdle()
  assert.equal(planCalls,1)
- assert.deepEqual((await store.read(scope,{topic:'experience'})).entries.map(row=>row.text),['只用于已核验的 CSV 表头；不适用于 XLSX。'])
+ assert.deepEqual((await store.read(scope,{topic:'experience'})).entries.map(row=>row.text),[checkedMemoryContent(merged)])
  assert.equal((await store.read(scope,{topic:'preferences'})).entries[0].key,'keep-preference')
  assert.deepEqual((await store.read(scope,{topic:'projects',key:'legacy-router-bad'})).entries,[])
- assert.equal((await store.read(scope,{topic:'standing-instructions',key:'keep-real-rule'})).entries[0].text,'汇总务必写明日期。')
+ assert.equal((await store.read(scope,{topic:'standing-instructions',key:'keep-real-rule'})).entries[0].text,renderLiteralMemory('汇总务必写明日期。'))
  const evolved=await reflection.state(scope)
  assert.deepEqual(Object.keys(evolved.skills).sort(),['absorbed-only','rare-but-valid','router-guide'])
  assert.equal(evolved.skills['router-guide'].revision,2)
@@ -108,7 +109,7 @@ test('a restart after the self-check clock commits but before the cleaner starts
   const envelope=requestEnvelope(body,'Router 请求：')
   return envelope&&body.messages.at(-1)?.role!=='tool'?{tool:'resident_router_settle',args:{operationId:'recover-'+envelope.events[0].id,eventIds:envelope.events.map(row=>row.id)}}:{text:'完成'}
  },{config:{globalRouter:true}})
- await h.host.ctx.memory.store.remember(scope,{topic:'experience',key:'check',text:'核对版本号。',source:{sessionId:'fixture',messageId:'source'}})
+ await h.host.ctx.memory.store.remember(scope,{topic:'experience',key:'check',text:renderLiteralMemory('核对版本号。'),source:{sessionId:'fixture',messageId:'source'}})
  const now=Date.now()
  await h.service.routerSelfCheck(now-2*60*60*1000)
  const {nextAt}=await h.query('router.self-check.clock')
@@ -130,13 +131,13 @@ test('scheduled curation defers an ambiguous split of experience still used by a
   if(text.includes('NIGHT_BOT_MEMORY_MAINTENANCE_INDEX'))return reply({groups:[[input(body).items.find(row=>row.key==='combined').id]],deferred:[]})
   if(text.includes('NIGHT_BOT_MEMORY_MAINTENANCE_PLAN')){
    const id=input(body).items[0].id
-   return reply({actions:[{kind:'memory',operation:'split',sources:[id],evidence:[id],reason:'有两个不同适用场景',outputs:[{topic:'experience',key:'csv',text:'核对 CSV。'},{topic:'experience',key:'xlsx',text:'核对 XLSX。'}]}],deferred:[]})
+   return reply({actions:[{kind:'memory',operation:'split',sources:[id],evidence:[id],reason:'有两个不同适用场景',outputs:[{topic:'experience',key:'csv',content:{...merged,summary:'核对 CSV。'}},{topic:'experience',key:'xlsx',content:{...merged,summary:'核对 XLSX。'}}]}],deferred:[]})
   }
   const envelope=requestEnvelope(body,'Router 请求：')
   return envelope&&body.messages.at(-1)?.role!=='tool'?{tool:'resident_router_settle',args:{operationId:'split-'+envelope.events[0].id,eventIds:envelope.events.map(row=>row.id)}}:{text:'完成'}
  },{config:{globalRouter:true}})
  const r=h.host.ctx.reflection,m=r.maintenance,store=h.host.ctx.memory.store
- await store.remember(scope,{topic:'experience',key:'combined',text:'核对 CSV 和 XLSX。',source:{sessionId:'fixture',messageId:'source'}})
+ await store.remember(scope,{topic:'experience',key:'combined',text:renderLiteralMemory('核对 CSV 和 XLSX。'),source:{sessionId:'fixture',messageId:'source'}})
  const initial=await r.state(scope)
  initial.skills['file-check']={active:true,steps:['核对文件'],reason:'已有证据',applicability:'文件核对',revision:1,supports:[{taskId:'fixture',memoryKey:'combined'}],memoryKeys:['combined']}
  await atomicWrite(join(m.directory,'state.json'),JSON.stringify(initial))
@@ -149,27 +150,33 @@ test('scheduled curation defers an ambiguous split of experience still used by a
  assert.deepEqual((await r.state(scope)).skills,initial.skills)
 })
 
-test('a bad model plan does not stop cleanup of identified unstructured Router memory',{timeout:45000},async t=>{
+for(const variant of ['plain-text','wrong-topic'])test('invalid '+variant+' plan cannot preserve any unformatted memory',{timeout:45000},async t=>{
  let planReads=0
  const h=await residentRouterHost(t,body=>{
   const text=requestText(body).join('\n')
   if(text.includes('NIGHT_BOT_MEMORY_MAINTENANCE_INDEX'))return reply({groups:[input(body).items.map(row=>row.id)]})
   if(text.includes('NIGHT_BOT_MEMORY_MAINTENANCE_PLAN')){
    planReads++;assert.deepEqual(input(body).items.map(row=>row.key),['keep-clean'])
-   return reply({actions:null})
+   const id=input(body).items[0].id
+   const output=variant==='plain-text'?{topic:'projects',key:'keep-clean',text:'不能重新引入单段记忆。'}:{topic:'facts',key:'keep-clean',content:merged}
+   return reply({actions:[{kind:'memory',operation:'update',sources:[id],evidence:[id],reason:'错误示例',outputs:[output]}]})
   }
   const envelope=requestEnvelope(body,'Router 请求：')
   return envelope&&body.messages.at(-1)?.role!=='tool'?{tool:'resident_router_settle',args:{operationId:'invalid-plan-'+envelope.events[0].id,eventIds:envelope.events.map(row=>row.id)}}:{text:'完成'}
  },{config:{globalRouter:true}})
  const reflection=h.host.ctx.reflection,m=reflection.maintenance,store=h.host.ctx.memory.store
  await store.remember(scope,{topic:'projects',key:'old-layout',text:'没有三段的旧正文。',source:{sessionId:'router-global-v1',messageId:'old'}})
+ await store.remember(scope,{topic:'standing-instructions',key:'old-instruction',text:'单段旧指令。',instructionScope:{kind:'actor',id:scope.actor},expectedRevision:0,source:{sessionId:'router-global-v1',messageId:'old-rule'}})
+ await store.remember(scope,{topic:'preferences',key:'old-preference',text:'单段旧偏好。',source:{sessionId:'fixture',messageId:'old-pref'}})
  await store.remember(scope,{topic:'projects',key:'keep-clean',text:'Summary: 核对有效日期。\n\n**Why:** 日期可能变更。\n\n**How to apply:** 查看最新版。',source:{sessionId:'router-global-v1',messageId:'clean'}})
  await h.service.routerSelfCheck(Date.now()-2*60*60*1000)
  const {nextAt}=await h.query('router.self-check.clock');await h.service.routerSelfCheck(nextAt);await reflection.whenIdle()
  assert.equal(planReads,1)
  const saved=await m.state()
- assert.equal(saved.status,'applied-cleanup-only');assert.equal(saved.code,'MEMORY_MAINTENANCE_PLAN_INVALID');assert.equal(saved.lastSelfCheckAt,nextAt)
+ assert.equal(saved.status,'applied-cleanup-only');assert.equal(saved.code,variant==='plain-text'?'MEMORY_MAINTENANCE_PLAN_INVALID':'MEMORY_MAINTENANCE_TARGET_INVALID');assert.equal(saved.lastSelfCheckAt,nextAt)
  assert.deepEqual((await store.read(scope,{topic:'projects'})).entries.map(row=>row.key),['keep-clean'])
  const receipt=JSON.parse(await readFile(join(m.directory,'maintenance',saved.lastRunId+'.json'),'utf8'))
- assert.equal(receipt.changes.length,1);assert.equal(receipt.changes[0].operation,'delete')
+ for(const topic of ['standing-instructions','preferences'])assert.deepEqual((await store.read(scope,{topic})).entries,[])
+ assert.equal(receipt.changes.length,3);assert.ok(receipt.changes.every(change=>change.operation==='delete'))
+ await h.restart();assert.deepEqual((await h.host.ctx.memory.store.index(scope)).entries.map(row=>row.key),['keep-clean'])
 })

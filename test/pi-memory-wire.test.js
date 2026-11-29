@@ -4,7 +4,7 @@ import {readFile,readdir} from 'node:fs/promises'
 import {join} from 'node:path'
 import {memoryHost} from './fixtures/memory-host.js'
 import {randomUUID} from 'node:crypto'
-import {hash} from '../src/memory/format.js'
+import {hash,renderLiteralMemory} from '../src/memory/format.js'
 import {authorizes} from '../src/memory/commands.js'
 
 test('memory authorization recognizes direct addressed requests and explicit consent without borrowing other speech',()=>{
@@ -21,9 +21,9 @@ test('memory authorization recognizes direct addressed requests and explicit con
 test('default portable Host immediately remembers, corrects and forgets while temporary preferences stay ephemeral',async t=>{
   const f=await memoryHost(t),h=await f.agent('alice',{actorId:'alice'})
   await f.say(h.agent,'记住 preferences/style：简短回答')
-  let data=await f.host.ctx.memory.read(h.agent,{topic:'preferences'});assert.equal(data.entries[0].text,'简短回答')
+  let data=await f.host.ctx.memory.read(h.agent,{topic:'preferences'});assert.equal(data.entries[0].text,renderLiteralMemory('简短回答'))
   await f.say(h.agent,'修改记忆 preferences/style：详细回答')
-  data=await f.host.ctx.memory.read(h.agent,{topic:'preferences'});assert.equal(data.entries[0].text,'详细回答');assert.equal(data.entries[0].revision,2)
+  data=await f.host.ctx.memory.read(h.agent,{topic:'preferences'});assert.equal(data.entries[0].text,renderLiteralMemory('详细回答'));assert.equal(data.entries[0].revision,2)
   await f.say(h.agent,'记住 preferences/today：这次用英文')
   assert.equal((await f.host.ctx.memory.read(h.agent,{topic:'preferences',key:'today'})).entries.length,0)
   assert.match(JSON.stringify(f.requests.at(-1)),/Current user instructions/)
@@ -53,16 +53,16 @@ test('authenticated users and channels share Bot memory while message authority 
   await f.say(a.agent,'记住 preferences/style：ONLY_ALICE');await f.say(g1.agent,'记住 本群 facts/name：ONLY_GROUP_ONE')
   assert.equal((await f.host.ctx.memory.search(b.agent,{query:'ONLY'})).entries.length,2)
   assert.equal((await f.host.ctx.memory.search(g2.agent,{query:'ONLY'})).entries.length,2)
-  assert.equal((await f.host.ctx.memory.read(g1.agent,{scope:'personal',topic:'preferences'})).entries[0].text,'ONLY_ALICE')
+  assert.equal((await f.host.ctx.memory.read(g1.agent,{scope:'personal',topic:'preferences'})).entries[0].text,renderLiteralMemory('ONLY_ALICE'))
   await f.say(p.agent,'记住 项目[p1] facts/version：v2')
-  assert.equal((await f.host.ctx.memory.read(p.agent,{scope:'project',projectId:'p2',topic:'facts',key:'version'})).entries[0].text,'v2')
-  assert.equal((await f.host.ctx.memory.read(p.agent,{scope:'project',projectId:'p1',topic:'facts',key:'version'})).entries[0].text,'v2')
+  assert.equal((await f.host.ctx.memory.read(p.agent,{scope:'project',projectId:'p2',topic:'facts',key:'version'})).entries[0].text,renderLiteralMemory('v2'))
+  assert.equal((await f.host.ctx.memory.read(p.agent,{scope:'project',projectId:'p1',topic:'facts',key:'version'})).entries[0].text,renderLiteralMemory('v2'))
 })
 test('bindings and Markdown facts survive a real default Host cold reopen',async t=>{
   const f=await memoryHost(t),h=await f.agent('cold',{actorId:'alice'});await f.say(h.agent,'记住 facts/project：night-bot')
   await f.close();await f.boot()
   const result=await f.host.ctx.agents.resume({resumeSessionId:'cold',agentOptions:f.config.model,authorizeInput:packet=>packet.source.kind==='user',setup:ctx=>f.host.ctx.agentPresets.mount(ctx,'night-bot')});assert.ok(result.agent)
-  assert.equal((await f.host.ctx.memory.read(result.agent,{topic:'facts'})).entries[0].text,'night-bot')
+  assert.equal((await f.host.ctx.memory.read(result.agent,{topic:'facts'})).entries[0].text,renderLiteralMemory('night-bot'))
   await f.say(result.agent,'忘记 facts/project');assert.equal((await f.host.ctx.memory.read(result.agent,{topic:'facts'})).entries.length,0)
 })
 test('ordinary completed turns extract literal candidates in background without promoting them',async t=>{
@@ -72,10 +72,16 @@ test('ordinary completed turns extract literal candidates in background without 
   const h=await f.agent('candidates',{actorId:'alice'})
   await f.say(h.agent,'我长期偏好文字说明')
   assert.equal((await f.host.ctx.memory.search(h.agent,{query:'文字'})).entries.length,0)
-  assert.equal((await f.host.ctx.memory.read(h.agent,{candidates:true})).entries.length,1)
+  assert.equal((await f.host.ctx.memory.read(h.agent,{candidates:true})).entries[0].text,'我长期偏好文字说明')
   await f.say(h.agent,'记住候选 preferences/format')
-  assert.equal((await f.host.ctx.memory.read(h.agent,{topic:'preferences'})).entries[0].text,'我长期偏好文字说明')
+  assert.equal((await f.host.ctx.memory.read(h.agent,{topic:'preferences'})).entries[0].text,renderLiteralMemory('我长期偏好文字说明'))
   assert.equal((await f.host.ctx.memory.read(h.agent,{candidates:true})).entries.length,0)
+  await f.say(h.agent,'忘记 preferences/format')
+  const before=f.requests.filter(body=>JSON.stringify(body.messages).includes('NIGHT_BOT_MEMORY_CANDIDATES')).length
+  await f.say(h.agent,'我长期偏好文字说明')
+  assert.ok(f.requests.filter(body=>JSON.stringify(body.messages).includes('NIGHT_BOT_MEMORY_CANDIDATES')).length>before)
+  assert.equal((await f.host.ctx.memory.read(h.agent,{candidates:true})).entries.length,0)
+  assert.equal((await f.host.ctx.memory.read(h.agent,{topic:'preferences'})).entries.length,0)
 })
 test('secrets are refused with failure feedback and never reach Markdown memory files',async t=>{
   const f=await memoryHost(t),h=await f.agent('secrets',{actorId:'alice'})
@@ -156,7 +162,7 @@ test('native memory tool accepts context with Host-bound subject and shares it a
   })
   const a=await f.agent('context-alice',{actorId:'alice'}),packet={id:'native-context-source',source:{kind:'user',quotedMessage:{messageId:'native-quoted-report',text:background}},content:[{type:'text',text}]}
   await a.agent.input.enqueue(packet);await a.agent.input.deliver(packet.id);await a.agent.whenIdle()
-  assert.equal(outcome.entry.text,text);assert.equal(outcome.entry.context.background.messageId,'native-quoted-report');assert.equal(outcome.entry.context.background.quote,undefined)
+  assert.equal(outcome.entry.text,renderLiteralMemory(text));assert.equal(outcome.entry.context.background.messageId,'native-quoted-report');assert.equal(outcome.entry.context.background.quote,undefined)
   const b=await f.agent('context-bob',{actorId:'bob'}),read=await f.host.ctx.memory.search(b.agent,{query:'工作结果汇报',mode:'fulltext',includeSources:true})
   assert.equal(read.entries[0].applicability.status,'reference-only');assert.equal(read.entries[0].context.background.quote,background);assert.deepEqual({...read.entries[0].context,background:{...read.entries[0].context.background,quote:undefined}},{...outcome.entry.context,background:{...outcome.entry.context.background,quote:undefined}})
   const own=await f.host.ctx.memory.read(a.agent,{topic:'preferences'})

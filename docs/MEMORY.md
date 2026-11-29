@@ -166,7 +166,7 @@ Router 用 `resident_memory_remember` 新增或更新，使用 `resident_memory_
 
 不再展开 Model observation、Hypothesis、Possible direct path、Evidence 四个正文标题，也不保存新的推测字段。证据仍由 evidence 提供 id、source（message/quote）、承载消息 sourceId/messageVersion 与逐字 quote；Host 回查同会话来源，绑定原生消息 ID、可取得的作者和摘录哈希。必须有一项 message 证据保留当前完整原话；历史和引用仅作背景，不成为维护授权。证据保存在 context 元数据中，不在正文重复展示原话或内部 ID。
 
-新 Router 结构保存为 context.version=3，与三段正文共同校验。单字段继续受既有 2048 字符校验，结构化正文保留已有 64 KiB 存储边界；不截断证据来压缩正文，通用逐字记忆限制不变。正文、适用说明和证据均拒绝已知秘密。历史仍兼容读取。两小时整理只清理可确认由 Router 保存、正文不合格的普通条目；人类长期指令、通用工具保存的原话型记忆和来源不明条目不按格式删除。可依据现有证据先用当前版本修复，不自动补造原因。来源存在不能证明陈述属实或摘要正确。任务复盘的新经验也采用三段，证据 ID 保留在任务 review 中，见 [SELF-EVOLUTION](SELF-EVOLUTION.md)。
+新 Router 结构保存为 context.version=3，与三段正文共同校验。单字段继续受既有 2048 字符校验，结构化正文保留已有 64 KiB 存储边界；不截断证据来压缩正文，通用逐字记忆限制不变。正文、适用说明和证据均拒绝已知秘密。历史仍兼容读取。两小时整理检查全部已保存记忆的正文；缺少、重复或错排三段的直接清理，不按来源或类别豁免，长期指令和偏好也包含在内。候选稿不属于已保存记忆，正式晋升时套用三段。通用工具将已核对的原话完整放入 Summary，不推断原因或扩大适用范围。来源存在不能证明陈述属实或摘要正确。任务复盘的新经验也采用三段，证据 ID 保留在任务 review 中，见 [SELF-EVOLUTION](SELF-EVOLUTION.md)。
 
 此权限只属于当前来源绑定的 Router 端口；普通 task/generic 记忆工具仍执行既有明确授权、临时内容和候选接受规则，不整体放开群组写权限。结构化命令保持不变。
 
@@ -180,7 +180,7 @@ Host 核对当前 Router、未结清的已接纳批次、目标及修订。自�
 
 ## 独立长期行为指令
 
-明确持续调整 Bot 行为的要求使用现有共享 MarkdownMemoryStore 的预留 topic `standing-instructions`，与普通三段记忆区分。Router 仍自行作语义判断，不增加关键词门槛、另一个授权模型或任务。`resident_memory_remember` 在此 topic 使用 `instruction: {text}`，不同时传普通 `memory`；正文必须是本批当前原消息的逐字片段，并保留适用条件。新增提供 `expectedRevision: 0`，更新和 `resident_memory_forget` 提供当前条目版本。sourceId/messageVersion/sourceQuote、当前 Router generation、写权限和秘密校验不变。
+明确持续调整 Bot 行为的要求使用现有共享 MarkdownMemoryStore 的预留 topic `standing-instructions`，同样保存为三段，按原适用主体独立加载。Router 仍自行作语义判断，不增加关键词门槛、另一个授权模型或任务。`resident_memory_remember` 在此 topic 使用 `instruction: {text}`，不同时传普通 `memory`；`instruction.text` 必须是本批当前原消息的逐字片段。Host 将原话放入 Summary；Why 和 How to apply 只说明来源与适用边界，不改变原规则。加载时只注入符合格式的 Summary 原文，仍只对适用来源生效。新增提供 `expectedRevision: 0`，更新和 `resident_memory_forget` 提供当前条目版本。sourceId/messageVersion/sourceQuote、当前 Router generation、写权限和秘密校验不变。
 
 新建个人指令时，Host 从认证来源绑定作者。已有共享记忆和长期指令按当前交办与条目版本维护，不要求原作者操作；更新保留原适用范围，并记录实际修改来源。模型不能用更新把规则移给编辑者或扩大范围。安装级规则、渠道配置和任务权限不通过此入口修改。旧偏好和历史摘要不自动转成指令，普通记忆工具、候选提取和任务复盘不能写此预留分类。
 
