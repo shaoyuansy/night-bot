@@ -1,3 +1,4 @@
+import {GLOBAL_ROUTER_SESSION,isGlobalRouter} from './channels/router-identity.js'
 import {createHash} from 'node:crypto'
 import {deepFreeze} from './native-values.js'
 import {appendDelivery,isRecurringScheduleRecord,resolveRecurringOccurrence,renderReminderFraming,renderRecurringReminderBatchFraming} from './native-schedule-protocol.js'
@@ -38,7 +39,7 @@ export class ScheduleRuntime {
  }
  async drive(){
   clearTimeout(this.timer)
-  const now=Date.now(),failed=new Set(),sends=[],accepted=this.deliveries()
+  const now=Date.now(),failed=new Set(),sends=[],accepted=this.deliveries();let retryRouter=false
   const covered=new Set(accepted.flatMap(row=>row.packet.source.occurrences.map(item=>JSON.stringify([row.sessionId,item.id,item.target]))))
   const due=this.tasks().filter(task=>task.status==='active'&&Date.parse(task.record.scheduledAt)<=now&&!covered.has(JSON.stringify([task.sessionId,task.record.id,task.record.scheduledAt]))),handled=new Set()
   for(const task of due){
@@ -46,8 +47,16 @@ export class ScheduleRuntime {
    if(handled.has(task.record.id))continue
    const recurring=isRecurringScheduleRecord(task.record),members=recurring?due.filter(member=>member.sessionId===task.sessionId&&isRecurringScheduleRecord(member.record)&&!handled.has(member.record.id)):[task]
    try{
-    this.ctx.sessionController.assertOrdinary(await this.ctx.sessionController.header(task.sessionId))
-    const occurrences=members.map(member=>({id:member.record.id,target:member.record.scheduledAt,...(isRecurringScheduleRecord(member.record)?resolveRecurringOccurrence(member.record,now):{occurrenceAt:member.record.scheduledAt})}))
+    const header=await this.ctx.sessionController.header(task.sessionId)
+    const router=task.sessionId===GLOBAL_ROUTER_SESSION
+    if(router){
+      if(!this.routerDispatch){for(const member of members)failed.add(member.record.id);continue}
+      if(!isGlobalRouter(header))throw new Error('NIGHT_SCHEDULE_ROUTER_IDENTITY_INVALID')
+    }else{
+      if(this.routerDispatch&&header.runtimeOwner==='platform-schedule'){for(const member of members)failed.add(member.record.id);continue}
+      this.ctx.sessionController.assertOrdinary(header)
+    }
+    const occurrences=members.map(member=>({id:member.record.id,target:member.record.scheduledAt,...(isRecurringScheduleRecord(member.record)?resolveRecurringOccurrence(member.record,now):{occurrenceAt:member.record.scheduledAt}),...router?{routerPrompt:member.record.prompt}:{}}))
     const packet=deepFreeze({id:identity([task.sessionId,occurrences]),source:{kind:'schedule',occurrences},content:[{type:'text',text:recurring?renderRecurringReminderBatchFraming(members.map((member,index)=>({record:member.record,occurrenceAt:occurrences[index].occurrenceAt}))):renderReminderFraming(task.record)}]})
     const row={sessionId:task.sessionId,acceptedAt:new Date().toISOString(),queued:false,packet}
     await this.saveDelivery(row);accepted.push(row)
@@ -61,12 +70,21 @@ export class ScheduleRuntime {
     // deletion after acceptance do not reconstruct or retract the queued input.
     for(const occurrence of row.packet.source.occurrences){
      const member=this.tasks().find(task=>task.record.id===occurrence.id&&task.sessionId===row.sessionId)
-     if(!member||member.lastDelivery?.messageId===row.packet.id||member.deliveryHistory?.records.some(receipt=>receipt.messageId===row.packet.id))continue
+     if(!member||member.routerCancelled||member.lastDelivery?.messageId===row.packet.id||member.deliveryHistory?.records.some(receipt=>receipt.messageId===row.packet.id))continue
      if(member.record.scheduledAt!==occurrence.target)continue
      if(row.cancelled){await this.commit({...member,record:{...member.record,scheduledAt:occurrence.nextScheduledAt??occurrence.occurrenceAt},status:occurrence.nextScheduledAt?'active':'inactive'});continue}
      await this.commit({...member,record:{...member.record,scheduledAt:occurrence.nextScheduledAt??occurrence.occurrenceAt},status:occurrence.nextScheduledAt?'active':'inactive',...appendDelivery(member,{scheduledAt:occurrence.occurrenceAt,deliveredAt:row.acceptedAt,messageId:row.packet.id},this.retention)})
     }
     if(row.cancelled)continue
+    if(row.sessionId===GLOBAL_ROUTER_SESSION){
+     if(!row.queued&&this.routerDispatch){
+      const live=row.packet.source.occurrences.filter(occurrence=>this.tasks().some(task=>task.record.id===occurrence.id&&task.sessionId===row.sessionId&&!task.routerCancelled))
+      if(live.length)await this.routerDispatch(live)
+      await this.saveDelivery({...row,queued:true})
+     }
+     continue
+    }
+    if(this.routerDispatch&&row.sessionId.startsWith('session-platform-schedule-'))continue
     if(row.queued&&await this.acknowledged(row))continue
     const resolved=await this.ctx.sessionController.resolveAgent(row.sessionId);if(resolved.error)throw resolved.error
     const agent=resolved.agent
@@ -90,9 +108,9 @@ export class ScheduleRuntime {
      if(agent.metadata?.runtimeOwner!=='platform-schedule')return send()
      return this.serializePlatformDelivery(row.sessionId,send)
     })
-   }catch(error){for(const item of row.packet.source.occurrences)failed.add(item.id);this.warn(row.packet.id,error)}
+   }catch(error){if(row.sessionId===GLOBAL_ROUTER_SESSION&&this.routerDispatch)retryRouter=true;for(const item of row.packet.source.occurrences)failed.add(item.id);this.warn(row.packet.id,error)}
   }
-  if(!this.stopping){const targets=this.tasks().filter(task=>task.status==='active'&&!failed.has(task.record.id)&&!covered.has(JSON.stringify([task.sessionId,task.record.id,task.record.scheduledAt]))).map(task=>Date.parse(task.record.scheduledAt));if(targets.length){this.timer=setTimeout(()=>this.requestDrive(),Math.max(0,Math.min(Math.min(...targets)-Date.now(),MAX_DELAY)));this.timer.unref()}}
+  if(!this.stopping){const targets=this.tasks().filter(task=>task.status==='active'&&!failed.has(task.record.id)&&!covered.has(JSON.stringify([task.sessionId,task.record.id,task.record.scheduledAt]))).map(task=>Date.parse(task.record.scheduledAt));if(retryRouter)targets.push(Date.now()+5000);if(targets.length){this.timer=setTimeout(()=>this.requestDrive(),Math.max(0,Math.min(Math.min(...targets)-Date.now(),MAX_DELAY)));this.timer.unref()}}
   return sends
  }
  warn(id,error){this.ctx.logger.warn(`schedule: reminder ${id} not acknowledged: ${error.message}`)}

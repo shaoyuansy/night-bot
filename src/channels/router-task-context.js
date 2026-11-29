@@ -17,8 +17,8 @@ export const suppressChannelOutcome=task=>!!task.webTaskOutcome
  &&row.contextRevision===task.contextRevision&&row.requirementRevision===task.requirementRevision)===true
 export const outcomeOriginId=task=>task?.metadata?.authorizationSourceId??task?.sourceRefs?.[0]
 export const isOutcomeChannelSource=(source,conversationId)=>source?.groupId===conversationId&&['im','chat','chat-room'].includes(source.channel)&&source.routed===true
-export function currentOutcomeBinding(task,event,conversationId){
- if(!isTaskOutcome(event)||!task||event.taskId!==task.taskId||task.groupId!==conversationId||task.archivedAt||task.archiveRestoreHold||task.archiveRestore?.reviewRequired
+export function currentOutcomeBinding(task,event,conversationId,scope=task?.groupId){
+ if(!isTaskOutcome(event)||!task||event.taskId!==task.taskId||scope!==conversationId||task.archivedAt||task.archiveRestoreHold||task.archiveRestore?.reviewRequired
    ||event.requirementRevision!==task.requirementRevision||event.controlRevision!==task.controlRevision)return
  if(event.kind==='task.completed'){
   const completion=task.completion
@@ -67,7 +67,7 @@ export function completionResultView(result){
 // revisions, dependencies, effects and the original single execution session.
 export async function routerTaskContext(query,conversationId,taskId,{completionEvent}={}){
  const task=await query('task.get',{taskId})
- if(!task||task.groupId!==conversationId||task.conversationId&&task.conversationId!==conversationId)return {status:'unavailable',taskId}
+ if(!task||(task.metadata?.routerOwned?await query('router.work-scope',{taskId}):task.groupId)!==conversationId||task.conversationId&&task.conversationId!==conversationId)return {status:'unavailable',taskId}
  const summary=routerTaskSummary(task),request=clip(task.request),dependencies=await query('router.dependencies',{conversationId,taskId}),selected=bounded(dependencies)
  const value={status:'ready',task:summary,request,requestTruncated:typeof task.request==='string'&&task.request.length>request.length,
   dependencies:selected.items,dependenciesTruncated:selected.truncated,readOnly:true,asOf:new Date().toISOString()}

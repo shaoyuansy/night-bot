@@ -4,8 +4,8 @@ export const peerRoles=['development','verification','investigation','general']
 const hash=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex')
 export const peerError=code=>Object.assign(new Error(code),{code})
 export const collaborationKey=(conversationId,sourceId,operationId)=>'work:'+hash([conversationId,sourceId,operationId])
-export const sameCollaboration=(a,b)=>Boolean(a&&b&&a.taskId!==b.taskId&&a.groupId===b.groupId&&a.ownerActorId===b.ownerActorId
-  &&a.metadata?.work?.id&&a.metadata.work.id===b.metadata?.work?.id)
+export const sameCollaboration=(a,b)=>Boolean(a&&b&&a.taskId!==b.taskId&&a.ownerActorId===b.ownerActorId
+  &&a.metadata?.work?.id&&a.metadata.work.id===b.metadata?.work?.id&&a.metadata.work.sourceId===b.metadata.work.sourceId)
 export const peerAvailable=task=>Boolean(task&&!task.archivedAt&&!task.archiveRestoreHold&&!task.archiveRestore?.reviewRequired&&task.status==='active'&&task.control==='active')
 export const peerMessageKey=(sender,target,id)=>'peer:'+hash([sender,target,id])
 export const peerProjection=task=>({taskId:task.taskId,title:task.title,role:task.metadata.work.role,

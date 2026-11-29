@@ -1520,10 +1520,12 @@ const scheduleDomain = defineDomain({
         acceptedAt:instantSchema,
         queued:z$1.boolean(),
         cancelled:z$1.boolean().optional(),
-        packet:z$1.object({id:z$1.string().min(1),source:z$1.object({kind:z$1.literal('schedule'),occurrences:z$1.array(z$1.object({id:z$1.string().min(1),target:instantSchema,occurrenceAt:instantSchema,nextScheduledAt:instantSchema.optional()}).strict()).min(1)}).strict(),content:z$1.array(z$1.object({type:z$1.literal('text'),text:z$1.string()}).strict()).min(1)}).strict()
+        packet:z$1.object({id:z$1.string().min(1),source:z$1.object({kind:z$1.literal('schedule'),occurrences:z$1.array(z$1.object({id:z$1.string().min(1),target:instantSchema,occurrenceAt:instantSchema,nextScheduledAt:instantSchema.optional(),routerPrompt:z$1.string().min(1).optional()}).strict()).min(1)}).strict(),content:z$1.array(z$1.object({type:z$1.literal('text'),text:z$1.string()}).strict()).min(1)}).strict()
     }).strict()), tasks: domainTable(z$1.object({
 		sessionId: z$1.string().min(1).transform(scheduleSessionId),
 		record: recordSchema,
+    routerRequestDigest:z$1.string().regex(/^[a-f0-9]{64}$/).optional(),
+    routerCancelled:z$1.boolean().optional(),
 		status: z$1.enum(["active", "inactive"]).default("active"),
 		lastDelivery: deliveryReceiptSchema.optional(),
 		deliveryHistory: deliveryHistorySchema.optional()

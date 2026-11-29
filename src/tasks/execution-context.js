@@ -10,6 +10,8 @@ const routerHandoffSourceFields=['sourceId','messageId','version','actorId','act
 const verifiedSourceFields=['sourceId','messageId','version','actorId','actorRole','senderId','senderName','channelId','channelType','mentionedAgent','mentions','groupId','conversationId','channel','text','timestamp','resources','quote','authorizationRevoked','triageHold','archiveRestoreHold','platformFlags']
 const project=(value,keys)=>Object.fromEntries(keys.filter(key=>value[key]!==undefined).map(key=>[key,value[key]]))
 
+const peerMessages=input=>(input.wakes??[]).filter(item=>item.kind==='task.peer.message'&&item.payload.targetRequirementRevision===input.task.requirementRevision).map(item=>project(item.payload,['senderTaskId','senderRole','messageId','text']))
+const jobReconciliations=audit=>audit.filter(row=>row.domain==='job'&&row.kind==='reconciled').map(({payload:p})=>({jobId:p.jobId,toolCall:p.toolCall,outcome:p.outcome,exitStatus:p.exitStatus,producerObservation:p.producerObservation,partialEffectsPossible:true,noReplay:true,evidence:p.evidence}))
 export function executionTaskBrief(task){
  if(!task)return task
  const brief=Object.fromEntries(fields.filter(key=>task[key]!==undefined).map(key=>[key,task[key]]))
@@ -18,6 +20,10 @@ export function executionTaskBrief(task){
   brief.inputPolicy=task.metadata.routerInputPolicy
   if(sourceOnlyTaskInput(task)&&task.metadata.routerSourceSelection)brief.sourceSelection=task.metadata.routerSourceSelection
   if(brief.dependencies)brief.dependencies=brief.dependencies.map(({condition,evaluation,...facts})=>facts)
+ }
+ if(task.metadata?.routerOwned){
+  for(const key of ['groupId','conversationId','ownerActorId','sourceRefs'])delete brief[key]
+  if(brief.dependencies)brief.dependencies=brief.dependencies.map(({conversationId,authorization,authorizationSourceId,authorizationSourceVersion,...facts})=>facts)
  }
  if(task.metadata?.work)brief.work={role:task.metadata.work.role,reportsFinal:task.metadata.work.reportsFinal}
  return brief
@@ -69,9 +75,16 @@ export function executionContext(input,audit=[]){
    ? {...project(item,['taskId','sourceId','messageId','version','actorId']),
      resources:item.resources?.map(({value,...resource})=>({...resource,...value?.file?{file:value.file}:{}}))}
    : conversationSource(item))
+ if(input.task.metadata?.routerOwned&&!input.humanReview&&!input.dialogue){
+  return {task:executionTaskBrief(input.task),sources:[],materials:(materials??[]).flatMap(item=>item.resources??[]).map(
+   ({resource,...item})=>({...project(item,['status','reason','path','bytes','sha256','file']),...resource?project(resource,['type','name','fileName','mediaType']):{}})),
+   updates:directUpdates.map(({sourceId,messageVersion,...value})=>value),
+   handoffs:handoffs.map(({sourceId,messageVersion,...value})=>value),
+   peerMessages:peerMessages(input),blockers:input.blockers,jobReconciliations:jobReconciliations(audit)}
+ }
  return {task:executionTaskBrief(input.task),sources:selected,materials,updates:usesHandoff?directUpdates:sourceOnlyTaskInput(input.task)?[]:updates,
-  ...(usesHandoff?{handoffs}:{}),...(input.task.metadata?.work?{peerMessages:(input.wakes??[]).filter(item=>item.kind==='task.peer.message'&&item.payload.targetRequirementRevision===input.task.requirementRevision).map(item=>project(item.payload,['senderTaskId','senderRole','messageId','text']))}:{}),dialogue:input.dialogue,humanReview:input.humanReview,blockers:input.blockers,
-  jobReconciliations:audit.filter(row=>row.domain==='job'&&row.kind==='reconciled').map(({payload:p})=>({jobId:p.jobId,toolCall:p.toolCall,outcome:p.outcome,exitStatus:p.exitStatus,producerObservation:p.producerObservation,partialEffectsPossible:true,noReplay:true,evidence:p.evidence}))}
+  ...(usesHandoff?{handoffs}:{}),...(input.task.metadata?.work?{peerMessages:peerMessages(input)}:{}),dialogue:input.dialogue,humanReview:input.humanReview,blockers:input.blockers,
+  jobReconciliations:jobReconciliations(audit)}
 }
 
 /** The journal is the authority for an already enqueued packet, even if the

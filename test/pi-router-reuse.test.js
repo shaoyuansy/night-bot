@@ -9,14 +9,14 @@ const lastCall=body=>body.messages.at(-1)?.role==='tool'?body.messages.findLast(
 const settle=(batch,args={})=>call('resident_router_settle',{operationId:'settle:'+batch.events.map(event=>event.id).join(','),eventIds:batch.events.map(event=>event.id),...args})
 const done=(summary,evidence=[])=>call('task_result',{decision:{action:'complete',summary,evidence,limitations:[]}})
 
-for(const mode of ['projection','same-first','same-later','transfer','cancel'])test('cross-channel task reuse '+({projection:'sends isolated results to both audiences','same-first':'lets Router reply only to the original source for the same person','same-later':'lets Router reply only to the later source for the same person',transfer:'moves the pending replies when another Work takes over the report',cancel:'notifies the other request after the original Work is cancelled'}[mode]),{timeout:nativeTestTimeout(40000)},async t=>{
+for(const mode of ['projection','same-first','same-later','transfer','cancel','restart-omitted'])test('cross-channel task reuse '+({projection:'sends isolated results to both audiences','same-first':'lets Router reply only to the original source for the same person','same-later':'lets Router reply only to the later source for the same person',transfer:'moves the pending replies when another Work takes over the report',cancel:'notifies the other request after the original Work is cancelled','restart-omitted':'preserves undecided replies across restart without repeating Work'}[mode]),{timeout:nativeTestTimeout(40000)},async t=>{
   const same=mode.startsWith('same-'),sendA=mode!=='cancel'&&mode!=='same-later',sendB=mode!=='same-first'
   const key='status panel: staging / current / public service availability'
   const privateSource='A-ONLY-source-marker'
   const privateEvidence='A-ONLY-private-evidence'
   const shared='公共状态页确认测试服务可用。'
   const resultId='reusable-a',finalId=mode==='transfer'?'share-verifier':resultId,runs=[],answered=new Set(),requestsB=[]
-  let startA,finishA,linked=false,queryChecked=false
+  let startA,finishA,linked=false,queryChecked=false,omitted=false
   const aStarted=new Promise(resolve=>{startA=resolve}),aFinish=new Promise(resolve=>{finishA=resolve})
   t.after(finishA)
   const h=await residentRouterHost(t,async body=>{
@@ -24,6 +24,11 @@ for(const mode of ['projection','same-first','same-later','transfer','cancel'])t
     if(!input){
       const work=taskInput(body)
       if(!work)return {text:'Idle'}
+      assert.equal(work.task.groupId,undefined)
+      assert.equal(work.task.conversationId,undefined)
+      assert.equal(work.task.ownerActorId,undefined)
+      assert.equal(work.task.sourceRefs,undefined)
+      assert.deepEqual(work.sources,[])
       if(last==='task_result')return {text:'Work done'}
       if(!runs.includes(work.task.taskId))runs.push(work.task.taskId)
       if(work.task.taskId===resultId){
@@ -91,7 +96,9 @@ for(const mode of ['projection','same-first','same-later','transfer','cancel'])t
         answered.add(outcome.id)
         return call('resident_router_reply',{...view.taskOutcomeReplies[0],replyPurpose:'task-update',text:'原渠道排查完成。'})
       }
-      return settle(input,{sharedOutcomes:[{eventId:outcome.id,replyOriginal:sendA,replies:sendB?[{audienceId:choice.audiences[0].id,text:shared}]:[]}]})
+      if(mode==='restart-omitted'&&!omitted){omitted=true;return settle(input)}
+      return settle(input,{sharedOutcomes:[{eventId:outcome.id,replyOriginal:sendA,replies:sendB?[{audienceId:choice.audiences[0].id,text:shared}]:[],
+        ...sendB?{}:{skipAudienceIds:[choice.audiences[0].id]}}]})
     }
     if(outcome?.taskId==='distinct-c'&&!answered.has(outcome.id)){
       answered.add(outcome.id)
@@ -119,9 +126,12 @@ for(const mode of ['projection','same-first','same-later','transfer','cancel'])t
   assert.deepEqual(runs.sort(),['distinct-c',resultId,...mode==='transfer'?[finalId]:[]].sort())
   assert.equal(await h.query('task.get',{taskId:'must-not-create-b'}),null)
   const aid=h.host.ctx.channels.identity(a).sessionId,bid=h.host.ctx.channels.identity(b).sessionId
-  assert.deepEqual((await h.query('task.list',{groupId:aid})).map(row=>row.taskId).sort(),[resultId,...mode==='transfer'?[finalId]:[]].sort())
-  assert.deepEqual((await h.query('task.list',{groupId:bid})).map(row=>row.taskId),['distinct-c'])
-  assert.equal((await h.query('task.get',{taskId:resultId})).sourceRefs.length,mode==='cancel'?2:1)
+  assert.deepEqual((await h.query('router.work-list',{conversationId:aid})).map(row=>row.taskId).sort(),[resultId,...mode==='transfer'?[finalId]:[]].sort())
+  assert.deepEqual((await h.query('router.work-list',{conversationId:bid})).map(row=>row.taskId),['distinct-c'])
+  const work=await h.query('task.get',{taskId:resultId})
+  assert.equal(work.groupId,null)
+  assert.equal(work.conversationId,null)
+  assert.equal(work.sourceRefs.length,mode==='cancel'?2:1)
   assert.ok(requestsB.length)
   for(const message of requestsB)assert.doesNotMatch(message,/A-ONLY|A-only title/)
   const expected=[
@@ -129,8 +139,20 @@ for(const mode of ['projection','same-first','same-later','transfer','cancel'])t
     ...(sendB?[[b.channelId,'b',mode==='cancel'?'排查已停止，本渠道没有可共享的结论。':shared]]:[]),
     [c.channelId,'c','生产环境排查完成。'],
   ]
+  if(mode==='restart-omitted'){
+    assert.equal(h.sent.filter(row=>row.replyToMessageId==='b').length,0)
+    assert.equal((await h.query('task.get',{taskId:resultId})).status,'completed')
+    await h.restart()
+    await h.service.routerSelfCheck((await h.query('router.self-check.clock')).nextAt)
+    await h.service.whenIdle()
+    assert.deepEqual(runs.sort(),['distinct-c',resultId].sort())
+  }
   assert.deepEqual(h.sent.map(({channelId,replyToMessageId,text})=>[channelId,replyToMessageId,text]).sort(),expected.sort())
   await h.restart();await h.service.whenIdle()
+  if(same){
+    await h.service.routerSelfCheck((await h.query('router.self-check.clock')).nextAt)
+    await h.service.whenIdle()
+  }
   assert.equal(h.sent.length,expected.length)
 
 })

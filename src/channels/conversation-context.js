@@ -15,7 +15,7 @@ const refs=values=>{if(!Array.isArray(values)||values.some(value=>typeof value!=
 /** Current SQLite projections never create a second ledger. */
 export function queryTaskIndex(db,{conversationId,sourceIds=[],taskIds=[],includeRecentTerminal=false,...page},{dependenciesReady}={}){
  const {offset,limit}=checkedPage(page),sources=refs(sourceIds),tasks=refs(taskIds)
- const where=`json_extract(t.body,'$.groupId')=? AND ((json_extract(t.body,'$.archivedAt') IS NULL AND (? OR json_extract(t.body,'$.status') NOT IN (${terminal.map(()=>'?').join(',')}))) OR t.id IN (SELECT value FROM json_each(?)) OR EXISTS (SELECT 1 FROM dynamic_source_links l WHERE json_extract(l.body,'$.conversationId')=? AND json_extract(l.body,'$.taskId')=t.id AND json_extract(l.body,'$.sourceId') IN (SELECT value FROM json_each(?))))`
+ const where=`coalesce((SELECT json_extract(r.body,'$.conversationId') FROM dynamic_router_work_routes r WHERE r.id=t.id),json_extract(t.body,'$.groupId'))=? AND ((json_extract(t.body,'$.archivedAt') IS NULL AND (? OR json_extract(t.body,'$.status') NOT IN (${terminal.map(()=>'?').join(',')}))) OR t.id IN (SELECT value FROM json_each(?)) OR EXISTS (SELECT 1 FROM dynamic_source_links l WHERE json_extract(l.body,'$.conversationId')=? AND json_extract(l.body,'$.taskId')=t.id AND json_extract(l.body,'$.sourceId') IN (SELECT value FROM json_each(?))))`
  const args=[conversationId,includeRecentTerminal===true?1:0,...terminal,tasks,conversationId,sources]
  const table='(SELECT id,body FROM dynamic_tasks UNION ALL SELECT id,body FROM dynamic_archived_tasks)'
  const total=db.prepare(`SELECT count(*) AS n FROM ${table} t WHERE ${where}`).get(...args).n
@@ -26,7 +26,7 @@ export function queryTaskIndex(db,{conversationId,sourceIds=[],taskIds=[],includ
 export function queryReplyHistory(db,{conversationId,sourceId,taskId,notificationId,cursor,limit=10}){
  if([sourceId,taskId,notificationId].filter(value=>value!==undefined).length!==1)fail('ROUTER_REPLY_SELECTOR_REQUIRED')
  if(!Number.isSafeInteger(limit)||limit<1||limit>100||cursor!==undefined&&(!Number.isSafeInteger(cursor)||cursor<1))fail('ROUTER_CONTEXT_PAGE_INVALID')
- const clauses=["json_extract(n.body,'$.payload.conversationId')=?","json_extract(n.body,'$.kind') IN ('triage-reply','router-reply','platform-reply','fixed-topic-reply','question','status')"],args=[conversationId]
+ const clauses=["json_extract(n.body,'$.payload.conversationId')=?","json_extract(n.body,'$.kind') IN ('triage-reply','router-reply','schedule-reply','platform-reply','fixed-topic-reply','question','status')"],args=[conversationId]
  if(sourceId!==undefined){clauses.push("json_extract(n.body,'$.payload.sourceId')=?");args.push(sourceId)}
  if(taskId!==undefined){clauses.push("(json_extract(n.body,'$.taskId')=? OR EXISTS (SELECT 1 FROM json_each(n.body,'$.payload.taskIds') WHERE value=?))");args.push(taskId,taskId)}
  if(notificationId!==undefined){clauses.push('n.id=?');args.push(notificationId)}

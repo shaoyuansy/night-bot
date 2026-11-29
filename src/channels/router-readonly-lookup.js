@@ -65,7 +65,8 @@ export function createRouterReadonlyLookups({ctx,query,command,models,schedule,t
    signal.throwIfAborted()
    const task=await query('task.get',{taskId})
     signal.throwIfAborted()
-   if(!task||(lookup.selfCheckEventId?selfCheckTaskScope(task):task.groupId)!==lookup.conversationId)fail('ROUTER_LOOKUP_TASK_SCOPE')
+   const scope=task?.metadata?.routerOwned?await query('router.work-scope',{taskId}):lookup.selfCheckEventId?selfCheckTaskScope(task):task?.groupId
+   if(!task||scope!==lookup.conversationId)fail('ROUTER_LOOKUP_TASK_SCOPE')
    const progress=await routerTaskProgress(task,{persistence:ctx.get('sessionPersistence'),limit:2}).catch(error=>{
      if(lookup.selfCheckEventId&&['PI_SESSION_CHANGED','PI_SESSION_UNCOMMITTED_TAIL','PI_SESSION_COMMIT_REQUIRED'].includes(error.code))return {coverage:'unavailable',activities:[]}
      throw error
