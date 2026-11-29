@@ -112,7 +112,7 @@ test('普通群发显式使用Markdown保留链接段落列表与签名，原生
     await sendWorkflowNotification(adapter, notification)
     const args = commands.at(-1)
     assert.equal(args[args.indexOf('--at-open-dingtalk-ids') + 1], recipients.join(','))
-    assert.equal(args[args.indexOf(quoted ? '--content' : '--markdown') + 1], quoted ? text : `<@open-person-a> <@open-person-b>\n\n${text}`)
+    assert.equal(args[args.indexOf(quoted ? '--content' : '--markdown') + 1], `<@open-person-a> <@open-person-b>\n\n${text}`)
     assert.equal(args.includes('--at-user-ids'), false)
     assert.equal(args.includes('--at-all'), false)
     assert.deepEqual(args.slice(-2), ['--profile', 'corp:user'])
@@ -141,7 +141,7 @@ test('当前DWS引用通道保留作者的显式mention，作者和其他成员�
       atOpenDingTalkIds: recipients, ...(quoted ? { sourceMessageId: 'source', actorId: 'open-author' } : {}) } })
     const args = commands.at(-1)
     assert.equal(args[args.indexOf('--at-open-dingtalk-ids') + 1], 'open-author,open-reviewer,open-observer')
-    assert.equal(args[args.indexOf(quoted ? '--content' : '--markdown') + 1], quoted ? '请查收核验结果。' : '<@open-author> <@open-reviewer> <@open-observer>\n\n请查收核验结果。')
+    assert.equal(args[args.indexOf(quoted ? '--content' : '--markdown') + 1], '<@open-author> <@open-reviewer> <@open-observer>\n\n请查收核验结果。')
     assert.equal(args.includes('--at-all'), false)
   }
   // The CLI only maps explicit IDs to mentions; ref-sender is a quote identity.
@@ -593,4 +593,19 @@ test('private subscriptions require explicit peers and compile server-scoped o2o
   assert.deepEqual(streams.map(s=>s.args[s.args.indexOf('--open-dingtalk-id')+1]),['alice','bob'])
   assert.ok(streams.every(s=>s.args.includes('user_im_message_receive_o2o')&&!s.args.includes('all-direct')))
   subscription.stop();await subscription.done;assert.ok(streams.every(s=>s.stopped))
+})
+
+test('DWS edit updates its exact message with the full text and paired native mentions',async()=>{
+  const calls=[]
+  const adapter=createDwsAdapter({enabled:true,writesAuthorized:true,profile:'corp:user',runner:{run:async args=>{
+    calls.push(args)
+    return {exitCode:0,stdout:JSON.stringify({ok:true,data:{messageId:'old-msg',conversationId:'group-id',result:{success:true}}})}
+  }}})
+  const edit={messageId:'old-msg',groupId:'group-id',text:'全量更正：6 个。',atOpenDingTalkIds:['open-owner','open-owner']}
+  assert.deepEqual(await adapter.editMessage(edit),{messageId:'old-msg',conversationId:'group-id',edited:true})
+  assert.deepEqual(calls[0],['chat','+messages-edit','--message-id','old-msg','--group','group-id','--text','<@open-owner>\n\n全量更正：6 个。','--format','json','--at-open-dingtalk-ids','open-owner','--yes','--profile','corp:user'])
+  assert.throws(()=>adapter.compileMessageEdit({...edit,text:'<@open-other> 6 个。'}),/placeholder_without_recipient/)
+  assert.equal(adapter.compileMessageEdit({...edit,text:'<@open-owner> 6 个。'})[7],'<@open-owner> 6 个。')
+  await assert.rejects(()=>adapter.editMessage({...edit,messageId:'other'}),/edit_unconfirmed/)
+  assert.deepEqual(adapter.compileMessageRecall('old-msg'),['chat','+messages-recall','--msg-id','old-msg','--format','json','--yes','--profile','corp:user'])
 })

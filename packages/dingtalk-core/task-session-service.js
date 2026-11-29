@@ -1,3 +1,4 @@
+import {createMessageCorrection} from '../../src/channels/message-correction.js'
 import {currentTaskMilestone,taskMilestoneId} from '../../src/tasks/milestone-notification.js'
 import {createRouterReadonlyLookups} from '../../src/channels/router-readonly-lookup.js'
 import {interruptedTimingEvidence} from '../../src/tasks/observer-durations.js'
@@ -1295,10 +1296,11 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
       for(const id of result.conversations)void kickGroup(id).catch(()=>{})
     })().finally(()=>{selfCheckFlight=undefined})
   }
+  const correctMessage=createMessageCorrection({channels:ctx.get('channels'),query,prepareReply:prepareDirectReply,stateDirectory:ctx.get('runtimePaths').state})
   residentRouter=await (config.globalRouter===true?openGlobalRouterLifecycle:openRouterLifecycle)({ctx,store,root,settle:(args,id)=>command('router.settle',args,id),recordStage:recordResidentStage,models:()=>roleModels('router'),agentPreset:legacy.getAgentConfig().agentPreset,setupBusiness:(agentCtx,binding)=>{
     const platformPages=new Map()
     return registerResidentRouterTools(agentCtx,binding,{
-    query,command,responsibilityFor,followUpGrantActive,startLookup:args=>readonlyLookups.submit(args),
+    query,command,responsibilityFor,followUpGrantActive,correctMessage,startLookup:args=>readonlyLookups.submit(args),
     ...binding.global?{startSelfCheck:args=>readonlyLookups.submit({...args,operationId:'self-check-review:'+hash([args.selfCheckEventId,[...args.taskIds].sort()])}),learnFromSelfCheck,continueStandaloneSelfCheck}:{},
     applyTaskAction:applyDirectTaskAction,importShared:shared?importReportedWorkFile:undefined,forwardShared:(source,exec,validate)=>routerForwardShared(source,binding,exec,validate),prepareReply:(args,exec)=>{if([...platformPages.values()].some(page=>page.consumed<page.total))fail('platform_task_pages_unread');return prepareDirectReply(args,exec)},
     platformQuery:async(groupId,args)=>{

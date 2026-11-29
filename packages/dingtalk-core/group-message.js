@@ -80,7 +80,7 @@ export function assertWorkflowNotificationReply(notification) {
 export function sendWorkflowNotification(adapter, notification) {
   assertWorkflowNotificationReply(notification)
   const payload = notification.payload
-  // 普通提醒与引用回复都使用原生提及参数，不把人员 ID 或 @ 姓名拼进正文。
+  // 持久正文不拼人员 ID；传输层同时编码原生占位符和提及参数。
   const base = { groupId: payload.conversationId, text: payload.text, idempotencyKey: notification.id,
     atOpenDingTalkIds: payload.atOpenDingTalkIds ?? [], ...(payload.atAll ? { atAll: true } : {}) }
   return payload.sourceMessageId && payload.actorId

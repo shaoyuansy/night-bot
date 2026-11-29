@@ -37,6 +37,18 @@ function nativeMentionIds(values) {
   return [...new Set(values)].join(',')
 }
 
+// Business text stays channel-neutral. The adapter owns both halves of a native mention.
+function nativeMentionText(text, ids, atAll) {
+  assertStableId(text, 'text')
+  if (typeof atAll !== 'boolean' || atAll && ids.length) throw new Error('group_reply_audience_conflict')
+  const mentions = nativeMentionIds(ids)
+  const selected = new Set(mentions ? mentions.split(',') : [])
+  for (const match of text.matchAll(/<@([^<>]+)>/gu))
+    if (!selected.has(match[1])) throw new Error('dws_mention_placeholder_without_recipient')
+  const missing = [...selected].filter(id => !text.includes(`<@${id}>`))
+  return {mentions, content: missing.length ? `${missing.map(id => `<@${id}>`).join(' ')}\n\n${text}` : text}
+}
+
 function assertFileName(value) {
   assertStableId(value, 'file_name')
   if (value !== value.trim() || /[<>:"/\\|?*\u0000-\u001f\u007f]/u.test(value) || /[. ]$/u.test(value)
@@ -204,14 +216,7 @@ export function createDwsAdapter({ enabled = false, writesAuthorized = false, pr
       return withProfile(['chat', '+chat-messages', '--group', assertStableId(groupId, 'group_id'), '--start', assertStableId(start, 'start'), '--end', assertStableId(end, 'end'), '--order', 'asc', '--page-all', '--page-limit', '50', '--format', 'json'])
     },
     compileGroupSend({ groupId, text, idempotencyKey, atOpenDingTalkIds = [], atAll = false }) {
-      if (typeof atAll !== 'boolean' || atAll && atOpenDingTalkIds.length) throw new Error('group_reply_audience_conflict')
-      const mentions = nativeMentionIds(atOpenDingTalkIds)
-      // DWS v1.0.63 --text sends msgType=text; --markdown preserves the same
-      // formatted body as native replies, without adding a quote recipient.
-      // https://github.com/DingTalk-Real-AI/dingtalk-workspace-cli/blob/v1.0.63/internal/shortcut/chat/unified_send.go
-      // 提及独立成段，保留正文首行标题/列表/围栏的 Markdown 块边界。
-      // 原生占位符只编码传输正文，不改持久业务正文。
-      const content = mentions ? `${mentions.split(',').map(id => `<@${id}>`).join(' ')}\n\n${assertStableId(text, 'text')}` : assertStableId(text, 'text')
+      const {mentions,content} = nativeMentionText(text,atOpenDingTalkIds,atAll)
       const args = ['chat', '+messages-send', '--as', 'user', '--group', assertStableId(groupId, 'group_id'), '--msg-type', 'markdown', '--markdown', content, '--idempotency-key', dwsIdempotencyKey(idempotencyKey), '--format', 'json']
       if (mentions) args.push('--at-open-dingtalk-ids', mentions)
       if (atAll) args.push('--at-all')
@@ -229,13 +234,8 @@ export function createDwsAdapter({ enabled = false, writesAuthorized = false, pr
       return withProfile(args)
     },
     compileGroupReply({ groupId, text, idempotencyKey, replyToMessageId, replyToSenderOpenDingTalkId, atOpenDingTalkIds = [], atAll = false }) {
-      const args = ['chat', 'message', 'reply', '--group', assertStableId(groupId, 'group_id'), '--ref-msg-id', assertStableId(replyToMessageId, 'reply_message_id'), '--ref-sender', assertStableId(replyToSenderOpenDingTalkId, 'reply_sender_id'), '--content', assertStableId(text, 'text'), '--uuid', dwsIdempotencyKey(idempotencyKey), '--format', 'json']
-      // DWS v1.0.63's reply contract separates ref-sender from atOpenDingTalkIds.
-      // Topic selection includes the quote author in the audience. When implicit + explicit
-      // mention rendering is uncertain, Topic can use unquoted send instead of quoting an unrelated author.
-      // https://github.com/DingTalk-Real-AI/dingtalk-workspace-cli/issues/845
-      if (typeof atAll !== 'boolean' || atAll && atOpenDingTalkIds.length) throw new Error('group_reply_audience_conflict')
-      const mentions = nativeMentionIds(atOpenDingTalkIds)
+      const {mentions,content} = nativeMentionText(text,atOpenDingTalkIds,atAll)
+      const args = ['chat', 'message', 'reply', '--group', assertStableId(groupId, 'group_id'), '--ref-msg-id', assertStableId(replyToMessageId, 'reply_message_id'), '--ref-sender', assertStableId(replyToSenderOpenDingTalkId, 'reply_sender_id'), '--content', content, '--uuid', dwsIdempotencyKey(idempotencyKey), '--format', 'json']
       if (mentions) args.push('--at-open-dingtalk-ids', mentions)
       if (atAll) args.push('--at-all')
       if (writesAuthorized) args.push('--yes')
@@ -282,6 +282,24 @@ export function createDwsAdapter({ enabled = false, writesAuthorized = false, pr
       const args = ['chat', '+messages-recall', '--msg-id', assertStableId(messageId, 'message_id'), '--format', 'json']
       if (writesAuthorized) args.push('--yes')
       return withProfile(args)
+    },
+    compileMessageEdit({groupId,messageId,text,atOpenDingTalkIds=[],atAll=false}){
+      const {mentions,content}=nativeMentionText(text,atOpenDingTalkIds,atAll)
+      const args=['chat','+messages-edit','--message-id',assertStableId(messageId,'message_id'),'--group',assertStableId(groupId,'group_id'),'--text',content,'--format','json']
+      if(mentions)args.push('--at-open-dingtalk-ids',mentions)
+      if(atAll)args.push('--at-all')
+      if(writesAuthorized)args.push('--yes')
+      return withProfile(args)
+    },
+    async editMessage(request){
+      requireEnabled()
+      if(!writesAuthorized)throw new Error('dws_write_not_authorized')
+      const response=await runner.run(this.compileMessageEdit(request))
+      if(response.exitCode!==0)throw commandError('dws_edit_failed',response)
+      const parsed=parseJson(response.stdout,'edit'),ack=parsed.data??parsed
+      if(parsed.ok===false||ack.messageId!==request.messageId||ack.conversationId!==request.groupId||ack.result?.success!==true)
+        throw new Error('dws_edit_unconfirmed')
+      return {messageId:ack.messageId,conversationId:ack.conversationId,edited:true}
     },
     async isMessageMentioned(groupId, messageId, occurredAt) {
       requireEnabled()

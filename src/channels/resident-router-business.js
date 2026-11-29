@@ -25,7 +25,7 @@ export const residentOperationId=(conversationId,key)=>'router-operation:'+creat
 
 // Keep the prompt and the tool description on the same schedule contract.
 const scheduleModes='主动跟进和只读回报二选一：自己醒来推进用 router_follow_up（本渠道 local，明确要求各渠道时 authorized），不传 stopWhen 或 report_every_occurrence；只读回报省略 router_follow_up，只有要求持续核查指定任务直到完成时才用 stopWhen:{taskIds:[...]}，明确要每轮回报才设 report_every_occurrence=true。主动跟进不支持按任务完成自动停止；如果用户同时要求主动推进和自动停止，说明这个限制，不伪称已安排自动停止，也不把主动推进替换成只读回报。只在用户要后台核查、不指定或明确不要回报时，使用 delivery_mode=silent，内部结清而不发送；需要回原会话时使用 origin（默认）。'
-export function registerResidentRouterTools(agentCtx,binding,{query,command,responsibilityFor,applyTaskAction,prepareReply,forwardShared,importShared,platformQuery,platformSchedule,platformScheduleList,platformScheduleUpdate,platformScheduleDelete,platformConfig,startLookup,startSelfCheck,learnFromSelfCheck,continueStandaloneSelfCheck,followUpGrantActive=()=>false}){
+export function registerResidentRouterTools(agentCtx,binding,{query,command,responsibilityFor,applyTaskAction,prepareReply,correctMessage,forwardShared,importShared,platformQuery,platformSchedule,platformScheduleList,platformScheduleUpdate,platformScheduleDelete,platformConfig,startLookup,startSelfCheck,learnFromSelfCheck,continueStandaloneSelfCheck,followUpGrantActive=()=>false}){
   const {conversationId,generation}=binding
   const current=async exec=>{
     const state=await query('router.get',{conversationId})
@@ -169,6 +169,13 @@ export function registerResidentRouterTools(agentCtx,binding,{query,command,resp
   const identity={operationId:string,sourceId:string,messageVersion:integer}
   const tools=[
     communicationGuidanceReadTool(),
+    ...correctMessage?[{name:'resident_router_correct_message',
+      description:'按当前原作者的交办纠正 Night Bot 已送达的渠道文字。小的数字或措辞错误用 edit，保留原消息和受众，不另发；发错人、发错群或实质内容错误用 recall-and-resend，只有撤回确认后才安排重发。notificationId 用已知的原回复通知编号，或用确切的渠道 messageId，二选一，不猜 ID；重发目标是当前已认证的渠道，recipientActorIds 只用当前会话受信成员。text 填改后全文，不写 @ 占位符，渠道负责处理。返回 replacement-queued 不等于送达。不要再另发一条更正或重复撤回；确认未知时先核对原消息。',
+      parameters:{type:'object',additionalProperties:false,required:['sourceId','messageVersion','action','text'],properties:{sourceId:string,messageVersion:integer,notificationId:string,messageId:string,action:{enum:['edit','recall-and-resend']},text:replyText,recipientActorIds:strings}},
+      execute:async(args,exec)=>{
+        const validate=()=>learningSource(args,exec)
+        return correctMessage({...args,generation,source:await validate()},exec,validate)
+      }}]:[],
     {name:'resident_operator_reply',description:'回复当前 Web 操作者消息，只写入本 Router 的网页记录，不发送到外部渠道。eventId 必须来自当前 operator.message；每条消息仅冻结一次回复；已有回复时返回原正文，不替换。随后结清该事件。',parameters:{type:'object',additionalProperties:false,required:['eventId','text'],properties:{eventId:string,text:replyText}},execute:(args,exec)=>command('router.operator.reply',{conversationId,generation,...args},residentOperationId(conversationId,JSON.stringify(['operator-reply',generation,args.eventId,args.text])))},
     ...routerMemoryReconciliation(agentCtx,binding,{query,current,currentEvents}),
     ...routerSelfCheckTools({binding,query,currentEvents,startLookup:startSelfCheck,learn:learnFromSelfCheck}),
@@ -473,6 +480,7 @@ export function registerResidentRouterTools(agentCtx,binding,{query,command,resp
     '事件标记 suppressChannelOutcome 时只做内部结清或依赖评估；不要调用渠道回复或交付附件。这轮仍保留真实结果，不影响后续独立消息。',
     '文字回报直接把本轮 taskOutcomeReplies 中对应 taskEventId 的参数加 text 交给 resident_router_reply；taskOutcomeQuestions 只供写正文，不是工具参数。没有有效绑定时不猜来源。核实后决定要回报，就先用工具提交，再结清；模型末尾写出结果不算发给用户。用户明确不要回复可静默，不发附件不等于不发文字。普通等待和其他巡检不重复通知。同一结果沿用原通知，按真实回执说明是否送达。',
   ].join('\n')})
+  if(correctMessage)agentCtx.get('systemPrompt').section({name:'resident-router-message-correction',order:149,text:'当前原作者要求纠正已发送的 Bot 消息时，先用引用中的确切 messageId 或 resident_reply_query 找准已送达原回复，再用 resident_router_correct_message。数字或措辞原地改，不另发；对象、渠道或实质内容错了，确认撤回后才重发。发错群时用确切的原通知编号或渠道消息 ID，在正确的已认证渠道接收交办；不跨渠道搜索或猜测对象。编辑或补发已安排就结清当前来源，无单独回复时用 context-only，理由记本次操作。不额外发一条更正说明；若操作确实受阻，只说卡点。'})
   agentCtx.get('systemPrompt').section({name:'resident-router-reply-style',order:149,text:[channelReplyWritingPrompt,routerReplyOutcomeRule,routerReplyFormatRule].join('\n')})
   agentCtx.get('systemPrompt').section({name:'resident-router-memory',order:152,text:'Router是Bot的语义决策大脑，直接判断并完成记忆和学习Skill的新增、更新、删除。不要要求用户使用固定句首或重复授权；普通事实、背景后半句请求、纠正和遗忘都结合完整语境判断，不把关键词或引用命令当判断依据。短维护直接调用resident_memory_remember/forget或resident_skill_query/mutate，不创建空任务、不再调用授权判断模型、不为记忆强制创建Skill。先读现状与版本；记忆正文围绕一个可复用主题直接写清具体结论、决定或偏好，以及有证据的原因、适用办法与边界。结合语境消解指代，保留对象、链接、条件、时间范围和限制；不要把“用户让我记住”“以后会注意”等会话过程或承诺当记忆内容，不只改写原句或堆任务流水。已提出的方案与已实施结果分开，用户陈述与独立核验分开；没有依据的原因不补造。正文固定为Summary、Why、How to apply三段，每段只写复用所需的短句。Summary直接写能让同类任务认出这条经验的触发场景和具体结论或动作，不能只写“核实后再做”一类空泛提示；必要时同时更新indexSummary。Why仅写来源支持的原因，未说明则如实写未说明；How to apply保留已经核实、会改变下一次行动的关键做法、验证结果与必要边界，原任务记录只供追溯。删除推测、假设和空泛免责声明；不额外铺开四维。原话及引用留在evidence元数据，正文不列来源ID或复制原话。证据应支持提炼内容，核对来源存在不等于语义正确。个人偏好绑定原作者，项目背景按场景适用，不自动缩成个人偏好或推广全Bot；不要因旧任务或聊天可查而跳过可复用经验；记忆写场景、发生情况、核实结论和下次做法，正文可独立使用。只有同一事实能从权威、稳定来源可靠重查才优先留查询入口；难以还原且有价值、或用户明确要求留存的已核实快照按日期、范围和来源单独保存，不当作现状。临时流水不入记忆。仅当前认证原来源可绑定写入，历史/引用/任务结果/交接不能冒充人类来源。秘密永不保存，用户说法和模型推断不是验证事实或业务权限。Skill的applicability直接用作可发现的description，写清何时使用、能解决什么问题，避免空泛描述；学习 Skill 走原 key 和版本，不写安装文件；可独立修改触发描述、正文或明确改调用名，其他字段不变，旧加载内容失效。若当前交办要更新的是已安装的业务 Skill，交有权的 Work 核对实际安装项、核实新做法、原位编辑并重读，不把草稿或同义 learned Skill 当成替代。批准范围仍由 Host 决定；不能确认对象或授权时如实说明。核对ok与persisted、回读和duplicate的当前状态后诚实反馈，不声称未执行的成功。'})
   agentCtx.get('systemPrompt').section({name:'resident-conversation-scope',order:151,interpolate:false,officialText:()=>{
