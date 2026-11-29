@@ -66,7 +66,7 @@ test('already cancelled candidate does not dispatch or copy a changed live tail'
 for(const [role,marker] of [['channel-triage','triage'],['conversation-router','router'],['task','task']])test(`detached ${role} uses native role instructions without live journal mutation`,async t=>{
  const f=await fixture(t,{onStream:({stream,message,context})=>{
   assert.match(JSON.stringify(context),new RegExp('NIGHT_ROLE_SUMMARY='+marker))
-  assert.match(JSON.stringify(context),/standingInstructions/)
+  assert.match(JSON.stringify(context),/持久记忆只保留条目 ID 和版本引用/)
   assert.match(JSON.stringify(context),/NIGHT_CONTEXT_RETENTION/)
   assert.match(JSON.stringify(context),/未验证/)
   assert.match(JSON.stringify(context),/不删除或改写Pi原始会话/)

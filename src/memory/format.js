@@ -189,10 +189,6 @@ export function renderLiteralMemory(text){
 export function memoryTextDigests(text){
  return text.startsWith('Summary: ')&&text.endsWith(literalSuffix)?[hash(text),hash(text.slice('Summary: '.length,-literalSuffix.length))]:[hash(text)]
 }
-export function standingInstructionText(text){
- if(!isStructuredMemory(text))return
- return text.slice('Summary:'.length,text.search(/^\s*\*\*Why:\*\*/m)).trim()
-}
 export function renderRouterMemory(context){
   if(context.version===3)return renderMemoryContent(context)
   const kinds={'user-request':'用户要求','user-statement':'用户陈述','quoted-statement':'引用说明'}

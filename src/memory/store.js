@@ -241,14 +241,14 @@ export class MarkdownMemoryStore {
     if(!label(topic)||!label(key)||!source?.messageId||!source?.sessionId)throw failure('MEMORY_RECORD_INVALID')
     const editingIndex=title!==undefined||indexSummary!==undefined
     if(editingIndex){
-      if(scope.kind!=='bot'||candidate||topic===STANDING_TOPIC||!Number.isSafeInteger(expectedRevision)||expectedRevision<0)throw failure('MEMORY_INDEX_EDIT_INVALID')
+      if(scope.kind!=='bot'||candidate||!Number.isSafeInteger(expectedRevision)||expectedRevision<0)throw failure('MEMORY_INDEX_EDIT_INVALID')
       const indexLine=(value,limit)=>{if(typeof value!=='string'||/[\r\n]/.test(value))throw failure('MEMORY_INDEX_EDIT_INVALID');return checkedTextWithLimit(value,limit)}
       if(title!==undefined)title=indexLine(title,120)
       if(indexSummary!==undefined)indexSummary=indexLine(indexSummary,240)
     }
     const preserveBody=text===undefined
     if(preserveBody&&(!editingIndex||expectedRevision===0||context!==undefined||content!==undefined))throw failure('MEMORY_TEXT_INVALID')
-    if(topic===STANDING_TOPIC){if(candidate||content||context)throw failure('MEMORY_INSTRUCTION_WRITE_FORBIDDEN');instructionScope=checkedInstructionScope(instructionScope)}else if(instructionScope!==undefined)throw failure('MEMORY_INSTRUCTION_SCOPE_INVALID')
+    if(instructionScope!==undefined){if(topic!==STANDING_TOPIC||candidate)throw failure('MEMORY_INSTRUCTION_SCOPE_INVALID');instructionScope=checkedInstructionScope(instructionScope)}
     if(context!==undefined)context=checkedMemoryContext(context)
     const structured=context?.version===2||context?.version===3||content!==undefined||typeof text==='string'&&isStructuredMemory(text)
     if(content!==undefined&&text!==checkedMemoryContent(content))throw failure('MEMORY_CONTEXT_CONTENT_CHANGED')
@@ -266,8 +266,9 @@ export class MarkdownMemoryStore {
       const seen=hash(source.sessionId+':'+source.messageId+':'+topic+':'+key+':'+candidate+(editingIndex?':index:'+expectedRevision:''))
       if(s.meta.seen.includes(seen))return {ok:true,duplicate:true,revision:s.meta.revision}
       const topicState=s.topics.get(topic)??{topic,entries:[]},entries=candidate?s.candidates:topicState.entries,prior=entries.find(e=>e.key===key&&(candidate?e.topic===topic:true))
-      if(topic===STANDING_TOPIC&&(!Number.isSafeInteger(expectedRevision)||expectedRevision<0))throw failure('MEMORY_INSTRUCTION_REVISION_REQUIRED')
-      // Editing a shared record does not transfer the rule to the editor.
+      if(topic===STANDING_TOPIC&&(!Number.isSafeInteger(expectedRevision)||expectedRevision<0))throw failure('MEMORY_REVISION_REQUIRED')
+      // Retain the authenticated applicability of pre-upgrade records.
+      if(topic===STANDING_TOPIC&&(candidate||!prior&&!instructionScope))throw failure('MEMORY_TOPIC_RETIRED')
       const effectiveInstructionScope=topic===STANDING_TOPIC?(prior?.instructionScope??instructionScope):undefined
       if(expectedRevision!==undefined&&(prior?.revision??0)!==expectedRevision)throw failure('MEMORY_REVISION_CONFLICT')
       if(preserveBody&&(!prior||!active(prior,this.now())))throw failure('MEMORY_NOT_FOUND')
@@ -302,7 +303,7 @@ export class MarkdownMemoryStore {
       const seen=source?.messageId?hash(source.sessionId+':'+source.messageId+':forget:'+topic+':'+key):undefined
       if(seen&&s.meta.seen.includes(seen))return {ok:true,duplicate:true,revision:s.meta.revision}
       const entries=s.topics.get(topic)?.entries??[],prior=entries.find(e=>e.key===key)
-      if(topic===STANDING_TOPIC&&(!Number.isSafeInteger(expectedRevision)||expectedRevision<0))throw failure('MEMORY_INSTRUCTION_REVISION_REQUIRED')
+      if(topic===STANDING_TOPIC&&(!Number.isSafeInteger(expectedRevision)||expectedRevision<0))throw failure('MEMORY_REVISION_REQUIRED')
       if(expectedRevision!==undefined&&(prior?.revision??0)!==expectedRevision)throw failure('MEMORY_REVISION_CONFLICT')
       for(const entry of [...entries,...s.candidates])if(entry.key===key&&(!entry.topic||entry.topic===topic))s.meta.forgotten.push(...memoryTextDigests(entry.text))
       if(prior)entries.splice(entries.indexOf(prior),1)

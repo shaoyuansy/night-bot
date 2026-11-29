@@ -1,3 +1,5 @@
+import {memoryScope} from './memory/scope.js'
+import {skillIdentity} from './memory/skill-inventory.js'
 // MIT source-derived skill tool schema, catalog, invocation and presentation algorithms; see licenses/dsh-tool-skill-MIT.txt. Official Pi resources own catalog presentation and invocation.
 import z from "@deepseek-ai/schemastery";
 import { defineTool } from "./native-tool-protocol.js";
@@ -758,6 +760,11 @@ function apply(ctx, config = {}) {
 			const skill = await ctx.skills.get(args.name, lookup);
 			if (!skill) throw new Error(`skill "${args.name}" is unknown or no longer available`);
 			if (!isModelInvocable(skill)) throw new Error(`skill "${args.name}" is not available for model invocation`);
+            const memory=ctx.get?.('memory'),paths=ctx.get?.('runtimePaths');
+            if(memory&&skill.provider==='filesystem'&&typeof skill.path==='string'&&isAbsolute(skill.path)){
+              const id=skillIdentity({name:skill.name,provider:skill.provider,path:skill.path,installRoot:paths?.installRoot});
+              await memory.recordUsage(memoryScope({actorId:'host'}),'loadCount',undefined,undefined,'installed:'+id);
+            }
 			return {
 				name: skill.name,
 				provider: skill.provider,

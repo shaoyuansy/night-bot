@@ -5,7 +5,7 @@ import {FIXTURE_TOKEN} from './preview.mjs';
 // All names, counts and text below are synthetic UI fixtures, never live user data.
 const updatedAt = '2026-11-10T05:30:00Z';
 const names = ['review-code', 'weekly-summary', 'meeting-notes', '资料核对偏好', '项目交付检查清单', '多语言与长标题展示 / a-very-long-resource-name-for-responsive-verification'];
-const items = names.map((name, index) => ({id: `layout-${index}`, name, kind: index < 3 ? 'skill' : 'memory', origin: index < 3 ? 'installed' : undefined, scope: 'bot', status: index === 4 ? 'candidate' : 'applied', revision: 'a1b2c3d4e5f60123456789abcdef', updatedAt,
+const items = names.map((name, index) => ({id: `layout-${index}`, name, kind: index < 3 ? 'skill' : 'memory', origin: index < 3 ? 'installed' : undefined, scope: 'bot', temperature: index % 2 === 0 ? 'hot' : 'cold', status: index === 4 ? 'candidate' : 'applied', revision: 'a1b2c3d4e5f60123456789abcdef', updatedAt,
   location: `data/config/skills/${name}/SKILL.md`, modelUseCount: index + 2, userUseCount: index, fileReadCount: index + 5, lastUsedAt: updatedAt,
   memoryUse: {readCount: index * 3, searchCount: index, lastAccess: null},
   provenance: {channelId: 'fixture-channel', conversationType: 'chat-room', conversationId: 'fixture-room', conversationName: '验收示例讨论', taskId: 'fixture-task', taskTitle: '验收来源任务'},
@@ -32,7 +32,9 @@ for (const theme of ['light', 'dark']) for (const width of [1440, 2048, 390]) {
     await expect(page.locator('.evolution-table').getByRole('columnheader', {name:'使用记录',exact:true})).toHaveCount(0);
     await expect(page.locator('.evolution-table')).not.toContainText('候选，未应用');
     await expect(page.locator('.evolution-usage-cell')).toHaveCount(items.length);
-    await expect(page.locator('.evolution-table th')).toHaveText(['名称', '使用次数', '最近使用', '最近更新', '查看内容']);
+    await expect(page.locator('.evolution-table th')).toHaveText(['名称', '冷热', '使用次数', '最近使用', '最近更新', '查看内容']);
+    await expect(page.locator('.evolution-temperature-cell [data-temperature="hot"]')).toHaveCount(3);
+    await expect(page.locator('.evolution-temperature-cell [data-temperature="cold"]')).toHaveCount(3);
     const arrow = await first.locator('.evolution-entry-action').boundingBox();
     const updatedCell = await first.locator('.evolution-updated-cell').boundingBox();
     expect(arrow!.x).toBeGreaterThanOrEqual(updatedCell!.x + updatedCell!.width);

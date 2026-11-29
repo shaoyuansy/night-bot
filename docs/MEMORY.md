@@ -152,7 +152,7 @@ No automatic external notification is sent on a background error.
 - 凭据与不必要的敏感原文不保存，不复制整段聊天、文档或身份信息。
 - 一次性要求不升级为长期偏好，一次批准不升级为持续授权。明确的长期要求保留完整条件与主体范围。
 
-这些是模型的语义筛选责任；Host 仍验证来源、同意、秘密、版本和路径，合法 evidenceIds 或 evidenceBacked 并不证明内容真实。候选不能由维护自动晋升。正式 Bot 的[两小时自检](SELF-EVOLUTION.md#事件与周期维护)在后台清理、合并、拆分或更新受管条目；保留原始来源、主体、长期指令作用域和安全 previous，不把维护推理变成新授权。
+这些是模型的语义筛选责任；Host 仍验证来源、同意、秘密、版本和路径，合法 evidenceIds 或 evidenceBacked 并不证明内容真实。候选不能由维护自动晋升。正式 Bot 的[两小时自检](SELF-EVOLUTION.md#事件与周期维护)在后台清理、合并、拆分或更新受管条目；保留原始来源、主体、适用范围和安全 previous，不把维护推理变成新授权。
 
 ## 渠道长期偏好
 
@@ -166,7 +166,7 @@ Router 用 `resident_memory_remember` 新增或更新，使用 `resident_memory_
 
 不再展开 Model observation、Hypothesis、Possible direct path、Evidence 四个正文标题，也不保存新的推测字段。证据仍由 evidence 提供 id、source（message/quote）、承载消息 sourceId/messageVersion 与逐字 quote；Host 回查同会话来源，绑定原生消息 ID、可取得的作者和摘录哈希。必须有一项 message 证据保留当前完整原话；历史和引用仅作背景，不成为维护授权。证据保存在 context 元数据中，不在正文重复展示原话或内部 ID。
 
-新 Router 结构保存为 context.version=3，与三段正文共同校验。单字段继续受既有 2048 字符校验，结构化正文保留已有 64 KiB 存储边界；不截断证据来压缩正文，通用逐字记忆限制不变。正文、适用说明和证据均拒绝已知秘密。历史仍兼容读取。两小时整理检查全部已保存记忆的正文；缺少、重复或错排三段的直接清理，不按来源或类别豁免，长期指令和偏好也包含在内。候选稿不属于已保存记忆，正式晋升时套用三段。通用工具将已核对的原话完整放入 Summary，不推断原因或扩大适用范围。来源存在不能证明陈述属实或摘要正确。任务复盘的新经验也采用三段，证据 ID 保留在任务 review 中，见 [SELF-EVOLUTION](SELF-EVOLUTION.md)。
+新 Router 结构保存为 context.version=3，与三段正文共同校验。单字段继续受既有 2048 字符校验，结构化正文保留已有 64 KiB 存储边界；不截断证据来压缩正文，通用逐字记忆限制不变。正文、适用说明和证据均拒绝已知秘密。历史仍兼容读取。两小时整理检查全部已保存记忆的正文；缺少、重复或错排三段的直接清理，不按来源或类别豁免，已保存的偏好也包含在内。候选稿不属于已保存记忆，正式晋升时套用三段。通用工具将已核对的原话完整放入 Summary，不推断原因或扩大适用范围。来源存在不能证明陈述属实或摘要正确。任务复盘的新经验也采用三段，证据 ID 保留在任务 review 中，见 [SELF-EVOLUTION](SELF-EVOLUTION.md)。
 
 此权限只属于当前来源绑定的 Router 端口；普通 task/generic 记忆工具仍执行既有明确授权、临时内容和候选接受规则，不整体放开群组写权限。结构化命令保持不变。
 
@@ -174,19 +174,15 @@ Router 用 `resident_memory_remember` 新增或更新，使用 `resident_memory_
 
 Host 核对当前 Router、未结清的已接纳批次、目标及修订。自主维护归因于 Router 和本批事件，保留旧条目的原来源与适用对象；人工路径才归因于经过原文及版本校验的作者。只读轮次和普通 Work 不获得 Router 写能力。事务提交后核对持久结果，仅在 `ok:true,persisted:true` 时确认。
 
-普通记忆可通过 `resident_memory_remember` 单独修改 `title`（名称）或 `indexSummary`（一行适用场景和结论），也可与完整 `content` 或人工证据对应的 `memory` 正文同次更新；改索引时须提供读到的条目 `expectedRevision`（新建为 0）。仅改索引要求现有正文合格，不重写正文或撤销已有学习 Skill，条目 ID、内部 key 和直接链接不变。`resident_memory_reconcile` 的 update 同样支持改索引，并保留真实完成事件的来源边界。正式 Router 可按当前批次的核实结果修订相关原条目；已覆盖或无关的条目保持原版本。完成事件只提供证据，不触发自动复盘，也不能冒充用户授权。索引文案只写入 Markdown 索引，不在事务元数据中另存一份。
+记忆可通过 `resident_memory_remember` 单独修改 `title`（名称）或 `indexSummary`（一行适用场景和结论），也可与完整 `content` 或人工证据对应的 `memory` 正文同次更新；改索引时须提供读到的条目 `expectedRevision`（新建为 0）。仅改索引要求现有正文合格，不重写正文或撤销已有学习 Skill，条目 ID、内部 key 和直接链接不变。`resident_memory_reconcile` 的 update 同样支持改索引，并保留真实完成事件的来源边界。正式 Router 可按当前批次的核实结果修订相关原条目；已覆盖或无关的条目保持原版本。完成事件只提供证据，不触发自动复盘，也不能冒充用户授权。索引文案只写入 Markdown 索引，不在事务元数据中另存一份。
 
 这是 Router 直接完成的短维护，不触发空任务，也不要求同时创建记忆与 Skill。Skill 的版本维护见 [SELF-EVOLUTION](SELF-EVOLUTION.md)。历史记录、原消息和 Pi journal 不回填、不重放。
 
-## 独立长期行为指令
+## 偏好和经验共用记忆
 
-明确持续调整 Bot 行为的要求使用现有共享 MarkdownMemoryStore 的预留 topic `standing-instructions`，同样保存为三段，按原适用主体独立加载。Router 仍自行作语义判断，不增加关键词门槛、另一个授权模型或任务。`resident_memory_remember` 在此 topic 使用 `instruction: {text}`，不同时传普通 `memory`；`instruction.text` 必须是本批当前原消息的逐字片段。Host 将原话放入 Summary；Why 和 How to apply 只说明来源与适用边界，不改变原规则。加载时只注入符合格式的 Summary 原文，仍只对适用来源生效。新增提供 `expectedRevision: 0`，更新和 `resident_memory_forget` 提供当前条目版本。sourceId/messageVersion/sourceQuote、当前 Router generation、写权限和秘密校验不变。
+明确要求以后继续遵守的偏好、可复用经验和事实都通过同一套记忆工具保存、查询、更新和删除。偏好应保留用户原话、适用对象和条件；当前明确要求优先，一次例外不改写已保存偏好。记忆不授予工具调用或跨会话权限。
 
-新建个人指令时，Host 从认证来源绑定作者。已有共享记忆和长期指令按当前交办与条目版本维护，不要求原作者操作；更新保留原适用范围，并记录实际修改来源。模型不能用更新把规则移给编辑者或扩大范围。安装级规则、渠道配置和任务权限不通过此入口修改。旧偏好和历史摘要不自动转成指令，普通记忆工具、候选提取和任务复盘不能写此预留分类。
-
-两角色每次模型请求前加载当前适用正文，输出条目 ID、revision 和准确 `appliesToSourceIds`；同轮 steer 加入的新作者也刷新，不能把个人规则套给整批。改删后以当前列表为准，一次性例外不自动修改规则。分诊只附当前主体的普通偏好导航；Router 保持普通目录及按需 `memory_read`。记忆只经官方 `night_memory_index` 注入一次，不再叠加另一个相同系统贡献。读取只刷新提示，不重放结构化记忆命令。
-
-条目仍使用既有 Markdown envelope、scope/hash、修订、事务与防重放；不建立新存储或迁移既有运行数据。新元数据写入后不能让不认识它的旧程序继续改写同一记忆目录；升级、回滚保持代码与离线数据匹配。摘要只保存指令 ID/版本引用，不能恢复已删规则或授予工具/跨会话权限。
+升级保留旧条目的 ID、链接、正文和适用范围。原本单独保存的条目也进入同一记忆索引，按相同冷热规则加载；不再单独注入正文。历史路径仅用于读取或维护原条目，不是新的记忆类别。旧摘要不恢复已修改或删除的记忆。
 
 ## Persistence, forgetting and failures
 
@@ -316,8 +312,12 @@ modified by the implementation or its isolated tests.
 
 类别、触发条件、改变的判断/动作与边界是准入必填项；它们保留在既有复盘计划中，并补入记忆的 howToApply 或 Skill 候选指引中未包含的部分，不覆盖原结论和证据支持的实质。模型负责把它们适当地迁移到一类场景；Host 不把这些声明当作独立事实验证。Skill 只有真正准入后才调用既有 creator，无有效候选不调用 creator。目录不完整、无法可靠保留必要信息、未知引用或版本变化仍失败关闭，沿既有有界重试处理，不通过换名绕过。
 
-Host 核对目标身份、预期 revision、真实任务完成证据 ID、作用域版本、遗忘代次和 Skill 目录快照。只允许更新由既有复盘回执证明关联的 experience 条目（不含主体 context），以及任务来源 learned Skill；其他主题、长期指令、Router 来源和安装 Skill 仅供覆盖判断，不能被该端口覆盖。新写入不自动追加数字后缀，重试不改保留名称；不能以名称不同作为语义新颖性的证明。更新沿用 ID/key、原始来源引用、provenance origins、前一版正文与既有 Skill 支持关系。
+Host 核对目标身份、预期 revision、真实任务完成证据 ID、作用域版本、遗忘代次和 Skill 目录快照。只允许更新由既有复盘回执证明关联的 experience 条目（不含主体 context），以及任务来源 learned Skill；其他主题、Router 来源和安装 Skill 仅供覆盖判断，不能被该端口覆盖。新写入不自动追加数字后缀，重试不改保留名称；不能以名称不同作为语义新颖性的证明。更新沿用 ID/key、原始来源引用、provenance origins、前一版正文与既有 Skill 支持关系。
 
 现有 learned 生命周期要求有效 experience 支持。本轮不创建“仅为凑 Skill 支持”的记忆：记忆决定 skip 时整组不写，Skill-only 改动不自动落地；这也是独立准入的明确限制，未改变原支持/撤销契约。旧 in-flight 直接恢复已保存计划，不重新生成准入决策或换名重放；新计划恢复只核对原写入身份的持久回执、原正文和单调版本增量，无法证明没有并发变化则保持失败，不绕过冲突。已应用的技能仅修复当前派生文件，不用旧计划覆盖后来的 Router 修改。
 
 模型负责语义相关性、实际价值和证据充分性的判断，Host 不能证明这些判断真实；`evidenceBacked` 与有效引用不是独立验证。没有新增存储布局、索引格式、使用统计或历史清理迁移，自动维护开关不变。此规则只用于新的自动任务复盘，不批量重写现有条目。
+
+### 自动带入上下文的冷热规则
+
+共享记忆和 Skills 取新建、更新、已核验使用中最近一次的时间。满 15 天仍是 `hot`，超过 15 天没有活动是 `cold`，每两小时随 Router 自检更新。自动带入上下文的记忆索引和 Skill 列表只展示 `hot`。冷条目仍可主动搜索、查看和加载；再次使用会在下次自检重新评估。偏好和经验均使用此规则。冷热不改变条目权限、有效期或删除规则。

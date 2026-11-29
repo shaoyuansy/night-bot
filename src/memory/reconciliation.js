@@ -5,7 +5,7 @@ import {memoryScope} from './scope.js'
 import {failure} from '../runtime/files.js'
 
 export async function reconcileCompletion(memory,agent,proof,args,validate){
- if(args.topic===STANDING_TOPIC)throw failure('MEMORY_INSTRUCTION_WRITE_FORBIDDEN')
+ if(args.topic===STANDING_TOPIC)throw failure('MEMORY_TASK_REVIEW_SCOPE_INVALID')
  const {task,event}=proof
  const reason=checkedText(args.reason),channel=memory.host.get('channels')?.groupContext(task.groupId)
  const binding=structuredClone(channel?.memoryBinding)
@@ -25,7 +25,6 @@ export async function reconcileCompletion(memory,agent,proof,args,validate){
 }
 
 export async function reconcileMemory(memory,scope,args,{check,reconciliation,source,provenance,router=false}){
- if(args.topic===STANDING_TOPIC)throw failure('MEMORY_INSTRUCTION_WRITE_FORBIDDEN')
  if(!['keep','update','delete'].includes(args.decision)||!Number.isSafeInteger(args.expectedRevision)||args.expectedRevision<(router&&args.decision==='update'&&args.content?0:1))throw failure('MEMORY_RECONCILIATION_INVALID')
  const editingIndex=args.title!==undefined||args.indexSummary!==undefined
  if((editingIndex||args.content!==undefined)&&args.decision!=='update'||args.decision==='update'&&!editingIndex&&args.content===undefined)throw failure('MEMORY_RECONCILIATION_INVALID')

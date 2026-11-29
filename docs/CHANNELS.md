@@ -140,7 +140,7 @@ Router 的业务工具按实际职责区分：
 - `resident_task_query`、`resident_source_get`：按当前 conversation 查询任务/依赖与完整原始来源；不能跨群读取。
 - `resident_task_plan`：依据当前来源原子保存新任务和依赖；`resident_task_action`：按要求/控制版本补充、修订、重开、暂停/恢复、取消原任务，或经安排版本 CAS 重安排。
 - `resident_dependency_evaluate`：绑定完成事件、前后置版本、安排版本和证据，提交 `satisfied`、`continue` 或 `wait`，不能以通知送达替代业务评估。
-- `resident_memory_remember` / `resident_memory_forget`：Router 在当前认证消息、完成结果或两小时自检中直接维护普通共享记忆，按目标和当前修订提交，不要求新人工授权。人工偏好、长期指令的原话证据及主体照旧保留。正文由 Host 渲染为 `Summary:`、`**Why:**`、`**How to apply:**`。只在 `ok:true,persisted:true` 后确认保存。
+- `resident_memory_remember` / `resident_memory_forget`：Router 在当前认证消息、完成结果或两小时自检中直接维护普通共享记忆，按目标和当前修订提交，不要求新人工授权。已保存偏好的原话证据及主体照旧保留。正文由 Host 渲染为 `Summary:`、`**Why:**`、`**How to apply:**`。只在 `ok:true,persisted:true` 后确认保存。
 - `resident_skill_query` / `resident_skill_mutate`：Router 直接维护 Bot 共享 learned Skill，无需空任务、先写经验或另设授权模型。查询目标及版本，按稳定 operationId 和 expectedRevision 新增、更新或删除；Host 保留完整来源、秘密拒绝、受管名称、版本、持久回执及旧操作不重放，派生文件失败如实反馈。不能改安装模板、写任意路径或执行脚本。
 - `resident_router_reply`：冻结和可靠发送有来源的回复，可用 `taskDelivery` 显式选择当前已完成单任务的冻结文件；`resident_router_settle`：必要动作已有收据后结清本批事件，不表示任务或发送已完成。
 - `platform_task_query`：不创建空任务的状态/日期查询；`platform_schedule_submit`：依据原消息安排一次未来平台事项，时间须带明确偏移，过期不自动改排次日，收到 `scheduled` 后才可确认安排。
@@ -193,7 +193,7 @@ Pi 保留最近原始尾部和较早内容的模型摘要；不会机械保证�
 
 Router 按当前用户目标和完成条件安排工作，仅执行目标所必需的步骤与最小充分验证。引用旧任务或对象相同不代表替换原目标；另行委托的独立排查新建任务，原执行继续；“先排查”“比较急”本身不暂停原任务，独立工作按现有并发容量调度。修订或重开仍在运行的原任务、改变其目标，须在同一当前来源中提供逐字的 `replaceActiveGoalQuote`，明确记录用户要求替换的依据；Host 校验来源、版本和原文的绑定，意图仍由 Router 判断。部署本身的状态确认不等于业务复测；未要求复测时不自动追加，开发也不自行扩展为长流程耗时验收。可选复测或额外验收可在主线继续推进时询问，不作为主线依赖或完成门槛，未获同意不提前创建或启动；用户补充同意部署后复测时，先部署再复测。当前指令，或记忆/Router 上下文中有可核实来源、仍有效且适用的既往明确要求，可直接执行，无需重复询问；一般经验、模型建议或旧任务流程不能当作用户要求，当前修订/取消优先。原有权限、依赖、结果证据核对与如实交付仍须保留。
 
-原消息、引用、批次及 Pi journal 保持原样。Pi 压缩后若当前已接纳批次原文不再可见，系统仅补充原 packet 的只读引用；不重复接纳或重放已结动作，原文仍在上下文时不重复附加。Router 的应用上下文在每次模型请求前只刷新命名的 Night sections，保留 Pi 自己的基础提示、资源与工具声明；同一轮追加来源也生效。长期指令按当前认证来源适用，普通偏好只提供相关导航，深入核实交 Router。
+原消息、引用、批次及 Pi journal 保持原样。Pi 压缩后若当前已接纳批次原文不再可见，系统仅补充原 packet 的只读引用；不重复接纳或重放已结动作，原文仍在上下文时不重复附加。Router 的应用上下文在每次模型请求前只刷新命名的 Night sections，保留 Pi 自己的基础提示、资源与工具声明；同一轮追加来源也生效。记忆仅自动提供 hot 条目导航，偏好仍按当前认证来源和场景适用，深入核实交 Router。
 
 两角色附当前/直接引用来源及直接相关任务的回复索引：通知 ID、来源版本、用途、冻结正文预览与读取时的实际状态。`prepared` 仅冻结，`unknown` 需读回原通知，只有 `delivered` 已确认送达；不能因为旧 packet 中还是 prepared 而重复承接，也不能因避免重复而省略真正的进度答复。索引不输出发送许可、恢复 token 或底层回执凭据。引用当前版本仍需核对 source-current 的状态，旧引文不成为新授权。
 

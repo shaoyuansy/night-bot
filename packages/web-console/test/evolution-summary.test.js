@@ -153,3 +153,13 @@ test('memory list shows escaped index labels without wrapping; detail preserves 
   assert.ok(detail.includes(summary.repeat(12)))
   assert.match(detail, /class="evolution-content-summary"/)
 })
+
+
+test('the shared memory and Skills table renders a hot/cold column', () => {
+  const items = [{id:'memo',kind:'memory',scope:'bot',status:'applied',name:'Memory',temperature:'hot'},
+    {id:'skill',kind:'skill',scope:'bot',status:'applied',name:'Skill',temperature:'cold'}]
+  const html=renderToStaticMarkup(createElement(EvolutionEntryList,{items,onView(){}}))
+  assert.match(html,/<th scope="col">冷热<\/th>/)
+  assert.match(html,/data-temperature="hot">hot<\/span>/)
+  assert.match(html,/data-temperature="cold">cold<\/span>/)
+})

@@ -73,8 +73,8 @@ const columns = [['usage', '使用次数'], ['lastUsed', '最近使用'], ['upda
 export default function EvolutionEntryList({items, onView, sort, direction = 'desc', onSort}: {sort?: EvolutionSort; direction?: EvolutionDirection; onSort?: (sort: EvolutionSort) => void; items: EvolutionItem[]; onView: (item: EvolutionItem, button: HTMLButtonElement) => void}) {
   return <div className="evolution-table-wrap"><table className="evolution-table">
     <caption className="sr-only">Bot 公共记忆与技能，使用次数仅统计已核查会话中的有效记录。</caption>
-    <colgroup><col className="evolution-col-entry"/><col className="evolution-col-usage"/><col className="evolution-col-last-used"/><col className="evolution-col-updated"/><col className="evolution-col-action"/></colgroup>
-    <thead><tr><th scope="col">名称</th>{columns.map(([key, label]) => <th key={key} scope="col" aria-sort={sort === key ? direction === 'asc' ? 'ascending' : 'descending' : 'none'}><button type="button" className="evolution-sort" onClick={() => onSort?.(key)} aria-label={`${label}，${sort === key && direction === 'desc' ? '升序' : '降序'}排列`}><span>{label}</span>{sort === key ? direction === 'asc' ? <RiArrowUpLine size={14} aria-hidden="true"/> : <RiArrowDownLine size={14} aria-hidden="true"/> : <RiExpandUpDownLine size={14} aria-hidden="true"/>}</button></th>)}<th scope="col"><span className="sr-only">查看内容</span></th></tr></thead>
+    <colgroup><col className="evolution-col-entry"/><col className="evolution-col-temperature"/><col className="evolution-col-usage"/><col className="evolution-col-last-used"/><col className="evolution-col-updated"/><col className="evolution-col-action"/></colgroup>
+    <thead><tr><th scope="col">名称</th><th scope="col">冷热</th>{columns.map(([key, label]) => <th key={key} scope="col" aria-sort={sort === key ? direction === 'asc' ? 'ascending' : 'descending' : 'none'}><button type="button" className="evolution-sort" onClick={() => onSort?.(key)} aria-label={`${label}，${sort === key && direction === 'desc' ? '升序' : '降序'}排列`}><span>{label}</span>{sort === key ? direction === 'asc' ? <RiArrowUpLine size={14} aria-hidden="true"/> : <RiArrowDownLine size={14} aria-hidden="true"/> : <RiExpandUpDownLine size={14} aria-hidden="true"/>}</button></th>)}<th scope="col"><span className="sr-only">查看内容</span></th></tr></thead>
     <tbody>{items.map(item => <tr key={`${item.kind}:${item.id}`}>
       <td className="evolution-entry-cell"><Button variant="ghost" className="evolution-entry-open" aria-label={`查看内容：${item.name || '未命名记录'}${item.status !== 'applied' && statuses[item.status] ? `，${statuses[item.status]}` : ''}${item.updatedSinceUse ? '，载入版本与当前不同' : ''}`} onClick={event => onView(item, event.currentTarget)}>
         <span className="evolution-item-icon" aria-hidden="true">{item.kind === 'memory' ? <RiBrainLine size={18}/> : <RiBookOpenLine size={18}/>}</span>
@@ -83,6 +83,7 @@ export default function EvolutionEntryList({items, onView, sort, direction = 'de
           {item.updatedSinceUse && <span className="evolution-update-hint">载入版本与当前不同</span>}
         </span>
       </Button></td>
+      <td className="evolution-temperature-cell"><span className="evolution-time-label">冷热</span><span data-temperature={item.temperature}>{item.temperature ?? '未记录'}</span></td>
       <td className="evolution-usage-cell"><span className="evolution-time-label">使用次数</span><UsageTotal item={item}/></td>
       <td className="evolution-last-used-cell"><span className="evolution-time-label">最近使用</span><LastUsedTime item={item}/></td>
       <td className="evolution-updated-cell"><span className="evolution-time-label">最近更新</span><time dateTime={item.updatedAt || undefined}>{dateTime(item.updatedAt || undefined)}</time></td>

@@ -290,7 +290,7 @@ test('慢维护不占共享发布锁，并发 Router 写入使旧维护整批拒
  assert.equal((await r.state(scope)).skills.concurrent.revision,1)
 })
 
-for(const scenario of ['preserve','actor','instruction','promote'])test('结构化记忆和长期指令维护边界：'+scenario,async t=>{
+for(const scenario of ['preserve','actor','instruction','promote'])test('结构化记忆与旧条目的维护边界：'+scenario,async t=>{
  const f=await memoryHost(t,body=>{
   if(isIndex(body))return reply({groups:[input(body).items.map(row=>row.id)]})
   if(isPlan(body)){

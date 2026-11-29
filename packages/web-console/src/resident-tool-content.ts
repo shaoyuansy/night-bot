@@ -112,7 +112,7 @@ const fieldLabels: Record<string,string> = {
 const values: Record<string,Record<string,string>> = {
   day:{today:'今天',yesterday:'昨天'},
   mode:{catalog:'索引',topic:'主题',entry:'条目'},
-  scope:{'standing-instructions':'长期指令',memory:'记忆',index:'索引',topic:'主题',entry:'条目',inventory:'清单'},
+  scope:{'standing-instructions':'记忆',memory:'记忆',index:'索引',topic:'主题',entry:'条目',inventory:'清单'},
   operation:{remember:'保存',forget:'忘记',keep:'保留',update:'更新',delete:'删除',upsert:'保存或更新',review:'核对',query:'查询'},
   state:{active:'已安排',running:'执行中',pending:'待执行',waiting:'等待中',completed:'已完成',blocked:'受阻',cancelled:'已取消',
     prepared:'已冻结',sending:'发送中',unknown:'状态未知',held:'暂停发送',failed:'失败',delivered:'已送达',
