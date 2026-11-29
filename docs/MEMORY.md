@@ -182,7 +182,7 @@ Host 只允许当前已接纳且未结清批次中的原来源，回查当前版
 
 明确持续调整 Bot 行为的要求使用现有共享 MarkdownMemoryStore 的预留 topic `standing-instructions`，与普通三段记忆区分。Router 仍自行作语义判断，不增加关键词门槛、另一个授权模型或任务。`resident_memory_remember` 在此 topic 使用 `instruction: {text}`，不同时传普通 `memory`；正文必须是本批当前原消息的逐字片段，并保留适用条件。新增提供 `expectedRevision: 0`，更新和 `resident_memory_forget` 提供当前条目版本。sourceId/messageVersion/sourceQuote、当前 Router generation、写权限和秘密校验不变。
 
-聊天入口仅维护当前原作者个人规则：Host 从认证来源绑定 actor hash，模型不能指定其他作者、会话级或 Bot 级 scope，不能改删他人的条目。安装级规则继续使用现有受信 AGENTS/instruction 资源，会话职责继续通过认证渠道配置维护；本轮不新增群聊提升全局规则的管理入口。存储 scope 元数据可表示 actor/conversation/bot，不代表普通渠道或任务获得了这些写权限。旧偏好和历史摘要不自动转成指令，普通记忆工具、候选提取和任务复盘不能写此预留分类。
+新建个人指令时，Host 从认证来源绑定作者。已有共享记忆和长期指令按当前交办与条目版本维护，不要求原作者操作；更新保留原适用范围，并记录实际修改来源。模型不能用更新把规则移给编辑者或扩大范围。安装级规则、渠道配置和任务权限不通过此入口修改。旧偏好和历史摘要不自动转成指令，普通记忆工具、候选提取和任务复盘不能写此预留分类。
 
 两角色每次模型请求前加载当前适用正文，输出条目 ID、revision 和准确 `appliesToSourceIds`；同轮 steer 加入的新作者也刷新，不能把个人规则套给整批。改删后以当前列表为准，一次性例外不自动修改规则。分诊只附当前主体的普通偏好导航；Router 保持普通目录及按需 `memory_read`。记忆只经官方 `night_memory_index` 注入一次，不再叠加另一个相同系统贡献。读取只刷新提示，不重放结构化记忆命令。
 

@@ -212,7 +212,7 @@ export default class NativeMemory extends Service {
     context.validate=async()=>{await validate();this.channelSourceContext(original);for(const item of evidenceSources)this.channelSourceContext(item);await this.writeContext(agent,args,context)}
     const instructionScope=standing?{kind:'actor',id:hash(original.actorId)}:undefined
     const metadataOnly=editingIndex&&args.memory===undefined
-    const prepared=action==='remember'?(standing?{text:checkedText(args.instruction.text),instructionScope}:metadataOnly?{}:buildRouterMemory(args.memory,{actor:hash(original.actorId),message:context.message,sources:evidenceSources})):standing?{instructionScope}:{}
+    const prepared=action==='remember'?(standing?{text:checkedText(args.instruction.text),instructionScope}:metadataOnly?{}:buildRouterMemory(args.memory,{actor:hash(original.actorId),message:context.message,sources:evidenceSources})):{}
     const result=await this.mutate(agent,{...args,...prepared,action,sourceMessageId:context.message.id},context)
     if(!result.ok||result.persisted===false)return result
     const scope=memoryScope(context.binding,{},true)
@@ -223,7 +223,7 @@ export default class NativeMemory extends Service {
       if(editingIndex)index=await this.store.index(scope,{topic:args.topic})
     }catch(cause){throw Object.assign(failure('MEMORY_WRITE_UNCONFIRMED'),{committed:true,cause})}
     const entry=saved.entries.find(row=>row.key===key),row=index?.entries.find(row=>row.key===key)
-    if(action==='forget'?!!entry:!entry||entry.source.messageId!==context.message.id||entry.source.actor!==scope.actor||!metadataOnly&&(entry.text!==prepared.text||!isDeepStrictEqual(entry.context,prepared.context)||!isDeepStrictEqual(entry.instructionScope,prepared.instructionScope)))throw Object.assign(failure('MEMORY_WRITE_UNCONFIRMED'),{committed:true})
+    if(action==='forget'?!!entry:!entry||entry.source.messageId!==context.message.id||entry.source.actor!==scope.actor||!metadataOnly&&(entry.text!==prepared.text||!isDeepStrictEqual(entry.context,prepared.context)||!result.duplicate&&!isDeepStrictEqual(entry.instructionScope,result.entry?.instructionScope)))throw Object.assign(failure('MEMORY_WRITE_UNCONFIRMED'),{committed:true})
     if(editingIndex&&(saved.revision!==index.revision||row?.id!==entry.id||row.revision!==args.expectedRevision+1||args.title!==undefined&&row.title!==args.title.trim()||args.indexSummary!==undefined&&row.summary!==args.indexSummary.trim()))throw Object.assign(failure('MEMORY_WRITE_UNCONFIRMED'),{committed:true})
     // A first insert changes the catalog revision, not the forget generation,
     // unless an interrupted delete left same-key derived records to revoke.

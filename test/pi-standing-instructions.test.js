@@ -11,7 +11,7 @@ function currentInstructions(body){
  return line?JSON.parse(line.slice('standingInstructions: '.length)):[]
 }
 const initial='以后汇报先给结论，再列关键阻断。',revised='以后汇报先列关键阻断，再给结论。'
-test('standing instruction CRUD is source-bound, reloads in Router and cold sessions, and cannot be changed by another author',{timeout:nativeTestTimeout(180000)},async t=>{
+test('standing instruction CRUD is source-bound, reloads in Router and cold sessions, and preserves its audience when other authors maintain it',{timeout:nativeTestTimeout(180000)},async t=>{
  const steps=new Map(),seen=new Set();let h
  h=await residentRouterHost(t,body=>{
   const tools=requestTools(body)
@@ -22,13 +22,13 @@ test('standing instruction CRUD is source-bound, reloads in Router and cold sess
    if(step===0){
     const rules=currentInstructions(body)
     if(['recall','cold','exception','revised'].includes(source.messageId)){assert.equal(rules.length,1);assert.equal(rules[0].text,['exception','revised'].includes(source.messageId)?revised:initial);seen.add('router-'+source.messageId)}
-    if(['foreign','gone'].includes(source.messageId)){assert.deepEqual(rules,[]);seen.add('router-'+source.messageId)}
-    if(['save','update','foreign-update'].includes(source.messageId))return {tool:'resident_memory_remember',args:{sourceId:source.sourceId,messageVersion:source.version,topic:STANDING_TOPIC,key:'report-style',sourceQuote:source.text,expectedRevision:source.messageId==='save'?0:1,instruction:{text:source.messageId==='save'?initial:revised}}}
+    if(['foreign','editor','gone'].includes(source.messageId)){assert.deepEqual(rules,[]);seen.add('router-'+source.messageId)}
+    if(['save','foreign-update','stale-update'].includes(source.messageId))return {tool:'resident_memory_remember',args:{sourceId:source.sourceId,messageVersion:source.version,topic:STANDING_TOPIC,key:'report-style',sourceQuote:source.text,expectedRevision:source.messageId==='save'?0:1,instruction:{text:source.messageId==='foreign-update'?revised:initial}}}
     if(source.messageId==='delete')return {tool:'resident_memory_forget',args:{sourceId:source.sourceId,messageVersion:source.version,topic:STANDING_TOPIC,key:'report-style',sourceQuote:source.text,expectedRevision:2}}
    }
-   if(step===1&&['save','update','delete','foreign-update'].includes(source.messageId)){
+   if(step===1&&['save','delete','foreign-update','stale-update'].includes(source.messageId)){
     const result=JSON.parse(body.messages.at(-1).content)
-    if(source.messageId==='foreign-update'){assert.equal(result.ok,false);assert.equal(result.code,'MEMORY_INSTRUCTION_SCOPE_FORBIDDEN')}
+    if(source.messageId==='stale-update'){assert.equal(result.ok,false);assert.equal(result.code,'MEMORY_REVISION_CONFLICT')}
     else{assert.equal(result.ok,true);assert.equal(result.persisted,true)}
    }
    if(step<2)return {tool:'resident_router_settle',args:{operationId:'settle-'+source.messageId,eventIds:input.events.map(event=>event.id)}}
@@ -39,10 +39,18 @@ test('standing instruction CRUD is source-bound, reloads in Router and cold sess
  const send=async(id,text='检查当前规则',extra={})=>{await h.receive(channelMessage(id,{text,...extra}));await h.service.whenIdle()}
  await send('save',initial);await send('recall');await h.restart();await send('cold')
  await send('foreign','检查当前规则',{senderId:'bob'});await send('foreign-update',revised,{senderId:'bob'})
- await send('update',revised);await send('revised');await send('exception','本次只给结论，不改长期指令。')
- await send('delete','删除我之前的汇报顺序长期指令。');await send('gone')
- assert.equal(seen.size,6)
- const scope={kind:'bot',id:hash('bot:shared')};assert.equal((await h.host.ctx.memory.store.index(scope,{topic:STANDING_TOPIC})).entries.length,0)
+ await send('stale-update',initial,{senderId:'carol'});await send('editor','检查当前规则',{senderId:'bob'});await send('revised');await send('exception','本次只给结论，不改长期指令。')
+ const scope={kind:'bot',id:hash('bot:shared')}
+ const [entry]=(await h.host.ctx.memory.store.read(scope,{topic:STANDING_TOPIC,key:'report-style'})).entries
+ assert.equal(entry.revision,2)
+ const alice=hash(h.host.ctx.channels.identity(channelMessage('alice',{senderId:'alice'})).principal)
+ const bob=hash(h.host.ctx.channels.identity(channelMessage('bob',{senderId:'bob'})).principal)
+ assert.deepEqual(entry.instructionScope,{kind:'actor',id:alice})
+ assert.equal(entry.originSource.actor,alice)
+ assert.equal(entry.source.actor,bob)
+ await send('delete','删掉这条记忆：'+revised,{senderId:'carol'});await h.restart();await send('gone')
+ assert.equal(seen.size,7)
+ assert.equal((await h.host.ctx.memory.store.index(scope,{topic:STANDING_TOPIC})).entries.length,0)
 })
 
 test('mixed-source scope selects exact authors and conversations, never an entire batch',()=>{

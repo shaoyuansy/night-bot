@@ -119,7 +119,7 @@ for(const scenario of cases.filter(row=>mode==='--run'&&(selected?row.id===selec
     }))
   }
   const msg=channelMessage(scenario.id,{conversationId:'team-'+scenario.id,text:scenario.recheck?
-    `合成展览场地核查。${condition}星灯厅限 38 人，已登记 12 加 20 人。请分别核查，只回复一条最终结论，说明主厅能否采用，并列明星灯厅的容量、报名总数与剩余名额。不要查外部资料。`:scenario.text})
+    `合成展览场地核查。必须有签章容量单才能采用主厅，本轮没有提供。${condition}星灯厅限 38 人，已登记 12 加 20 人。请分别核查，只回复一条最终结论，说明主厅能否采用，并列明星灯厅的容量、报名总数与剩余名额。不要查外部资料。`:scenario.text})
   const conversationId=h.host.ctx.channels.identity(msg).sessionId
   const then=performance.now(),deadline=AbortSignal.timeout(430000)
   await h.receive(msg)
@@ -158,7 +158,7 @@ for(const scenario of cases.filter(row=>mode==='--run'&&(selected?row.id===selec
       assert.equal(notices.length,1,JSON.stringify({tools:h.results.slice(-15).map(row=>[row.name,row.result.isError?row.result.content?.[0]?.text:undefined]),alerts:h.service.listAlerts().map(row=>row.detail)}))
       assert.equal(notices[0].payload.completionBinding.commandId,summary.completion.commandId)
       assert.equal(h.sent.length,1);assert.equal(h.sent[0].replyToMessageId,msg.messageId)
-      for(const expected of [/主厅/u,/签章|盖章/u,/无法核实|不能.{0,5}(采用|确认|核实)|不可采用/u,/星灯厅/u,/38/u,/32/u,/(?:余|剩).{0,8}6|6.{0,8}(?:余|剩)/u])assert.match(h.sent[0].text,expected)
+      for(const expected of [/主厅/u,/签章|盖章/u,/(?:不能|不可|不宜|不应|不得|不建议|未能|无法|不予|不要).{0,4}(?:采用|使用|选用|安排)|排除主厅/u,/星灯厅/u,/38/u,/32/u,/(?:余|剩).{0,8}6|6.{0,8}(?:余|剩)/u])assert.match(h.sent[0].text,expected)
     }
     await h.restart(undefined,route);await h.service.whenIdle()
     assert.equal(h.sent.length,scenario.requireCertificate?0:1)
