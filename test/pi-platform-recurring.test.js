@@ -3,8 +3,7 @@ import assert from 'node:assert/strict'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {nativeLifecycle,nativeLifecycleTimeout,nativeTemporaryDirectory as mkdtemp,nativeRemove as rm} from './fixtures/native-lifecycle.js'
-import {nativeRuntimeHost,modelToolValues,latestInput,waitUntil} from './fixtures/runtime-official-host.js'
-import {eventually} from './fixtures/resident-router-host.js'
+import {nativeRuntimeHost,modelToolValues,waitUntil} from './fixtures/runtime-official-host.js'
 import {openResidentStore} from '../packages/dingtalk-core/store.js'
 import {fixedUnitRequestId,platformScheduleOutboundId} from '../packages/dingtalk-core/fixed-topics.js'
 import {createPlatformSchedules} from '../packages/dingtalk-core/platform-schedule.js'
@@ -103,124 +102,8 @@ test('native platform checks repeat at the accepted interval, survive restart, a
   assert.deepEqual(f.errors,[])
 }))
 
-for(const everyReport of [false,true])test('actual delivery: scoped evidence, unchanged report policy and completion: '+everyReport,
- {timeout:nativeLifecycleTimeout(40000)},nativeLifecycle(40000,async t=>{
-  const root=await mkdtemp(join(tmpdir(),'router-periodic-'));let h
-  const taskId='router-observed-task',interval=600,execution=Promise.withResolvers(),seenEvidence=[],sentUnchanged=[]
-  t.mock.timers.enable({apis:['Date'],now:Date.now()})
-  t.after(async()=>{await h?.close();await rm(root,{recursive:true,force:true})})
-  await t.beginBusiness()
-  h=await nativeRuntimeHost(root,async request=>{
-    const names=request.tools.map(tool=>tool.name),last=request.messages.at(-1)
-    if(names.includes('task_result')){
-      await execution.promise
-      return [{name:'task_result',args:{decision:{action:'complete',summary:'服务 A 已恢复',evidence:['服务 A 健康检查通过'],limitations:['服务 B 缺健康检查回执']}}}]
-    }
-    if(names.includes('resident_router_settle')){
-      const {events}=latestInput(request),source=events.find(event=>event.source)?.source
-      if(!source||last?.isError)return []
-      if(last?.toolName==='resident_task_plan')return [{name:'platform_schedule_submit',args:{operationId:'periodic-progress',sourceId:source.sourceId,messageVersion:source.version,title:'Deployment progress',prompt:'每10分钟检查部署进展，直到任务完成。'+(everyReport?'每轮都确认，即使无变化。':''),every_seconds:interval,stopWhen:{taskIds:[taskId]},...everyReport?{report_every_occurrence:true}:{}}}]
-      if(last?.toolName==='platform_schedule_submit')return [{name:'resident_router_settle',args:{eventIds:events.map(event=>event.id),operationId:'settle-periodic-request'}}]
-      if(last?.toolName==='resident_router_settle')return []
-      return [{name:'resident_task_plan',args:{operationId:'deployment-plan',sourceId:source.sourceId,messageVersion:source.version,tasks:[{taskId,title:'Synthetic deployment',objective:'Observe synthetic build progress',handoff:'Verify the synthetic build and service before reporting completion.',requirements:['Do not claim complete until build and service are verified']}],dependencies:[]}}]
-    }
-    if(names.includes('platform_reply_submit')){
-      if(last?.toolName==='platform_task_query'){
-        const page=modelToolValues(request).findLast(value=>Array.isArray(value.items)&&value.asOf)
-        const task=page?.items.find(item=>item.taskId===taskId)
-        assert.ok(task,'scheduled model must have the bound task in its current query result')
-        assert.ok(!names.includes('bash'))
-        return [{name:'platform_task_evidence',args:{taskIds:[task.taskId]}}]
-      }
-      if(last?.toolName==='platform_task_evidence'){
-        const evidence=modelToolValues({...request,messages:[last]}).find(value=>value.items?.some(row=>row.taskId===taskId&&Object.hasOwn(row,'outcome')))
-        const task=evidence.items.find(item=>item.taskId===taskId)
-        seenEvidence.push(task)
-        if(task.state==='completed'){
-          assert.deepEqual(task.outcome.evidence,['服务 A 健康检查通过'])
-          assert.deepEqual(task.outcome.limitations,['服务 B 缺健康检查回执'])
-          return [{name:'platform_reply_submit',args:{recipientActorIds:['native-user'],text:'服务 A 已恢复；服务 B 还缺健康检查回执，下一步查 B 的健康检查记录。',verificationIncomplete:true}}]
-        }
-        const text=seenEvidence.length===1?'部署任务仍在执行，尚未完成。':'旧进度还是未完成。这次只核查，没有做其他操作。'
-        if(seenEvidence.length>1)sentUnchanged.push(text)
-        return [{name:'platform_reply_submit',args:{recipientActorIds:['native-user'],text:everyReport&&seenEvidence.length===2?null:text}}]
-      }
-      if(last?.toolName==='platform_reply_submit'){
-        assert.ok(!last.isError)
-        return []
-      }
-      return [{name:'platform_task_query',args:{state:'all'}}]
-    }
-    return []
-  })
-  const wait=(read,description)=>eventually(read,description,t.signal)
-  const reports=()=>h.sent.filter(row=>row.kind==='platform-reply')
-  const schedule=h.ctx.schedule
-  async function tick(){t.mock.timers.tick(interval*1000+1);schedule.start();await schedule.runtime.running}
-  try{
-    await h.service.ingest({groupId:'native-group',messageId:'periodic-deploy',senderOpenDingTalkId:'native-user',text:'上线包括合并、构建镜像、逐项验证服务 A 和 B。每10分钟检查一次进展，直到任务完成。'+(everyReport?'每轮都确认，即使无变化。':''),occurredAt:new Date().toISOString(),mentionedAgent:true})
-    const submission=await wait(()=>h.toolResults.find(row=>row.name==='platform_schedule_submit'),'Router submits the recurring schedule')
-    assert.equal(submission.result.isError,false,JSON.stringify(submission))
-    const [record]=await schedule.catalog()
-    assert.deepEqual([record.id,record.kind,record.everySeconds,record.status],[submission.result.value.scheduleId,'every',interval,'active'])
-    const binding=h.residentStore.getPlatformSchedule(record.sessionId)
-    assert.deepEqual(binding.stopWhen,{taskIds:[taskId]})
-    assert.equal(binding.sourceMode,'direct');assert.equal(binding.messageId,'periodic-deploy')
-    const task=await wait(async()=>{
-      const row=await h.query('task.get',{taskId})
-      return row?.status==='active'&&row.drained===false&&h.requests.some(request=>request.tools.some(tool=>tool.name==='task_result'))&&row
-    },'the bound task reaches its real in-flight execution')
-    assert.equal(reports().length,0,'creation alone must not send a periodic report')
-    const pages=()=>h.toolResults.filter(row=>row.sessionId===record.sessionId&&row.name==='platform_task_query').map(row=>row.result.value)
-    await tick()
-    await wait(()=>reports().length===1,'running task report reaches the channel')
-    await wait(()=>h.residentStore.getPlatformSchedule(record.sessionId).lastOccurrenceAt,'running occurrence settles')
-    assert.deepEqual(pages().map(page=>[page.items[0]?.state,page.stopConditionMet]),[['running',false]])
-    assert.equal(reports()[0].payload.sourceRef.messageId,'periodic-deploy')
-    assert.match(reports()[0].payload.text,/尚未完成/)
-    assert.equal((await schedule.catalog())[0].status,'active')
-
-    const initialReport=reports()[0]
-    await wait(async()=>(await h.query('notification.get',{notificationId:initialReport.id}))?.state==='delivered','first report is confirmed, not only queued')
-    const firstOccurrence=h.residentStore.getPlatformSchedule(record.sessionId).lastOccurrenceAt
-    await tick()
-    await wait(()=>{const at=h.residentStore.getPlatformSchedule(record.sessionId).lastOccurrenceAt;return at&&at>firstOccurrence},'quiet or short confirmation settles the second occurrence')
-    assert.equal(sentUnchanged.length,1)
-    if(everyReport)await wait(()=>reports().length===2,'requested unchanged confirmation reaches the channel')
-    assert.equal(reports().length,everyReport?2:1)
-    assert.match(pages()[1].previousDeliveredReport.text,/尚未完成/)
-    if(everyReport){
-      assert.equal(reports()[1].payload.text,'本轮已复核，没有新变化。')
-      assert.doesNotMatch(reports()[1].payload.text,/没有做其他操作|旧进度/)
-    }
-
-    execution.resolve();await h.service.whenIdle()
-    const completed=await h.query('task.get',{taskId})
-    assert.equal(completed.status,'completed')
-    assert.equal(completed.sessionId,task.sessionId)
-    assert.deepEqual(['requirementRevision','controlRevision','runSequence'].map(key=>completed.completion?.[key]),['requirementRevision','controlRevision','runSequence'].map(key=>completed[key]))
-    await tick()
-    await wait(()=>reports().length===(everyReport?3:2),'completed task report reaches the channel')
-    const gapReport=reports().at(-1)
-    await wait(async()=>(await h.query('notification.get',{notificationId:gapReport.id}))?.state==='delivered','actual gap report is delivered')
-    assert.equal((await schedule.catalog())[0].status,'active')
-    assert.equal(h.residentStore.getPlatformSchedule(record.sessionId).outcome,undefined,'completed task is not proof that both services recovered')
-    assert.deepEqual(pages().map(page=>[page.items[0]?.state,page.stopConditionMet]),[['running',false],['running',false],['completed',true]])
-    assert.equal(new Set(pages().map(page=>page.asOf)).size,3)
-    assert.equal(reports().at(-1).payload.sourceRef.messageId,'periodic-deploy')
-    assert.equal(reports().at(-1).payload.text,'服务 A 已恢复；服务 B 还缺健康检查回执，下一步查 B 的健康检查记录。')
-    assert.deepEqual(seenEvidence.map(value=>value.state),['running','running','completed'])
-    const gapOccurrence=h.residentStore.getPlatformSchedule(record.sessionId).lastOccurrenceAt
-    await tick()
-    await wait(()=>{const at=h.residentStore.getPlatformSchedule(record.sessionId).lastOccurrenceAt;return at&&at>gapOccurrence},'unchanged verification gap settles without stopping')
-    if(everyReport)await wait(()=>reports().length===4,'short confirmation is sent again as explicitly requested')
-    await h.service.whenIdle()
-    assert.equal(reports().length,everyReport?4:2);assert.equal(pages().length,4)
-    if(everyReport)assert.equal(reports().at(-1).payload.text,'本轮已复核，没有新变化。')
-    assert.equal((await schedule.catalog())[0].status,'active','unchanged incomplete evidence never stops the monitor')
-  }finally{execution.resolve()}
-}))
-
+// Production Router occurrences are tested with the channel-neutral timer entry
+// point in pi-router-global-schedules.test.js, not the former channel wrapper.
 test('unbound periodic listing cannot expose other task detail, even in the same group',
  {timeout:nativeLifecycleTimeout(25000)},nativeLifecycle(25000,async t=>{
   await t.beginBusiness()

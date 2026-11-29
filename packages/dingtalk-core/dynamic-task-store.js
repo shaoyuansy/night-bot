@@ -1,10 +1,10 @@
 import {peerRoles,sameCollaboration,peerAvailable,peerMessageKey,peerProjection} from '../../src/tasks/peer-work.js'
 import {currentTaskMilestone,taskMilestoneId,taskMilestonePending,taskMilestoneView} from '../../src/tasks/milestone-notification.js'
 import {reportedDeliveryFile} from '../../src/tasks/delivery.js'
-import {blockedReplyId,completionReplyId,currentOutcomeBinding,suppressChannelOutcome} from '../../src/channels/router-task-context.js'
+import {blockedReplyId,completionReplyId,suppressChannelOutcome} from '../../src/channels/router-task-context.js'
 import {inspectionVersion,taskInspectionReason,inspectionIsCurrent,inspectionHoldsExecution,taskProviderFailureLabels} from '../../src/tasks/inspection.js'
 import {sourceHasNewerVersion,sourceHistorySchema} from '../../src/channels/source-history.js'
-import {createRouterLedger,routerSchema,routerSchemaVersion,routerTables,routerOutcomeInspectionIndex} from '../../src/channels/router-ledger.js'
+import {createRouterLedger,routerSchema,routerSchemaVersion,routerTables,routerOutcomeInspectionIndex,routerWorkSchema} from '../../src/channels/router-ledger.js'
 import {missingInterruptedTimings,readTaskTimingRows} from '../../src/tasks/observer-durations.js'
 import {exportTaskLedger,importTaskLedger} from '../../src/tasks/ledger-archive.js'
 import {effectReconciliationAuditKinds,taskEffectBinding,taskEffectCanReconcile,taskEffectDigest,taskEffectReconciliationIdentity} from '../../src/tasks/effect-reconciliation.js'
@@ -484,7 +484,7 @@ export async function openDynamicTaskStore({ dbPath, instanceId, initialize = fa
       db.exec(`CREATE INDEX IF NOT EXISTS dynamic_pending_source_sender
         ON dynamic_sources(json_extract(body,'$.groupId'),json_extract(body,'$.actorId'))
         WHERE coalesce(json_extract(body,'$.routed'),0)=0 AND json_type(body,'$.processingCompleted') IS NULL`)
-      db.exec(sourceHistorySchema+routerOutcomeInspectionIndex) // 安装身份和 owner 校验后才维护派生索引。
+      db.exec(sourceHistorySchema+routerWorkSchema+routerOutcomeInspectionIndex) // 安装身份和 owner 校验后才维护派生索引。
       // Recovery never authorizes a second send. Tool/process state must first be drained or reconciled.
       installTaskArchive(db, { indexes: !existed || paginationMigrate || migrate })
       installTopicFacts(db)
@@ -564,7 +564,7 @@ export async function openDynamicTaskStore({ dbPath, instanceId, initialize = fa
     const recipient=ownerRecipient?privateFileRecipient?.(source):undefined
     const privateOwner=recipient!==undefined&&recipient===task.ownerActorId
     if(p.privateFileRecipientActorId!==undefined&&!privateOwner)fail('DYNAMIC_TASK_DELIVERY_SOURCE_INVALID')
-    if(source.groupId!==task.groupId||p.conversationId!==task.groupId||!task.sourceRefs.includes(source.sourceId)&&source.actorId!==task.ownerActorId&&!privateOwner
+    if(source.groupId!==routerLedger.taskScope(task)||p.conversationId!==routerLedger.taskScope(task)||!task.sourceRefs.includes(source.sourceId)&&source.actorId!==task.ownerActorId&&!privateOwner
       ||p.sourceVersion!==source.version||digest(ref)!==digest({messageId:source.messageId,messageVersion:source.version,actorId:source.actorId})
       ||source.authorizationRevoked||source.triageHold||source.archiveRestoreHold
       ||all('dynamic_sources',"WHERE json_extract(body,'$.groupId')=? AND json_extract(body,'$.messageId')=?",[source.groupId,source.messageId]).some(row=>row.version>source.version))fail('DYNAMIC_TASK_DELIVERY_SOURCE_INVALID')
@@ -931,9 +931,10 @@ export async function openDynamicTaskStore({ dbPath, instanceId, initialize = fa
       for (const operation of ops(task.taskId)) if (operation.state === 'prepared') {
         operation.state = 'cancelled'; put('dynamic_operations', operation); releaseOperation(operation)
       }
-      saveTask(task);routerLedger.taskMutation(reactivated?'task.reopen':kind,task,{sameGoal:reactivated||a.sameGoal,previousRequirementRevision})
+      saveTask(task)
+      const reuseConversations=routerLedger.taskMutation(reactivated?'task.reopen':kind,task,{sameGoal:reactivated||a.sameGoal,previousRequirementRevision})
       wake(task.taskId, kind, { requirementRevision: task.requirementRevision, controlRevision: task.controlRevision }, `wake:${commandId}`)
-      return changed({ task })
+      return changed({task,...reuseConversations.length?{reuseConversations}:{}})
     }
     if(kind==='task.effect-reconciliation.prepare'){
       const receipt=record(a.receipt),payload=receipt.payload,task=get('dynamic_tasks',a.taskId)
@@ -1038,7 +1039,7 @@ export async function openDynamicTaskStore({ dbPath, instanceId, initialize = fa
     if(kind==='task.peer.send'||kind==='task.peer.request'||kind==='task.peer.wait'){
       const sender=currentTask(a.binding)
       const original=sender.metadata?.work?.sourceId&&get('dynamic_sources',sender.metadata.work.sourceId,true)
-      if(!original||original.groupId!==sender.groupId||original.actorId!==sender.ownerActorId||original.retracted||original.authorizationRevoked||!peerAvailable(sender))fail('TASK_PEER_SCOPE')
+      if(!original||original.groupId!==routerLedger.taskScope(sender)||original.actorId!==sender.ownerActorId||original.retracted||original.authorizationRevoked||!peerAvailable(sender))fail('TASK_PEER_SCOPE')
       if(kind==='task.peer.wait'){
         // The id comes from a trusted peer call, not a model-asserted delivery.
         if(!wakes(sender.taskId).some(item=>item.kind==='task.peer.park-permit'&&item.id===a.receiptId
@@ -1069,7 +1070,7 @@ export async function openDynamicTaskStore({ dbPath, instanceId, initialize = fa
       }
       const receiptId=peerMessageKey(sender.taskId,eventId,String(sender.leaseEpoch))
       if(!get('dynamic_wakes',receiptId,true))put('dynamic_wakes',{id:receiptId,wakeId:receiptId,taskId:sender.taskId,kind:'task.peer.park-permit',payload:{senderLease:sender.leaseEpoch},state:'acked',leaseEpoch:sender.leaseEpoch,createdAt:stamp,ackedAt:stamp})
-      return changed({receiptId,messageId:eventId,status:'queued',...target?{targetTaskId:target.taskId,peerWake:get('dynamic_wakes',eventId)}:{conversationId:sender.groupId}})
+      return changed({receiptId,messageId:eventId,status:'queued',...target?{targetTaskId:target.taskId,peerWake:get('dynamic_wakes',eventId)}:{conversationId:routerLedger.taskScope(sender)}})
     }
     if(kind==='task.peer.assigned'){
       const task=get('dynamic_tasks',a.taskId),target=get('dynamic_tasks',a.targetTaskId)
@@ -1900,11 +1901,14 @@ export async function openDynamicTaskStore({ dbPath, instanceId, initialize = fa
     }
     if (kind === 'notification.prepare') {
       if (a.kind === 'coordination') fail('INDEPENDENT_COORDINATION_RETIRED')
-      const task = ['triage-reply','router-reply','platform-reply','topic-reply', 'fixed-topic-reply', 'routing-clarification'].includes(a.kind) ? null : get('dynamic_tasks', a.taskId), id = text(a.notificationId, 'notificationId')
-      if (!['question','status','triage-reply','router-reply','platform-reply','topic-reply','fixed-topic-reply','routing-clarification'].includes(a.kind)) fail('DYNAMIC_ARGUMENT_INVALID', 'kind')
+      const task = ['triage-reply','router-reply','schedule-reply','platform-reply','topic-reply', 'fixed-topic-reply', 'routing-clarification'].includes(a.kind) ? null : get('dynamic_tasks', a.taskId), id = text(a.notificationId, 'notificationId')
+      if (!['question','status','triage-reply','router-reply','schedule-reply','platform-reply','topic-reply','fixed-topic-reply','routing-clarification'].includes(a.kind)) fail('DYNAMIC_ARGUMENT_INVALID', 'kind')
       integer(a.requirementRevision, 'requirementRevision')
       // 在实际冻结事务中再次核对当前代际和来源。
-      if(a.routerGeneration!==undefined){
+      if(a.kind==='schedule-reply'){
+        if(a.taskId||!Number.isSafeInteger(a.routerGeneration))fail('ROUTER_SCHEDULE_REPLY_INVALID')
+        routerLedger.assertScheduleReply(id,record(a.payload),a.routerGeneration)
+      }else if(a.routerGeneration!==undefined){
         const p=record(a.payload)
         routerLedger.assertReplySource({conversationId:p.conversationId,generation:a.routerGeneration,sourceId:p.sourceId,messageVersion:p.sourceVersion})
       }
@@ -1918,7 +1922,7 @@ export async function openDynamicTaskStore({ dbPath, instanceId, initialize = fa
       if(a.payload?.completionBinding){
         const p=a.payload,b=record(p.completionBinding),completed=get('dynamic_tasks',b.taskId),event=get('dynamic_task_events',b.eventId)
         if(event.suppressChannelOutcome===true)fail('ROUTER_CHANNEL_OUTCOME_SUPPRESSED')
-        if(a.routerGeneration===undefined||event.kind!=='task.completed'||event.taskId!==completed.taskId||event.commandId!==b.commandId||completed.completion?.commandId!==b.commandId||completed.groupId!==p.conversationId||completed.status!=='completed'||completed.archivedAt||completed.archiveRestoreHold||completed.archiveRestore?.reviewRequired||!completed.sourceRefs?.includes(p.sourceId)||event.requirementRevision!==b.requirementRevision||completed.requirementRevision!==b.requirementRevision||event.controlRevision!==b.controlRevision||completed.controlRevision!==b.controlRevision||id!==completionReplyId(p.conversationId,b.eventId,p.sourceId,p.sourceVersion))fail('ROUTER_COMPLETION_REPLY_STALE')
+        if(a.routerGeneration===undefined||event.kind!=='task.completed'||event.taskId!==completed.taskId||event.commandId!==b.commandId||completed.completion?.commandId!==b.commandId||routerLedger.taskScope(completed)!==p.conversationId||completed.status!=='completed'||completed.archivedAt||completed.archiveRestoreHold||completed.archiveRestore?.reviewRequired||!completed.sourceRefs?.includes(p.sourceId)||event.requirementRevision!==b.requirementRevision||completed.requirementRevision!==b.requirementRevision||event.controlRevision!==b.controlRevision||completed.controlRevision!==b.controlRevision||id!==completionReplyId(p.conversationId,b.eventId,p.sourceId,p.sourceVersion))fail('ROUTER_COMPLETION_REPLY_STALE')
         if(!get('dynamic_notifications',id,true)){
           const review=routerLedger.checkTeamOutcome(completed,event,a.teamReview)
           if(review)p.teamReview=review
@@ -1928,7 +1932,7 @@ export async function openDynamicTaskStore({ dbPath, instanceId, initialize = fa
         const p=a.payload,b=record(p.blockedBinding),task=get('dynamic_tasks',b.taskId),event=get('dynamic_task_events',b.eventId)
         if(event.suppressChannelOutcome===true)fail('ROUTER_CHANNEL_OUTCOME_SUPPRESSED')
         if(a.routerGeneration===undefined||a.kind!=='router-reply'||p.completionBinding||p.taskDelivery||p.artifactFiles?.length||event.kind==='task.completed'||!task.sourceRefs?.includes(p.sourceId)
-          ||digest(b)!==digest(currentOutcomeBinding(task,event,p.conversationId)??null)||id!==blockedReplyId(p.conversationId,b.eventId))fail('ROUTER_TASK_OUTCOME_REPLY_STALE')
+          ||digest(b)!==digest(routerLedger.outcomeBinding(task,event,p.conversationId)??null)||id!==blockedReplyId(p.conversationId,b.eventId))fail('ROUTER_TASK_OUTCOME_REPLY_STALE')
       }
       if (a.kind === 'topic-reply' && (!Array.isArray(a.payload?.fact?.topicRefs) || !a.payload.fact.topicRefs.length)) fail('DYNAMIC_ARGUMENT_INVALID', 'topicRefs')
       if (a.kind === 'fixed-topic-reply') {
@@ -1985,7 +1989,7 @@ export async function openDynamicTaskStore({ dbPath, instanceId, initialize = fa
         const owner=currentTask(a.milestoneBinding), m=currentTaskMilestone(owner), p=body.payload
         const source=get('dynamic_sources',p.sourceId)
         if(a.kind!=='router-reply'||!m||owner.archiveRestore?.reviewRequired||m.notificationId||id!==taskMilestoneId(owner,m)
-          ||m.sourceId!==source.sourceId||m.sourceVersion!==source.version||p.sourceVersion!==m.sourceVersion||owner.conversationId!==source.groupId
+          ||m.sourceId!==source.sourceId||m.sourceVersion!==source.version||p.sourceVersion!==m.sourceVersion||routerLedger.taskScope(owner)!==source.groupId
           ||!owner.sourceRefs.includes(source.sourceId)||source.channel!=='im'||source.retracted||source.triageHold||source.archiveRestoreHold
           ||sourceHasNewerVersion(db,{groupId:source.groupId,messageId:source.messageId,messageVersion:source.version})
           ||p.recipientActorIds?.length!==1||p.recipientActorIds[0]!==source.actorId||p.artifactFiles?.length
@@ -2130,7 +2134,7 @@ export async function openDynamicTaskStore({ dbPath, instanceId, initialize = fa
           put('dynamic_notifications', notification)
           return changed({ notification, topicFacts: topicFacts.requeueUnsent(notification) })
         }
-        const task = ['triage-reply','router-reply','platform-reply','topic-reply','fixed-topic-reply','routing-clarification','coordination'].includes(notification.kind) ? null : get('dynamic_tasks', notification.taskId)
+        const task = ['triage-reply','router-reply','schedule-reply','platform-reply','topic-reply','fixed-topic-reply','routing-clarification','coordination'].includes(notification.kind) ? null : get('dynamic_tasks', notification.taskId)
         const request = notification.kind === 'question' && task.humanRequests?.find(item => item.requestId === notification.payload.humanRequestId)
         if (notification.kind === 'question' && (notification.requirementRevision !== task.requirementRevision || task.status !== 'active' || task.control !== 'active'
           || !request || request.status !== 'waiting-reply' || request.requirementRevision !== task.requirementRevision
@@ -2408,7 +2412,11 @@ export async function openDynamicTaskStore({ dbPath, instanceId, initialize = fa
           saveTask(task)
           value.result.task = task
         }
-        if(['task.wait','task.revise','task.reopen','task.control','task.supplement'].includes(kind)&&value.result.task?.conversationId&&!args.webTaskInput)routerLedger.taskEvent({id:`task-changed:${id}`,kind:kind==='task.wait'?(args.action==='blocked'?'task.blocked':'task.waiting'):'task.changed',taskId:value.result.task.taskId,commandId:id,...kind==='task.wait'&&args.action==='blocked'?{result:clone(value.result.task.lastDecision),...(args.resultSource?{resultSource:args.resultSource}:{})}:{}})
+        if(kind==='task.supplement'&&value.result.task?.metadata?.routerReuse){
+          const reuseConversations=routerLedger.endChangedReuse(value.result.task)
+          if(reuseConversations.length)value.result.reuseConversations=reuseConversations
+        }
+        if(['task.wait','task.revise','task.reopen','task.control','task.supplement'].includes(kind)&&routerLedger.taskScope(value.result.task)&&!args.webTaskInput)routerLedger.taskEvent({id:`task-changed:${id}`,kind:kind==='task.wait'?(args.action==='blocked'?'task.blocked':'task.waiting'):'task.changed',taskId:value.result.task.taskId,commandId:id,...kind==='task.wait'&&args.action==='blocked'?{result:clone(value.result.task.lastDecision),...(args.resultSource?{resultSource:args.resultSource}:{})}:{}})
         if(reassessStart) {
           // 未授许可的父件等待可按原 ID 重评估；保留热/冷收据序号，授过许可后永不重发。
           const table=db.prepare('SELECT 1 FROM dynamic_archived_receipts WHERE id=?').get(id)?'dynamic_archived_receipts':'dynamic_receipts'
@@ -2533,7 +2541,7 @@ export async function openDynamicTaskStore({ dbPath, instanceId, initialize = fa
       else if (q.kind === 'operation.list') value = ops(q.taskId)
       else if(q.kind==='task.peer.list'){
         const task=get('dynamic_tasks',q.taskId,true)
-        value=!peerAvailable(task)||!task.metadata?.work?[]:all('dynamic_tasks',"WHERE json_extract(body,'$.groupId')=? ORDER BY rowid",[task.groupId])
+        value=!peerAvailable(task)||!task.metadata?.work?[]:all('dynamic_tasks',"WHERE json_extract(body,'$.metadata.work.id')=? ORDER BY rowid",[task.metadata.work.id])
           .filter(peer=>sameCollaboration(task,peer)&&peerAvailable(peer)&&(!q.role||peer.metadata.work.role===q.role)).map(peerProjection)
       }
       else if (q.kind === 'wake.list') value = wakes(q.taskId).filter(item => !q.state || item.state === q.state)

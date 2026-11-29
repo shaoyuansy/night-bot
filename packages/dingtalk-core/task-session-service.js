@@ -39,7 +39,7 @@ import { createStartupMetrics, createCloseObservation, observeClose } from './st
 import { createTaskSessionObservability, createTaskObservationQueue } from './task-session-observability.js'
 import { activeFixedUnits, fixedTopicIds, fixedUnitRequestId, platformScheduleSessionId, platformScheduleOutboundId } from './fixed-topics.js'
 import {ROUTER_SELF_CHECK_INTERVAL,selfCheckTaskScope} from '../../src/channels/router-self-check.js'
-import {GLOBAL_ROUTER_SESSION,openGlobalRouterLifecycle} from '../../src/channels/global-router.js'
+import {GLOBAL_ROUTER_SCOPE,GLOBAL_ROUTER_SESSION,openGlobalRouterLifecycle} from '../../src/channels/global-router.js'
 import {openRouterLifecycle} from '../../src/channels/router-lifecycle.js'
 import {registerResidentRouterTools,residentOperationId} from '../../src/channels/resident-router-business.js'
 import {createPlatformSchedules} from './platform-schedule.js'
@@ -55,7 +55,7 @@ import { taskExecutionContext } from './execution-context.js'
 import { assertTaskContextSemantics } from './task-input-contract.js'
 import { projectTaskTimeline, readTaskLifecycle } from './task-execution-timeline.js'
 import { createTaskArtifactFiles,readTaskWorkFile } from './task-artifact-files.js'
-import { MAX_SHARED_FILE_BYTES,openSharedResources,parseSharedDirective,sharedImportRequested } from '../../src/shared-resources/store.js'
+import { MAX_SHARED_FILE_BYTES,openSharedResources,parseSharedDirective,sharedKnowledgePublicationRequested,sharedImportRequested } from '../../src/shared-resources/store.js'
 import { withTaskFileNotifications } from './task-final-delivery.js'
 export { taskExecutionContext } from './execution-context.js'
 
@@ -139,7 +139,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
       (id===platformScheduleOutboundId(binding.requestId)||id.startsWith(binding.requestId+':')&&id.endsWith('-scheduled-delivery')))
   }
   const originalNotifications=notifications
-  notifications={...notifications,canDisclose:notification=>ctx.get('channels').deliveryEnvelope(notification)?ctx.get('channels').canDeliver(notification):originalNotifications.canDisclose?originalNotifications.canDisclose(notification):true,send:async notification=>{
+  notifications={...notifications,canDisclose:notification=>notification.kind==='schedule-reply'?!!ctx.get('channels').deliveryEnvelope(notification)&&ctx.get('channels').canDeliver(notification):ctx.get('channels').deliveryEnvelope(notification)?ctx.get('channels').canDeliver(notification):originalNotifications.canDisclose?originalNotifications.canDisclose(notification):true,send:async notification=>{
     // 来源只从 Host 账本取得；不改冻结 payload，也不接受模型提供的公开标记声明。
     const p=notification.payload,source=p.sourceId?await store.query({kind:'source.get',sourceId:p.sourceId}):null,ref=p.sourceRef
     const replySourceText=source&&source.groupId===p.conversationId&&source.version===p.sourceVersion
@@ -148,8 +148,8 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
     const outgoing={...notification,replySourceText}
     if(scheduleNotificationCancelled(notification))cancelNotificationBeforeSend()
     for(const file of p.artifactFiles??[])await checkSharedSend(notification,file.artifact)
-    return ctx.get('channels').deliveryEnvelope(outgoing)?ctx.get('channels').transportCall('send',outgoing):originalNotifications.send(outgoing)
-  },readback:notification=>ctx.get('channels').deliveryEnvelope(notification)?ctx.get('channels').transportCall('readback',notification):originalNotifications.readback(notification),sendFile:async(notification,file)=>{if(scheduleNotificationCancelled(notification))cancelNotificationBeforeSend();await checkSharedSend(notification,notification.payload.artifact);return ctx.get('channels').deliveryEnvelope(notification)?ctx.get('channels').transportCall('sendFile',notification,file):originalNotifications.sendFile?.(notification,file)},readbackFile:notification=>ctx.get('channels').deliveryEnvelope(notification)?ctx.get('channels').transportCall('readbackFile',notification):originalNotifications.readbackFile?.(notification)}
+    return notification.kind==='schedule-reply'||ctx.get('channels').deliveryEnvelope(outgoing)?ctx.get('channels').transportCall('send',outgoing):originalNotifications.send(outgoing)
+  },readback:notification=>notification.kind==='schedule-reply'||ctx.get('channels').deliveryEnvelope(notification)?ctx.get('channels').transportCall('readback',notification):originalNotifications.readback(notification),sendFile:async(notification,file)=>{if(scheduleNotificationCancelled(notification))cancelNotificationBeforeSend();await checkSharedSend(notification,notification.payload.artifact);return ctx.get('channels').deliveryEnvelope(notification)?ctx.get('channels').transportCall('sendFile',notification,file):originalNotifications.sendFile?.(notification,file)},readbackFile:notification=>ctx.get('channels').deliveryEnvelope(notification)?ctx.get('channels').transportCall('readbackFile',notification):originalNotifications.readbackFile?.(notification)}
   notifications = withTaskFileNotifications(notifications, deliveryFiles)
   const inflightTasks = new Map(), inflightExecutions = new Map(), inflightGroups = new Map(), inflightNotifications = new Map()
   let nativeDws, residentRouter, readonlyLookups
@@ -217,6 +217,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
     }
     if(failure)throw failure
   }
+  const workScope=task=>task?.metadata?.routerOwned?query('router.work-scope',{taskId:task.taskId}):Promise.resolve(task?.groupId)
   const targetCommandKinds=new Set(['source.record','source.record-direct','source.acceptHistory','task.create','task.reopen','task.revise','task.supplement','task.claim','task.dialogue.add','task.peer.send','task.peer.request','router.plan','router.task-action','router.operator.enqueue','router.operator.reply','router.follow-up.enqueue','notification.prepare','notification.start'])
   const command = async (kind,args,id) => {
     if(!targetCommandKinds.has(kind))return commitCommand(kind,args,id)
@@ -287,6 +288,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
     observerGroupPage?.sourceChanged(receipt.result?.source ?? args.source)
     for(const row of receipt.result?.dispositions??[]){const source=await query('source.get',{sourceId:row.sourceId});observerGroupPage?.sourceChanged(source)}
     for(const event of settledEvents)if(event.source)observerGroupPage?.sourceChanged(event.source)
+    for(const id of receipt.result?.reuseConversations??[])void kickGroup(id).catch(error=>recordRouterFailure(id,error))
     // 幂等收据保存的是当时快照；通知当前态须独立回读，不能用旧 prepared 覆盖已送达缓存。
     if (receipt.replayed && receipt.result?.notification)
       receipt.result.notification = await query('notification.get', { notificationId: receipt.result.notification.id })
@@ -311,7 +313,10 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
     for(const task of receipt.result?.tasks??[])taskCache.set(task.taskId,topicTaskView(receipt.replayed?await query('task.get',{taskId:task.taskId}):task))
     for(const notification of receipt.result?.notifications??[]){notificationCache.set(notification.id,notification);await projectTaskNotification({residentStore,notification})}
     // 已存在的巡检交给恢复路径按账本退避，不用空操作重新调度。
-    if(kind!=='task.historical-close'&&(kind!=='task.inspect'||receipt.result?.inspected&&!receipt.replayed)&&residentRouter&&receipt.result?.task?.conversationId)void hostScheduler(()=>residentRouter.schedule(receipt.result.task.conversationId)).catch(error=>recordRouterFailure(receipt.result.task.conversationId,error))
+    if(kind!=='task.historical-close'&&(kind!=='task.inspect'||receipt.result?.inspected&&!receipt.replayed)&&residentRouter&&receipt.result?.task){
+      const scope=await workScope(receipt.result.task)
+      if(scope)void hostScheduler(()=>residentRouter.schedule(scope)).catch(error=>recordRouterFailure(scope,error))
+    }
     for (const fact of receipt.topicFacts ?? receipt.result?.topicFacts ?? []) {
       if (fact.state === 'unbound') failures.set(`topic-fact:${fact.id}`, { id: fact.taskId, code: 'TOPIC_FACT_REPLY_BINDING_MISSING' })
       else if (fact.state === 'pending' && !closed) void kickGroup(fact.groupId, true).catch(error => {
@@ -556,10 +561,24 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
     const operation='shared-resource:'+hash([source.groupId,source.sourceId,source.version,...maintaining?[request.id]:[]])
     return shared.execute(principal,request,{source:attribution,operation,bytes}).result
   }
-  async function routerForwardShared(source,binding,exec,validate){
+  async function routerPublishShared(source,args,exec,validate){
     if(!shared)fail('SHARED_UNAVAILABLE')
-    const request=parseSharedDirective(source.text)
-    if(request?.action!=='forward')fail('SHARED_EXPLICIT_DIRECTIVE_REQUIRED')
+    const {name,body}=args
+    if(!sharedKnowledgePublicationRequested(source.text,name,body))fail('SHARED_PUBLICATION_REQUEST_REQUIRED')
+    const request={action:'publish',kind:'knowledge',name,body}
+    await sharedCurrentSource(source.sourceId,source.groupId,source.actorId,source.version)
+    await validate()
+    exec.signal.throwIfAborted()
+    if(ctx.get('permissionPresets')?.authorizeMemoryWrite(exec.agent)!==true)fail('SHARED_FORBIDDEN')
+    const principal={actorId:source.actorId,conversationId:source.groupId}
+    const operation='shared-publish:'+hash([source.groupId,source.sourceId,source.version])
+    const {result,duplicate}=shared.execute(principal,request,{source:{sourceId:source.sourceId,version:source.version},operation})
+    return {...result,ok:true,persisted:true,visibility:'bot-instance',...duplicate?{duplicate:true}:{}}
+  }
+  async function routerForwardShared(source,args,binding,exec,validate){
+    if(!shared)fail('SHARED_UNAVAILABLE')
+    const directive=parseSharedDirective(source.text)
+    if(directive&&directive.action!=='forward')fail('SHARED_FORWARD_REQUEST_REQUIRED')
     await sharedCurrentSource(source.sourceId,source.groupId,source.actorId,source.version)
     const principal={actorId:source.actorId,conversationId:source.groupId}
     const operation=forwardedPrefix+hash([source.groupId,source.sourceId,source.version])
@@ -567,7 +586,11 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
     if(!group||typeof transport?.sendFile!=='function'||typeof transport.readbackFile!=='function'
       ||transport.capabilities?.files&&!transport.capabilities.files.includes(group.type))fail('SHARED_FORWARD_UNAVAILABLE')
     channels.assertGroupTarget(source.groupId)
-    const forwarded=shared.execute(principal,request,{source:{sourceId:source.sourceId,version:source.version},operation})
+    await validate()
+    exec.signal.throwIfAborted()
+    const proof={sourceId:source.sourceId,version:source.version}
+    const request=directive??shared.resolveNaturalForward(source.text,args,{operation,source:proof})
+    const forwarded=shared.execute(principal,request,{source:proof,operation})
     const platformSource={requestId:operation,sessionId:binding.sessionId,groupId:source.groupId,messageId:source.messageId,messageVersion:source.version,sourceId:source.sourceId}
     const artifact=await deliveryFiles.register({platformSource,role:'shared-resource',fileName:forwarded.result.fileName,bytes:forwarded.bytes})
     await validate()
@@ -1041,7 +1064,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
     return admitTask(args.taskId,async(oldTask,oldExecutions)=>{
       let task=await requireTask(args.taskId);const source=args.source
       if(task.effectReconciliations?.some(row=>row.state==='prepared')){if(oldTask)await oldTask;task=await settlePreparedEffectsForRouter(task)}
-      if(task.groupId!==source.groupId||task.groupId!==args.conversationId)fail('TASK_SESSION_SOURCE_FORBIDDEN')
+      if(source.groupId!==args.conversationId||await workScope(task)!==args.conversationId)fail('TASK_SESSION_SOURCE_FORBIDDEN')
       if(args.request!==undefined&&!['revise','reopen'].includes(args.kind))fail('TASK_CONTEXT_CLASSIFICATION_CONFLICT')
       if(['supplement','resume'].includes(args.kind)&&[args.objective,args.title,args.requirements,args.control,args.request].some(value=>value!==undefined))fail('TASK_CONTEXT_CLASSIFICATION_CONFLICT')
       const action={taskId:task.taskId,expectedRequirementRevision:args.expectedRequirementRevision,expectedControlRevision:args.expectedControlRevision,operationId:args.operationId,
@@ -1166,7 +1189,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
     let artifactFiles=args.artifactFiles??[]
     if(selection){
       const task=boundTask?.taskId===selection.taskId?boundTask:await requireTask(selection.taskId)
-      if(task.groupId!==source.groupId||!task.sourceRefs.includes(source.sourceId)&&task.ownerActorId!==source.actorId&&privateRecipient===undefined||task.status!=='completed'||task.archivedAt
+      if(await workScope(task)!==source.groupId||!task.sourceRefs.includes(source.sourceId)&&task.ownerActorId!==source.actorId&&privateRecipient===undefined||task.status!=='completed'||task.archivedAt
         ||task.requirementRevision!==selection.requirementRevision||task.archiveRestore?.reviewRequired)fail('TASK_DELIVERY_SOURCE_STALE')
       if(selection.reportedFiles){
         if(!selection.reportedFiles.every(file=>reportedDeliveryFile(task,source,selection.requirementRevision,file.path,privateRecipient)))fail('TASK_DELIVERY_ARTIFACT_NOT_REPORTED')
@@ -1207,7 +1230,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
     }
     if(typeof text!=='string'||!text.trim()||text.length>1200)fail('TASK_MILESTONE_INVALID')
     const source=await query('source.get',{sourceId:m.sourceId})
-    if(!source||source.version!==m.sourceVersion||source.groupId!==task.conversationId||source.authorizationRevoked||source.retracted)fail('TASK_MILESTONE_STALE')
+    if(!source||source.version!==m.sourceVersion||source.groupId!==await workScope(task)||source.authorizationRevoked||source.retracted)fail('TASK_MILESTONE_STALE')
     assertConversationReply(text,await replyInternalIds(task))
     signal.throwIfAborted()
     const {notification}=await prepareDirectReply({source,text:text.trim(),outboundId:taskMilestoneId(task,m),
@@ -1234,7 +1257,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
     }
     return residentStore.getGroup(args.groupId)
   }
-  const readPlatformTasks=async (groupId,{includeEvidence=false}={})=>Promise.all((await query('task.list',{groupId,archived:'all'})).map(async task=>{
+  const readPlatformTasks=async (groupId,{includeEvidence=false}={})=>Promise.all((await query('router.work-list',{conversationId:groupId})).map(async task=>{
     const executions=await query('execution.list',{taskId:task.taskId})
     const pendingWake=task.status==='active'&&task.drained&&(await query('wake.list',{taskId:task.taskId})).some(wake=>wake.state==='pending')
     const stages=includeEvidence?executions.flatMap(run=>{
@@ -1242,7 +1265,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
       return stage&&['requirementRevision','controlRevision'].every(key=>stage[key]===task[key]&&run[key]===task[key])
         &&stage.inputVersion===run.inputVersion&&stage.leaseEpoch===run.leaseEpoch?[stage]:[]
     }).slice(-5):[]
-    return {...task,state:taskBoardState(task,executions,pendingWake),completedAt:task.completion?.at??null,...includeEvidence?{reportStages:stages}:{}}
+    return {...task,groupId,state:taskBoardState(task,executions,pendingWake),completedAt:task.completion?.at??null,...includeEvidence?{reportStages:stages}:{}}
   }))
   const followUpGrantActive=wake=>{
     const binding=residentStore.getPlatformSchedule(wake.grantSessionId)
@@ -1273,14 +1296,14 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
       if(receipt.result?.status==='queued')void kickGroup(conversationId).catch(()=>{})
     }
   }
-  const platformSchedules=createPlatformSchedules({ctx,store:residentStore,legacy,root,models,dispatchFollowUp,
+  const platformSchedules=config.globalRouter===true?{close:()=>{},hasInflight:()=>false}:createPlatformSchedules({ctx,store:residentStore,legacy,root,models,dispatchFollowUp,
     readTasks:readPlatformTasks,appendOutbox:prepareDirectPlatformReply,
     notify:undefined})
   const lookupTimezone=groupId=>residentStore.getGroup(groupId)?.timezone??legacy.getAgentConfig().timezone??Intl.DateTimeFormat().resolvedOptions().timeZone
   readonlyLookups=createRouterReadonlyLookups({ctx,query,command,timezone:lookupTimezone,models:()=>roleModels('router'),schedule:groupId=>kickGroup(groupId)})
   async function learnFromSelfCheck({conversationId,taskId,kind,name,body,indexPath}){
     const task=await query('task.get',{taskId}),event=await query('router.self-check.completion',{conversationId,taskId})
-    if(!event||selfCheckTaskScope(task)!==conversationId||event.commandId!==task.completion?.commandId)fail('ROUTER_SELF_CHECK_COMPLETION_STALE')
+    if(!event||((await workScope(task))??selfCheckTaskScope(task))!==conversationId||event.commandId!==task.completion?.commandId)fail('ROUTER_SELF_CHECK_COMPLETION_STALE')
     if(kind==='knowledge'){
       if(!shared||!name?.trim()||!body?.trim())fail('ROUTER_SELF_CHECK_KNOWLEDGE_INVALID')
       if((await query('router.self-check.completion',{conversationId,taskId}))?.id!==event.id)fail('ROUTER_SELF_CHECK_COMPLETION_STALE')
@@ -1321,13 +1344,53 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
       for(const id of result.conversations)void kickGroup(id).catch(()=>{})
     })().finally(()=>{selfCheckFlight=undefined})
   }
+  const routerScheduleService=()=>ctx.get('schedule')
+  const routerSchedules={
+    list:async()=>({schedules:(await routerScheduleService().list({sessionId:GLOBAL_ROUTER_SESSION})).map(({id,...record})=>({...record,scheduleId:id}))}),
+    create:async({title,prompt,at,every_seconds,requestId},signal)=>{
+      if(Number(at!==undefined)+Number(every_seconds!==undefined)!==1)fail('ROUTER_SCHEDULE_TIMING_REQUIRED')
+      const record=await routerScheduleService().createRouter({title,prompt,at,every_seconds},requestId,signal)
+      return {status:'scheduled',scheduleId:record.id,at:record.scheduledAt,...record.everySeconds?{every_seconds:record.everySeconds}:{}}
+    },
+    update:async({scheduleId,change},signal)=>{
+      if(!Object.keys(change).length)fail('ROUTER_SCHEDULE_CHANGE_REQUIRED')
+      if(change.at!==undefined&&change.every_seconds!==undefined)fail('ROUTER_SCHEDULE_TIMING_REQUIRED')
+      const expected=(await routerScheduleService().list({sessionId:GLOBAL_ROUTER_SESSION})).find(record=>record.id===scheduleId)
+      if(!expected)fail('ROUTER_SCHEDULE_NOT_FOUND')
+      const timing=change.at!==undefined?{kind:'at',at:change.at}:change.every_seconds!==undefined?{kind:'every',every_seconds:change.every_seconds}:undefined
+      const receipt=await routerScheduleService().update({sessionId:GLOBAL_ROUTER_SESSION,id:scheduleId,expected,change:timing,title:change.title,prompt:change.prompt},signal)
+      return receipt.record?{status:receipt.updated?'updated':'unchanged',scheduleId,at:receipt.record.scheduledAt,...receipt.record.everySeconds?{every_seconds:receipt.record.everySeconds}:{}}:receipt
+    },
+    delete:async({scheduleId},signal)=>{
+      const receipt=await routerScheduleService().delete({sessionId:GLOBAL_ROUTER_SESSION,id:scheduleId},signal)
+      return {status:receipt.deleted?'cancelled':'not-found',scheduleId}
+    },
+    destinations:()=>ctx.get('channels').routerDeliveryTargets(),
+    reply:async(event,{scopeId,text},exec,generation)=>{
+      const channels=ctx.get('channels'),target=channels.routerDeliveryTarget(scopeId)
+      if(!target)fail('ROUTER_SCHEDULE_DESTINATION_UNAVAILABLE')
+      const outboundId=residentOperationId(GLOBAL_ROUTER_SCOPE,JSON.stringify(['schedule-reply',event.taskEventId??event.id,scopeId]))
+      const existing=await query('notification.get',{notificationId:outboundId})
+      if(existing)return {notification:{id:existing.id,state:existing.state}}
+      const origin=channels.routerOrigin(scopeId)
+      const transport=channels.transports.get(target.scheduleDestination.channelId)
+      const presented=transport?.formatNewReplyText?transport.formatNewReplyText(text):text
+      assertConversationReply(presented,[scopeId,outboundId]);assertNoConversationReplySecrets(text);exec.signal.throwIfAborted()
+      if(!residentStore.getGroup(scopeId))await residentStore.subscribe({groupId:scopeId,name:origin.conversationName??(origin.conversationType==='chat-room'?'未命名群聊':'未命名单聊')})
+      const {result}=await command('notification.prepare',{notificationId:outboundId,routerGeneration:generation,
+        kind:'schedule-reply',taskId:null,requirementRevision:1,payload:{...target,conversationId:scopeId,scheduleEventId:event.id,text:presented,
+          ...(transport?.capabilities?.standaloneMarkdown?{textFormat:'markdown'}:{}),replyKind:'substantive',replyPurpose:'task-update',recipientActorIds:[]}},
+      'prepare-notification:'+outboundId)
+      void deliverNotifications();return result
+    }
+  }
   const correctMessage=createMessageCorrection({channels:ctx.get('channels'),query,prepareReply:prepareDirectReply,stateDirectory:ctx.get('runtimePaths').state})
   residentRouter=await (config.globalRouter===true?openGlobalRouterLifecycle:openRouterLifecycle)({ctx,store,root,settle:(args,id)=>command('router.settle',args,id),recordStage:recordResidentStage,models:()=>roleModels('router'),agentPreset:legacy.getAgentConfig().agentPreset,setupBusiness:(agentCtx,binding)=>{
     const platformPages=new Map()
     return registerResidentRouterTools(agentCtx,binding,{
-    query,command,responsibilityFor,followUpGrantActive,correctMessage,startLookup:args=>readonlyLookups.submit(args),
+    query,command,responsibilityFor,followUpGrantActive,...binding.global?{routerSchedules}:{},correctMessage,startLookup:args=>readonlyLookups.submit(args),
     ...binding.global?{startSelfCheck:args=>readonlyLookups.submit({...args,operationId:'self-check-review:'+hash([args.selfCheckEventId,[...args.taskIds].sort()])}),learnFromSelfCheck,continueStandaloneSelfCheck}:{},
-    applyTaskAction:applyDirectTaskAction,maintainShared:shared?routerMaintainShared:undefined,importShared:shared?importReportedWorkFile:undefined,forwardShared:(source,exec,validate)=>routerForwardShared(source,binding,exec,validate),prepareReply:(args,exec)=>{if([...platformPages.values()].some(page=>page.consumed<page.total))fail('platform_task_pages_unread');return prepareDirectReply(args,exec)},
+    applyTaskAction:applyDirectTaskAction,maintainShared:shared?routerMaintainShared:undefined,importShared:shared?importReportedWorkFile:undefined,publishShared:shared?routerPublishShared:undefined,forwardShared:(source,args,exec,validate)=>routerForwardShared(source,args,binding,exec,validate),prepareReply:(args,exec)=>{if([...platformPages.values()].some(page=>page.consumed<page.total))fail('platform_task_pages_unread');return prepareDirectReply(args,exec)},
     platformQuery:async(groupId,args)=>{
       const key=JSON.stringify([args.state??'all',args.day??null,args.limit??50])
       let snapshot=platformPages.get(key)
@@ -1343,6 +1406,12 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
     platformScheduleDelete:args=>platformSchedules.delete({sourceMode:'direct',sourceId:args.source.sourceId,actorId:args.source.actorId,groupId:args.conversationId,requestId:args.requestId,messageId:args.source.messageId,messageVersion:args.source.version,timezone:residentStore.getGroup(args.conversationId)?.timezone??legacy.getAgentConfig().timezone??Intl.DateTimeFormat().resolvedOptions().timeZone},{scheduleId:args.scheduleId}),
     platformSchedule:args=>platformSchedules.submit({sourceMode:'direct',sourceId:args.source.sourceId,actorId:args.source.actorId,groupId:args.conversationId,requestId:args.requestId,messageId:args.source.messageId,messageVersion:args.source.version,...args.followUpParent?{followUpParent:args.followUpParent}:{},timezone:residentStore.getGroup(args.conversationId)?.timezone??legacy.getAgentConfig().timezone??Intl.DateTimeFormat().resolvedOptions().timeZone},args),
   })}})
+  const detachRouterSchedule=config.globalRouter===true?routerScheduleService()?.bindRouterDispatch(async occurrences=>{
+    if(closed)fail('TASK_SESSION_CLOSED')
+    for(const {id:scheduleId,occurrenceAt,routerPrompt:instruction} of occurrences)
+      await command('router.schedule.enqueue',{scheduleId,occurrenceAt,instruction,actorId:config.ownerActorId??config.webActorId},'router-schedule:'+hash([scheduleId,occurrenceAt]))
+    void kickGroup(GLOBAL_ROUTER_SCOPE).catch(()=>{})
+  }):undefined
   function kickGroup(groupId){
     if(closed)return Promise.resolve()
     try{ctx.get('channels').assertGroupTarget(groupId)}catch(error){return Promise.reject(error)}
@@ -1434,7 +1503,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
       if(dependency.state!=='satisfied'||!evaluation||evaluation.decision!=='satisfied'
         ||['taskId','conversationId','prerequisiteTaskId','prerequisiteRequirementRevision','requirementRevision','controlRevision','arrangementRevision','condition'].some(key=>evaluation[key]!==dependency[key])
         ||dependency.requirementRevision!==task.requirementRevision||dependency.controlRevision!==task.controlRevision||dependency.arrangementRevision!==(task.arrangementRevision??1)
-        ||dependency.conversationId!==task.conversationId||prerequisite?.conversationId!==task.conversationId
+        ||dependency.conversationId!==await workScope(task)||await workScope(prerequisite)!==dependency.conversationId
         ||!completion||completion.requirementRevision!==dependency.prerequisiteRequirementRevision||prerequisite.requirementRevision!==dependency.prerequisiteRequirementRevision
         ||!event||event.id!==evaluation.completionEventId||event.kind!=='task.completed'||event.taskId!==prerequisite.taskId
         ||event.commandId!==completion.commandId||event.requirementRevision!==completion.requirementRevision||event.controlRevision!==completion.controlRevision||hash(event.result)!==hash(completion.result)
@@ -1624,7 +1693,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
           if(taskInspectionReason(current,{standalone:config.globalRouter===true})&&!runMilestoneParked){
             try{
               const receipt=await command('task.inspect',{taskId,expected:inspectionVersion(current),standalone:config.globalRouter===true})
-              if(receipt.result?.inspected&&!current.conversationId&&!current.groupId)void kickGroup(selfCheckTaskScope(current)).catch(()=>{})
+              if(receipt.result?.inspected&&!current.metadata?.routerOwned&&!current.conversationId&&!current.groupId)void kickGroup(selfCheckTaskScope(current)).catch(()=>{})
             }catch(error){if(error.code!=='TASK_INSPECTION_STALE')throw error}
           }
         }
@@ -2177,6 +2246,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
    await observerGroupPage.ready()
   }catch(error){
     closed=true
+    await detachRouterSchedule?.()
     stopInboxProjection?.()
     await Promise.allSettled([Promise.all([residentRouter.close(),platformSchedules.close()]),taskSessions.close()])
     stopObservation?.();await observationQueue.close()
@@ -2243,7 +2313,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
         if(await query('router.inbox-count',{conversationId:groupId})>0||router&&router.phase!=='active')blocked()
         const notifications=[...await query('notification.list',{groupId}),...(await Promise.all(tasks.map(task=>query('notification.list',{taskId:task.taskId})))).flat()]
         if(notifications.some(row=>['prepared','starting','unknown'].includes(row.state)||row.state==='failed'&&row.deliveryError?.knownNotSent&&row.deliveryError?.retryable))blocked()
-        if(residentStore.listPlatformSchedules(groupId).some(binding=>!binding.outcome))blocked()
+        if(config.globalRouter!==true&&residentStore.listPlatformSchedules(groupId).some(binding=>!binding.outcome))blocked()
       }
       assertFlights()
       const result=await work()
@@ -2325,6 +2395,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
     scheduleDeliveryBindings(records){
       return new Map(records.flatMap(record=>{
         if(typeof record.sessionId!=='string'||typeof record.id!=='string')return []
+        if(config.globalRouter===true)return record.sessionId===GLOBAL_ROUTER_SESSION?[[record.id,{mode:'router'}]]:[]
         const binding=residentStore.getPlatformSchedule(record.sessionId)
         if(!binding||binding.scheduleId!==record.id)return []
         return [[record.id,{mode:binding.deliveryMode==='silent'?'silent':binding.routerFollowUp?'router':'origin',groupId:binding.groupId}]]
@@ -2486,6 +2557,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
       const errors=[]
       const attempt=async action=>{try{await action()}catch(error){errors.push(error)}}
       await attempt(()=>stopReflection?.())
+      await attempt(()=>detachRouterSchedule?.())
       await attempt(()=>detachIngress?.())
       await attempt(()=>Promise.allSettled([...selfCheckCuration.values(),...selfCheckFlight?[selfCheckFlight]:[]]))
       await attempt(()=>reflection?.whenIdle())

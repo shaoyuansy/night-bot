@@ -33,6 +33,18 @@ export default class Channels extends Service {
     return {scopeId:id,channelId:context.channelId,channelName:typeof name==='string'&&name.trim()?name.trim().slice(0,256):context.channelId,
       conversationId:context.conversationId,conversationType:context.type,...context.conversationName?{conversationName:context.conversationName}:{}}
   }
+  routerDeliveryTarget(id){
+    const context=this.groupContext(id)
+    if(!context||!this.transports.has(context.channelId))return
+    try{this.assertGroupTarget(id)}catch{return}
+    const actorId=context.type==='chat'?this.privateScopeActor(context,id):undefined
+    if(context.type==='chat'&&!actorId)return
+    const {channelId,conversationId,type}=context
+    return {scheduleDestination:{channelId,conversationId,type},...actorId?{actorId}:{}}
+  }
+  routerDeliveryTargets(){
+    return [...this.contexts.keys()].filter(id=>this.routerDeliveryTarget(id)).map(id=>this.routerOrigin(id))
+  }
   responsibility(){return undefined}
   replySurface(id){return this.transports.get(this.contexts.get(id)?.channelId)?.capabilities?.replySurface}
   boundPrivatePeer(input){return input.type==='chat'?this.transports.get(input.channelId)?.privatePeer?.(input):undefined}
@@ -207,6 +219,11 @@ export default class Channels extends Service {
   deliveryEnvelope(notification){
     const payload=notification.payload??notification,context=this.groupContext(payload.conversationId)
     if(!context)return undefined
+    if(notification.kind==='schedule-reply'){
+      const d=payload.scheduleDestination
+      if(!d||context.channelId!==d.channelId||context.conversationId!==d.conversationId||context.type!==d.type
+        ||context.type==='chat'&&this.privateScopeActor(context,payload.conversationId)!==payload.actorId)return undefined
+    }
     const audience=notificationAudience(payload),recipientActorIds=audience.recipientActorIds??[]
     const unknownRecipient=recipientActorIds.find(id=>context.participants[id]===undefined)
     if(unknownRecipient!==undefined)throw failure('CHANNEL_RECIPIENT_NOT_IN_CONVERSATION')

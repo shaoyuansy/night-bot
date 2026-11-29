@@ -1,3 +1,5 @@
+import {createHash} from 'node:crypto'
+import {GLOBAL_ROUTER_SESSION} from './channels/router-identity.js'
 // Management contracts derived from DeepSeek dsh-schedule 0.2.1-alpha.2 (MIT).
 // Copyright (c) 2026 DeepSeek. See licenses/dsh-schedule-MIT.txt.
 import {isDeepStrictEqual} from 'node:util'
@@ -111,26 +113,49 @@ export default class NativeSchedule extends Service {
 		* @param signal - Optional cancellation checked before persistence begins, including after FIFO waits.
 		* @returns The durably stored schedule. Cancellation does not roll back an in-flight write.
 		*/
-		async create(sessionId, request, signal) {
+		async createRouter(request,operationId,signal) {
+      const id='schedule-'+createHash('sha256').update(operationId).digest('hex')
+      const digest=createHash('sha256').update(JSON.stringify([request.title,request.prompt,request.at,request.every_seconds])).digest('hex')
+      return this.create(GLOBAL_ROUTER_SESSION,request,signal,{id,digest})
+    }
+    bindRouterDispatch(dispatch) {
+      if(this.runtime.routerDispatch)throw new Error('NIGHT_SCHEDULE_ROUTER_ALREADY_BOUND')
+      this.runtime.routerDispatch=dispatch
+      if(this.started)this.runtime.requestDrive()
+      return async()=>{
+        if(this.runtime.routerDispatch===dispatch)this.runtime.routerDispatch=undefined
+        await this.runtime.running
+      }
+    }
+    async create(sessionId, request, signal, routerOperation) {
 			if (Number(request.at !== void 0) + Number(request.after_seconds !== void 0) + Number(request.every_seconds !== void 0) + Number(request.daily !== void 0) + Number(request.weekly !== void 0) + Number(request.cron !== void 0) > 1) throw new ScheduleInputError("invalid_selector", "Exactly one reminder selector is required.");
 			const title = scheduleTitle(request.title);
-			const id = ScheduleId(`schedule-${randomUUID()}`);
+			const id = ScheduleId(routerOperation?.id??`schedule-${randomUUID()}`);
 			const now = Date.now();
-			let record;
-			if (request.at !== void 0) record = createAtScheduleRecord(id, request.prompt, request.at, now, title);
-			else if (request.after_seconds !== void 0) record = createAfterScheduleRecord(id, request.prompt, request.after_seconds, now, title);
-			else if (request.every_seconds !== void 0) record = createEveryScheduleRecord(id, request.prompt, request.every_seconds, now, title);
-			else if (request.daily !== void 0) record = createDailyScheduleRecord(id, request.prompt, request.daily, now, title);
-			else if (request.weekly !== void 0) record = createWeeklyScheduleRecord(id, request.prompt, request.weekly, now, title);
-			else if (request.cron !== void 0) record = createCronScheduleRecord(id, request.prompt, request.cron, now, title);
+			const build=()=>{
+			if (request.at !== void 0) return createAtScheduleRecord(id, request.prompt, request.at, now, title);
+			else if (request.after_seconds !== void 0) return createAfterScheduleRecord(id, request.prompt, request.after_seconds, now, title);
+			else if (request.every_seconds !== void 0) return createEveryScheduleRecord(id, request.prompt, request.every_seconds, now, title);
+			else if (request.daily !== void 0) return createDailyScheduleRecord(id, request.prompt, request.daily, now, title);
+			else if (request.weekly !== void 0) return createWeeklyScheduleRecord(id, request.prompt, request.weekly, now, title);
+			else if (request.cron !== void 0) return createCronScheduleRecord(id, request.prompt, request.cron, now, title);
 			else throw new ScheduleInputError("invalid_selector", "Exactly one reminder selector is required.");
+      }
+      const initial=routerOperation?undefined:build()
 			return this.serialize(async () => {
 				const refusal = await this.reminderTargetRefusal(sessionId);
 				if (refusal !== void 0) throw new ScheduleInputError("subagent_session", refusal.message);
 				const domain = await this.getDomain();
 				signal?.throwIfAborted();
+        const existing=routerOperation&&domain.table('tasks').get(id)
+        if(existing){
+          if(existing.sessionId!==sessionId||existing.routerRequestDigest!==routerOperation.digest)throw new Error('NIGHT_SCHEDULE_ROUTER_OPERATION_CONFLICT')
+          if(existing.routerCancelled)throw new Error('NIGHT_SCHEDULE_ROUTER_CANCELLED')
+          return structuredClone(existing.record)
+        }
+        const record=initial??build()
 				await domain.table("tasks").put(id, {
-					sessionId,
+					sessionId,...routerOperation?{routerRequestDigest:routerOperation.digest}:{},
 					record,
 					status: "active",
 					deliveryHistory: {
@@ -149,7 +174,7 @@ export default class NativeSchedule extends Service {
 		* @returns Persisted reminders in storage order.
 		*/
 		async list(request) {
-			return [...(await this.getDomain()).table("tasks").entries()].filter(([, task]) => task.sessionId === request.sessionId && task.status === "active").map(([, task]) => structuredClone(task.record));
+			return [...(await this.getDomain()).table("tasks").entries()].filter(([, task]) => task.sessionId === request.sessionId && task.status === "active" && !task.routerCancelled).map(([, task]) => structuredClone(task.record));
 		}
 		/**
 		* Read all active and inactive Host reminders with their original Session bindings.
@@ -158,10 +183,10 @@ export default class NativeSchedule extends Service {
 		* @returns Reminders ordered by scheduledAt ascending, then lexicographically by id.
 		*/
 		async catalog() {
-			return [...(await this.getDomain()).table("tasks").entries()].map(([, task]) => ({
+			return [...(await this.getDomain()).table("tasks").entries()].filter(([,task])=>!task.routerCancelled).map(([, task]) => ({
 				...task.record,
 				sessionId: task.sessionId,
-				status: task.status,
+				status: this.runtime.routerDispatch&&task.sessionId.startsWith('session-platform-schedule-')?'inactive':task.status,
 				...task.lastDelivery === void 0 ? {} : { lastDelivery: task.lastDelivery }
 			})).sort((a, b) => a.scheduledAt.localeCompare(b.scheduledAt) || a.id.localeCompare(b.id));
 		}
@@ -175,7 +200,7 @@ export default class NativeSchedule extends Service {
 		async history(request) {
 			if (!Number.isSafeInteger(request.limit) || request.limit < 1 || request.limit > 100) throw new ScheduleInputError("invalid_rule", "Delivery history limit must be a safe integer from 1 through 100.");
 			const task = (await this.getDomain()).table("tasks").get(request.id);
-			if (task === void 0 || task.sessionId !== request.sessionId) return {
+			if (task === void 0 || task.sessionId !== request.sessionId || task.routerCancelled) return {
 				id: request.id,
 				code: "schedule_not_found"
 			};
@@ -197,12 +222,15 @@ export default class NativeSchedule extends Service {
 				const tasks = (await this.getDomain()).table("tasks");
 				signal?.throwIfAborted();
 				const current = tasks.get(request.id);
-				if (current === void 0 || current.sessionId !== request.sessionId) return {
+				if (current === void 0 || current.sessionId !== request.sessionId || current.routerCancelled) return {
 					id: request.id,
 					deleted: false,
 					code: "schedule_not_found"
 				};
-				await tasks.delete(request.id);
+				// Keep the creation identity retired: replaying the original
+        // Router call must never bring a deleted timer back to life.
+        if(current.routerRequestDigest)await tasks.put(request.id,{...current,status:'inactive',routerCancelled:true})
+        else await tasks.delete(request.id);
 				this.emitChanged();
 				this.runtime?.requestDrive();
 				return {
@@ -232,7 +260,7 @@ export default class NativeSchedule extends Service {
 				const tasks = (await this.getDomain()).table("tasks");
 				signal?.throwIfAborted();
 				const current = tasks.get(request.id);
-				if (current === void 0 || current.sessionId !== request.sessionId) return {
+				if (current === void 0 || current.sessionId !== request.sessionId || current.routerCancelled) return {
 					id: request.id,
 					updated: false,
 					code: "schedule_not_found"
@@ -343,5 +371,5 @@ export default class NativeSchedule extends Service {
 			this.chain = pending.catch(() => void 0);
 			return pending;
 		}
- start(){if(!this.stopping)this.runtime.requestDrive()}
+ start(){this.started=true;if(!this.stopping)this.runtime.requestDrive()}
 }

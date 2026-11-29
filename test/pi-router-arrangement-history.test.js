@@ -2,12 +2,14 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {createHash} from 'node:crypto'
 import {DatabaseSync} from 'node:sqlite'
+import {routerWorkSchema} from '../src/channels/router-ledger.js'
 import {arrangementDays,checkArrangementRange,queryArrangementHistory} from '../src/channels/router-arrangement-history.js'
 
 function fixture(t){
  const db=new DatabaseSync(':memory:');t.after(()=>db.close())
  for(const name of ['tasks','archived_tasks','task_events','archived_task_events','router_actions'])
   db.exec('CREATE TABLE dynamic_'+name+'(id TEXT PRIMARY KEY,body TEXT NOT NULL)')
+ db.exec(routerWorkSchema)
  const put=(table,id,body)=>db.prepare('INSERT INTO dynamic_'+table+' VALUES(?,?)').run(id,JSON.stringify(body))
  return {db,put}
 }
@@ -26,7 +28,8 @@ test('scope, local date boundaries, historical identity and explicit arrangement
  const {db,put}=fixture(t)
  const task=(id,title,createdAt,extra={})=>({taskId:id,groupId:'room',title,createdAt,requirementRevision:1,...extra})
  const prior=task('past','old plan','2026-11-19T15:59:59.999Z',{startedAt:'2026-11-20T06:00:00.000Z',completedAt:'2026-11-20T07:00:00.000Z'})
- const created=task('creation','original category','2026-11-19T16:00:00.000Z',{appliedOperations:['planned']})
+ const created=task('creation','original category','2026-11-19T16:00:00.000Z',{groupId:null,appliedOperations:['planned']})
+ put('router_work_routes',created.taskId,{conversationId:'room'})
  for(const row of [prior,{...created,title:'different category',requirementRevision:2},task('next','next day','2026-11-20T16:00:00.000Z'),task('other','another channel','2026-11-20T01:00:00.000Z',{groupId:'private'}),task('missing','new name','2026-11-20T02:00:00.000Z',{requirementRevision:2}),task('held','held title','2026-11-20T03:00:00.000Z',{archiveRestore:{reviewRequired:true}})])
    put(row.taskId==='past'?'archived_tasks':'tasks',row.taskId,row)
  const receipt='router-action:'+createHash('sha256').update(JSON.stringify(['room','planned'])).digest('hex')

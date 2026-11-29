@@ -35,8 +35,10 @@ export function queryArrangementHistory(db,{conversationId,day,through,timezone}
  const from=shiftDay(day,-1)+'T00:00:00.000Z',to=shiftDay(through,2)+'T00:00:00.000Z'
  const rows=db.prepare(`
    WITH tasks AS (
-     SELECT id,body FROM dynamic_tasks WHERE json_extract(body,'$.groupId')=?
-     UNION ALL SELECT id,body FROM dynamic_archived_tasks WHERE json_extract(body,'$.groupId')=?
+     SELECT t.id,t.body FROM dynamic_tasks t LEFT JOIN dynamic_router_work_routes r ON r.id=t.id
+       WHERE coalesce(json_extract(r.body,'$.conversationId'),json_extract(t.body,'$.groupId'))=?
+     UNION ALL SELECT t.id,t.body FROM dynamic_archived_tasks t LEFT JOIN dynamic_router_work_routes r ON r.id=t.id
+       WHERE coalesce(json_extract(r.body,'$.conversationId'),json_extract(t.body,'$.groupId'))=?
    ), events AS (
      SELECT id,body FROM dynamic_task_events WHERE json_extract(body,'$.kind')='task.arranged'
      UNION ALL SELECT id,body FROM dynamic_archived_task_events WHERE json_extract(body,'$.kind')='task.arranged'
@@ -69,7 +71,7 @@ export function queryArrangementHistory(db,{conversationId,day,through,timezone}
     if(receipt){
      const {result,conversationId:scope}=JSON.parse(receipt.body)
      const snapshot=row.kind==='created'?result?.tasks?.find(task=>task.taskId===row.taskId):result?.task
-     if(scope===conversationId&&snapshot?.groupId===conversationId&&snapshot.taskId===row.taskId
+     if(scope===conversationId&&snapshot?.taskId===row.taskId
        &&snapshot.requirementRevision===row.expectedRevision&&(row.kind!=='created'||snapshot.createdAt===row.at))identity=snapshot
     }
    }

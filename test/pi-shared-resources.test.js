@@ -4,7 +4,7 @@ import {join} from 'node:path'
 import {mkdir,mkdtemp,readFile,rm} from 'node:fs/promises'
 import {tmpdir} from 'node:os'
 import {createServer} from 'node:http'
-import {openSharedResources,sharedImportRequested} from '../src/shared-resources/store.js'
+import {openSharedResources,sharedImportRequested,sharedForwardRequested,sharedKnowledgePublicationRequested} from '../src/shared-resources/store.js'
 import {createSharedOperatorAuth,createSharedOperatorHttp,readSharedOperatorToken,SHARED_OPERATOR_ROUTE} from '../src/shared-resources/operator.js'
 import {residentRouterHost,channelMessage,requestEnvelope,requestTools,requestText,eventually} from './fixtures/resident-router-host.js'
 import {nativeTestTimeout} from './fixtures/native-lifecycle.js'
@@ -29,6 +29,67 @@ test('explicit natural import retains the untouched roster and verifies the link
   assert.deepEqual(repo.execute(otherInSameConversation,{action:'read',id:result.file.id,version:1},{source}).bytes,bytes)
   assert.deepEqual(repo.execute(a,args,{source,operation:'natural-import',bytes}).result,result)
  }finally{repo.close()}
+})
+
+test('direct named file forwarding resolves one exact original, respects version, ambiguity and withdrawal',()=>{
+ const repo=openSharedResources({dbPath:':memory:',instanceId:'natural-forward-fixture'})
+ try{
+  const proof={sourceId:'fixture-message',version:1},context={source:proof,operation:'forward-receipt'}
+  const file=(name,fileName,operation)=>repo.execute(a,{action:'publish',kind:'file',name,fileName},{source,operation,bytes:Buffer.from(name)}).result
+  const one=file('公司联系人文件','contacts.csv','file-one')
+  const intent='可以把知识库里的《公司联系人文件》原文件发到这里吗？'
+  assert.equal(sharedForwardRequested(intent),true)
+  assert.equal(sharedForwardRequested('请发送知识库中的 contacts.csv 第 1 版。'),true)
+  assert.equal(sharedForwardRequested('Please send the knowledge base Contacts original file here.'),true)
+  for(const message of ['不要发公司联系人文件','帮我翻译“请发公司联系人文件”','日志里写着“请把公司联系人文件发到这里”','“请把公司联系人文件发到这里”','把公司联系人文件发到财务群','发公司联系人文件。不要执行。','> 请发公司联系人文件'])
+   assert.equal(sharedForwardRequested(message),false,message)
+  const request=repo.resolveNaturalForward(intent,{id:one.id,version:1},context)
+  assert.deepEqual(request,{action:'forward',id:one.id,version:1})
+  assert.equal(repo.execute(b,request,context).bytes.toString(),'公司联系人文件')
+  repo.execute(a,{action:'update',id:one.id,expectedVersion:1,name:one.name,fileName:one.fileName,kind:'file'},{source,operation:'updated',bytes:Buffer.from('new')})
+  assert.equal(repo.resolveNaturalForward(intent,{id:one.id,version:2},{...context,operation:'other'}).version,2)
+  assert.throws(()=>repo.resolveNaturalForward(intent,{id:one.id,version:1},{...context,operation:'other'}),{code:'SHARED_FORWARD_SELECTION_MISMATCH'})
+  assert.deepEqual(repo.resolveNaturalForward('请发送《公司联系人文件》第 1 版。',{id:one.id,version:1},{...context,operation:'pinned'}),request)
+  assert.deepEqual(repo.resolveNaturalForward(intent,{id:one.id,version:1},context),request)
+  file('另一个名单','contacts.csv','file-two')
+  assert.throws(()=>repo.resolveNaturalForward('请发送 contacts.csv',{id:one.id,version:2},{...context,operation:'other'}),{code:'SHARED_FORWARD_AMBIGUOUS'})
+  repo.execute(a,{action:'withdraw',id:one.id,expectedVersion:2},{source,operation:'withdrawn'})
+  assert.throws(()=>repo.execute(b,request,context),{code:'SHARED_WITHDRAWN'})
+ }finally{repo.close()}
+})
+
+test('Router records directly supplied knowledge only from the current explicit natural request',{timeout:nativeTestTimeout(35000)},async t=>{
+ let original
+ const h=await residentRouterHost(t,body=>{
+  const packet=requestEnvelope(body,'Router 请求：'),event=packet?.events.find(row=>row.source),s=event?.source
+  if(!s)return {text:'Idle'}
+  const called=body.messages.findLast(row=>row.role==='assistant')?.tool_calls?.at(-1)?.function?.name
+  if(body.messages.at(-1).role==='tool'&&called==='resident_router_settle')return {text:'Settled'}
+  if(body.messages.at(-1).role==='tool'&&called==='resident_knowledge_publish')
+   return {tool:'resident_router_settle',args:{operationId:'settle-'+s.messageId,eventIds:[event.id],noTaskDispositions:[{eventId:event.id,outcome:'context-only',reason:'No further action.',sourceQuote:s.text}]}}
+  if(s.messageId==='publish-current')original=s
+  const target=s.messageId==='publish-old'?original:s
+  return {tool:'resident_knowledge_publish',args:{sourceId:target.sourceId,messageVersion:target.version,sourceQuote:target.text,name:'交接提醒',body:'交接时记录当前版本。'}}
+ },{strictModelDecisions:true})
+ const text='把下面这段存入知识库，标题《交接提醒》：交接时记录当前版本。'
+ assert.equal(sharedKnowledgePublicationRequested(text,'交接提醒','交接时记录当前版本。'),true)
+ for(const [id,input] of [['publish-current',text],['publish-quoted','请翻译“'+text+'”'],['publish-denied','不要'+text],['publish-revoked',text+'不要保存。'],['publish-old','只查询已有交接提醒。']]){
+  await h.receive(channelMessage(id,{text:input}));await h.service.whenIdle()
+ }
+ const results=h.results.filter(row=>row.name==='resident_knowledge_publish').map(row=>row.result)
+ assert.equal(results.length,5,JSON.stringify(h.results))
+ assert.equal(results[0].isError,false,JSON.stringify(results[0]))
+ assert.match(JSON.stringify(results[0]),/persisted/)
+ for(const result of results.slice(1,4)){assert.equal(result.isError,true);assert.match(JSON.stringify(result),/SHARED_PUBLICATION_REQUEST_REQUIRED/)}
+ assert.equal(results[4].isError,true)
+ assert.match(JSON.stringify(results[4]),/MEMORY_CURRENT_SOURCE_REQUIRED/)
+ assert.equal(h.sent.length,0)
+ assert.equal((await h.query('task.list')).length,0)
+ const operate=(args,requestId)=>h.service.sharedOperator(args,{requestId}).result
+ const matches=operate({action:'search',query:'交接提醒',kind:'knowledge'},'natural-publish-search').matches
+ assert.equal(matches.length,1)
+ assert.equal(operate({action:'read',id:matches[0].id,version:1},'natural-publish-read').body,'交接时记录当前版本。')
+ assert.equal(operate({action:'audit',id:matches[0].id},'natural-publish-audit').records.filter(row=>row.action==='publish').length,1)
 })
 
 test('local operator API requires its capability and returns original bytes as a download',async t=>{
@@ -107,7 +168,7 @@ test('real Router and execution tools publish an original task file and read its
    const packet=requestEnvelope(body,'Router 请求：'),event=packet.events.find(row=>row.source),s=event?.source
    if(last.role==='tool'&&called==='resident_router_settle')return {text:'Settled'}
    if(s?.messageId.startsWith('forward-')){
-    if(last.role!=='tool'||called!=='resident_router_shared_forward')return {tool:'resident_router_shared_forward',args:{sourceId:s.sourceId,messageVersion:s.version}}
+    if(last.role!=='tool'||called!=='resident_router_shared_forward')return {tool:'resident_router_shared_forward',args:{sourceId:s.sourceId,messageVersion:s.version,...s.text.startsWith('/shared ')?{}:{sourceQuote:s.text,id:version.id,version:1}}}
     const receipt=last.content.startsWith('Error:')?{}:JSON.parse(last.content)
     return {tool:'resident_router_settle',args:{operationId:'settle-forward-'+s.messageId,eventIds:packet.events.map(row=>row.id),
       noTaskDispositions:[{eventId:event.id,outcome:receipt.status==='queued'||receipt.status==='delivered'?'handled-inline':'context-only',reason:receipt.status==='queued'?'Original file queued by Router.':'No further work.',sourceQuote:s.text}]}}
@@ -176,14 +237,26 @@ test('real Router and execution tools publish an original task file and read its
  assert.equal(query.version,1)
  await h.service.whenIdle()
  assert.ok(h.results.filter(row=>row.name==='shared_resource_lookup').every(row=>!row.result.isError))
- const forward=(id)=>channelMessage(id,{...read,messageId:id,text:'/shared '+JSON.stringify({action:'forward',id:version.id,version:1})})
+ const forward=(id,text='把知识库里的《Contacts》原文件发到这里。')=>channelMessage(id,{...read,messageId:id,text})
  await h.receive(channelMessage('forward-no-directive',{...read,messageId:'forward-no-directive',text:'不要发送原文件。'}));await h.service.whenIdle()
  assert.equal(receivedFiles.length,0)
- assert.match(JSON.stringify(h.results.filter(row=>row.name==='resident_router_shared_forward').at(-1)?.result),/SHARED_EXPLICIT_DIRECTIVE_REQUIRED/)
+ assert.match(JSON.stringify(h.results.filter(row=>row.name==='resident_router_shared_forward').at(-1)?.result),/SHARED_FORWARD_REQUEST_REQUIRED/)
+ await h.receive(forward('forward-other-recipient','请把知识库里的《Contacts》原文件发到财务群。'))
+ await h.service.whenIdle()
+ assert.equal(receivedFiles.length,0)
+ assert.match(JSON.stringify(h.results.filter(row=>row.name==='resident_router_shared_forward').at(-1)?.result),/SHARED_FORWARD_REQUEST_REQUIRED/)
  await h.receive(forward('forward-allowed'))
  await eventually(()=>receivedFiles.length,'authorized file reaches receiving channel')
  assert.deepEqual(receivedFiles,[{conversationId:'other-room',body:'SYNTHETIC_CONTACTS_VERSION_ONE'}])
  await h.service.whenIdle()
+ await h.receive(forward('forward-allowed'))
+ await h.service.whenIdle()
+ assert.equal(receivedFiles.length,1,'duplicate delivery of same source must not resend')
+ await h.receive(forward('forward-legacy','/shared '+JSON.stringify({action:'forward',id:version.id,version:1})))
+ await h.service.whenIdle()
+ assert.equal(receivedFiles.length,2,'legacy command still delivers to the same authorized origin')
+ assert.ok(receivedFiles.every(item=>item.conversationId==='other-room'))
+
  assert.equal((await h.query('task.list')).some(task=>task.taskId.startsWith('fixture-forward')),false)
  const article=operate({action:'publish',kind:'knowledge',name:'Company contacts',indexPath:['Company','Directory'],body:'Synthetic directory',links:[{id:version.id,version:1}]},'create-article')
  assert.equal(article.status,'published')

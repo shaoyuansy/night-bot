@@ -17,12 +17,12 @@
   "files": [
     {
       "target": "src/native-schedule-protocol.js",
-      "sha256": "afd3f9f787d2fdb76b1a7e52e06654a3f38622324a6451edf84aa6f40d665b90",
+      "sha256": "9fee094a33750ef48b59af393be58df6e1946aa8377f2c80976a12c3bc3d9a38",
       "nativeOnlyAdaptation": "Identity casts local to scheduling; no mutable Session protocol dependency."
     },
     {
       "target": "src/native-schedule.js",
-      "sha256": "dc30bca46f790e869455a66fb89530f081323928755041af979b2cbc4c49682a"
+      "sha256": "3f315b432bac8719a1cfc2919dc186c2800da89a55aed52637e67403953168cb"
     },
     {
       "target": "src/native-tool-schedule.js",
