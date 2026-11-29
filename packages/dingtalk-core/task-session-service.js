@@ -158,6 +158,10 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
   const routerLiveDeliveries = new Map()
   const failures = new Map(), taskSlots = new Set(), messageRecoveryFlights = new Set()
   const pendingDialogue = task => task.dialogue?.some(item => !item.reply&&!item.replyError)
+  const taskAdmissionReady = task => task && !task.archivedAt && task.status === 'active' && task.control === 'active'
+    && taskWorkspaceReady(task) && (!task.milestoneDeliveryPending || pendingDialogue(task))
+    && !inspectionHoldsExecution(task) && task.dependenciesReady !== false
+    && !task.effectReconciliations?.some(row => row.state === 'prepared')
   const taskLimit = () => legacy.getAgentConfig().maxConcurrentTasks ?? config.maxConcurrentTasks ?? 5
   const reserveTask = taskId => taskSlots.has(taskId) || taskSlots.size < taskLimit() && (taskSlots.add(taskId), true)
   const retryReady = id => {
@@ -625,8 +629,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
       if (!closed && map === inflightTasks) {
         const pending = await query('wake.list', { taskId: id }).catch(() => [])
         const task = await query('task.get', { taskId: id }).catch(() => null)
-        again = !task?.archivedAt && task?.status === 'active' && task.control === 'active' && task.drained
-          && (!task.milestoneDeliveryPending||pendingDialogue(task)) && !inspectionHoldsExecution(task) && taskWorkspaceReady(task) && retryReady(id)
+        again = taskAdmissionReady(task) && task.drained && retryReady(id)
           && (pendingDialogue(task) || pendingTaskHumanReview(task, pending) || !taskHumanWait(task))
           && pending.some(item => item.state !== 'acked')
       }
@@ -660,9 +663,8 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
         // SQLite is the durable queue. A freed slot promotes existing work immediately,
         // without depending on a periodic recovery tick or manufacturing another wake.
         for (const task of await query('task.list')) {
-          if(!taskWorkspaceReady(task)||task.effectReconciliations?.some(row=>row.state==='prepared'))continue
           if (closed) return
-          if (task.milestoneDeliveryPending&&!pendingDialogue(task) || inspectionHoldsExecution(task) || task.dependenciesReady===false || task.archivedAt || !retryReady(task.taskId) || inflightTasks.has(task.taskId) || !task.drained || task.recovering || task.status !== 'active' || task.control !== 'active') continue
+          if (!taskAdmissionReady(task) || !retryReady(task.taskId) || inflightTasks.has(task.taskId) || !task.drained || task.recovering) continue
           const pending = await query('wake.list', { taskId: task.taskId })
           if (!pendingDialogue(task) && !pendingTaskHumanReview(task, pending) && taskHumanWait(task)) continue
           if (!taskSlots.has(task.taskId) && taskSlots.size >= taskLimit()) continue
@@ -1433,11 +1435,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
     return track(inflightTasks, taskId, async () => {
       let task = await requireTask(taskId)
       if(!taskWorkspaceReady(task)){if(!failures.has('task-workspace:'+taskId))failures.set('task-workspace:'+taskId,{id:taskId,code:'TASK_WORKSPACE_NOT_READY'});taskSlots.delete(taskId);return}
-      if(task.milestoneDeliveryPending&&!pendingDialogue(task)){taskSlots.delete(taskId);return}
-      if(task.dependenciesReady===false){taskSlots.delete(taskId);return}
-      if(task.effectReconciliations?.some(row=>row.state==='prepared')){taskSlots.delete(taskId);return}
-      if (task.archivedAt || task.status !== 'active' || task.control !== 'active') { taskSlots.delete(taskId); return }
-      if(inspectionHoldsExecution(task)){taskSlots.delete(taskId);return}
+      if (!taskAdmissionReady(task)) { taskSlots.delete(taskId); return }
       if (!task.drained) return
       const pending = await query('wake.list', { taskId })
       const reviewPending = pendingTaskHumanReview(task, pending)
