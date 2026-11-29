@@ -7,7 +7,7 @@ import {inspectionIsCurrent,taskWaitIdentity,MIN_WAIT_RECHECK_MS} from '../tasks
 import {checkArrangementRange,queryArrangementHistory} from './router-arrangement-history.js'
 import {queryTaskIndex,queryReplyHistory} from './conversation-context.js'
 import {createHash} from 'node:crypto'
-import {blockedReplyId,completionReplyId,currentOutcomeBinding,isOutcomeChannelSource,isTaskOutcome,outcomeOriginId,suppressChannelOutcome} from './router-task-context.js'
+import {blockedReplyId,completionReplyId,completionResultView,currentOutcomeBinding,isOutcomeChannelSource,isTaskOutcome,outcomeOriginId,suppressChannelOutcome} from './router-task-context.js'
 import {querySourceHistory,queryCurrentSource,sourceHistorySchema} from './source-history.js'
 import {normalizeRouterHandoff,recordRouterHandoff,ROUTER_HANDOFF_POLICY} from './router-handoff.js'
 
@@ -242,6 +242,65 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       return enqueue(conversationId,event.id,{kind:event.kind,taskId:task.taskId,taskEventId:event.id,...outcome?{trackOutcome:true}:{},...outcomePolicy})
     }
   }
+  function teamOutcome(task,event){
+    if(!task?.metadata?.work?.reportsFinal||event?.kind!=='task.completed'||!currentOutcomeBinding(task,event,task.groupId))return null
+    const work=task.metadata.work
+    const scope = `WHERE json_extract(body,'$.groupId')=? AND json_extract(body,'$.ownerActorId')=?
+      AND json_extract(body,'$.metadata.work.id')=? AND json_extract(body,'$.metadata.work.sourceId')=?`
+    const keys=[task.groupId,task.ownerActorId,work.id,work.sourceId]
+    const members=[...all('dynamic_tasks',scope,keys),...all('dynamic_archived_tasks',scope,keys)].sort((a,b)=>a.taskId.localeCompare(b.taskId))
+    if(members.length<2)return null
+    const ids=new Set(members.map(member=>member.taskId)),feedback=[],facts=[]
+    const views=members.map(member=>{
+      const decision=member.completion?.result??member.lastDecision
+      const failed=member.interruption?.requirementRevision===member.requirementRevision&&member.status!=='completed'
+      const blocked=decision?.action==='blocked'&&(!!member.completion||decision.requirementRevision===member.requirementRevision&&decision.controlRevision===member.controlRevision)
+      const where="WHERE json_extract(body,'$.taskId')=? AND json_extract(body,'$.kind')='task.peer.message'"
+      const wakes=[...all('dynamic_archived_wakes',where+' ORDER BY sequence',[member.taskId]),...all('dynamic_wakes',where+' ORDER BY rowid',[member.taskId])]
+        .filter(w=>w.payload.targetRequirementRevision===member.requirementRevision&&ids.has(w.payload.senderTaskId))
+      for(const w of wakes)facts.push([w.id,w.state])
+      const pending=wakes.filter(w=>w.state!=='acked')
+      for(const w of [...pending.slice(-4),...wakes.filter(w=>w.state==='acked').slice(-2)])
+        feedback.push({id:w.id,from:w.payload.senderTaskId,to:member.taskId,state:w.state,text:w.payload.text.slice(0,500)})
+      return {taskId:member.taskId,role:member.metadata.work.role,reportsFinal:member.metadata.work.reportsFinal,
+        status:member.status,control:member.control,drained:member.drained,requirementRevision:member.requirementRevision,
+        controlRevision:member.controlRevision,contextRevision:member.contextRevision??0,leaseEpoch:member.leaseEpoch,
+        failed:!!failed,blocked:!!blocked,pendingFeedback:pending.length,
+        ...member.archivedAt?{archivedAt:member.archivedAt}:{},
+        ...decision?{result:completionResultView(decision)}:{},
+        ...member.completion?{completionCommandId:member.completion.commandId}:{}}
+    })
+    return {eventId:event.id,snapshotId:hash([event.id,views,facts]),needsReview:views.some(member=>member.failed||member.blocked),members:views,feedback}
+  }
+  function checkTeamOutcome(task,event,review){
+    const team=teamOutcome(task,event)
+    if(!review){if(team?.needsReview)fail('ROUTER_TEAM_REVIEW_REQUIRED');return}
+    const evidence=new Set((task.completion?.result?.evidence??[]).map(item=>typeof item==='string'?item:item?.ref??item?.path??item?.id))
+    if(!team||review.snapshotId!==team.snapshotId||!['verified','limited'].includes(review.decision)
+      ||review.decision==='verified'&&(task.completion.result?.action!=='complete'||!Array.isArray(review.evidence)||!review.evidence.length||review.evidence.length>8||review.evidence.some(ref=>typeof ref!=='string'||!evidence.has(ref)))
+      ||review.decision==='limited'&&(typeof review.reason!=='string'||!review.reason.trim()||review.reason.length>1024))fail('ROUTER_TEAM_REVIEW_INVALID')
+    return {snapshotId:review.snapshotId,decision:review.decision,...review.decision==='verified'?{evidence:review.evidence}:{reason:review.reason}}
+  }
+  function settleResolvedInspections(task){
+    const inspection=task.inspection,operationId=inspection?.resolvedOperationId,conversationId=task.conversationId
+    if(!conversationId||inspection?.reason!=='execution-failed'||inspection.pending!==false||!inspection.resolvedAt||!operationId)return
+    const receipt=read('router_actions',`router-action:${hash([conversationId,operationId])}`,true)?.result?.task
+    if(receipt?.taskId!==task.taskId||receipt.sessionId!==task.sessionId||receipt.inspection?.key!==inspection.key
+      ||receipt.inspection?.resolvedOperationId!==operationId||receipt.inspection.pending!==false||receipt.controlRevision<=inspection.controlRevision)return
+    const conversation=read('conversations',conversationId,true)
+    if(!conversation)return
+    for(const row of all('dynamic_router_inbox',"WHERE json_extract(body,'$.state')='pending' AND json_extract(body,'$.kind')='task.inspection' AND json_extract(body,'$.taskId')=?",[task.taskId])){
+      const event=readEvent(row.taskEventId)
+      if(!event||row.conversationId!==conversationId||row.eventId!==event.id||event.taskId!==task.taskId||event.kind!=='task.inspection'||event.sessionId!==task.sessionId
+        ||event.inspectionKey!==inspection.key||event.reason!==inspection.reason||event.requirementRevision!==inspection.requirementRevision
+        ||event.controlRevision!==inspection.controlRevision||event.expected?.contextRevision!==inspection.contextRevision
+        ||event.expected?.leaseEpoch!==inspection.leaseEpoch||currentOutcomeBinding(task,event,conversationId))continue
+      row.state='consumed';row.processedGeneration=conversation.generation;row.processedCursor=++conversation.cursor
+      row.inspectionDisposition={kind:'resolved-by-task-action',operationId,inspectionKey:inspection.key}
+      if(row.trackOutcome)row.outcomeDisposition=outcomeDisposition(row,event)
+      write('router_inbox',row);write('conversations',conversation)
+    }
+  }
   function outcomeDisposition(row,event){
     if(row.suppressChannelOutcome===true||event?.suppressChannelOutcome===true)return {kind:'channel-delivery-suppressed'}
     const task=read('tasks',row.taskId,true),binding=currentOutcomeBinding(task,event,row.conversationId)
@@ -285,6 +344,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
     if (prior) { if (prior.requestDigest !== requestDigest) fail('ROUTER_OPERATION_CONFLICT'); return changed(prior.result) }
     const value = action()
     write('router_actions',{id,conversationId:a.conversationId,operationId:a.operationId,requestDigest,result:value.result})
+    if(value.result?.task?.inspection?.resolvedOperationId===a.operationId)settleResolvedInspections(value.result.task)
     return value
   }
   function resume(task, action, source, a, commandId) {
@@ -311,6 +371,11 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       if(!Number.isSafeInteger(a.now)||a.now<0)fail('ROUTER_SELF_CHECK_CLOCK')
       const prior=read('router_upgrade_audit',ROUTER_SELF_CHECK_CLOCK,true)
       if(prior&&a.now<prior.nextAt)return changed({nextAt:prior.nextAt,conversations:[],lastOccurrenceAt:prior.lastOccurrenceAt})
+      const inspected=all('dynamic_router_inbox',"WHERE json_extract(body,'$.state')='pending' AND json_extract(body,'$.kind')='task.inspection'")
+      for(const taskId of new Set(inspected.map(row=>row.taskId))){
+        const task=read('tasks',taskId,true)
+        if(task)settleResolvedInspections(task)
+      }
       const nextAt=a.now+ROUTER_SELF_CHECK_INTERVAL
       write('router_upgrade_audit',{id:ROUTER_SELF_CHECK_CLOCK,nextAt,...prior?{lastOccurrenceAt:a.now}:{}})
       if(!prior)return changed({nextAt,conversations:[]})
@@ -679,7 +744,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       if(handoff!==undefined)recordRouterHandoff(result.result.task,source,a.operationId,handoff)
       else sourceOnlyTask(result.result.task,source,undefined,['task.revise','task.reopen'].includes(a.kind)&&a.sameGoal!==true)
       saveTask(result.result.task)
-      if(a.kind==='task.supplement'&&result.result.task.inspection){Object.assign(result.result.task.inspection,{pending:false,resolvedAt:new Date().toISOString(),resolvedOperationId:a.operationId});saveTask(result.result.task)}
+      if(a.kind==='task.supplement'&&task.inspection?.pending){Object.assign(result.result.task.inspection,{pending:false,resolvedAt:new Date().toISOString(),resolvedOperationId:a.operationId});saveTask(result.result.task)}
       link(result.result.task,source,a.kind,a.quote)
       taskEvent({id:`task-changed:${commandId}`,kind:'task.changed',taskId:task.taskId,operationId:a.operationId,sourceId:source.sourceId,messageVersion:source.version})
       return result
@@ -901,6 +966,11 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       if(!Array.isArray(q.eventIds)||!q.eventIds.length||q.eventIds.length>30)fail('ROUTER_ARGUMENT_INVALID')
       return independentSource(pendingInbox(q.conversationId,true),new Set(q.eventIds))?.id??null
     }
+    if(q.kind==='router.team-outcome'){
+      const task=read('tasks',required(q.taskId),true)
+      if(!task?.completion||task.groupId!==q.conversationId)return null
+      return teamOutcome(task,readEvent(q.eventId??`task-completed:${task.completion.commandId}`))
+    }
     if(q.kind==='router.outcome-inspection')return inspectOutcomes(q.overdueBefore)
     if(q.kind==='router.held-review.next'){
       const conversation=conversationOf(q)
@@ -928,5 +998,5 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
     conversationOf({conversationId,generation})
     sourceOf({conversationId,sourceId,messageVersion})
   }
-  return {command,query,dependenciesReady,taskEvent,taskMutation,assertReplySource,routeSource}
+  return {command,query,dependenciesReady,taskEvent,taskMutation,assertReplySource,routeSource,checkTeamOutcome}
 }

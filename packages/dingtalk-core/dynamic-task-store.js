@@ -873,7 +873,10 @@ export async function openDynamicTaskStore({ dbPath, instanceId, initialize = fa
         }
         unarchiveTaskRows(db,task.taskId);delete task.archivedAt;delete task.archivedBy
       }
-      if(routerScheduling){task.providerRecovery=null;task.technicalFailure=null;if(task.inspection)Object.assign(task.inspection,{pending:false,resolvedAt:stamp,resolvedOperationId:a.operationId})}
+      if(routerScheduling){
+        task.providerRecovery=null;task.technicalFailure=null
+        if(task.inspection?.pending)Object.assign(task.inspection,{pending:false,resolvedAt:stamp,resolvedOperationId:a.operationId})
+      }
       const previousRequirementRevision=task.requirementRevision
       let reactivated=false
       if(a.sameGoal===true&&(kind!=='task.reopen'||['objective','title','requirements'].some(key=>a[key]!==undefined&&digest(a[key])!==digest(task[key]))))fail('ROUTER_SAME_GOAL_CONFLICT')
@@ -1910,11 +1913,16 @@ export async function openDynamicTaskStore({ dbPath, instanceId, initialize = fa
         if(a.taskId||p.atAll&&a.kind!=='platform-reply'||source.groupId!==p.conversationId||source.messageId!==ref.messageId||source.version!==ref.messageVersion||source.actorId!==ref.actorId||typeof p.text!=='string'||!p.text.trim()||source.authorizationRevoked)fail('DYNAMIC_DIRECT_SOURCE_INVALID')
         if(a.kind==='triage-reply'&&(p.artifactFiles?.length||p.taskIds?.length))fail('DYNAMIC_DIRECT_SOURCE_INVALID')
       }
+      if(a.teamReview!==undefined&&!a.payload?.completionBinding)fail('ROUTER_TEAM_REVIEW_INVALID')
       if(a.payload?.completionBinding&&a.payload.taskDelivery&&!get('dynamic_notifications',id,true)&&a.payload.completionBinding.taskId!==a.payload.taskDelivery.taskId)fail('TASK_DELIVERY_COMPLETION_MISMATCH')
       if(a.payload?.completionBinding){
         const p=a.payload,b=record(p.completionBinding),completed=get('dynamic_tasks',b.taskId),event=get('dynamic_task_events',b.eventId)
         if(event.suppressChannelOutcome===true)fail('ROUTER_CHANNEL_OUTCOME_SUPPRESSED')
         if(a.routerGeneration===undefined||event.kind!=='task.completed'||event.taskId!==completed.taskId||event.commandId!==b.commandId||completed.completion?.commandId!==b.commandId||completed.groupId!==p.conversationId||completed.status!=='completed'||completed.archivedAt||completed.archiveRestoreHold||completed.archiveRestore?.reviewRequired||!completed.sourceRefs?.includes(p.sourceId)||event.requirementRevision!==b.requirementRevision||completed.requirementRevision!==b.requirementRevision||event.controlRevision!==b.controlRevision||completed.controlRevision!==b.controlRevision||id!==completionReplyId(p.conversationId,b.eventId,p.sourceId,p.sourceVersion))fail('ROUTER_COMPLETION_REPLY_STALE')
+        if(!get('dynamic_notifications',id,true)){
+          const review=routerLedger.checkTeamOutcome(completed,event,a.teamReview)
+          if(review)p.teamReview=review
+        }
       }
       if(a.payload?.blockedBinding){
         const p=a.payload,b=record(p.blockedBinding),task=get('dynamic_tasks',b.taskId),event=get('dynamic_task_events',b.eventId)

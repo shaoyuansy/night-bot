@@ -949,3 +949,52 @@ test('self-check queues one catch-up for a real completion that was not reported
  assert.ok(!(await f.query('router.inbox',{conversationId:f.conversationId})).some(x=>x.taskEventId===event.id))
  assert.equal((await f.query('task.get',{taskId:'a'})).completion.commandId,event.commandId)
 })
+
+test('three Work sessions need current team evidence before closing, and a resolved held inspection settles',async t=>{
+ const {GLOBAL_ROUTER_SESSION}=await import('../src/channels/router-identity.js')
+ const {inspectionVersion}=await import('../src/tasks/inspection.js')
+ const {completionReplyId,currentOutcomeBinding}=await import('../src/channels/router-task-context.js')
+ const f=await fixture(t,{channel:'im'}),{command,query,conversationId,sourceId,generation}=f
+ const router={conversationId,generation}
+ await f.plan({tasks:['catalog','inventory','summary'].map(taskId=>({taskId,request:'Reconcile '+taskId,workRole:'general',reportsFinal:taskId==='summary'})),dependencies:[]})
+ await command('router.shared.adopt',{conversationId,sessionId:GLOBAL_ROUTER_SESSION,expectedId:'router-generation-one',expectedGeneration:generation,eventIds:[]})
+ const prior=(await command('task.claim',{taskId:'catalog'})).result
+ await command('task.interrupted',{binding:prior.binding,summary:'Catalog lookup stopped',technicalFailure:{code:'TASK_PI_PROVIDER_ERROR'}})
+ await command('wake.ack',{binding:prior.binding,wakeIds:prior.wakeIds});await command('task.drained',{binding:prior.binding})
+ const task=await query('task.get',{taskId:'catalog'})
+ await command('task.inspect',{taskId:task.taskId,expected:inspectionVersion(task)})
+ const held=(await query('router.inbox',router)).find(row=>row.kind==='task.inspection')
+ await command('router.shared.hold',{...router,sessionId:GLOBAL_ROUTER_SESSION,eventIds:[held.id],packetId:'committed-inspection-packet'})
+ const advising=(await command('task.claim',{taskId:'inventory'})).result
+ const {result:feedback}=await command('task.peer.send',{binding:advising.binding,taskId:'catalog',messageId:'missing-column',text:'Reconcile the missing stock column.'})
+ const {event}=await f.complete('summary',{result:{action:'complete',summary:'Candidate report',evidence:['checked:summary'],limitations:[]}})
+ const binding=currentOutcomeBinding(await query('task.get',{taskId:'summary'}),event,conversationId)
+ const notificationId=completionReplyId(conversationId,event.id,sourceId,1)
+ const notice={notificationId,kind:'router-reply',routerGeneration:generation,requirementRevision:binding.requirementRevision,
+   payload:{conversationId,sourceId,sourceVersion:1,sourceRef:{messageId:'user-order',messageVersion:1,actorId:'alice'},text:'Inventory reconciled.',completionBinding:binding}}
+ await assert.rejects(command('notification.prepare',notice),{code:'ROUTER_TEAM_REVIEW_REQUIRED'})
+ assert.equal(await query('notification.get',{notificationId}),null)
+ const review=await query('router.team-outcome',{...router,taskId:'summary',eventId:event.id})
+ assert.deepEqual(review.members.map(m=>m.taskId),['catalog','inventory','summary'])
+ assert.equal(review.feedback.find(w=>w.id===feedback.messageId)?.state,'pending')
+ await assert.rejects(command('notification.prepare',{...notice,teamReview:{snapshotId:review.snapshotId,decision:'verified',evidence:['unrelated-receipt']}}),{code:'ROUTER_TEAM_REVIEW_INVALID'})
+ const cancel={...router,operationId:'cancel-catalog',kind:'task.control',action:{taskId:'catalog',control:'cancelled',reason:'The catalog member cannot continue',expectedRequirementRevision:task.requirementRevision,expectedControlRevision:task.controlRevision}}
+ await command('router.task-action',cancel)
+ await command('router.task-action',cancel)
+ const inspection=async()=>(await query('router.batch-events',{...router,eventIds:[held.id]}))[0]
+ const row=await inspection()
+ assert.equal(row.state,'consumed')
+ assert.equal(row.outcomeDisposition.kind,'superseded')
+ assert.equal(row.sharedHold.packetId,'committed-inspection-packet')
+ assert.equal(row.inspectionDisposition.operationId,'cancel-catalog')
+ await assert.rejects(command('notification.prepare',{...notice,teamReview:{snapshotId:review.snapshotId,decision:'verified',evidence:['checked:summary']}}),{code:'ROUTER_TEAM_REVIEW_INVALID'})
+ const fresh=await query('router.team-outcome',{...router,taskId:'summary',eventId:event.id})
+ await command('notification.prepare',{...notice,teamReview:{snapshotId:fresh.snapshotId,decision:'limited',reason:'Stock column still needs reconciliation.'}})
+ await f.reopen()
+ assert.deepEqual(await inspection(),row)
+ const cancelled=await query('task.get',{taskId:'catalog'})
+ await command('router.task-action',{...cancel,operationId:'keep-catalog-closed',action:{...cancel.action,expectedControlRevision:cancelled.controlRevision}})
+ assert.equal((await query('task.get',{taskId:'catalog'})).inspection.resolvedOperationId,'cancel-catalog')
+ assert.deepEqual(await inspection(),row)
+ assert.equal((await query('notification.get',{notificationId})).payload.teamReview.decision,'limited')
+})
