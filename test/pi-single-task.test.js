@@ -140,14 +140,14 @@ test('a fresh task discovers and uses the original verified action from memory a
     }
     if(step++===0){
       const note=system.split('\n').find(line=>line.includes(`[${key}]`)&&line.includes(when)&&line.includes(changes))
-      const skill=system.match(new RegExp(`<name>learned-${key}</name>\\s*<description>([^<]*)</description>`))?.[1]
+      const skill=system.match(new RegExp(`<name>${key}</name>\\s*<description>([^<]*)</description>`))?.[1]
       if(!note||!skill?.includes(when)||!skill.includes(changes)){
         selected.push({memoryCue:!!note,skillCue:skill??null})
         return {text:'No independently discoverable memory and Skill'}
       }
       selected.push('catalog');return {tool:'memory_read',args:{path:note.match(/\]\(([^)]+)\)/)[1]}}
     }
-    if(step===2&&tool.includes(changes)&&tool.includes(boundaries)){selected.push('memory');return {tool:'skill',args:{name:`learned-${key}`},beforeFinish:()=>seeded.promise}}
+    if(step===2&&tool.includes(changes)&&tool.includes(boundaries)){selected.push('memory');return {tool:'skill',args:{name:`${key}`},beforeFinish:()=>seeded.promise}}
     if(step===3&&tool.includes(changes)&&tool.includes(boundaries)){selected.push('skill');return {tool:'read',args:{path}}}
     if(step===4&&tool.includes(readback)){selected.push('verified');return result}
     return {text:'Learned operation or required boundary was lost'}

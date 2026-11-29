@@ -1,5 +1,4 @@
 import {readTemperature,skillTemperature} from './memory/temperature.js'
-import {memoryScope} from './memory/scope.js'
 import {officialRetrySettings,officialRouterCompactionSettings,officialTriageCompactionSettings} from './runtime/pi-official-settings.js'
 import {SettingsManager} from '@earendil-works/pi-coding-agent'
 import {createHash} from 'node:crypto'
@@ -148,9 +147,9 @@ export function createOfficialHostResourceResolver(ctx,{paths=service(ctx,'runti
      if(revision!==revisionForActor())fail('PI_OFFICIAL_SKILL_AUTHORIZATION_CHANGED')
      const memory=service(ctx,'memory')
      if(memory?.store){
-      const [temperature,state]=await Promise.all([readTemperature(memory.store),reflection?.state?.(memoryScope({actorId:'host'}))])
+      const temperature=await readTemperature(memory.store)
       const summaries=new Map(snapshot.skills.map(skill=>[skill.name,skill]))
-      const statuses=await Promise.all(resources.map(resource=>skillTemperature(temperature,summaries.get(resource.name),resource.filePath,paths,state)))
+      const statuses=await Promise.all(resources.map(resource=>skillTemperature(temperature,summaries.get(resource.name),resource.filePath,paths,learned.get(resource.name)?.temperatureCreatedAt,learned.get(resource.name)?.temperatureKey)))
       for(let i=0;i<resources.length;i++)if(statuses[i]==='cold')resources[i].disableModelInvocation=true
      }
      assertCurrent();return resources

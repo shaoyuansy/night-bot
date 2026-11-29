@@ -62,7 +62,7 @@ export async function inspectEvolutionItem(memory,reflection,readerBinding,{id,r
           text=saved.text
         }
         const current=checked(text.replace(/^NIGHT_LEARNED_SCOPE=[^\n]*\n?/gm,''),value.revision,value.updatedAt),previous=priorSnapshot(value.previous)
-        return {id,name:'learned-'+key,kind:'skill',revision:value.revision,current,previous,comparison:latestComparison(current,previous,'saved',value.previous===null?'unsafe_previous':value.revision===1?'new_entry':'not_recorded'),redacted:false}
+        return {id,name:value.publicName??key,kind:'skill',revision:value.revision,current,previous,comparison:latestComparison(current,previous,'saved',value.previous===null?'unsafe_previous':value.revision===1?'new_entry':'not_recorded'),redacted:false}
       }
       return null
     })

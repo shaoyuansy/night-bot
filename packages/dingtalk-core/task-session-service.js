@@ -1,3 +1,4 @@
+import {routerTaskProgress} from '../../src/channels/router-progress.js'
 import {createMessageCorrection} from '../../src/channels/message-correction.js'
 import {currentTaskMilestone,taskMilestoneId} from '../../src/tasks/milestone-notification.js'
 import {createRouterReadonlyLookups} from '../../src/channels/router-readonly-lookup.js'
@@ -1316,7 +1317,8 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
     if(selfCheckCuration.size>=2)return {status:'busy'}
     const job=hostScheduler(async()=>{
       if((await query('router.self-check.completion',{conversationId,taskId}))?.id!==event.id)return
-      await reflection.review({store,ownerActorId:config.ownerActorId,model:roleModels('router'),
+      await reflection.review({store,selfCheck:true,ownerActorId:config.ownerActorId,model:roleModels('router'),
+        readProgress:task=>routerTaskProgress(task,{persistence:ctx.get('sessionPersistence'),limit:40}).catch(()=>({coverage:'unavailable',activities:[]})),
         validate:async()=>!closed&&(await query('router.self-check.completion',{conversationId,taskId}))?.id===event.id,
         onReview:archives?(id,report)=>archives.recordReview(id,report):undefined},event)
     })

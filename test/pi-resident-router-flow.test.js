@@ -1178,7 +1178,7 @@ test('Router directly maintains memory and learned skills with cold persistence,
     if(item.id==='skill-create'){
       assert.deepEqual((await h.host.ctx.memory.store.read(scope,{topic:'experience'})).entries,[],'Skill does not require artificial experience records')
       viewer=await h.agent('learned-viewer',{actorId:'reader'})
-      loaded=await h.host.ctx.skills.get('learned-'+key,{scope:viewer.agent});assert.match(loaded.content,/复用已存在的仓库目录/)
+      loaded=await h.host.ctx.skills.get(key,{scope:viewer.agent});assert.match(loaded.content,/复用已存在的仓库目录/)
       historyId=viewer.session.sessionManager.appendCustomMessageEntry('night.tool-context',[{type:'text',text:loaded.content}],false)
       const original=(await h.query('source.list')).find(row=>row.messageId===item.id)
       const value=(await h.host.ctx.reflection.state(scope)).skills[key]
@@ -1191,11 +1191,11 @@ test('Router directly maintains memory and learned skills with cold persistence,
       assert.equal(viewer.session.sessionManager.buildSessionProjection().entries.find(row=>row.sourceEntry.id===historyId).messages[0].content[0].text,loaded.content,'durable audit stays intact')
       await viewer.dispose();await h.restart()
       viewer=await h.agent('cold-learned-viewer',{actorId:'other-reader'})
-      const current=await h.host.ctx.skills.get('learned-'+key,{scope:viewer.agent});assert.match(current.content,/首先检查现有改动/)
+      const current=await h.host.ctx.skills.get(key,{scope:viewer.agent});assert.match(current.content,/首先检查现有改动/)
       assert.match(await readFile(join(h.host.ctx.reflection.directory(scope),'skills',key,'SKILL.md'),'utf8'),/首先检查现有改动/)
     }
     if(item.id==='skill-delete'||item.id==='skill-final-delete'){
-      assert.equal((await h.host.ctx.skills.list({scope:viewer.agent})).some(row=>row.name==='learned-'+key),false)
+      assert.equal((await h.host.ctx.skills.list({scope:viewer.agent})).some(row=>row.name===key),false)
       await assert.rejects(stat(join(h.host.ctx.reflection.directory(scope),'skills',key)),{code:'ENOENT'})
     }
   }

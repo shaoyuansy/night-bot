@@ -146,7 +146,7 @@ test('Router independently edits learned Skill trigger, body and canonical name 
  assert.equal((await reflection.readSkills(scope,{key:args.key})).revision,4)
  await assert.rejects(readFile(path,'utf8'),{code:'ENOENT'})
  const changed=(await reflection.readSkills(scope,{key:rename.newKey})).entries[0]
- assert.equal(changed.name,'learned-'+rename.newKey)
+ assert.equal(changed.name,rename.newKey)
  assert.equal(changed.applicability,trigger)
  assert.equal(changed.body,nextBody)
  await assert.rejects(reflection.mutateSkill(scope,{...patch,operationId:'old-key-stale',expectedRevision:3,description:'No stale edits'}),{code:'REFLECTION_REVISION_CONFLICT'})

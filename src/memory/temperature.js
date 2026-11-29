@@ -1,26 +1,27 @@
-import {join,dirname} from 'node:path'
+import {join} from 'node:path'
 import {lstat} from 'node:fs/promises'
-import {atomicWrite,readRegular} from '../runtime/files.js'
+import {atomicWrite,readRegular,withLock,failure} from '../runtime/files.js'
 import {hash} from './format.js'
 import {memoryScope} from './scope.js'
 import {installedSkills,skillIdentity} from './skill-inventory.js'
-import {readUsage} from './evolution.js'
-import {queryEvolutionUsage} from './evolution-journal-usage.js'
 
 export const HOT_PERIOD_MS=15*24*60*60*1000
 export const memoryTemperatureId=id=>'memory:'+hash(id)
-export const learnedTemperatureId=key=>'learned:'+hash(key)
+export const learnedTemperatureId=(key,value)=>'learned:'+hash(value?.temperatureKey??key)
 export const installedTemperatureId=id=>'installed:'+id
 const scope=memoryScope({actorId:'host'})
 const snapshots=new WeakMap()
 const file=store=>join(store.directory(scope),'temperature.json')
-const millis=value=>typeof value==='string'?Date.parse(value):typeof value==='number'?value:NaN
-const maxTime=(...values)=>Math.max(0,...values.map(millis).filter(Number.isFinite))
+const maxTime=(...values)=>Math.max(0,...values.map(value=>typeof value==='string'?Date.parse(value):value).filter(Number.isFinite))
 export const resourceTemperature=(snapshot,id,dates,now=Date.now())=>{
- const last=maxTime(...dates,snapshot?.lastUsed?.[id],id.startsWith('installed:')&&snapshot?.skillUseByHash?.[hash(id)])
+ const initial=snapshot?.initial?.[id]??maxTime(...dates)
+ const manual=snapshot?.manual?.[id],reactivated=snapshot?.reactivated?.[id]
+ if(manual?.state==='cold'&&manual.at>=maxTime(initial,reactivated))return 'cold'
+ const last=maxTime(initial,reactivated,manual?.state==='hot'?manual.at:undefined)
  const clock=snapshot?.checkedAt??now
  return last&&last>=clock-HOT_PERIOD_MS?'hot':'cold'
 }
+export const learnedCreation=entry=>entry?.createdAt??entry?.updatedAt
 export function readTemperature(store){
  if(!snapshots.has(store))snapshots.set(store,readSnapshot(store))
  return snapshots.get(store)
@@ -28,50 +29,59 @@ export function readTemperature(store){
 async function readSnapshot(store){
  let value
  try{value=JSON.parse(await readRegular(file(store))??'null')}catch{return null}
- return value?.version===1&&Number.isSafeInteger(value.checkedAt)&&value.lastUsed&&typeof value.lastUsed==='object'?value:null
+ return value?.version===2&&Number.isSafeInteger(value.checkedAt)?value:null
 }
-export async function skillTemperature(snapshot,skill,filePath,paths,learnedState){
- if(skill.provider==='learned'){
-  const key=skill.name.replace(/^learned-/,'')
-  const record=learnedState?.skills?.[key]
-  return resourceTemperature(snapshot,learnedTemperatureId(key),[record?.createdAt,record?.updatedAt,snapshot?.modified?.[learnedTemperatureId(key)]])
- }
+async function changeSnapshot(store,change){
+ return withLock(file(store)+'.lock',async()=>{
+  const prior=await readSnapshot(store)
+  const next=await change(prior)
+  if(next!==prior)await atomicWrite(file(store),JSON.stringify(next)+'\n')
+  snapshots.set(store,Promise.resolve(next))
+  return next
+ })
+}
+export async function skillTemperature(snapshot,skill,filePath,paths,learnedCreatedAt,temperatureKey){
+ if(skill.provider==='learned')return resourceTemperature(snapshot,learnedTemperatureId(skill.name,{temperatureKey}),[learnedCreatedAt])
  const info=await lstat(filePath).catch(()=>null)
- return resourceTemperature(snapshot,installedTemperatureId(skillIdentity({name:skill.name,provider:'filesystem',path:filePath,installRoot:paths?.installRoot})),[info?.mtimeMs,info?.birthtimeMs])
+ return resourceTemperature(snapshot,installedTemperatureId(skillIdentity({name:skill.name,provider:'filesystem',path:filePath,installRoot:paths?.installRoot})),[info?.birthtimeMs])
 }
 
 export async function refreshTemperature(owner,checkedAt){
- const memory=owner.host.memory,store=memory.store,prior=await readTemperature(store)
- if(prior?.checkedAt>=checkedAt)return prior
- const [index,state,recorded]=await Promise.all([store.index(scope),owner.state(scope),readUsage(store,scope).catch(()=>null)])
- const scopeToken=scope.kind+'/'+scope.id
- const modified={},lastUsed={},skillResources=[]
- const remember=(id,...times)=>{const last=maxTime(prior?.lastUsed?.[id],...times);if(last)lastUsed[id]=last}
- const memoryResources=index.entries.map(entry=>{
-  const id=memoryTemperatureId(entry.id)
-  remember(id,recorded?.entries?.[hash(entry.id)]?.lastAccess?.at)
-  return {itemId:id,scopeToken,storageId:entry.id}
+ const memory=owner.host.memory,store=memory.store
+ return changeSnapshot(store,async prior=>{
+  if(prior?.checkedAt>=checkedAt)return prior
+  const installed=owner.host.runtimePaths?await installedSkills(owner.host.runtimePaths,memory.config?.skillDirs??[]):{items:[],complete:false}
+  const initial={...prior?.initial}
+  for(const item of installed.items){const id=installedTemperatureId(item.id);initial[id]??=maxTime(item.createdAt)}
+  return {...prior,version:2,checkedAt,initial,reactivated:{...prior?.reactivated}}
  })
- for(const [key,skill]of Object.entries(state.skills)){
-  const id=learnedTemperatureId(key)
-  modified[id]=maxTime(skill.createdAt,skill.updatedAt)
-  remember(id,recorded?.skillEntries?.[hash(key)]?.lastUsedAt)
-  skillResources.push({itemId:id,name:'learned-'+key,provider:'learned',scopeToken})
- }
- const paths=owner.host.runtimePaths
- if(paths)await installedSkills(paths,memory.config?.skillDirs??[],{onContent:(item,loaded)=>{
-  const id=installedTemperatureId(item.id)
-  remember(id,recorded?.skillEntries?.[hash(id)]?.lastUsedAt)
-  skillResources.push({itemId:id,name:item.name,provider:'filesystem',path:loaded.path,resourceBasePath:dirname(loaded.path),contentVersion:item.contentVersion})
- }})
- const channels=owner.host.get('channels'),source=owner.sources.values().next().value
- const application=owner.host.get('application')??(source?{tasks:{store:source.store}}:undefined)
- const channelSessions=[...(channels?.contexts??[])].map(([sessionId,row])=>({sessionId,type:row.type,channelId:row.channelId,conversationId:row.conversationId,senderId:row.type==='chat'?Object.values(row.participants??{})[0]:undefined}))
- const usage=await queryEvolutionUsage({application,sessionPersistence:owner.host.get('sessionPersistence'),allowedScopeTokens:[scopeToken],memoryResources,skillResources,channelSessions})
- for(const [id,row]of Object.entries(usage.items))remember(id,lastUsed[id],row.lastUsedAt,row.memoryUse?.lastAccess?.at)
- const skillUseByHash=Object.fromEntries(Object.entries(recorded?.skillEntries??{}).map(([key,row])=>[key,row.lastUsedAt]))
- const result={version:1,checkedAt,lastUsed,modified,skillUseByHash}
- await atomicWrite(file(store),JSON.stringify(result)+'\n')
- snapshots.set(store,Promise.resolve(result))
- return result
+}
+
+// Call only with identities checked by a successful evidence review. Replays
+// carry the original review timestamp rather than extending the hot window.
+export async function reactivateTemperature(store,ids,at){
+ if(!ids.length)return
+ return changeSnapshot(store,prior=>{
+  const reactivated={...prior?.reactivated}
+  for(const id of ids)reactivated[id]=maxTime(reactivated[id],at)
+  return {...prior,version:2,checkedAt:prior?.checkedAt??at,initial:{...prior?.initial},reactivated}
+ })
+}
+
+export async function setResourceTemperature(store,id,state,operationId,validate){
+ if(!['hot','cold'].includes(state))throw failure('RESOURCE_TEMPERATURE_INVALID')
+ let duplicate=false
+ const snapshot=await changeSnapshot(store,async prior=>{
+  await validate()
+  const receipt=prior?.manualOperations?.[operationId]
+  if(receipt){
+   if(receipt.id!==id||receipt.state!==state)throw failure('RESOURCE_TEMPERATURE_OPERATION_CONFLICT')
+   duplicate=true;return prior
+  }
+  const at=Date.now()
+  return {...prior,version:2,checkedAt:prior?.checkedAt??at,
+   manual:{...prior?.manual,[id]:{state,at}},
+   manualOperations:{...prior?.manualOperations,[operationId]:{id,state}}}
+ })
+ return {ok:true,temperature:resourceTemperature(snapshot,id,[]),...duplicate?{duplicate:true}:{}}
 }

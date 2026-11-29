@@ -68,7 +68,7 @@ export async function inspectEvolution(memory, reflection, readerBinding, {kind 
       // files do not become active skills merely because state once said active.
       const supported = learnedSkillSupported(value, snapshot.entries.filter(entry => entry.topic === 'experience'))
       if (value.active&&supported) activeCount++; else if(!value.active) skillCandidates++
-      items.push({id: hash(JSON.stringify([scope.kind, scope.id, 'skill', key])), kind: 'skill', origin:'learned', name: 'learned-' + key, scope: scope.kind, status: value.active ? supported ? 'applied' : 'unsupported' : 'candidate', revision: value.revision, updatedAt: timestamp(value.updatedAt),resource:skillIdentity({name:'learned-'+key,provider:'learned'}),contentVersion:contentVersion(reflection.renderSkill?reflection.renderSkill(scope,key,value,snapshot.revision):JSON.stringify(value),'learned'),taskIds:value.taskIds??[]})
+      items.push({id: hash(JSON.stringify([scope.kind, scope.id, 'skill', key])), kind: 'skill', origin:'learned', name: value.publicName??key, scope: scope.kind, status: value.active ? supported ? 'applied' : 'unsupported' : 'candidate', revision: value.revision, updatedAt: timestamp(value.updatedAt),resource:skillIdentity({name:value.publicName??key,provider:'learned'}),contentVersion:contentVersion(reflection.renderSkill?reflection.renderSkill(scope,key,value,snapshot.revision):JSON.stringify(value),'learned'),taskIds:value.taskIds??[]})
     }
     usage.push(scopedUsage)
   }

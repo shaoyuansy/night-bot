@@ -1,4 +1,4 @@
-import {readTemperature,resourceTemperature,memoryTemperatureId} from './temperature.js'
+import {readTemperature,resourceTemperature,memoryTemperatureId,learnedTemperatureId,installedTemperatureId,setResourceTemperature} from './temperature.js'
 import {STANDING_TOPIC,legacyMemorySubjects} from './standing-instructions.js'
 import {renderMemoryIndex} from './tools.js'
 import {reconcileCompletion,reconcileMemory} from './reconciliation.js'
@@ -66,7 +66,7 @@ export default class NativeMemory extends Service {
       const triage=agent.piSession.sessionManager.getEntries().some(entry=>entry.customType==='night.header'&&entry.data?.header?.runtimeOwner==='channel-triage')
       for(const {scope}of readableScopes(binding)){
         const index=await this.recallResult(agent,await this.store.index(scope))
-        const entries=index.entries.filter(row=>resourceTemperature(temperature,memoryTemperatureId(row.id),[row.createdAt,row.updatedAt],this.store.now())==='hot'&&(!row.instructionScope||row.applicability?.status!=='reference-only')&&(!triage||row.applicability?.status==='matching-subject'))
+        const entries=index.entries.filter(row=>resourceTemperature(temperature,memoryTemperatureId(row.id),[row.createdAt],this.store.now())==='hot'&&(!row.instructionScope||row.applicability?.status!=='reference-only')&&(!triage||row.applicability?.status==='matching-subject'))
         indices.push('Memory file links are relative to: '+this.store.directory(scope)+String.fromCharCode(10)+renderMemoryIndex({...index,entries}))
       }
       state.prompt=POLICY+String.fromCharCode(10)+indices.join(String.fromCharCode(10))+' Immediate command results: '+JSON.stringify(results)+' Maintenance status: '+(this.notices.get(this.actorId(agent))??'ok')
@@ -246,6 +246,33 @@ export default class NativeMemory extends Service {
     const result=await this.host.get('reflection').mutateSkill(scope,{...args,directBodyEdit:true,model:agent.options,signal:agent.lifecycle.signal,source:{sessionId:proof.sessionId,messageId:args.operationId,actor:scope.actor,routerEventIds:proof.events.map(event=>event.id)},provenance:{routerMaintenance:proof},validate:check})
     if(result.persisted&&!result.duplicate)this.contexts.get(agent)?.memoryChanged.add(undefined)
     return result
+  }
+  async setRouterResourceTemperature(agent,original,args,validate){
+    const {message}=this.channelSourceContext(original)
+    if(args.sourceQuote!==messageText(message).trim())throw failure('MEMORY_SOURCE_QUOTE_REQUIRED')
+    const scope=await this.routerWriteScope(agent,args,validate),target=args.target
+    const resolve=async()=>{
+      if(target.kind==='memory'){
+        const row=(await this.store.read(scope,{topic:target.topic,key:target.key})).entries[0]
+        if(row?.revision!==target.revision||!row)throw failure('RESOURCE_TEMPERATURE_TARGET_CHANGED')
+        return memoryTemperatureId(row.id)
+      }
+      if(target.kind==='skill'){
+        const {skills}=await this.host.get('reflection').state(scope)
+        const item=skills[target.key]
+        if(item?.revision!==target.revision||!item)throw failure('RESOURCE_TEMPERATURE_TARGET_CHANGED')
+        return learnedTemperatureId(target.key,item)
+      }
+      const data=await inspectRouterSkills(this.host.runtimePaths,this.config?.skillDirs??[])
+      const item=data.items.find(row=>row.id===target.id)
+      if(item?.revision!==target.revision||!item)throw failure('RESOURCE_TEMPERATURE_TARGET_CHANGED')
+      return installedTemperatureId(item.id)
+    }
+    const id=await resolve(),operationId=hash(JSON.stringify([original.sourceId,original.version,id]))
+    return setResourceTemperature(this.store,id,args.temperature,operationId,async()=>{
+      await this.routerWriteScope(agent,args,validate)
+      if(await resolve()!==id)throw failure('RESOURCE_TEMPERATURE_TARGET_CHANGED')
+    })
   }
   async readSkills(agent,args){
     const scope=await this.scope(agent,{})

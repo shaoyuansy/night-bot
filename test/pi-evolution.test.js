@@ -28,7 +28,7 @@ test('evolution reports retained current state, unknown historical usage, filter
   assert.equal(result.items.length, 1)
   assert.doesNotMatch(JSON.stringify(result), /PRIVATE|private-session|task-one|memoryKey|steps|source/)
   const skills = await inspectEvolution({store: f.store}, f.reflection, f.binding, {kind: 'skill'})
-  assert.equal(skills.total, 2); assert.ok(skills.items.some(row=>row.name==='learned-learn'&&row.status==='applied'));assert.ok(skills.items.some(row=>row.name==='learned-stale'&&row.status==='unsupported'))
+  assert.equal(skills.total, 2); assert.ok(skills.items.some(row=>row.name==='learn'&&row.status==='applied'));assert.ok(skills.items.some(row=>row.name==='stale'&&row.status==='unsupported'))
   await f.store.forget(f.scope, {topic: 'experience', key: 'first'})
   const forgotten = await inspectEvolution({store: f.store}, f.reflection, f.binding)
   assert.equal(forgotten.memory.acceptedCount, 0); assert.equal(forgotten.skills.activeCount, 0)
@@ -63,7 +63,7 @@ test('learned availability uses the complete unexpired experience index, not the
   const result = await inspectEvolution({store: f.store}, f.reflection, f.binding, {kind: 'skill'})
   assert.equal(result.memory.acceptedCount, 51)
   assert.equal(result.skills.activeCount, 2)
-  assert.deepEqual(result.items.filter(row=>row.status==='applied').map(item => item.name).sort(), ['learned-first','learned-last']);assert.equal(result.items.length,3)
+  assert.deepEqual(result.items.filter(row=>row.status==='applied').map(item => item.name).sort(), ['first','last']);assert.equal(result.items.length,3)
 })
 
 test('legacy selectors address one Bot namespace without double-counting the shared snapshot', async t => {

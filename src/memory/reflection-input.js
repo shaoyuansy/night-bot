@@ -1,8 +1,8 @@
-import {checkedTextWithLimit} from './format.js'
+import {checkedTextWithLimit,containsSecret} from './format.js'
 
 // Only committed ledger facts enter this input. No transcript expansion, tool
 // argument scraping, or inference of missing evidence from task status.
-export function reflectionInput(task,event,executions=[],operations=[]){
+export function reflectionInput(task,event,executions=[],operations=[],progress){
  const coverage={truncatedFields:[],omittedCounts:{executions:Math.max(0,executions.length-12),operations:Math.max(0,operations.length-24)},taskContext:'unavailable-version-mismatch'}
  let remaining=24000
  const field=(value,path)=>{
@@ -31,5 +31,23 @@ export function reflectionInput(task,event,executions=[],operations=[]){
  }
  for(const row of executions.slice(-12))facts.push({id:row.executionId,kind:'execution',status:row.status,summary:field(row.result?.summary??row.error??row.stageProgress?.summary,'execution.'+row.executionId)??''})
  for(const row of operations.slice(-24))facts.push({id:row.operationId??row.id,kind:'operation',status:row.state,tool:row.toolName??row.name??''})
+ if(progress&&sameVersion){
+  const corrections=(task.supplements??[]).filter(row=>row.requirementRevision===event.requirementRevision&&Number.isSafeInteger(row.contextRevision)&&row.contextRevision<=event.contextRevision)
+  coverage.omittedCounts.supplements=Math.max(0,corrections.length-6)
+  for(const row of corrections.slice(-6)){
+   if(typeof row.id!=='string'||typeof row.text!=='string'||containsSecret(row.text))continue
+   const summary=field(row.text,'task-supplement.'+row.id)
+   if(summary)facts.push({id:'supplement:'+row.id,kind:'recorded-task-supplement',contextRevision:row.contextRevision,summary,repeatedInputs:new Set(corrections.map(item=>item.contextRevision)).size>=2,verification:'recorded-user-input-not-independent-verification'})
+  }
+ }
+ if(progress){
+  coverage.nativeProgress=progress.coverage
+  if(progress.hasMore)coverage.nativeProgress='committed-current-run-partial'
+  for(const row of (progress.activities??[]).filter(row=>row.kind==='toolResult'&&row.verification==='recorded-tool-result'&&row.isError===true).slice(0,12)){
+   if(typeof row.entryId!=='string'||typeof row.textPreview!=='string'||containsSecret(row.textPreview))continue
+   const summary=field(row.textPreview,'native-tool.'+row.entryId)
+   if(summary)facts.push({id:'native:'+row.entryId,kind:'tool-error',status:'failed',tool:row.toolName,summary,verification:row.verification,...row.truncated?{truncated:true}:{}})
+  }
+ }
  return {taskId:task.taskId,eventId:event.id,facts,coverage}
 }

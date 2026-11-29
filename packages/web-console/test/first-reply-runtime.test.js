@@ -203,7 +203,7 @@ test('Router Skill增改删的无提及最终回复经真实Web送达，清单�
    assert.ok(chat.messages.some(row=>row.role==='assistant'&&row.text.includes('已完成 '+stage)))
    const timing=await api('/api/chat/'+current+'/response-times?selectedMessageId='+requestId)
    assert.equal(timing.items[0].status,'confirmed')
-   const view=await api('/api/evolution?kind=skill&limit=50&refresh=1'),item=view.items.find(row=>row.name==='learned-'+key)
+   const view=await api('/api/evolution?kind=skill&limit=50&refresh=1'),item=view.items.find(row=>row.name===key)
    assert.equal(view.skills.activeCount,stage==='DELETE'?0:1)
    if(stage==='DELETE')assert.equal(item,undefined)
    else{

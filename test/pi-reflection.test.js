@@ -25,8 +25,8 @@ test('real default Host learns completed SQLite task evidence, deduplicates, cre
   assert.equal((await f.host.ctx.skills.list({scope:a.agent})).filter(s=>s.provider==='learned').length,1)
   await completed(store,f.host.ctx.runtimePaths.workspaces,'two');f.host.ctx.reflection.scan();await f.host.ctx.reflection.whenIdle()
   const description='When the evidenced local scenario recurs — Choose an evidence-backed action before writing'
-  const available=await f.host.ctx.skills.list({scope:a.agent});assert.equal(available.find(s=>s.name==='learned-inspect-first')?.description,description)
-  const skill=await f.host.ctx.skills.get('learned-inspect-first',{scope:a.agent});assert.doesNotMatch(skill.content,/Observed in tasks:|Skill revision:|Current instructions and permissions prevail|Applicability:|not authority/);assert.match(skill.content,/Inspect current state/);assert.ok(skill.content.includes(`description: ${JSON.stringify(description)}`))
+  const available=await f.host.ctx.skills.list({scope:a.agent});assert.equal(available.find(s=>s.name==='inspect-first')?.description,description)
+  const skill=await f.host.ctx.skills.get('inspect-first',{scope:a.agent});assert.doesNotMatch(skill.content,/Observed in tasks:|Skill revision:|Current instructions and permissions prevail|Applicability:|not authority/);assert.match(skill.content,/Inspect current state/);assert.ok(skill.content.includes(`description: ${JSON.stringify(description)}`))
   const learnedFile=join(f.host.ctx.reflection.directory(await f.host.ctx.memory.scope(a.agent,{})),'skills','inspect-first','SKILL.md');assert.equal(await readFile(learnedFile,'utf8'),skill.content)
   const usageScope=await f.host.ctx.memory.scope(a.agent,{})
   assert.equal((await readUsage(f.host.ctx.memory.store,usageScope)).readCount,1)
@@ -52,7 +52,7 @@ test('real default Host learns completed SQLite task evidence, deduplicates, cre
   await writeFile(usagePath,'invalid telemetry data')
   try{
     assert.ok((await f.host.ctx.memory.read(a.agent,{topic:'experience'})).entries.length)
-    assert.doesNotMatch((await f.host.ctx.skills.get('learned-inspect-first',{scope:a.agent})).content,/Observed in tasks:|Skill revision:|Current instructions and permissions prevail/)
+    assert.doesNotMatch((await f.host.ctx.skills.get('inspect-first',{scope:a.agent})).content,/Observed in tasks:|Skill revision:|Current instructions and permissions prevail/)
     await assert.rejects(f.host.ctx.memory.inspectEvolution({actorId:'owner'}))
   }finally{await writeFile(usagePath,savedUsage)}
   const rememberedSkill=skill.content
@@ -183,7 +183,7 @@ test('automatic reviews replace only the prior learned body and forgetting remov
  store=await openDynamicTaskStore({dbPath:join(f.host.ctx.runtimePaths.state,'latest-review.sqlite'),instanceId:'latest-review',initialize:true})
  detach=f.host.ctx.reflection.attachStore(store,{ownerActorId:'owner',model:f.config.model})
  for(const id of ['one','two','three']){await completed(store,f.host.ctx.runtimePaths.workspaces,id);f.host.ctx.reflection.scan();await f.host.ctx.reflection.whenIdle()}
- const list=await f.host.ctx.memory.inspectEvolution({actorId:'reader'},{kind:'skill'}),item=list.items.find(row=>row.name==='learned-inspect-first')
+ const list=await f.host.ctx.memory.inspectEvolution({actorId:'reader'},{kind:'skill'}),item=list.items.find(row=>row.name==='inspect-first')
  const body=await f.host.ctx.memory.inspectEvolutionItem({actorId:'reader'},{id:item.id,revision:String(item.revision)})
  assert.match(body.current.text,/Distinct revision 3/);assert.match(body.previous.text,/Distinct revision 2/);assert.doesNotMatch(JSON.stringify(body),/Distinct revision 1/)
  const scope=memoryScope({actorId:'reader'}),state=await f.host.ctx.reflection.state(scope)

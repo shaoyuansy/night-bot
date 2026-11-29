@@ -1288,7 +1288,7 @@ test('self-check maintains installed Skills and the shared knowledge catalog wit
  await h.restart();await h.service.whenIdle()
  assert.throws(()=>operate({action:'read',id:data.article.id},'cold-read'),{code:'SHARED_WITHDRAWN'})
  const viewer=await h.agent('fixture-cold-reader',{actorId:'fixture-reader'})
- const loaded=await h.host.ctx.skills.get('learned-'+learnedKey,{scope:viewer.agent,cwd:paths.workspaces})
+ const loaded=await h.host.ctx.skills.get(learnedKey,{scope:viewer.agent,cwd:paths.workspaces})
  assert.match(loaded?.content??'',/Check the published agenda date\./)
  assert.equal((await h.host.ctx.skills.list({cwd:paths.workspaces})).some(row=>row.name===skill),false)
  const nextOccurrence=(await h.query('router.self-check.clock')).nextAt

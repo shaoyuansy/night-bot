@@ -73,7 +73,7 @@ export async function readResourceToolContents(candidates, {memory, reflection, 
     const {kind,value} = candidate
     if (kind === 'filesystem') continue
     const scope = scopes.get(kind === 'learned' ? value.marker?.[1] : value.scopeToken)
-    if (!scope || kind === 'learned' && (!reflection || value.name !== 'learned-' + value.marker[2])) continue
+    if (!scope || kind === 'learned' && !reflection) continue
     if (!batches.has(scope.id)) batches.set(scope.id, {scope, selectors: [], includeSkillState: false})
     const batch = batches.get(scope.id)
     if (kind === 'memory-entry') batch.selectors.push([id,candidate])
@@ -111,12 +111,12 @@ export async function readResourceToolContents(candidates, {memory, reflection, 
       } else if (kind === 'learned') {
         const marker = value.marker
         const scope = marker && scopes.get(marker[1]), key = marker?.[2]
-        if (!scope || value.name !== 'learned-' + key) continue
+        if (!scope) continue
         const snapshot = snapshots.get(scope.id)
         if (!snapshot) continue
         const current = reflection.skillFromHistorySnapshot(scope, marker[0], key, snapshot.current.skillState, snapshot.support)
-        if (!current) continue
-        const rendered = reflection.renderSkill(scope, key, current)
+        if (!current || (value.name!==(current.publicName??key)&&value.name!=='learned-'+key)) continue
+        const rendered = reflection.renderSkill(scope, key, current, {historicalName: value.name === 'learned-'+key})
         if (!contentSnapshot(rendered.replace(/^NIGHT_LEARNED_SCOPE=[^\n]*\n?/m, ''), current.revision) || textHash(rendered) !== value.hash) continue
         text = current.body ?? current.guidance ?? current.steps?.map((line, i) => (i + 1) + '. ' + line).join('\n')
       } else {

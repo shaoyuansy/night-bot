@@ -105,17 +105,17 @@ export async function readEvolutionInventory({memory, reflection, binding, now =
     acceptedCount += snapshot.entries.length; memoryCandidates += snapshot.candidates.length
     for (const [status, records] of [['applied', snapshot.entries], ['candidate', snapshot.candidates]]) for (const entry of records) {
       const id = hash(JSON.stringify([scope.kind, scope.id, 'memory', status, entry.topic, entry.key]))
-      items.push({id, kind: 'memory', ...memoryDisplayLabel(entry), temperature:resourceTemperature(temperature,memoryTemperatureId(entry.id),[entry.createdAt,entry.updatedAt],now), scope: scope.kind, status, revision: entry.revision, updatedAt: stamp(entry.updatedAt), provenance: entry.provenance ?? null, origins: entry.origins ?? [], migration: entry.migration ?? null, memoryUse: null})
+      items.push({id, kind: 'memory', ...memoryDisplayLabel(entry), temperature:resourceTemperature(temperature,memoryTemperatureId(entry.id),[entry.createdAt],now), scope: scope.kind, status, revision: entry.revision, updatedAt: stamp(entry.updatedAt), provenance: entry.provenance ?? null, origins: entry.origins ?? [], migration: entry.migration ?? null, memoryUse: null})
       if (status === 'applied') memoryResources.push({itemId: id, scopeToken, storageId: entry.id})
     }
     for (const [key, value] of Object.entries(snapshot.state.skills)) {
       if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(key) || key.length > 60) fail('EVOLUTION_UNAVAILABLE', 503)
       const supported = learnedSkillSupported(value, snapshot.entries.filter(entry => entry.topic === 'experience'))
       if (value.active && supported) activeCount++; else if (!value.active) skillCandidates++
-      const name = 'learned-' + key, id = hash(JSON.stringify([scope.kind, scope.id, 'skill', key]))
+      const name = value.publicName??key, id = hash(JSON.stringify([scope.kind, scope.id, 'skill', key]))
       const version = reflection?.renderSkill ? contentVersion(reflection.renderSkill(scope, key, value, snapshot.revision), 'learned') : null
-      items.push({modelUseCount: null, userUseCount: null, fileReadCount: null, lastUsedAt: null, id, kind: 'skill', origin: 'learned', name, temperature:resourceTemperature(temperature,learnedTemperatureId(key),[value.createdAt,value.updatedAt],now), scope: scope.kind, status: value.active ? supported ? 'applied' : 'unsupported' : 'candidate', revision: value.revision, updatedAt: stamp(value.updatedAt), taskIds: value.taskIds ?? []})
-      skillResources.push({itemId: id, name, provider: 'learned', scopeToken, contentVersion: version})
+      items.push({modelUseCount: null, userUseCount: null, fileReadCount: null, lastUsedAt: null, id, kind: 'skill', origin: 'learned', name, temperature:resourceTemperature(temperature,learnedTemperatureId(key,value),[value.createdAt??value.updatedAt],now), scope: scope.kind, status: value.active ? supported ? 'applied' : 'unsupported' : 'candidate', revision: value.revision, updatedAt: stamp(value.updatedAt), taskIds: value.taskIds ?? []})
+      skillResources.push({itemId: id, name, provider: 'learned', scopeToken, contentVersion: version, historicalName: 'learned-' + key, learnedKey:key})
     }
   }
   const inventory = memory.host?.runtimePaths ? await installedSkills(memory.host.runtimePaths, memory.config?.skillDirs ?? [], {onContent: (item, loaded) => {
@@ -124,7 +124,7 @@ export async function readEvolutionInventory({memory, reflection, binding, now =
   const selected = new Set(inventory.items.filter(item => ['applied', 'disabled'].includes(item.status)).map(item => item.name))
   for (const item of items) if (item.origin === 'learned' && item.status === 'applied' && selected.has(item.name)) {item.status = 'shadowed'; activeCount--}
   // contentVersion/resource are private matching material, not browser fields.
-  items.push(...inventory.items.map(({contentVersion, resource, ...item}) => ({...item, temperature:resourceTemperature(temperature,installedTemperatureId(item.id),[item.createdAt,item.updatedAt],now), modelUseCount: null, userUseCount: null, fileReadCount: null, lastUsedAt: null})))
+  items.push(...inventory.items.map(({contentVersion, resource, ...item}) => ({...item, temperature:resourceTemperature(temperature,installedTemperatureId(item.id),[item.createdAt],now), modelUseCount: null, userUseCount: null, fileReadCount: null, lastUsedAt: null})))
   const todayUpdatedCount = countSkillsUpdatedToday(items, {now, timeZone})
   return {items, memoryResources, skillResources, allowedScopeTokens,
     memory: {acceptedCount, candidateCount: memoryCandidates, todayUpdatedCount: countMemoryUpdatedToday(items, {now, timeZone})},

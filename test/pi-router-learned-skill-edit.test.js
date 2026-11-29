@@ -1,3 +1,4 @@
+import {learnedTemperatureId,readTemperature,resourceTemperature,setResourceTemperature} from '../src/memory/temperature.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {hash} from '../src/memory/format.js'
@@ -29,17 +30,29 @@ test('authenticated channel Router edits a learned Skill through the existing to
   }
   return {text:'Completed directly'}
  },{strictModelDecisions:true})
- for(const {id,text}of sources){await h.receive(channelMessage(id,{text}));await h.service.whenIdle()}
+ const scope={kind:'bot',id:hash('bot:shared')}
+ const ctx=h.host.ctx,store=ctx.memory.store
+ let temperatureId
+ for(const {id,text}of sources){
+  await h.receive(channelMessage(id,{text}));await h.service.whenIdle()
+  if(id==='seed'){
+   const value=(await ctx.reflection.state(scope)).skills[key]
+   temperatureId=learnedTemperatureId(key,value)
+   await setResourceTemperature(store,temperatureId,'cold','fixture-cold',async()=>{})
+  }
+ }
+ const renamed=(await ctx.reflection.state(scope)).skills[newKey]
+ assert.equal(learnedTemperatureId(newKey,renamed),temperatureId)
+ assert.equal(resourceTemperature(await readTemperature(store),temperatureId,[renamed.createdAt]),'cold')
  assert.equal(outcomes.get('seed')?.persisted,true)
  assert.equal(outcomes.get('edit')?.persisted,true)
  assert.equal(outcomes.get('edit')?.previousKey,key)
  assert.equal(outcomes.get('seed')?.generation.creator.name,'skill-creator')
  assert.equal(outcomes.get('edit')?.generation,undefined,'an exact edit does not ask a second model to draft it')
  const edited=outcomes.get('read')?.entries[0]
- assert.equal(edited?.name,'learned-'+newKey)
+ assert.equal(edited?.name,newKey)
  assert.equal(edited?.applicability,description)
  assert.equal(edited?.body,instructions)
- const scope={kind:'bot',id:hash('bot:shared')}
  assert.equal((await h.host.ctx.reflection.readSkills(scope,{key})).entries.length,0)
  assert.deepEqual(await h.query('task.list'),[])
 })

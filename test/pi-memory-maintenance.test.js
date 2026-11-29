@@ -200,7 +200,7 @@ test('新规则保存即触发维护，撤销过时经验及派生 Skill 并各�
  assert.equal(retired.before[0].hash,hash(JSON.stringify(state.skills.derived)))
  assert.deepEqual(retired.evidence,report.changes.find(row=>row.kind==='memory').before.map(row=>row.id))
  assert.deepEqual((await f.host.ctx.memory.store.index(scope,{topic:'experience'})).entries.map(row=>row.key).sort(),['archive-check','replacement'])
- assert.deepEqual((await f.host.ctx.reflection.catalog(a.agent)).map(row=>row.name),['learned-archive-check'])
+ assert.deepEqual((await f.host.ctx.reflection.catalog(a.agent)).map(row=>row.name),['archive-check'])
  assert.equal(await f.host.ctx.reflection.authorizesSkillHistory(scope,oldMarker),false)
  f.host.ctx.reflection.scan();await f.host.ctx.reflection.whenIdle()
  assert.equal(source.archivePending.size,0);assert.equal(archiveCalls,2);assert.equal(lastArchive.forgotten,true)

@@ -13,7 +13,7 @@ import {readResourceToolContents, resourceReadCandidate} from '../server/resourc
 
 test('learned skill grant requires current exact content, scope, signature, and active evidence', async () => {
   const binding = {actorId: 'real-operator'}, scope = memoryScope(binding)
-  const key = 'approved-resource', name = 'learned-' + key
+  const key = 'approved-resource', name = key
   const state = {skills: {[key]: {revision: 1, active: true, origin: 'task-reflection', applicability: 'Check evidence',
     steps: ['Confirm source', 'Check current facts'], supports: [{memoryKey: 'observed-verification'}]}}}
   const witness = {topic: 'experience', key: 'observed-verification'}
@@ -62,7 +62,7 @@ test('one history lease batches file reads and checks latest skill state and exp
   const statePath=join(reflection.directory(scope),'state.json')
   await mkdir(dirname(statePath),{recursive:true});await writeFile(statePath,JSON.stringify(state))
   const recordedSkill=key=>{
-    const value={name:'learned-'+key,provider:'learned',content:reflection.renderSkill(scope,key,state.skills[key])}
+    const value={name:key,provider:'learned',content:reflection.renderSkill(scope,key,state.skills[key])}
     const content=[{type:'text',text:renderSkillContent(value)}]
     const message={role:'toolResult',toolName:'skill',toolCallId:'skill-'+key,isError:false,content,details:{nativeResult:{value,content,isError:false}}}
     return resourceReadCandidate('skill',{name:value.name},message,{type:'message',message})

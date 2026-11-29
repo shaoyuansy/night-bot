@@ -12,7 +12,7 @@ async function fixture(t,decide){
  const value={active:true,supports:[{taskId:'task',memoryKey:'evidence'}],taskIds:['task'],memoryKeys:['evidence'],steps:['UNIQUE_VALID_SKILL_BODY'],applicability:'Testing',revision:1}
  const save=async row=>{await atomicWrite(join(reflection.directory(scope),'state.json'),JSON.stringify({version:1,reviews:{},skills:row?{verify:row}:{}}));f.host.ctx.skills.invalidateCache()}
  await save(value)
- const candidate=(await reflection.catalog(handle.actor)).find(row=>row.name==='learned-verify')
+ const candidate=(await reflection.catalog(handle.actor)).find(row=>row.name==='verify')
  const load=()=>reflection.skill(candidate,handle.actor,{resourceOnly:true})
  const manager=handle.session.sessionManager
  const append=content=>manager.appendMessage({role:'toolResult',toolCallId:'skill-call',toolName:'skill',timestamp:1,isError:false,content:[{type:'text',text:content}]})
@@ -58,7 +58,7 @@ test('actual forgetting invalidates support and legacy unidentifiable markers fa
 test('native skill tool and subsequent provider requests retain an unchanged learned skill after another task writes',async t=>{
  const f=await fixture(t,body=>{
   const last=body.messages.at(-1)
-  if(last?.role==='user'&&JSON.stringify(last.content).includes('LOAD_SKILL_NOW'))return {tool:'skill',args:{name:'learned-verify'}}
+  if(last?.role==='user'&&JSON.stringify(last.content).includes('LOAD_SKILL_NOW'))return {tool:'skill',args:{name:'verify'}}
  })
  await f.say(f.handle.actor,'LOAD_SKILL_NOW')
  assert.equal(f.errors.length,0)

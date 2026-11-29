@@ -1,3 +1,4 @@
+import {renderLiteralMemory} from '../../../src/memory/format.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {mkdir,writeFile,readFile} from 'node:fs/promises'
@@ -16,7 +17,7 @@ test('真实 Bot 公共记忆跨渠道共享且保留来源，目录盘点/真�
  const f=await memoryHost(t,body=>{
   if(JSON.stringify(body.messages).includes('NIGHT_BOT_SKILL_GENERATION'))return
   if(JSON.stringify(body).includes('NIGHT_BOT_TASK_REFLECTION')){const input=JSON.parse(body.messages.findLast(row=>row.role==='user').content);return {text:JSON.stringify({lessons:[{key:'shared-evidence',summary:'复盘来源与真实任务对应',why:'证据核对步骤可复用',howToApply:'先读取来源',evidenceIds:[input.eventId],skill:{steps:['读取真实来源','核对返回结果'],reason:'任务中有直接证据',applicability:'来源核对',evidenceBacked:true}}]})}}
-  if((mode==='skill'||mode==='learned')&&!issued){issued=true;return {tool:'skill',args:{name:mode==='learned'?'learned-shared-evidence':'common-check'}}}
+  if((mode==='skill'||mode==='learned')&&!issued){issued=true;return {tool:'skill',args:{name:mode==='learned'?'shared-evidence':'common-check'}}}
   if(mode==='file'&&!issued){issued=true;return {tool:'read',args:{path:file}}}
   if(mode==='memory'&&!issued){issued=true;return {tool:'memory_read',args:{topic:'facts'}}}
   return {text:'真实本地资源验证完成'}
@@ -32,7 +33,7 @@ test('真实 Bot 公共记忆跨渠道共享且保留来源，目录盘点/真�
  mode='none'
  const actor=f.host.ctx.agents.get(b.sessionId),scope=await f.host.ctx.memory.scope(actor,{})
  assert.equal(scope.kind,'bot');assert.equal(f.host.ctx.memory.store.directory(scope),f.host.ctx.memory.store.directory(memoryScope({actorId:'another'})))
- const common=await f.host.ctx.memory.read(actor,{topic:'facts'});assert.equal(common.entries[0].text,'所有渠道共同核对真实结果');assert.equal(common.entries[0].provenance.channelId,'channel-alpha');assert.equal(common.entries[0].provenance.conversationType,'chat');assert.equal(common.entries[0].provenance.conversationName,'真实私聊')
+ const common=await f.host.ctx.memory.read(actor,{topic:'facts'});assert.equal(common.entries[0].text,renderLiteralMemory('所有渠道共同核对真实结果'));assert.equal(common.entries[0].provenance.channelId,'channel-alpha');assert.equal(common.entries[0].provenance.conversationType,'chat');assert.equal(common.entries[0].provenance.conversationName,'真实私聊')
  let web,taskStore,detach
  try{
   web=await createWebConsole({channels:f.host.ctx.channels,paths:f.host.ctx.runtimePaths,config:{channelId:'web-public-evolution',senderId:'operator',port:0},getApplication:()=>({config:{channelPlugins:[]},tasks:{listObserverGroups:()=>[],boardTasks:async()=>({items:[],total:0,nextOffset:null}),store:taskStore}}),getMemory:()=>f.host.ctx.memory,getReflection:()=>f.host.ctx.reflection,getSessionPersistence:()=>f.host.ctx.sessionPersistence})
@@ -60,16 +61,16 @@ test('真实 Bot 公共记忆跨渠道共享且保留来源，目录盘点/真�
   const reflected=await inspect(),fromTask=reflected.items.find(row=>row.kind==='memory'&&row.provenance?.taskId==='source-task');assert.ok(fromTask);assert.equal(fromTask.provenance.channelId,'channel-beta');assert.equal(fromTask.provenance.conversationType,'chat-room');assert.equal(fromTask.provenance.conversationName,'真实项目群')
   mode='learned';issued=false;await f.host.ctx.channels.receive(source('channel-alpha','chat','direct-one','learned-use','使用公共学习技能核对来源'));await f.host.ctx.memory.whenIdle()
   await eventually(async()=>{const current=await inspect();return current.skills.modelUseCount===2},'public learned skill used from another channel',t.signal)
-  mode='none';await f.host.ctx.channels.receive(source('channel-alpha','chat','direct-one','user-learned','/skill:learned-shared-evidence inspect locally'));await f.host.ctx.memory.whenIdle()
-  const userLearned=await inspect();assert.equal(userLearned.skills.userUseCount,2);assert.equal(userLearned.items.find(row=>row.name==='learned-shared-evidence').updatedSinceUse,false)
+  mode='none';await f.host.ctx.channels.receive(source('channel-alpha','chat','direct-one','user-learned','/skill:shared-evidence inspect locally'));await f.host.ctx.memory.whenIdle()
+  const userLearned=await inspect();assert.equal(userLearned.skills.userUseCount,2);assert.equal(userLearned.items.find(row=>row.name==='shared-evidence').updatedSinceUse,false)
   await f.host.ctx.channels.receive(source('channel-beta','chat-room','room-two','correct-shared','修改记忆 公共 facts/shared：以已确认的真实来源核对结果'))
   const corrected=await inspect(),currentMemory=corrected.items.find(row=>row.id===memoryRow.id);assert.equal(currentMemory.provenance.channelId,'channel-beta');assert.equal(currentMemory.origins.length,2)
   const content=async item=>{const response=await fetch(web.origin+'/api/evolution/items/'+item.id+'?revision='+item.revision,{headers:{origin:web.origin,cookie}});assert.equal(response.status,200);return response.json()}
-  const memoryContent=await content(currentMemory);assert.equal(memoryContent.current.text,'以已确认的真实来源核对结果');assert.equal(memoryContent.previous.text,'所有渠道共同核对真实结果');assert.equal(memoryContent.comparison.status,'available')
+  const memoryContent=await content(currentMemory);assert.equal(memoryContent.current.text,renderLiteralMemory('以已确认的真实来源核对结果'));assert.equal(memoryContent.previous.text,renderLiteralMemory('所有渠道共同核对真实结果'));assert.equal(memoryContent.comparison.status,'available')
   const skillContent=await content(changed);assert.match(skillContent.current.text,/LOCAL_COMMON_BODY_V2/);assert.match(skillContent.previous.text,/LOCAL_COMMON_BODY_V1/);assert.equal(skillContent.comparison.basis,'observed')
-  const learnedContent=await content(corrected.items.find(row=>row.name==='learned-shared-evidence'));assert.match(learnedContent.current.text,/核对返回结果/);assert.equal(learnedContent.previous,null)
+  const learnedContent=await content(corrected.items.find(row=>row.name==='shared-evidence'));assert.match(learnedContent.current.text,/核对返回结果/);assert.equal(learnedContent.previous,null)
   const beforeUsage=JSON.stringify(corrected.memory);await content(currentMemory);assert.equal(JSON.stringify((await inspect()).memory),beforeUsage,'content and comparison reads do not count as model memory use')
-  const otherActor=f.host.ctx.agents.get(a.sessionId);assert.equal((await f.host.ctx.memory.read(otherActor,{topic:'facts',key:'shared'})).entries[0].text,'以已确认的真实来源核对结果')
+  const otherActor=f.host.ctx.agents.get(a.sessionId);assert.equal((await f.host.ctx.memory.read(otherActor,{topic:'facts',key:'shared'})).entries[0].text,renderLiteralMemory('以已确认的真实来源核对结果'))
   const skillPage=await fetch(web.origin+'/api/evolution?kind=skill&limit=1',{headers:{origin:web.origin,cookie}})
   assert.equal(skillPage.status,200)
   const skillView=await skillPage.json()

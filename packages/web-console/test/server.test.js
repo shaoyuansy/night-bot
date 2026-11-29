@@ -1489,7 +1489,7 @@ test('task zero-new polls reauthorize six facts, six learned and two file skills
     await store.remember(scope,{...args,text:`Independently verified fact ${i}.`,source:source(key)})
     const result={kind:'night-memory-result',scopeToken:`bot/${scope.id}`,...await store.read(scope,{...args,includeSources:false})}
     append(key,'memory_read',args,result,JSON.stringify(result))
-    const skillKey=`verified-${i}`,name=`learned-${skillKey}`
+    const skillKey=`verified-${i}`,name=`${skillKey}`
     skills[skillKey]={revision:1,active:true,origin:'task-reflection',applicability:'Check evidence',body:`Approved steps ${i}.`,supports:[{memoryKey:'verified-support'}]}
     const skill={name,provider:'learned',content:reflection.renderSkill(scope,skillKey,skills[skillKey])}
     append(name,'skill',{name},skill,renderSkillContent(skill))
@@ -1516,7 +1516,7 @@ test('task zero-new polls reauthorize six facts, six learned and two file skills
   assert.equal(wide.body.total,216);assert.equal(wide.body.items.length,200)
   const rows=wide.body.items.filter(row=>row.resourceContent)
   assert.equal(rows.filter(row=>row.toolName==='memory_read').length,6)
-  assert.equal(rows.filter(row=>row.skillName?.startsWith('learned-')).length,6)
+  assert.equal(rows.filter(row=>row.skillName?.startsWith('verified-')).length,6)
   assert.equal(rows.filter(row=>row.skillName?.startsWith('ordinary-')).length,2)
   assert.equal(wide.body.checkpoint,narrow.body.checkpoint+'.r')
   assert.ok(wide.body.resourceProof);assert.equal(narrow.body.resourceProof,undefined)

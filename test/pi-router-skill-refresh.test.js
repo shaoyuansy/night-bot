@@ -44,7 +44,7 @@ test('retrospective skill publication during Router assessment preserves one adm
  const original=reflection.officialResources.bind(reflection)
  reflection.officialResources=async(skills,options)=>{
   const value=await original(skills,options)
-  if(value.has('learned-verify'))learnedScopes.set(options.scope.id,options.scope.metadata.runtimeOwner)
+  if(value.has('verify'))learnedScopes.set(options.scope.id,options.scope.metadata.runtimeOwner)
   if(armed&&!raced&&options.scope?.metadata.runtimeOwner==='conversation-router'){
    raced=true;entered.resolve();await release.promise
    await h.host.ctx.agents.withoutInitiator(()=>reflection.review({store:h.store,ownerActorId:'owner',model:h.config.model},completionEvent))

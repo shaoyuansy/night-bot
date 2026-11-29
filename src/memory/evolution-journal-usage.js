@@ -41,6 +41,10 @@ export async function queryEvolutionUsage({application, sessionPersistence, allo
     const key = JSON.stringify([resource.provider, resource.name]), path = pathKey(resource.path)
     if (!skillsByName.has(key)) skillsByName.set(key, [])
     skillsByName.get(key).push(resource)
+    if(resource.provider==='learned'&&typeof resource.historicalName==='string'){
+      const alias=JSON.stringify([resource.provider,resource.historicalName])
+      if(alias!==key){if(!skillsByName.has(alias))skillsByName.set(alias,[]);skillsByName.get(alias).push(resource)}
+    }
     if (path) {if (!skillsByPath.has(path)) skillsByPath.set(path, []); skillsByPath.get(path).push(resource)}
   }
   const items = Object.create(null), reasons = new Set()
@@ -55,7 +59,8 @@ export async function queryEvolutionUsage({application, sessionPersistence, allo
     if (value.provider === 'learned') {
       const scope = typeof value.content === 'string' && /^NIGHT_LEARNED_SCOPE=([^;\n]+);/m.exec(value.content)?.[1]
       if (!scope || !allowed.has(scope)) return
-      candidates = candidates.filter(r => !r.scopeToken || r.scopeToken === scope)
+      const markerKey=/^NIGHT_LEARNED_SCOPE=[^;\n]+;revision=\d+;key=([^;\n]+)/m.exec(value.content)?.[1]
+      candidates = candidates.filter(r => (!r.scopeToken || r.scopeToken === scope) && (!markerKey || !r.historicalName || markerKey===(r.learnedKey??r.name)))
     } else {
       const base = pathKey(value.resourceBase?.kind === 'directory' && value.resourceBase.path)
       if (!base) return
