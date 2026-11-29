@@ -38,6 +38,48 @@ export function sharedImportRequested(source,path){
  return named.length===1&&named[0]===path
 }
 
+// The Router interprets ordinary-language intent. These guards reject
+// clear non-instructions without requiring a canonical sentence structure.
+const quotedRequest=source=>/^\s*(?:[>「『“"《]|\x60\x60\x60)|(?:示例|例句|引用|翻译|改写|复述|假如|假设|如果|是否可以|能不能说)|\b(?:translate|rewrite|rephrase|quote|example|hypothetical|suppose|what if)\b/iu.test(source)
+const deniedRequest=source=>/(?:^|[，。；;\n])\s*(?:(?:请|先)\s*)?(?:不要|不用|不必|请勿|禁止|别|不能|不得)/u.test(source)||/(?:不要|不用|不必|请勿|禁止|先别|别|不能|不得)\s*(?:(?:把|将|帮我|给我|直接)\s*)?(?:发|转|传|入库|保存|发布|共享|存入|存到|执行|收录|记录|写入)|\b(?:do not|don't|never|not to)\s+(?:send|forward|attach|publish|save|store|execute)\b/iu.test(source)
+const unquotedRequest=source=>source.replace(/^[\t ]*>.*$/gmu,' ').replace(/(?:“[^”]*”|「[^」]*」|『[^』]*』|《[^》]*》|"[^"]*"|`[^`]*`)/gu,' ')
+export function sharedForwardRequested(source){
+ if(typeof source!=='string'||source.length>4096)return false
+ const scope=unquotedRequest(source).trim()
+ if(quotedRequest(scope)||deniedRequest(scope))return false
+ return /(?:发送|转发|发给我|发(?:一下|一份|这|那|到)|发来|把.+发(?:过来|给我|一下|来|到这里|到本群|[。.!！?？]?\s*$)|传给我|传到这里)|\b(?:send|forward|attach)\b/iu.test(scope)
+  &&!/(?:发|转|传)(?:送|发)?(?:给|到)\s*(?!(?:我(?:\s|[。.!！?？;；，,]|$)|这里|本群|本会话|当前会话|这[里个群]))[\p{L}\p{N}@]|\b(?:send|forward|attach)\b[^\n]*\bto\s+(?!me\b|this\s+(?:chat|conversation|group)\b)[\p{L}@]/iu.test(scope)
+}
+export function sharedKnowledgePublicationRequested(source,name,body){
+ if(typeof source!=='string'||Buffer.byteLength(source)>34000||!text(name)||typeof body!=='string'||!body.trim()||body.trim()!==body||Buffer.byteLength(body)>32768||containsSecret(name)||containsSecret(body))return false
+ const bodyAt=source.indexOf(body)
+ if(bodyAt<0)return false
+ // Evaluate intent/visibility outside the exact user-supplied text. Explicit
+ // trailing revocation still wins if a tool tried to include it in the body.
+ const originalCommand=source.slice(0,bodyAt)+' '+source.slice(bodyAt+body.length)
+ const command=unquotedRequest(originalCommand)
+ if(!originalCommand.includes(name)||/^\s*(?:[>「『“"《]|\x60\x60\x60)/u.test(source)||quotedRequest(command)||deniedRequest(command)||/(?:^|[。；;\n])\s*(?:不要(?:入库|保存|执行|共享)|不用(?:入库|保存)|先别(?:入库|保存))\s*[。！？.!?]?\s*$/u.test(body)||/(?:仅|只)(?:在|给)?本群|只在本会话|不要共享|不公开|private only|only in this chat/iu.test(command))return false
+ return /(?:知识库|knowledge[- ]base)/iu.test(command)
+  &&/(?:新建|创建|添加|录入|写入|发布|保存|存入|存到|收入|收录|放进|放到|整理成|记到|记录|留档|归档)|\b(?:publish|save|store|add|archive|record)\b/iu.test(command)
+}
+function statedForwardVersion(source){
+ const matches=[...source.matchAll(/(?:第\s*([1-9]\d*)\s*版|版本\s*([1-9]\d*)|\b(?:version\s+|v)([1-9]\d*)\b)/giu)]
+ const versions=[...new Set(matches.map(match=>Number(match[1]??match[2]??match[3])))]
+ check(versions.length<2&&versions.every(versionOf),'FORWARD_AMBIGUOUS')
+ return versions[0]
+}
+function forwardNameMentioned(source,name){
+ const match=key(name)
+ if(!match)return false
+ let i=source.indexOf(match)
+ while(i!==-1){
+  const first=match[0],last=match.at(-1),before=source[i-1],after=source[i+match.length]
+  if(!(/[a-z0-9]/i.test(first)&&before&&/[a-z0-9._-]/i.test(before))&&!(/[a-z0-9]/i.test(last)&&after&&/[a-z0-9._-]/i.test(after)))return true
+  i=source.indexOf(match,i+1)
+ }
+ return false
+}
+
 /** Host-only, instance-bound repository. No task or channel path is a lookup
  * key. Records are shared inside the instance; even old versions honor withdrawal. */
 export function openSharedResources({dbPath,instanceId}){
@@ -229,6 +271,34 @@ export function openSharedResources({dbPath,instanceId}){
    return {result,...previous?{duplicate:true}:{},...returnedBytes?{bytes:returnedBytes}:{}}
   }catch(error){db.exec('ROLLBACK');throw error}
  }
+ function resolveNaturalForward(input,selection,{operation,source}){
+  check(sharedForwardRequested(input),'FORWARD_REQUEST_REQUIRED')
+  const previous=db.prepare("SELECT source,result FROM shared_audit WHERE operation=? AND action='forward'").get(operation)
+  if(previous){
+   const origin=JSON.parse(previous.source)
+   check(origin.sourceId===source.sourceId&&origin.version===source.version,'FORBIDDEN')
+   const file=JSON.parse(previous.result)
+   check(selection.id===file.id&&selection.version===file.version,'OPERATION_CONFLICT')
+   return {action:'forward',id:file.id,version:file.version}
+  }
+  const wanted=key(input),requested=statedForwardVersion(unquotedRequest(input)),results=new Map()
+  const add=(id,version)=>results.set(id+':'+version,{action:'forward',id,version})
+  for(const row of db.prepare('SELECT r.kind,v.body FROM shared_items r JOIN shared_versions v ON v.id=r.id AND v.version=COALESCE(?,r.version) WHERE r.withdrawn=0').iterate(requested??null)){
+   const candidate=JSON.parse(row.body),matches=fields=>fields.some(field=>forwardNameMentioned(wanted,field))
+   if(row.kind==='file'&&matches([candidate.name,candidate.fileName,candidate.id]))add(candidate.id,candidate.version)
+   if(row.kind==='knowledge'&&matches([candidate.name,candidate.id])){
+    check(candidate.links.length===1,'FORWARD_AMBIGUOUS')
+    const link=candidate.links[0],{entry}=inspect(link.id,link.version)
+    check(entry.kind==='file')
+    add(entry.id,entry.version)
+   }
+  }
+  check(results.size!==0,'NOT_FOUND')
+  check(results.size===1,'FORWARD_AMBIGUOUS')
+  const resolved=results.values().next().value
+  check(selection.id===resolved.id&&selection.version===resolved.version,'FORWARD_SELECTION_MISMATCH')
+  return resolved
+ }
  function verifyForwardReceipt(operation,{conversationId,sourceId,version:sourceVersion,sha256}){
   const receipt=db.prepare("SELECT actor,scope,source,result FROM shared_audit WHERE operation=? AND action='forward'").get(operation)
   check(receipt&&receipt.scope===conversationId,'FORBIDDEN')
@@ -249,5 +319,5 @@ export function openSharedResources({dbPath,instanceId}){
    bytes.length===file.size&&hex(bytes)===file.sha256&&file.sha256===result.file.sha256,'INTEGRITY')
   return {...result,verified:true,visibility:'bot-instance',originalDisposition:'retained'}
  }
- return {execute,verifyForwardReceipt,metadataForUpdate,verifyImport,close:()=>db.close()}
+ return {execute,resolveNaturalForward,verifyForwardReceipt,metadataForUpdate,verifyImport,close:()=>db.close()}
 }

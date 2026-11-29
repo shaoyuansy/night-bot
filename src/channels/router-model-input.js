@@ -52,7 +52,7 @@ export function routerModelBatch(row,inbox){
   const batch=[]
   let users=0
   for(const event of inbox){
-    if(batch.length&&[event.kind,batch[0].kind].some(kind=>['router.follow-up','router.self-check','router.self-check.completed','router.dependency-recheck'].includes(kind)))break
+    if(batch.length&&[event.kind,batch[0].kind].some(kind=>['router.follow-up','router.self-check','router.self-check.completed','router.dependency-recheck','router.reuse.result'].includes(kind)))break
     if(batch.length&&(event.kind==='operator.message')!==(batch[0].kind==='operator.message'))break
     if(batch.length&&(event.suppressChannelOutcome===true)!==(batch[0].suppressChannelOutcome===true))break
     if(['source.message','operator.message'].includes(event.kind)&&users>=15)break

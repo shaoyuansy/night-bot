@@ -1063,6 +1063,69 @@ test('scheduled self-check wakes the original idle execution without changing it
  assert.deepEqual(h.sent,[])
 })
 
+for(const standalone of [true,false])test('two-hour self-check can dispatch one needed peer with the original '+(standalone?'standalone':'channel')+' authorization',{timeout:nativeTestTimeout(45000)},async t=>{
+ let parent,workTurns=0,attempt=0,binding
+ const h=await residentRouterHost(t,body=>{
+  if(requestText(body).join('\n').includes('NIGHT_ROUTER_SELF_CHECK_REVIEW'))
+   return {text:'{"summary":"An independent fixture comparison is needed.","limitations":[]}'}
+  const router=requestEnvelope(body,'Router 请求：'),last=lastCall(body)
+  if(router){
+   if(last==='resident_router_settle')return {text:'Settled'}
+   const row=router.events[0]
+   if(row.kind==='router.self-check'&&!last&&row.selfCheck.taskIds.includes(parent?.taskId))
+    return call('resident_self_check_review',{eventId:row.id,taskIds:[parent.taskId]})
+   if(row.kind==='router.self-check.completed'&&attempt<3){
+    const [snap]=row.lookupResult.snapshots
+    const idx=attempt++
+    return call('resident_task_plan',{operationId:'add-auditor-'+idx,
+      selfCheck:{eventId:row.id,taskId:parent.taskId,expectedRequirementRevision:snap.requirementRevision,expectedControlRevision:snap.controlRevision},
+      dependencies:[],tasks:[{taskId:'self-check-peer-'+idx,title:'Independent fixture comparison',objective:'Check the fixture',
+        requirements:['Read the local fixture only'],handoff:'Independently compare the fixture; send evidence to the original task.',
+        workRole:'verification',reportsFinal:false,...idx===0?{sourceRefs:['unrelated-source']}:{} }]})
+   }
+   return settle(router)
+  }
+  const input=taskInput(body)
+  if(!input||last==='task_result')return {text:'Idle'}
+  if(input.task.taskId==='self-check-peer-1'){binding=input;return decision('Fixture independently checked')}
+  workTurns++
+  return call('task_result',{decision:{action:'blocked',summary:'Need independent comparison.',evidence:[],limitations:[]}})
+ },{config:{globalRouter:true},wrapStore(store){
+  return Object.create(store,{command:{value(action){
+   if(action.kind==='task.complete'&&action.args.binding.taskId!=='self-check-peer-1'){
+    const {binding,result}=action.args
+    return store.command({id:'first-idle-peer-result',kind:'task.wait',args:{binding,...result,resultSource:'pi-task-result'}})
+   }
+   return store.command(action)
+  }}})
+ }})
+ const created=await h.service.createTask({requestId:'self-check-peer-parent',objective:'Verify the fixture',
+  ...standalone?{}:{channel:channelMessage('audit-needs-peer',{text:'Verify the fixture'})}})
+ await h.service.whenIdle()
+ parent=await h.query('task.get',{taskId:created.taskId})
+ assert.equal(parent.status,'active')
+ await h.service.routerSelfCheck(Date.now())
+ const clock=await h.query('router.self-check.clock')
+ await h.service.routerSelfCheck(clock.nextAt)
+ await import('./fixtures/resident-router-host.js').then(x=>x.eventually(()=>attempt===3&&binding,'self-check Work dispatch'))
+ await h.service.whenIdle()
+ const calls=h.results.filter(row=>row.name==='resident_task_plan')
+ assert.equal(calls.length,3)
+ assert.equal(calls[0].result.isError,true)
+ assert.equal(calls[1].result.isError,false)
+ assert.equal(calls[2].result.isError,true)
+ assert.match(JSON.stringify(calls[2].result),/ROUTER_SELF_CHECK_PEER_EXISTS/)
+ const helper=await h.query('task.get',{taskId:'self-check-peer-1'}),after=await h.query('task.get',{taskId:parent.taskId})
+ assert.deepEqual(helper.sourceRefs,parent.sourceRefs)
+ assert.equal(helper.groupId??null,parent.groupId??null)
+ assert.equal(helper.conversationId??null,parent.conversationId??null)
+ assert.equal(helper.ownerActorId,parent.ownerActorId)
+ assert.equal(helper.metadata.work.id,after.metadata.work.id)
+ assert.equal(helper.completion?.summary,'Fixture independently checked')
+ assert.equal(workTurns,1)
+ assert.deepEqual(h.sent,[])
+})
+
 test('three-session source review checks the team before the real Router reply is frozen',{timeout:nativeTestTimeout(55000)},async t=>{
   const evidence='Independent comparison: tickets A and B both reconcile to 117'
   let started=false,faultSent=false,checked=false,replied=false,inspection
@@ -1141,7 +1204,7 @@ test('a background Router can update and forget an existing memory without a hum
    if(step===2&&outcomes[0]?.persisted)return call('resident_memory_forget',{operationId:'drop-background-memory',topic,key,expectedRevision:2})
    return settle(router)
  },{config:{globalRouter:true}})
- await h.host.ctx.memory.store.remember(scope,{topic,key,text:'Initial procedure.',source:{sessionId:'seed',messageId:'seed'}})
+ await h.host.ctx.memory.store.remember(scope,{topic,key,text:'Summary: Initial procedure.\n\n**Why:** Preserve the original scope.\n\n**How to apply:** Recheck requirements before proceeding.',source:{sessionId:'seed',messageId:'seed'}})
  await h.service.routerSelfCheck(Date.now())
  const {nextAt}=await h.query('router.self-check.clock')
  await h.service.routerSelfCheck(nextAt)

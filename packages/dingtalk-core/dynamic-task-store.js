@@ -931,9 +931,10 @@ export async function openDynamicTaskStore({ dbPath, instanceId, initialize = fa
       for (const operation of ops(task.taskId)) if (operation.state === 'prepared') {
         operation.state = 'cancelled'; put('dynamic_operations', operation); releaseOperation(operation)
       }
-      saveTask(task);routerLedger.taskMutation(reactivated?'task.reopen':kind,task,{sameGoal:reactivated||a.sameGoal,previousRequirementRevision})
+      saveTask(task)
+      const reuseConversations=routerLedger.taskMutation(reactivated?'task.reopen':kind,task,{sameGoal:reactivated||a.sameGoal,previousRequirementRevision})
       wake(task.taskId, kind, { requirementRevision: task.requirementRevision, controlRevision: task.controlRevision }, `wake:${commandId}`)
-      return changed({ task })
+      return changed({task,...reuseConversations.length?{reuseConversations}:{}})
     }
     if(kind==='task.effect-reconciliation.prepare'){
       const receipt=record(a.receipt),payload=receipt.payload,task=get('dynamic_tasks',a.taskId)
@@ -2407,6 +2408,10 @@ export async function openDynamicTaskStore({ dbPath, instanceId, initialize = fa
           }
           saveTask(task)
           value.result.task = task
+        }
+        if(kind==='task.supplement'&&value.result.task?.metadata?.routerReuse){
+          const reuseConversations=routerLedger.endChangedReuse(value.result.task)
+          if(reuseConversations.length)value.result.reuseConversations=reuseConversations
         }
         if(['task.wait','task.revise','task.reopen','task.control','task.supplement'].includes(kind)&&value.result.task?.conversationId&&!args.webTaskInput)routerLedger.taskEvent({id:`task-changed:${id}`,kind:kind==='task.wait'?(args.action==='blocked'?'task.blocked':'task.waiting'):'task.changed',taskId:value.result.task.taskId,commandId:id,...kind==='task.wait'&&args.action==='blocked'?{result:clone(value.result.task.lastDecision),...(args.resultSource?{resultSource:args.resultSource}:{})}:{}})
         if(reassessStart) {

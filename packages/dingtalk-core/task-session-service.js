@@ -55,7 +55,7 @@ import { taskExecutionContext } from './execution-context.js'
 import { assertTaskContextSemantics } from './task-input-contract.js'
 import { projectTaskTimeline, readTaskLifecycle } from './task-execution-timeline.js'
 import { createTaskArtifactFiles,readTaskWorkFile } from './task-artifact-files.js'
-import { MAX_SHARED_FILE_BYTES,openSharedResources,parseSharedDirective,sharedImportRequested } from '../../src/shared-resources/store.js'
+import { MAX_SHARED_FILE_BYTES,openSharedResources,parseSharedDirective,sharedKnowledgePublicationRequested,sharedImportRequested } from '../../src/shared-resources/store.js'
 import { withTaskFileNotifications } from './task-final-delivery.js'
 export { taskExecutionContext } from './execution-context.js'
 
@@ -287,6 +287,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
     observerGroupPage?.sourceChanged(receipt.result?.source ?? args.source)
     for(const row of receipt.result?.dispositions??[]){const source=await query('source.get',{sourceId:row.sourceId});observerGroupPage?.sourceChanged(source)}
     for(const event of settledEvents)if(event.source)observerGroupPage?.sourceChanged(event.source)
+    for(const id of receipt.result?.reuseConversations??[])void kickGroup(id).catch(error=>recordRouterFailure(id,error))
     // 幂等收据保存的是当时快照；通知当前态须独立回读，不能用旧 prepared 覆盖已送达缓存。
     if (receipt.replayed && receipt.result?.notification)
       receipt.result.notification = await query('notification.get', { notificationId: receipt.result.notification.id })
@@ -556,10 +557,24 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
     const operation='shared-resource:'+hash([source.groupId,source.sourceId,source.version,...maintaining?[request.id]:[]])
     return shared.execute(principal,request,{source:attribution,operation,bytes}).result
   }
-  async function routerForwardShared(source,binding,exec,validate){
+  async function routerPublishShared(source,args,exec,validate){
     if(!shared)fail('SHARED_UNAVAILABLE')
-    const request=parseSharedDirective(source.text)
-    if(request?.action!=='forward')fail('SHARED_EXPLICIT_DIRECTIVE_REQUIRED')
+    const {name,body}=args
+    if(!sharedKnowledgePublicationRequested(source.text,name,body))fail('SHARED_PUBLICATION_REQUEST_REQUIRED')
+    const request={action:'publish',kind:'knowledge',name,body}
+    await sharedCurrentSource(source.sourceId,source.groupId,source.actorId,source.version)
+    await validate()
+    exec.signal.throwIfAborted()
+    if(ctx.get('permissionPresets')?.authorizeMemoryWrite(exec.agent)!==true)fail('SHARED_FORBIDDEN')
+    const principal={actorId:source.actorId,conversationId:source.groupId}
+    const operation='shared-publish:'+hash([source.groupId,source.sourceId,source.version])
+    const {result,duplicate}=shared.execute(principal,request,{source:{sourceId:source.sourceId,version:source.version},operation})
+    return {...result,ok:true,persisted:true,visibility:'bot-instance',...duplicate?{duplicate:true}:{}}
+  }
+  async function routerForwardShared(source,args,binding,exec,validate){
+    if(!shared)fail('SHARED_UNAVAILABLE')
+    const directive=parseSharedDirective(source.text)
+    if(directive&&directive.action!=='forward')fail('SHARED_FORWARD_REQUEST_REQUIRED')
     await sharedCurrentSource(source.sourceId,source.groupId,source.actorId,source.version)
     const principal={actorId:source.actorId,conversationId:source.groupId}
     const operation=forwardedPrefix+hash([source.groupId,source.sourceId,source.version])
@@ -567,7 +582,11 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
     if(!group||typeof transport?.sendFile!=='function'||typeof transport.readbackFile!=='function'
       ||transport.capabilities?.files&&!transport.capabilities.files.includes(group.type))fail('SHARED_FORWARD_UNAVAILABLE')
     channels.assertGroupTarget(source.groupId)
-    const forwarded=shared.execute(principal,request,{source:{sourceId:source.sourceId,version:source.version},operation})
+    await validate()
+    exec.signal.throwIfAborted()
+    const proof={sourceId:source.sourceId,version:source.version}
+    const request=directive??shared.resolveNaturalForward(source.text,args,{operation,source:proof})
+    const forwarded=shared.execute(principal,request,{source:proof,operation})
     const platformSource={requestId:operation,sessionId:binding.sessionId,groupId:source.groupId,messageId:source.messageId,messageVersion:source.version,sourceId:source.sourceId}
     const artifact=await deliveryFiles.register({platformSource,role:'shared-resource',fileName:forwarded.result.fileName,bytes:forwarded.bytes})
     await validate()
@@ -1327,7 +1346,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
     return registerResidentRouterTools(agentCtx,binding,{
     query,command,responsibilityFor,followUpGrantActive,correctMessage,startLookup:args=>readonlyLookups.submit(args),
     ...binding.global?{startSelfCheck:args=>readonlyLookups.submit({...args,operationId:'self-check-review:'+hash([args.selfCheckEventId,[...args.taskIds].sort()])}),learnFromSelfCheck,continueStandaloneSelfCheck}:{},
-    applyTaskAction:applyDirectTaskAction,maintainShared:shared?routerMaintainShared:undefined,importShared:shared?importReportedWorkFile:undefined,forwardShared:(source,exec,validate)=>routerForwardShared(source,binding,exec,validate),prepareReply:(args,exec)=>{if([...platformPages.values()].some(page=>page.consumed<page.total))fail('platform_task_pages_unread');return prepareDirectReply(args,exec)},
+    applyTaskAction:applyDirectTaskAction,maintainShared:shared?routerMaintainShared:undefined,importShared:shared?importReportedWorkFile:undefined,publishShared:shared?routerPublishShared:undefined,forwardShared:(source,args,exec,validate)=>routerForwardShared(source,args,binding,exec,validate),prepareReply:(args,exec)=>{if([...platformPages.values()].some(page=>page.consumed<page.total))fail('platform_task_pages_unread');return prepareDirectReply(args,exec)},
     platformQuery:async(groupId,args)=>{
       const key=JSON.stringify([args.state??'all',args.day??null,args.limit??50])
       let snapshot=platformPages.get(key)
