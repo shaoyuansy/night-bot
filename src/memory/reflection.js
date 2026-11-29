@@ -213,7 +213,7 @@ export default class Reflection extends Service {
   renderSkill(scope,key,value){
     return ['---','name: learned-'+key,'description: '+JSON.stringify(value.applicability),'---',
       this.skillMarker(scope,key,value),'',
-      ...value.origin==='router'?['Source message: '+value.source.messageId]:[],'',
+      ...value.origin==='router'?[(value.source.routerEventIds?'Source operation: ':'Source message: ')+value.source.messageId]:[],'',
       ...value.body!==undefined?[value.body]:value.guidance!==undefined?[value.guidance]:value.steps.map((step,i)=>(i+1)+'. '+step),''].join('\n')
   }
   skillMarker(scope,key,value){
@@ -294,7 +294,7 @@ export default class Reflection extends Service {
         return {receipt,prior,revision,targetRevision:revisionAt(state,targetKey),forgetGeneration:state.forgetGeneration??0}
       })
       let generated
-      if(action==='upsert'&&!before.receipt&&(!patch||edit.body!==undefined)){
+      if(action==='upsert'&&!before.receipt&&(!patch||edit.body!==undefined&&!args.directBodyEdit)){
         try{generated=await this.generateSkill({key:targetKey,candidate:content??{body:edit.body,applicability:edit.description??before.prior.applicability},...patch?{bodyEdit:true}:{},source,previous:before.prior?{body:before.prior.body,steps:before.prior.steps,applicability:before.prior.applicability,revision:before.revision}:null},{model:args.model,signal:args.signal??this.abort?.signal})}
         catch(error){await withLock(join(directory,'.lock'),async()=>{const state=await this.state(scope);state.generationFailures??={};state.generationFailures[operation]={inputHash,key,source,code:error.code??'SKILL_GENERATION_FAILED',at:new Date().toISOString()};await atomicWrite(join(directory,'state.json'),JSON.stringify(state,null,2)+String.fromCharCode(10))});throw error}
       }
@@ -313,7 +313,8 @@ export default class Reflection extends Service {
             const generation=await this.host.memory.store.transaction(scope,async state=>{await args.validate?.();state.mark();return ()=>state.meta.revision})
             await args.validate?.()
             if(action==='upsert'){
-              const value=patch?{...prior,applicability:edit.description??prior.applicability,...generated?{body:generated.body,generation:generated.generation}:{},...prior.origin==='router'?{source}:{},provenance:args.provenance,revision,updatedAt:now}:{...content,applicability:generated.description,body:generated.body,generation:generated.generation,signature:hash(JSON.stringify(content.steps)),supports:[],taskIds:[],memoryKeys:[],active:true,origin:'router',source,provenance:args.provenance,revision,updatedAt:now}
+              const origin=prior?.origin==='router'&&args.provenance?.routerMaintenance?prior.source:source
+              const value=patch?{...prior,applicability:edit.description??prior.applicability,...generated?{body:generated.body,generation:generated.generation}:edit.body!==undefined?{body:edit.body}:{},...prior.origin==='router'?{source:origin}:{},provenance:args.provenance,revision,updatedAt:now}:{...content,applicability:generated.description,body:generated.body,generation:generated.generation,signature:hash(JSON.stringify(content.steps)),supports:[],taskIds:[],memoryKeys:[],active:true,origin:'router',source:origin,...prior?.origins?{origins:prior.origins}:{},provenance:args.provenance,revision,updatedAt:now}
               if(prior)value.previous=contentSnapshot(this.renderSkill(scope,key,prior,generation).replace(/^NIGHT_LEARNED_SCOPE=[^\n]*\n?/gm,''),prior.revision,prior.updatedAt)
               if(targetKey!==key)delete state.skills[key]
               state.skills[targetKey]=value

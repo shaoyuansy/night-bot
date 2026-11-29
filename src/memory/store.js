@@ -255,7 +255,7 @@ export class MarkdownMemoryStore {
     if(!preserveBody){
       text=structured?checkedTextWithLimit(text,CONTENT_LIMIT):checkedText(text)
       if(structured&&Buffer.byteLength(text)>CONTENT_LIMIT)throw failure('MEMORY_TEXT_INVALID')
-      if(context&&structured&&text!==renderRouterMemory(context))throw failure('MEMORY_CONTEXT_CONTENT_CHANGED')
+      if((context?.version===2||context?.version===3)&&text!==renderRouterMemory(context))throw failure('MEMORY_CONTEXT_CONTENT_CHANGED')
     }
     checkedText(topic);checkedText(key)
     if(expiresAt!==undefined&&(!Number.isFinite(Date.parse(expiresAt))||Date.parse(expiresAt)<=this.now()||!/(Z|[+-]\d\d:\d\d)$/.test(expiresAt)))throw failure('MEMORY_EXPIRY_INVALID')
@@ -294,7 +294,7 @@ export class MarkdownMemoryStore {
       return ()=>({ok:true,entry:withoutPrevious(entry),revision:s.meta.revision,candidate})
     })
   }
-  async forget(scope,{topic,key,expectedRevision,source,validate,reconciliation}={}){
+  async forget(scope,{topic,key,expectedRevision,source,validate,reconciliation,provenance}={}){
     if(!label(topic)||!label(key))throw failure('MEMORY_RECORD_INVALID')
     return this.transaction(scope,async s=>{
       await validate?.()
@@ -307,7 +307,7 @@ export class MarkdownMemoryStore {
       for(const entry of [...entries,...s.candidates])if(entry.key===key&&(!entry.topic||entry.topic===topic))s.meta.forgotten.push(hash(entry.text))
       if(prior)entries.splice(entries.indexOf(prior),1)
       s.candidates=s.candidates.filter(e=>e.topic!==topic||e.key!==key)
-      if(reconciliation){s.meta.reconciliations??={};s.meta.reconciliations[reconciliation.id]={inputHash:reconciliation.inputHash,revision:prior?.revision};}
+      if(reconciliation){s.meta.reconciliations??={};s.meta.reconciliations[reconciliation.id]={inputHash:reconciliation.inputHash,revision:prior?.revision,...provenance?{source,provenance}:{}};}
       if(seen)s.meta.seen.push(seen)
       // Even a missing entry invalidates outstanding extraction generations.
       s.mark();return ()=>({ok:true,forgotten:!!prior,revision:s.meta.revision})

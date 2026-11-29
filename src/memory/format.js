@@ -153,7 +153,7 @@ export function buildRouterMemory(value,{actor,message,sources}={}){
   // 背景仅证明语义来源；本批维护来源始终单独绑定当前认证原消息。
   if(!evidence.some(item=>item.source==='message'&&item.sourceId===message.id&&item.quote===message.content.trim()))throw failure('MEMORY_SOURCE_QUOTE_REQUIRED')
   const context=checkedRouterContext({version:3,subject:{kind:input.appliesTo.kind,...input.appliesTo.kind==='actor'?{actor}:{},description:input.appliesTo.description},summary:input.summary,why:input.why,howToApply:input.howToApply,evidence})
-  return {context,text:renderRouterMemory(context)}
+  return {context,text:checkedMemoryContent(context)}
 }
 // Keep both the trigger and the distinguishing action in a bounded index line.
 export function reuseIndexCue({when,changes}){
@@ -168,6 +168,21 @@ export function renderMemoryContent({summary,why,howToApply,reuseCue}){
   // The ordinary index derives from the first paragraph; corrections replace it with the body.
   const lead=reuseCue===undefined?conclusion:checkedTextWithLimit(reuseCue,240)+'\n\n'+conclusion
   return ['Summary: '+lead,'**Why:** '+checkedText(why),'**How to apply:** '+checkedText(howToApply)].join('\n\n')
+}
+const sectionNames=['Summary:','**Why:**','**How to apply:**']
+export function isStructuredMemory(text){
+ const lines=text.split(String.fromCharCode(10)).map(line=>line.trim())
+ const sections=lines.filter(line=>sectionNames.some(heading=>line.startsWith(heading)))
+ return lines[0].startsWith(sectionNames[0])&&sections.length===sectionNames.length&&sectionNames.every((heading,index)=>sections[index].startsWith(heading)&&sections[index].slice(heading.length).trim())
+}
+export function checkedMemoryContent(content){
+ const result=renderMemoryContent(content)
+ if(!isStructuredMemory(result))throw failure('MEMORY_STRUCTURE_INVALID')
+ return result
+}
+export function routerAuthoredMemory(entry){
+ const id=entry.source?.sessionId??''
+ return entry.context?.version>=2||!!entry.provenance?.routerMaintenance||id==='router-global-v1'||/^router-[a-f0-9]{64}-g[1-9][0-9]*$/.test(id)
 }
 export function renderRouterMemory(context){
   if(context.version===3)return renderMemoryContent(context)

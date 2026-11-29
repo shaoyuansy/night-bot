@@ -25,7 +25,7 @@ export const residentOperationId=(conversationId,key)=>'router-operation:'+creat
 
 // Keep the prompt and the tool description on the same schedule contract.
 const scheduleModes='主动跟进和只读回报二选一：自己醒来推进用 router_follow_up（本渠道 local，明确要求各渠道时 authorized），不传 stopWhen 或 report_every_occurrence；只读回报省略 router_follow_up，只有要求持续核查指定任务直到完成时才用 stopWhen:{taskIds:[...]}，明确要每轮回报才设 report_every_occurrence=true。主动跟进不支持按任务完成自动停止；如果用户同时要求主动推进和自动停止，说明这个限制，不伪称已安排自动停止，也不把主动推进替换成只读回报。只在用户要后台核查、不指定或明确不要回报时，使用 delivery_mode=silent，内部结清而不发送；需要回原会话时使用 origin（默认）。'
-export function registerResidentRouterTools(agentCtx,binding,{query,command,responsibilityFor,applyTaskAction,prepareReply,correctMessage,forwardShared,importShared,platformQuery,platformSchedule,platformScheduleList,platformScheduleUpdate,platformScheduleDelete,platformConfig,startLookup,startSelfCheck,learnFromSelfCheck,continueStandaloneSelfCheck,followUpGrantActive=()=>false}){
+export function registerResidentRouterTools(agentCtx,binding,{query,command,responsibilityFor,applyTaskAction,prepareReply,correctMessage,forwardShared,importShared,maintainShared,platformQuery,platformSchedule,platformScheduleList,platformScheduleUpdate,platformScheduleDelete,platformConfig,startLookup,startSelfCheck,learnFromSelfCheck,continueStandaloneSelfCheck,followUpGrantActive=()=>false}){
   const {conversationId,generation}=binding
   const current=async exec=>{
     const state=await query('router.get',{conversationId})
@@ -57,14 +57,45 @@ export function registerResidentRouterTools(agentCtx,binding,{query,command,resp
     await current(exec)
     return original
   }
-  const learningMutation=run=>async(args,exec)=>{
-    try{return await run(exec.agent,await learningSource(args,exec),args,()=>learningSource(args,exec))}
-    catch(error){return {ok:false,code:error.code??'MEMORY_OPERATION_FAILED',...error.committed?{committed:true}:{}}}
-  }
   const currentEvents=async actor=>{
     const admitted=await actor.admission.current()
     const ids=new Set((admitted?.messages??[]).filter(packet=>packet.source?.kind==='conversation-router'&&packet.source.conversationId===conversationId&&packet.source.generation===generation).flatMap(packet=>packet.source.eventIds))
     return ids.size?(await query('router.batch-events',{conversationId,eventIds:[...ids]})).filter(event=>event.state==='pending'&&!event.sharedHold):[]
+  }
+  const sourceArgs=args=>['sourceId','messageVersion','sourceQuote'].some(field=>args[field]!==undefined)
+  const originalMutation=run=>async(args,exec)=>{
+    const validate=()=>learningSource(args,exec)
+    return run(exec.agent,await validate(),args,validate)
+  }
+  const maintenance=(run,legacy)=>async(args,exec)=>{
+    try{
+      if((args.content||args.installedId)&&sourceArgs(args))fail('ROUTER_MAINTENANCE_INVALID')
+      if(legacy&&(args.topic===STANDING_TOPIC||sourceArgs(args)))return await legacy(args,exec)
+      if(typeof args.operationId!=='string'||!args.operationId.trim()||args.operationId.length>256)fail('ROUTER_MAINTENANCE_OPERATION_REQUIRED')
+      const eligible=async()=>{
+        const events=[]
+        for(const event of await currentEvents(exec.agent)){
+          if(event.progressOnly||event.kind==='router.lookup.completed')continue
+          if(event.sourceId){
+            try{const item=await source(event.sourceId,event.messageVersion);if(item.retracted||item.authorizationRevoked||item.triageHold||item.archiveRestoreHold)continue}
+            catch(error){if(['ROUTER_SOURCE_FORBIDDEN','ROUTER_SOURCE_STALE'].includes(error.code))continue;throw error}
+          }
+          events.push({id:event.id,kind:event.kind,...event.sourceId?{sourceId:event.sourceId,messageVersion:event.messageVersion}:{},...event.taskEventId?{taskEventId:event.taskEventId}:{}})
+        }
+        return events
+      }
+      exec.signal.throwIfAborted()
+      const events=await eligible(),validate=async()=>{
+        exec.signal.throwIfAborted()
+        const latest=await eligible()
+        if(!events.length||!events.every(event=>latest.some(item=>isDeepStrictEqual(item,event))))fail('ROUTER_MAINTENANCE_BATCH_STALE')
+        await current(exec)
+        exec.signal.throwIfAborted()
+      }
+      await validate()
+      const proof={conversationId,generation,sessionId:binding.sessionId,events}
+      return await run(exec.agent,proof,{...args,operationId:residentOperationId(conversationId,args.operationId)},validate,exec)
+    }catch(error){exec.signal.throwIfAborted();return {ok:false,code:error.code??'ROUTER_MAINTENANCE_FAILED',...error.committed?{committed:true}:{}}}
   }
   async function freshFileRequest(args,exec){
     const original=await learningSource(args,exec)
@@ -250,14 +281,17 @@ export function registerResidentRouterTools(agentCtx,binding,{query,command,resp
       return routerTaskReceipt(await applyTaskAction({...args,...handoff!==undefined?{handoff}:{},conversationId,generation,operationId:residentOperationId(conversationId,args.operationId),source:original}))
     }},
     {name:'resident_dependency_evaluate',description:'核对当前完成事件、验收与证据后评估依赖。只有satisfied且当前权限/版本有效才释放后续；continue/wait保持阻塞。',parameters:{type:'object',additionalProperties:false,required:['operationId','dependencyId','completionEventId','prerequisiteRequirementRevision','requirementRevision','controlRevision','arrangementRevision','decision','evidence'],properties:{operationId:string,dependencyId:string,completionEventId:string,prerequisiteRequirementRevision:integer,requirementRevision:integer,controlRevision:integer,arrangementRevision:integer,decision:{enum:['satisfied','continue','wait']},evidence:strings}},execute:args=>command('router.evaluate',{conversationId,generation,...args,operationId:residentOperationId(conversationId,args.operationId)})},
-    {name:'resident_memory_remember',description:'明确长期行为要求用topic=standing-instructions及instruction.text，逐字保留当前原话中的规则和条件，必填expectedRevision（新建0）。新建绑定当前作者。已存在的共享条目可按明确交办维护，不要求原作者，更新保留原适用范围。不能借此改安装级配置。普通偏好背景用memory，不自动升级成指令；两种正文输入恰选一种。先查目标，title改索引标题，indexSummary改一行场景与结论；提供这些字段时必填expectedRevision，可不传memory而保留正文。改名保留key和索引链接，不删除重建。结合上下文提炼简洁、可独立使用的记忆。memory.summary写结论/决定/偏好，why只写来源支持的原因（未说明则明确未说明），howToApply写具体用法和必要范围，三项必填。不写推测、假设、会话流水或通用免责声明。原话与引用只放evidence元数据，不重复铺进正文。sourceQuote为本批完整原话；evidence逐字摘录同会话可回查来源，sourceId/messageVersion指承载消息，source=quote指该消息引用内容；必须有message证据保留本批完整原话。appliesTo.kind=actor用于个人偏好，由Host绑定原作者；项目背景用context说明场景，作者不自动等于适用对象。核对来源不等于核验陈述。只有ok=true且persisted=true才可确认保存。',parameters:{type:'object',additionalProperties:false,required:['sourceId','messageVersion','topic','key','sourceQuote'],properties:{sourceId:string,messageVersion:integer,topic:string,key:string,title:{...string,maxLength:120},indexSummary:{...string,maxLength:240},memory:routerMemoryParameters,instruction:instructionInputParameters,sourceQuote:string,expiresAt:string,expectedRevision:{type:'integer',minimum:0}}},execute:learningMutation(async(actor,original,args,validate)=>{
+    {name:'resident_memory_remember',description:'主动更新已有普通记忆：按 topic/key 和 expectedRevision，填稳定 operationId；content 含 summary、why、howToApply，或仅填 title/indexSummary 改索引。不传人工来源，保留原适用对象。新建人工记忆用 memory 与当前 sourceId/messageVersion/sourceQuote（本批完整原文；evidence 逐字引用，appliesTo 区分个人与情景）。人类长期规则用 standing-instructions 与当前原话中的 instruction.text，保留原适用对象。只有 persisted=true 才能确认。',parameters:{type:'object',additionalProperties:false,required:['topic','key'],properties:{...identity,topic:string,key:string,title:{...string,maxLength:120},indexSummary:{...string,maxLength:240},content:{type:'object',additionalProperties:false,required:['summary','why','howToApply'],properties:{summary:string,why:string,howToApply:string}},memory:routerMemoryParameters,instruction:instructionInputParameters,sourceQuote:string,expiresAt:string,expectedRevision:{type:'integer',minimum:0}}},execute:maintenance((actor,proof,args,validate)=>{
+      if(args.memory!==undefined||args.instruction!==undefined||args.expiresAt!==undefined)fail('MEMORY_OPERATION_INVALID')
+      return agentCtx.get('memory').maintainRouterMemory(actor,proof,{...args,decision:'update'},validate)
+    },originalMutation(async(actor,original,args,validate)=>{
       const resolve=async()=>{const values=[];for(const ref of args.memory?.evidence??[]){const value=await source(ref.sourceId,ref.messageVersion);if(value.authorizationRevoked||value.triageHold||value.archiveRestoreHold)fail('ROUTER_SOURCE_STALE');values.push(value)}return values}
       const evidenceSources=await resolve()
       return agentCtx.get('memory').mutateChannelSource(actor,original,{...args,action:'remember'},async()=>{await validate();if(!isDeepStrictEqual(await resolve(),evidenceSources))fail('ROUTER_SOURCE_STALE')},evidenceSources)
-    })},
-    {name:'resident_memory_forget',description:'长期指令用topic=standing-instructions且必填expectedRevision；确认共享条目后直接删除，不要求原作者。Router判断记忆过时、错误或不再需要时直接删除，清理候选与派生学习内容。先读回确认目标topic/key和版本；当前原消息无需包含内部key或固定删除句式，sourceQuote必须为本批完整原话。成功后回读确认，不重放旧来源。',parameters:{type:'object',additionalProperties:false,required:['sourceId','messageVersion','topic','key','sourceQuote'],properties:{sourceId:string,messageVersion:integer,topic:string,key:string,sourceQuote:string,expectedRevision:{type:'integer',minimum:0}}},execute:learningMutation((actor,original,args,validate)=>agentCtx.get('memory').mutateChannelSource(actor,original,{...args,action:'forget'},validate))},
-    {name:'resident_skill_query',description:'读取Bot共享学习Skill的key、版本、来源与适用范围；提供key时读取步骤及理由，供Router判断新增、更新或删除。只读，不暴露私有文件路径，不包含安装项。查不到只表示不是已知学习 Skill。要修改实际安装的业务 Skill，按当前授权交 Work 识别并原位更新，不用此处创建同义项。',parameters:{type:'object',additionalProperties:false,properties:{key:string}},execute:async(args,exec)=>agentCtx.get('memory').readSkills(exec.agent,args)},
-    {name:'resident_skill_mutate',description:'由Router直接新增/更新(upsert)或删除(delete)Bot共享学习Skill，无需创建任务、等待复盘或先写experience。先query确认目标与expectedRevision；upsert提供steps（可调整的主要环节，不是严格执行清单）、reason、applicability作为候选；围绕下一次同类事项写清目标、信息来源、如何选分支与验证，以及正反场景；不能只记一次流水或要求先翻旧任务。已有同类受管 Skill 优先更新，遇错完善场景，不追加补丁脚本或严格夹具，Host实际加载内置skill-creator生成正文后发布；生成失败不得声称保存。编辑已有 Skill 时可用同一 upsert 传 newKey（变更 learned- 调用名）、description（索引描述和触发场景）或 body（完整正文候选，仍经 creator），仅提供要改的字段，未提供的保留；必须带已读取的 expectedRevision，不要同时传全量生成用的 steps、reason 或 applicability。内容标为模型指导而非权限。使用稳定operationId，sourceQuote为当前批次完整原话。只维护受控learned命名空间，不写安装模板、不执行脚本、不保存秘密；只有persisted=true才确认完成，duplicate不代表恢复已删除内容。',parameters:{type:'object',additionalProperties:false,required:['operationId','sourceId','messageVersion','action','key','sourceQuote'],properties:{...identity,action:{enum:['upsert','delete']},key:string,sourceQuote:string,steps:strings,reason:string,applicability:string,newKey:string,description:string,body:string,expectedRevision:{type:'integer',minimum:0}}},execute:learningMutation((actor,original,args,validate)=>agentCtx.get('memory').mutateChannelSkill(actor,original,{...args,operationId:residentOperationId(conversationId,args.operationId)},validate))},
+    }))},
+    {name:'resident_memory_forget',description:'直接删除已过时或错误的普通共享记忆，撤销候选和派生项。按 topic/key、expectedRevision 和稳定 operationId 提交，无需等待人工消息。删除人类长期规则仍核对当前真实交代，提交 sourceId/messageVersion/sourceQuote。',parameters:{type:'object',additionalProperties:false,required:['topic','key'],properties:{...identity,topic:string,key:string,sourceQuote:string,expectedRevision:{type:'integer',minimum:0}}},execute:maintenance((actor,proof,args,validate)=>agentCtx.get('memory').maintainRouterMemory(actor,proof,{...args,decision:'delete'},validate),originalMutation((actor,original,args,validate)=>agentCtx.get('memory').mutateChannelSource(actor,original,{...args,action:'forget'},validate)))},
+    {name:'resident_skill_query',description:'按 key 读取共享学习 Skill 的步骤和版本；传 inventory=true 查询当前 Bot 的安装 Skill，可用 key 按名称筛选。',parameters:{type:'object',additionalProperties:false,properties:{key:string,inventory:{type:'boolean'}}},execute:async(args,exec)=>agentCtx.get('memory').readSkills(exec.agent,args)},
+    {name:'resident_skill_mutate',description:'直接维护这个 Bot 的 Skill，无需新人工消息。用稳定 operationId。学习 Skill 按 key/expectedRevision 操作；已有项可精确修改 body、description 或 newKey；新稿用 steps/reason/applicability，由内置 skill-creator 起草。安装 Skill 按 installedId/expectedSha256 操作；upsert 可改 body 或 description，delete 只撤下入口。不要传文件路径或秘密。',parameters:{type:'object',additionalProperties:false,required:['operationId','action'],properties:{...identity,action:{enum:['upsert','delete']},key:string,installedId:string,expectedSha256:string,sourceQuote:string,steps:strings,reason:string,applicability:string,newKey:string,description:string,body:string,expectedRevision:{type:'integer',minimum:0}}},execute:maintenance((actor,proof,args,validate)=>agentCtx.get('memory').maintainRouterSkill(actor,proof,args,validate),originalMutation((actor,original,args,validate)=>agentCtx.get('memory').mutateChannelSkill(actor,original,{...args,operationId:residentOperationId(conversationId,args.operationId)},validate)))},
     {name:'resident_router_reply',description:'冻结并可靠发送澄清、进度或结果；任务附件须先query核对完成证据，再用taskDelivery显式选择该任务当前版本的已冻结 artifactIds；用户后来明确要已有文件，而结果只有已报告的 work/ 路径时，按原路径选择 reportedFiles，不重开任务、不猜文件、不同时传 artifactIds。群聊直接答复选真实问题来源；有任务进展时优先提及对应负责人或发起人，不用最新发言代替。绑定完成事件或附件的回复默认由Host提及同会话任务负责人。可用recipientActorIds显式选择同会话受信成员，空数组不提及；不按姓名猜ID，不默认通知所有参与人。直接答复和已绑定原提问的文字结论默认在渠道支持且受众包含原作者时引用；普通主动进展用task-update。明确要求引用可填写replyToSource=true。文字引用或任务结果绑定无效时，Host仍向当前会话发送普通正文；未核实的结果不登记为任务回报。绑定当前完成事件的冻结附件需要有效完成证据；后续回发 reportedFiles 只绑定本次有效请求；一般由原作者请求，原私聊实际唯一收件人是原任务作者时由 Host 核对可回发，不传参与者身份来替代权限。附件只引用父说明。冻结或接纳不代表送达；已有可核实阶段结论、必要澄清、实际阻塞或最终结果才回复；不发送仅收悉或查询计划，历史已冻结回复不重写或重发。'+attachmentReplyRule,parameters:{type:'object',additionalProperties:false,required:['operationId','sourceId','messageVersion','text'],properties:{...identity,teamReview:{type:'object',additionalProperties:false,required:['snapshotId','decision'],properties:{snapshotId:string,decision:{enum:['verified','limited']},evidence:{type:'array',maxItems:8,items:string},reason:{...string,maxLength:1024}},description:'团队异常验收：verified 引用汇报人本次记录的证据；limited 写实际未完成的范围。'},outcomeEventId:{...string,description:'只发文字时，完成和阻断都填当前结果的taskEventId；Host按结果去重。'},completionEventId:{...string,description:'仅交付当前完成事件的冻结附件时，与artifactIds一起填对应task.completed的taskEventId。后续回发已有原件不填完成事件；纯文字结果使用outcomeEventId。'},replyPurpose:{enum:['direct-answer','task-update'],description:'直接答复用 direct-answer，主动汇报进展用 task-update；已用 outcomeEventId 绑定原提问的文字结论，Host 按原消息和受众决定是否引用。不发送仅承接的收悉。'},text:replyText,recipientActorIds:{type:'array',items:{type:'string',minLength:1}},replyToSource:{type:'boolean',enum:[true],description:'尝试原生引用本次指定的原消息；文字回复在引用条件不满足时发普通正文，不改变指定受众。省略时由Host按渠道能力与受众决定。只作用于父说明；附件交付仍须校验绑定。'},taskDelivery:{type:'object',additionalProperties:false,required:['taskId','requirementRevision'],properties:{taskId:string,requirementRevision:integer,reportedFiles:{type:'array',minItems:1,maxItems:20,items:{type:'object',additionalProperties:false,required:['path','caption'],properties:{path:{type:'string',pattern:'^work/',maxLength:900},caption:{type:'string',minLength:1,maxLength:500}}}},artifactIds:{type:'array',minItems:1,maxItems:20,uniqueItems:true,items:{type:'string',pattern:'^[a-f0-9]{64}$'}}}}}},execute:async(args,exec)=>{const original=await source(args.sourceId,args.messageVersion);let completionBinding,completionId=args.completionEventId
       const selection=args.taskDelivery
       if(selection&&(!!selection.artifactIds===!!selection.reportedFiles||selection.reportedFiles&&new Set(selection.reportedFiles.map(file=>file.path)).size!==selection.reportedFiles.length))fail('TASK_DELIVERY_FILES_INVALID')
@@ -304,6 +338,14 @@ export function registerResidentRouterTools(agentCtx,binding,{query,command,resp
     {name:'platform_schedule_delete',description:'真实取消当前conversation已建排期，停止后续触发并阻止旧排期未发出的平台回复；返回cancelled才确认。不能撤回已经开始或完成的不可逆外发。',parameters:{type:'object',additionalProperties:false,required:['operationId','sourceId','messageVersion','scheduleId'],properties:{...identity,scheduleId:string}},execute:async args=>platformScheduleDelete({...args,source:await source(args.sourceId,args.messageVersion),conversationId,requestId:residentOperationId(conversationId,args.operationId)})},
     {name:'platform_schedule_submit',description:'创建平台定时事项：at 是一次性（须时区偏移），every_seconds 是固定周期（每10分钟用600），二者必须且只能选一项。'+scheduleModes+'不把周期降成一次或链式单次提醒。prompt 保留原范围和要求，不创建空检查任务。按回执分别确认定时和自动停止。',parameters:{type:'object',additionalProperties:false,required:['operationId','sourceId','messageVersion','title','prompt'],properties:{...identity,title:{type:'string',minLength:1,maxLength:120},prompt:{type:'string',minLength:1,maxLength:8000},at:string,every_seconds:{type:'integer',minimum:60},router_follow_up:{enum:['local','authorized'],description:'原用户要求 Bot 定时自己醒来并主动推进时填写；local 只跟进本渠道，authorized 仅限可核验同一身份的已授权渠道。普通定时汇报省略。'},delivery_mode:{enum:['origin','silent'],description:'silent 只在内部结清，不发往任何渠道；origin 回原会话。'},report_every_occurrence:{type:'boolean',description:'只有原消息明确要求每轮都回报或确认时才设为 true；要求每轮检查不等于要求每轮回复。'},stopWhen:{type:'object',additionalProperties:false,required:['taskIds'],properties:{taskIds:{type:'array',minItems:1,maxItems:30,items:string}}}}},execute:async args=>{const original=await source(args.sourceId,args.messageVersion);return platformSchedule({...args,source:original,conversationId,requestId:residentOperationId(conversationId,args.operationId)})}},
   ]
+  if(maintainShared){
+    tools.push({name:'resident_knowledge_query',description:'读取本 Bot 共享知识库的目录、搜索结果或指定 ID 和版本。文件只返回元数据，不外发。',
+      parameters:{type:'object',additionalProperties:false,required:['action'],properties:{action:{enum:['index','search','read']},id:string,version:integer,indexPath:strings,query:string,kind:{enum:['file','knowledge']},offset:{type:'integer',minimum:0},limit:integer}},
+      execute:(args,exec)=>maintainShared(exec.agent,{conversationId,generation,sessionId:binding.sessionId},args,()=>current(exec))})
+    tools.push({name:'resident_knowledge_mutate',description:'按 ID 和 expectedVersion 直接更新或撤下本 Bot 共享知识。只传要改的正文、名称、索引或关联；替换文件字节须选择本会话任务已报告的 work/ 文件和要求版本。撤下后旧引用也不能读取，历史审计保留。用稳定 operationId；不外发或删除任务原件。',
+      parameters:{type:'object',additionalProperties:false,required:['action','operationId','id','expectedVersion'],properties:{action:{enum:['update','withdraw']},operationId:string,id:string,expectedVersion:integer,name:string,topic:string,keywords:strings,indexPath:strings,body:string,links:{type:'array',items:{type:'object',additionalProperties:false,required:['id','version'],properties:{id:string,version:integer}}},knowledge:{type:'object',additionalProperties:false,required:['id','expectedVersion'],properties:{id:string,expectedVersion:integer}},file:{type:'object',additionalProperties:false,required:['taskId','requirementRevision','path'],properties:{taskId:string,requirementRevision:integer,path:{...string,pattern:'^work/'}}}}},
+      execute:maintenance(maintainShared)})
+  }
   if(forwardShared)tools.push({name:'resident_router_shared_forward',description:'只在当前用户发来明确的 /shared forward 指令时，由 Router 向该原会话发送指定版本的知识库原文件。不要交给执行会话代发。接纳不等于送达。',parameters:{type:'object',additionalProperties:false,required:['sourceId','messageVersion'],properties:{sourceId:string,messageVersion:integer}},execute:async(args,exec)=>{
     const validate=()=>learningSource(args,exec)
     return forwardShared(await validate(),exec,validate)
@@ -348,7 +390,7 @@ export function registerResidentRouterTools(agentCtx,binding,{query,command,resp
         if(args.eventIds.some(id=>!ids.has(id)))fail('ROUTER_OPERATOR_EVENT_FORBIDDEN')
         return command('router.settle',{conversationId,generation,...args,webOnly:true,operationId:residentOperationId(conversationId,args.operationId)})
       }
-      if(!['communication_guidance_read','resident_task_query','resident_source_query','resident_source_get','resident_reply_query','resident_skill_query','platform_task_query','platform_schedule_list','platform_config_query'].includes(tool.name))fail('ROUTER_OPERATOR_READ_ONLY')
+      if(!['communication_guidance_read','resident_task_query','resident_source_query','resident_source_get','resident_reply_query','resident_skill_query','resident_knowledge_query','platform_task_query','platform_schedule_list','platform_config_query'].includes(tool.name))fail('ROUTER_OPERATOR_READ_ONLY')
     }else if(tool.name==='resident_operator_reply')fail('ROUTER_OPERATOR_EVENT_FORBIDDEN')
     // A native wake reuses a scoped authorization; it never impersonates a
     // user, elevates a decision, or borrows a second channel's source.
@@ -398,7 +440,7 @@ export function registerResidentRouterTools(agentCtx,binding,{query,command,resp
     }
     const inspection=(await currentEvents(exec.agent)).find(selfCheckEvent)
     if(inspection){
-      if(['resident_task_plan','resident_task_lookup_async','platform_schedule_submit','platform_schedule_update','platform_schedule_delete','resident_memory_remember','resident_memory_forget','resident_skill_mutate','resident_router_shared_import','resident_router_shared_forward'].includes(tool.name))fail('ROUTER_SELF_CHECK_READ_SCOPE')
+      if(['resident_task_plan','resident_task_lookup_async','platform_schedule_submit','platform_schedule_update','platform_schedule_delete','resident_router_shared_import','resident_router_shared_forward'].includes(tool.name))fail('ROUTER_SELF_CHECK_READ_SCOPE')
       if(tool.name==='resident_task_action'&&!inspection.selfCheck.taskIds.includes(args.taskId))fail('ROUTER_SELF_CHECK_SCOPE')
       if(tool.name==='resident_router_reply'){
         const owner=await query('source.get',{sourceId:args.sourceId})
@@ -449,8 +491,14 @@ export function registerResidentRouterTools(agentCtx,binding,{query,command,resp
       // The current fresh call is not historical. Unresolved original operations
       // remain no-replay even if the model invents a new operationId.
       const unknown=unresolvedRouterCalls(history.slice(0,history.findLastIndex(message=>message.role==='assistant')))
+      const sameMaintenanceTarget=(name,prior)=>{
+        if(['resident_memory_remember','resident_memory_forget'].includes(name)&&['resident_memory_remember','resident_memory_forget'].includes(tool.name))return !!args.key&&prior.topic===args.topic&&prior.key===args.key
+        if(name!==tool.name)return false
+        if(name==='resident_skill_mutate')return args.installedId?prior.installedId===args.installedId:[prior.key,prior.newKey].some(key=>key&&(key===args.key||key===args.newKey))
+        return name==='resident_knowledge_mutate'&&!!args.id&&prior.id===args.id
+      }
       const distinctAuthenticatedAction=tool.name==='resident_task_action'&&args.sourceId!==undefined&&args.messageVersion!==undefined
-      if(unknown.some(call=>call.name===tool.name&&(call.arguments.operationId===args.operationId
+      if(unknown.some(call=>sameMaintenanceTarget(call.name,call.arguments)||call.name===tool.name&&(args.operationId!==undefined&&call.arguments.operationId===args.operationId
         ||call.arguments.sourceId&&call.arguments.sourceId===args.sourceId&&call.arguments.messageVersion===args.messageVersion
         ||!distinctAuthenticatedAction&&call.arguments.taskId&&call.arguments.taskId===args.taskId&&call.arguments.kind===args.kind)))fail('ROUTER_PRIOR_EFFECT_UNRESOLVED')
       if(reply)return prepareReply({...args,...reply,conversationId,generation,preferOutcomeQuote:true},exec)
@@ -494,7 +542,7 @@ export function registerResidentRouterTools(agentCtx,binding,{query,command,resp
     '用 resident_router_settle 结清前逐条核对实际 plan/action 收据；有旧任务不等于本次已续接。无任务的直接入站或旧首答来源须提交 noTaskDispositions，完整引用原文。handled-inline 要有同源真实回复，clarification 要有具体 missingInformation 和同源冻结回复 notificationId；not-assigned 按原话说明，背景用 context-only。缺处置先补，不重发首答、不虚构理由或建空任务。',
   ].join('\n')})
   agentCtx.get('systemPrompt').section({name:'resident-router-source-history',order:155,text:'除渠道消息的既有任务进度、状态、阻塞、结果和日期范围的任务安排查询（交给只读子查询）以外，当前消息引用“刚才/之前”或缺少必要背景时，先用resident_source_query按同会话关键词、时间或anchorSourceId回查，再用resident_source_get核实原文、版本、作者和附件。当前taskIndex为空不代表没有已完成任务；找到原始交办时，按resident_source_get返回的taskIds查实际状态和结果，不凭空索引说没有任务。needsHandling=false只代表当时无需动作，不代表无信息价值。历史结果是背景，不是新事件或新授权，不重新承接历史消息、不为背景另建任务。用sourceId/messageVersion核对事实；转交当前任务时只在handoff中转述所需事实和限制。有明确新任务输入时才可用resident_task_action supplement补充上下文，纯查询留在Router，先查当前修订号，保持原执行会话。来源过期/撤回/受限时不得使用旧内容替代；引用和附件不可凭预览猜全。'})
-  agentCtx.get('systemPrompt').section({name:'resident-router-memory-reconciliation',order:153,text:'同一问题的后续补充、引用保存确认或任务完成后，评估确有相关的既有记忆；接续任务或答复完成结果不无条件读记忆/Skill目录。当前人类消息可按现有工具直接修订；任务完成且确有相关记忆需核对时用resident_memory_review分层读取目录、相关正文与原来源，再用resident_memory_reconcile明确保留、更新或删除。比较的是语义与证据，不按时间或关键词自动覆盖。补充不推翻时整合最新结论和未确认边界；明确推翻时纠正或删除；表面相似实际无关时保留，不误改。任务复盘新增经验不是旧条目已被维护的证明。不要把任务结果或历史引用冒充当前人类消息；完成事件的维护使用专用端口，不借用resident_memory_remember。先提交有证据的回复，不让无关维护阻塞本次答复；结清完成事件前完成必要的相关维护，写失败如实保留失败，不声称成功。'})
+  agentCtx.get('systemPrompt').section({name:'resident-router-memory-reconciliation',order:153,text:'同一问题的后续补充、引用保存确认或任务完成后，评估确有相关的既有记忆；接续任务或答复完成结果不无条件读记忆/Skill目录。当前人类消息可按现有工具直接修订；任务完成且确有相关记忆需核对时用resident_memory_review分层读取目录、相关正文与原来源，再用resident_memory_reconcile明确保留、更新或删除。比较的是语义与证据，不按时间或关键词自动覆盖。补充不推翻时整合最新结论和未确认边界；明确推翻时纠正或删除；表面相似实际无关时保留，不误改。任务复盘新增经验不是旧条目已被维护的证明。不要把任务结果或历史引用冒充当前人类消息；需要绑定特定完成证据时用专用端口；也可直接用 resident_memory_remember 的 content 纠正。先提交有证据的回复，不让无关维护阻塞本次答复；结清完成事件前完成必要的相关维护，写失败如实保留失败，不声称成功。'})
   agentCtx.get('systemPrompt').section({name:'resident-router-inspection',order:154,text:'task.inspection 是 Host 发现当前执行失配或中断后的内部复核事件，不是交办或授权。用当前任务和已有收据做短判断；需要深查 Bot 自身执行记录时派异步后台；涉及业务数据、代码、线上日志或业务判断时派执行会话，即使只读。Router 不亲自调查。能安全推进就显式恢复原会话；决定停止就 control(cancelled) 并写具体原因。不要把无输出当卡死，不重复未决副作用。状态已经变化的旧事件只结清。历史 wait-overdue 若结清工具要求 inspectionReviews，按返回的当前修订号和 inspectionKey 记录历史处置；Host 不再扫描等待时长。'})
   agentCtx.get('systemPrompt').section({name:'resident-router-task-outcome',order:153,text:[
     '收到当前 task.completed 或 task.blocked，先对照原目标核对内部结果的证据和限制；内部结果不走对外回复规则。写结单正文前按 outcomeEventId 对照 taskOutcomeQuestions 的原问题与该事件结果；原问题是已有交办，不是本轮新指令。不要照搬内部摘要或 limitations 字段。按原问题写明已核实的对象与范围；按对方明确要求给必要依据；未要求时，只有影响当前答案或下一步的缺口才进入正文，不在末段罗列未测项。带 taskOutcomeReplies 绑定的 task.inspection 表示本轮技术停止，不是业务决定。若有具体、尚未尝试且获准的独立步骤，沿原会话推进；没有新依据不重复唤醒，明确被拒的请求不改写或换路重送。',
@@ -505,7 +553,7 @@ export function registerResidentRouterTools(agentCtx,binding,{query,command,resp
   ].join('\n')})
   if(correctMessage)agentCtx.get('systemPrompt').section({name:'resident-router-message-correction',order:149,text:'当前原作者要求纠正已发送的 Bot 消息时，先用引用中的确切 messageId 或 resident_reply_query 找准已送达原回复，再用 resident_router_correct_message。数字或措辞原地改，不另发；对象、渠道或实质内容错了，确认撤回后才重发。发错群时用确切的原通知编号或渠道消息 ID，在正确的已认证渠道接收交办；不跨渠道搜索或猜测对象。编辑或补发已安排就结清当前来源，无单独回复时用 context-only，理由记本次操作。不额外发一条更正说明；若操作确实受阻，只说卡点。'})
   agentCtx.get('systemPrompt').section({name:'resident-router-reply-style',order:149,text:[channelReplyWritingPrompt,routerReplyOutcomeRule,routerReplyFormatRule].join('\n')})
-  agentCtx.get('systemPrompt').section({name:'resident-router-memory',order:152,text:'Router是Bot的语义决策大脑，直接判断并完成记忆和学习Skill的新增、更新、删除。不要要求用户使用固定句首或重复授权；普通事实、背景后半句请求、纠正和遗忘都结合完整语境判断，不把关键词或引用命令当判断依据。短维护直接调用resident_memory_remember/forget或resident_skill_query/mutate，不创建空任务、不再调用授权判断模型、不为记忆强制创建Skill。先读现状与版本；记忆正文围绕一个可复用主题直接写清具体结论、决定或偏好，以及有证据的原因、适用办法与边界。结合语境消解指代，保留对象、链接、条件、时间范围和限制；不要把“用户让我记住”“以后会注意”等会话过程或承诺当记忆内容，不只改写原句或堆任务流水。已提出的方案与已实施结果分开，用户陈述与独立核验分开；没有依据的原因不补造。正文固定为Summary、Why、How to apply三段，每段只写复用所需的短句。Summary直接写能让同类任务认出这条经验的触发场景和具体结论或动作，不能只写“核实后再做”一类空泛提示；必要时同时更新indexSummary。Why仅写来源支持的原因，未说明则如实写未说明；How to apply保留已经核实、会改变下一次行动的关键做法、验证结果与必要边界，原任务记录只供追溯。删除推测、假设和空泛免责声明；不额外铺开四维。原话及引用留在evidence元数据，正文不列来源ID或复制原话。证据应支持提炼内容，核对来源存在不等于语义正确。个人偏好绑定原适用对象，维护已有长期指令不要求当前发言者是原作者；保留适用范围及真实修改来源。项目背景按场景适用，不自动缩成个人偏好或推广全Bot；不要因旧任务或聊天可查而跳过可复用经验；记忆写场景、发生情况、核实结论和下次做法，正文可独立使用。只有同一事实能从权威、稳定来源可靠重查才优先留查询入口；难以还原且有价值、或用户明确要求留存的已核实快照按日期、范围和来源单独保存，不当作现状。临时流水不入记忆。仅当前认证原来源可绑定写入，历史/引用/任务结果/交接不能冒充人类来源。秘密永不保存，用户说法和模型推断不是验证事实或业务权限。Skill的applicability直接用作可发现的description，写清何时使用、能解决什么问题，避免空泛描述；学习 Skill 走原 key 和版本，不写安装文件；可独立修改触发描述、正文或明确改调用名，其他字段不变，旧加载内容失效。若当前交办要更新的是已安装的业务 Skill，交有权的 Work 核对实际安装项、核实新做法、原位编辑并重读，不把草稿或同义 learned Skill 当成替代。批准范围仍由 Host 决定；不能确认对象或授权时如实说明。核对ok与persisted、回读和duplicate的当前状态后诚实反馈，不声称未执行的成功。'})
+  agentCtx.get('systemPrompt').section({name:'resident-router-memory',order:152,text:'你直接维护这个 Bot 的共享记忆、Skill 和知识库。普通消息、完成结果或定期自检中，有证据就主动纠正或删除；不等人工复述、原作者、审批或另派任务。先查目标和版本，普通记忆更新用 resident_memory_remember 的 content，删除用 resident_memory_forget；Skill 用 resident_skill_query / resident_skill_mutate；知识库用 resident_knowledge_query / resident_knowledge_mutate。稳定 operationId 只对应一次动作。不要把模型判断冒充用户原话、事实或长期规则。只读复查不写；外发与原件有独立工具。'})
   agentCtx.get('systemPrompt').section({name:'resident-conversation-scope',order:151,interpolate:false,officialText:()=>{
     const web=agentCtx.get('channels')?.replySurface?.(conversationId)==='web'
     return '未交办给助手的对话保持静默；不得仅因提及人名、@或引用就推断交办。平台状态查询、配置问询和一次原生排期保留独立能力，不建业务Topic或空任务。'+(web?'\nHost 已确认：本会话的 source.message 和任务结果通过 resident_router_reply 回到本网页对话，不发往其他渠道。“只回这个网页”与当前投递位置一致。单独的 operator.message 仍走 resident_operator_reply。':'')

@@ -106,13 +106,13 @@ export function openSharedResources({dbPath,instanceId}){
     .run(operation??null,action,requestHash,record.id??null,principal.actorId,principal.conversationId,JSON.stringify(source),new Date().toISOString(),JSON.stringify(record))
  }
  const metadata=({body,links,...rest})=>rest
- function execute(principal,args,{source,operation,bytes}={}){
+ function execute(principal,args,{source,operation,bytes,patchExisting=false}={}){
   check(identity(principal?.actorId)&&identity(principal?.conversationId),'AUTHORITY_REQUIRED')
   check(args&&actions.has(args.action)&&source&&typeof source==='object','INVALID')
   check(source&&Buffer.byteLength(JSON.stringify(source))<=8192,'INVALID')
   const {action,id}=args
   if(['publish','import','update','withdraw','forward'].includes(action))check(identity(operation),'OPERATION_REQUIRED')
-  const requestHash=hex(JSON.stringify([principal.actorId,principal.conversationId,args,bytes?hex(bytes):null]))
+  const requestHash=hex(JSON.stringify([principal.actorId,principal.conversationId,args,bytes?hex(bytes):null,...patchExisting?[true]:[]]))
   db.exec('BEGIN IMMEDIATE')
   try{
    const previous=operation&&db.prepare('SELECT request_hash,result,resource_id,action FROM shared_audit WHERE operation=?').get(operation)
@@ -183,7 +183,15 @@ export function openSharedResources({dbPath,instanceId}){
     const row=creating?null:current(id,args.expectedVersion)
     const kind=row?.kind??args.kind,resourceId=row?.id??randomUUID(),n=(row?.version??0)+1
     check(args.kind===undefined||args.kind===kind)
-    const value=content(args,bytes,kind,resourceId,n,source)
+    let value
+    if(patchExisting){
+     check(!creating)
+     const {entry}=inspect(id,args.expectedVersion)
+     const {name,topic,keywords,indexPath,body,links,fileName}=entry
+     const retained=kind==='file'&&bytes===undefined?Buffer.from(db.prepare('SELECT bytes FROM shared_versions WHERE id=? AND version=?').get(id,row.version).bytes??[]):undefined
+     if(retained){check(retained.length===entry.size&&hex(retained)===entry.sha256,'INTEGRITY');bytes=retained}
+     value=content({name,topic,keywords,indexPath,body,links,fileName,...args},bytes,kind,resourceId,n,source)
+    }else value=content(args,bytes,kind,resourceId,n,source)
     let knowledge
     if(args.knowledge!==undefined){
      check(!creating&&kind==='file'&&onlyKeys(args.knowledge,['id','expectedVersion']))
@@ -218,7 +226,7 @@ export function openSharedResources({dbPath,instanceId}){
    }
    if(!previous&&action!=='audit')audit(principal,action,metadata(result),source,operation,requestHash)
    db.exec('COMMIT')
-   return {result,...returnedBytes?{bytes:returnedBytes}:{}}
+   return {result,...previous?{duplicate:true}:{},...returnedBytes?{bytes:returnedBytes}:{}}
   }catch(error){db.exec('ROLLBACK');throw error}
  }
  function verifyForwardReceipt(operation,{conversationId,sourceId,version:sourceVersion,sha256}){
