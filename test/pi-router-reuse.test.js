@@ -9,14 +9,14 @@ const lastCall=body=>body.messages.at(-1)?.role==='tool'?body.messages.findLast(
 const settle=(batch,args={})=>call('resident_router_settle',{operationId:'settle:'+batch.events.map(event=>event.id).join(','),eventIds:batch.events.map(event=>event.id),...args})
 const done=(summary,evidence=[])=>call('task_result',{decision:{action:'complete',summary,evidence,limitations:[]}})
 
-for(const mode of ['projection','fallback','cancel'])test('cross-channel task reuse '+({projection:'sends isolated results to both audiences',fallback:'returns a safe no-shareable-result notice',cancel:'notifies the other request after the original Work is cancelled'}[mode]),{timeout:nativeTestTimeout(40000)},async t=>{
-  const publish=mode==='projection'
+for(const mode of ['projection','same-first','same-later','transfer','cancel'])test('cross-channel task reuse '+({projection:'sends isolated results to both audiences','same-first':'lets Router reply only to the original source for the same person','same-later':'lets Router reply only to the later source for the same person',transfer:'moves the pending replies when another Work takes over the report',cancel:'notifies the other request after the original Work is cancelled'}[mode]),{timeout:nativeTestTimeout(40000)},async t=>{
+  const same=mode.startsWith('same-'),sendA=mode!=='cancel'&&mode!=='same-later',sendB=mode!=='same-first'
   const key='status panel: staging / current / public service availability'
   const privateSource='A-ONLY-source-marker'
   const privateEvidence='A-ONLY-private-evidence'
   const shared='公共状态页确认测试服务可用。'
-  const resultId='reusable-a',runs=[],answered=new Set(),requestsB=[]
-  let startA,finishA,linked=false,queryChecked=false,privateRejected=false
+  const resultId='reusable-a',finalId=mode==='transfer'?'share-verifier':resultId,runs=[],answered=new Set(),requestsB=[]
+  let startA,finishA,linked=false,queryChecked=false
   const aStarted=new Promise(resolve=>{startA=resolve}),aFinish=new Promise(resolve=>{finishA=resolve})
   t.after(finishA)
   const h=await residentRouterHost(t,async body=>{
@@ -25,14 +25,20 @@ for(const mode of ['projection','fallback','cancel'])test('cross-channel task re
       const work=taskInput(body)
       if(!work)return {text:'Idle'}
       if(last==='task_result')return {text:'Work done'}
-      runs.push(work.task.taskId)
-      if(work.task.taskId===resultId){startA();await aFinish;return done('Public service available', [privateEvidence])}
+      if(!runs.includes(work.task.taskId))runs.push(work.task.taskId)
+      if(work.task.taskId===resultId){
+        startA();await aFinish
+        if(mode==='transfer'){
+          if(last==='task_peer_request')return call('task_peer_wait',{receiptId:JSON.parse(body.messages.at(-1).content).receiptId})
+          if(work.peerMessages?.length||last==='task_peer_wait')return done('Source checked')
+          return call('task_peer_request',{role:'verification',requestId:'reuse-verifier',text:'Check public availability and own the final report.'})
+        }
+        return done('Public service available',[privateEvidence])
+      }
+      if(work.task.taskId===finalId)return done('Public service available',[privateEvidence])
       return done('Distinct production probe finished')
     }
-    if(last==='resident_router_settle'){
-      if(!body.messages.at(-1)?.content?.includes('ROUTER_REUSE_PROJECTION_INVALID'))return {text:'Router settled'}
-      privateRejected=true
-    }
+    if(last==='resident_router_settle')return {text:'Router settled'}
     const reuse=input.events.find(row=>row.kind==='router.reuse.result')
     if(reuse){
       requestsB.push(requestText(body).join('\n'))
@@ -67,50 +73,64 @@ for(const mode of ['projection','fallback','cancel'])test('cross-channel task re
         reusableObjective:source.messageId==='c'?key.replace('staging','production'):key,relatedSubject:'public service status panel',
         tasks:[{taskId,title:'Read public status',objective:'Verify service availability',requirements:['Read public status, no write'],handoff:'Verify public service availability from public status.',workRole:'investigation',reportsFinal:true}],dependencies:[]})
     }
+    const peer=input.events.find(row=>row.kind==='task.peer.request')
+    if(peer&&mode==='transfer'){
+      if(last==='resident_task_plan')return settle(input)
+      const origin=peer.taskEvent.request
+      return call('resident_task_plan',{operationId:'transfer-report',peerRequestEventId:peer.id,sourceId:origin.sourceId,messageVersion:origin.messageVersion,
+        dependencies:[],tasks:[{taskId:finalId,title:'Verify the status',objective:'Confirm service availability',requirements:[],
+          handoff:'Check the public status and report the complete result.',workRole:'verification',reportsFinal:true}]})
+    }
     const outcome=input.events.find(event=>event.kind==='task.completed')
-    if(outcome?.taskId===resultId){
-      if(!answered.has(outcome.id)){
+    if(outcome?.taskId===finalId){
+      const state=requestText(body).flatMap(x=>x.split('\n')).find(line=>line.startsWith('{"asOf":')&&line.includes('taskOutcomeReplies'))
+      const view=JSON.parse(state),choice=view.reusableOutcomes.find(x=>x.eventId===outcome.id)
+      assert.equal(choice.audiences.length,1)
+      assert.equal(choice.original.actorId===choice.audiences[0].actorId,same)
+      if(sendA&&!answered.has(outcome.id)){
         answered.add(outcome.id)
-        const state=requestText(body).flatMap(x=>x.split('\n')).find(line=>line.startsWith('{"asOf":')&&line.includes('taskOutcomeReplies'))
-        const view=JSON.parse(state)
-        assert.deepEqual(view.reusableOutcomes,[outcome.id])
         return call('resident_router_reply',{...view.taskOutcomeReplies[0],replyPurpose:'task-update',text:'原渠道排查完成。'})
       }
-      // The ledger rejects literal private evidence before freezing a B projection.
-      if(publish&&!privateRejected)return settle(input,{sharedOutcomes:[{eventId:outcome.id,text:privateEvidence}]})
-      return settle(input,publish?{sharedOutcomes:[{eventId:outcome.id,text:shared}]}:{})
+      return settle(input,{sharedOutcomes:[{eventId:outcome.id,replyOriginal:sendA,replies:sendB?[{audienceId:choice.audiences[0].id,text:shared}]:[]}]})
+    }
+    if(outcome?.taskId==='distinct-c'&&!answered.has(outcome.id)){
+      answered.add(outcome.id)
+      const state=requestText(body).flatMap(x=>x.split('\n')).find(line=>line.startsWith('{"asOf":')&&line.includes('taskOutcomeReplies'))
+      return call('resident_router_reply',{...JSON.parse(state).taskOutcomeReplies[0],replyPurpose:'task-update',text:'生产环境排查完成。'})
     }
     return settle(input)
   },{config:{globalRouter:true,maxConcurrentTasks:2},channelIds:['resident-fixture','another'],transportCapabilities:{quotedReplies:['chat-room'],standaloneMarkdown:true}})
   const a=channelMessage('a',{text:'请检查测试环境公共状态页是否显示服务可用。'+privateSource,conversationName:'A-only title'})
-  const b=channelMessage('b',{channelId:'another',senderId:'bob',text:'测试环境的公共状态页能确认服务现在可用吗？'})
-  const c=channelMessage('c',{channelId:'another',senderId:'bob',text:'请检查生产环境公共状态页是否显示服务可用。'})
+  const b=channelMessage('b',{channelId:same?'resident-fixture':'another',conversationId:'other-room',senderId:same?'alice':'bob',text:'测试环境的公共状态页能确认服务现在可用吗？'})
+  const c=channelMessage('c',{channelId:b.channelId,conversationId:b.conversationId,senderId:b.senderId,text:'请检查生产环境公共状态页是否显示服务可用。'})
   await h.receive(a)
   await Promise.race([aStarted,eventually(async()=>runs.includes(resultId),'first execution started')])
   await h.receive(b)
   await eventually(async()=>linked&&queryChecked,'subscriber joined and could not read foreign task')
   await h.receive(c)
   await eventually(async()=>runs.includes('distinct-c'),'different scope dispatched separately')
-  assert.equal(h.sent.length,0)
+  assert.ok(h.sent.every(row=>row.replyToMessageId==='c'))
   if(mode==='cancel'){
     await h.receive(channelMessage('cancel',{text:'停止刚才的测试环境公共状态页排查。'}))
     await eventually(async()=>(await h.query('task.get',{taskId:resultId})).control==='cancelled','original Work cancelled')
   }
   finishA()
   await h.service.whenIdle()
-  assert.deepEqual(runs.sort(),['distinct-c',resultId].sort())
+  assert.deepEqual(runs.sort(),['distinct-c',resultId,...mode==='transfer'?[finalId]:[]].sort())
   assert.equal(await h.query('task.get',{taskId:'must-not-create-b'}),null)
   const aid=h.host.ctx.channels.identity(a).sessionId,bid=h.host.ctx.channels.identity(b).sessionId
-  assert.deepEqual((await h.query('task.list',{groupId:aid})).map(row=>row.taskId),[resultId])
+  assert.deepEqual((await h.query('task.list',{groupId:aid})).map(row=>row.taskId).sort(),[resultId,...mode==='transfer'?[finalId]:[]].sort())
   assert.deepEqual((await h.query('task.list',{groupId:bid})).map(row=>row.taskId),['distinct-c'])
   assert.equal((await h.query('task.get',{taskId:resultId})).sourceRefs.length,mode==='cancel'?2:1)
-  assert.equal(privateRejected,publish)
   assert.ok(requestsB.length)
   for(const message of requestsB)assert.doesNotMatch(message,/A-ONLY|A-only title/)
-  assert.deepEqual(h.sent.map(({channelId,replyToMessageId,text})=>[channelId,replyToMessageId,text]),[
-    ...mode!=='cancel'?[['resident-fixture','a','原渠道排查完成。']]:[],
-    ['another','b',publish?shared:mode==='cancel'?'排查已停止，本渠道没有可共享的结论。':'排查已结束，本渠道没有可共享的结论。'],
-  ])
+  const expected=[
+    ...(sendA?[['resident-fixture','a','原渠道排查完成。']]:[]),
+    ...(sendB?[[b.channelId,'b',mode==='cancel'?'排查已停止，本渠道没有可共享的结论。':shared]]:[]),
+    [c.channelId,'c','生产环境排查完成。'],
+  ]
+  assert.deepEqual(h.sent.map(({channelId,replyToMessageId,text})=>[channelId,replyToMessageId,text]).sort(),expected.sort())
   await h.restart();await h.service.whenIdle()
-  assert.equal(h.sent.length,mode==='cancel'?1:2)
+  assert.equal(h.sent.length,expected.length)
+
 })

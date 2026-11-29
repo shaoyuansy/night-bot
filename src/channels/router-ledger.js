@@ -156,33 +156,44 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
     const text=task.control==='cancelled'?'排查已停止，本渠道没有可共享的结论。':'原排查范围已经变化，本渠道没有可共用的结论。'
     return publishReuseAudiences(reuseAudiences(task.taskId),`changed:${task.requirementRevision}:${task.contextRevision}:${task.controlRevision}`,text,true)
   }
-  function queueReuseOutcomes(row,event,requested){
+  function currentReuseAudiences(task){
+    const record=task?.metadata?.routerReuse
+    if(!record||!reusableTask(task,record))return []
+    return reuseAudiences(task.taskId).filter(a=>{
+      const source=read('sources',a.sourceId,true)
+      return a.requirementRevision===record.requirementRevision&&a.contextRevision===record.contextRevision
+        &&activeChannelSource(source,a.conversationId)&&source.version===a.messageVersion&&source.actorId===a.actorId
+    })
+  }
+  function queueReuseOutcomes(row,event,decision){
     if(!row.trackOutcome)return []
-    const muted=row.suppressChannelOutcome||event?.suppressChannelOutcome
-    if(muted&&requested!==undefined)fail('ROUTER_REUSE_PROJECTION_INVALID')
-    const task=read('tasks',row.taskId,true), record=task?.metadata?.routerReuse
-    if(!record||!reusableTask(task,record)||!currentOutcomeBinding(task,event,row.conversationId))return []
-    const audiences=reuseAudiences(task.taskId)
-      .filter(a=>a.requirementRevision===record.requirementRevision&&a.contextRevision===record.contextRevision)
+    const task=read('tasks',row.taskId,true)
+    if(!currentOutcomeBinding(task,event,row.conversationId))return []
+    const audiences=currentReuseAudiences(task),groups=new Set()
     if(!audiences.length)return []
-    const origin=read('sources',record.sourceId,true)
-    let text=event.kind==='task.completed'?'排查已结束，本渠道没有可共享的结论。':'排查暂时受阻，本渠道没有可共享的具体信息。'
-    if(requested!==undefined){
-      if(typeof requested!=='string'||!requested.trim()||requested.length>1200||!activeChannelSource(origin,row.conversationId)
-        ||origin.version!==record.sourceVersion)fail('ROUTER_REUSE_PROJECTION_INVALID')
-      // Prevent literal copies of the private inputs/receipts, even if the
-      // model mistakenly tries to use them as its independent summary.
-      const evidence=event.result?.evidence??[],artifacts=event.result?.artifactFiles??[]
-      const privateLiterals=[origin.text,origin.senderName,origin.quote?.text,
-        ...evidence.flatMap(item=>typeof item==='string'?[item]:['ref','path','id','summary'].map(key=>item?.[key])),
-        ...artifacts.flatMap(item=>[item?.path,item?.name,item?.id,item?.sha256])]
-      if(privateLiterals.some(value=>typeof value==='string'&&value.trim().length>=4&&requested.includes(value.trim())))
-        fail('ROUTER_REUSE_PROJECTION_INVALID')
-      assertNoConversationReplySecrets(requested)
-      assertConversationReply(requested,[task.taskId,origin.sourceId,origin.groupId,origin.actorId,origin.messageId])
-      text=requested.trim()
+    const selected=new Map((decision?.replies??[]).map(reply=>[reply.audienceId,reply.text]))
+    for(const audience of audiences){
+      const text=selected.get(audience.id)
+      if(text!==undefined){
+        for(const id of publishReuseAudiences([audience],event.id,text,event.kind==='task.completed'))groups.add(id)
+      }else if(event.kind==='task.completed'){
+        audience.outcomeQueued=true
+        write('reuse_audiences',audience)
+      }
     }
-    return publishReuseAudiences(audiences,event.id,text,event.kind==='task.completed')
+    return [...groups]
+  }
+  function transferReuse(previous,next){
+    const record=previous.metadata?.routerReuse
+    if(!record||!reusableTask(previous,record))return
+    const requirementRevision=next.requirementRevision,contextRevision=next.contextRevision??0
+    next.metadata.routerReuse={...record,requirementRevision,contextRevision}
+    for(const audience of reuseAudiences(previous.taskId)){
+      if(audience.requirementRevision===record.requirementRevision&&audience.contextRevision===record.contextRevision)
+        write('reuse_audiences',{...audience,taskId:next.taskId,requirementRevision,contextRevision})
+    }
+    delete previous.metadata.routerReuse
+    saveTask(previous)
   }
   function reuseDelivery(q){
     conversationOf(q)
@@ -868,6 +879,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
         selfCheckParent.metadata={...selfCheckParent.metadata,work:{id:workId,sourceId:source.sourceId,role:'general',reportsFinal:true,cooperative:true}}
         saveTask(selfCheckParent)
       }
+      let previousReporter
       for (const input of a.tasks) {
         for(const id of input.sourceRefs??[]){if(id!==source.sourceId){const context=read('sources',id);if(context.channel==='internal')fail('ROUTER_SOURCE_FORBIDDEN');sourceOf({sourceId:id,messageVersion:context.version,conversationId:source.groupId})}}
         const handoff=input.handoff===undefined?undefined:normalizeRouterHandoff(input.handoff)
@@ -877,12 +889,14 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
         if((parent||selfCheckParent)&&work.reportsFinal){
           for(const previous of rows('tasks').filter(item=>item.metadata?.work?.id===workId&&item.metadata.work.reportsFinal===true)){
             if(previous.groupId!==(parent??selfCheckParent).groupId||previous.ownerActorId!==(parent??selfCheckParent).ownerActorId)fail('ROUTER_WORK_PLAN_INVALID')
+            if(previous.metadata.routerReuse)previousReporter=previous
             previous.metadata.work.reportsFinal=false
             saveTask(previous)
           }
         }
         const result=reduce('task.create',{...taskInput,metadata:{...taskInput.metadata,work,...check?{selfCheckParent:{eventId:check.eventId,taskId:check.taskId,requirementRevision:check.expectedRequirementRevision,controlRevision:check.expectedControlRevision}}:{}},...handoff===undefined?{}:{request:handoff},groupId:standalone?undefined:source.groupId,ownerActorId:source.actorId,sourceRefs:[...new Set([...(input.sourceRefs ?? []),source.sourceId])],operationId:a.operationId},`${commandId}:${input.taskId}`)
         const task=result.result.task;if(!standalone)task.conversationId=source.groupId;task.arrangementRevision=1
+        if(previousReporter&&work.reportsFinal)transferReuse(previousReporter,task)
         if(reuse?.record)task.metadata.routerReuse={...reuse.record,requirementRevision:task.requirementRevision,contextRevision:task.contextRevision??0}
         if(related)task.metadata.routerRelated={...related.record,requirementRevision:task.requirementRevision,contextRevision:task.contextRevision??0}
         if(input.milestone!==undefined)task.milestoneNotification=bindTaskMilestone(input.milestone,source,task.requirementRevision)
@@ -1036,9 +1050,12 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       if(a.sharedOutcomes!==undefined){
         if(!Array.isArray(a.sharedOutcomes)||a.sharedOutcomes.length>30)fail('ROUTER_REUSE_PROJECTION_INVALID')
         for(const item of a.sharedOutcomes){
-          if(typeof item?.eventId!=='string'||sharedOutcomes.has(item.eventId)||!a.eventIds.includes(item.eventId)||typeof item.text!=='string')
-            fail('ROUTER_REUSE_PROJECTION_INVALID')
-          sharedOutcomes.set(item.eventId,item.text)
+          if(typeof item?.eventId!=='string'||sharedOutcomes.has(item.eventId)||!a.eventIds.includes(item.eventId)
+            ||!Array.isArray(item.replies)||item.replies.length>30
+            ||item.replyOriginal!==undefined&&typeof item.replyOriginal!=='boolean'
+            ||item.replies.some(reply=>typeof reply?.audienceId!=='string'||typeof reply.text!=='string'||!reply.text.trim()||reply.text.length>1200)
+            ||new Set(item.replies.map(reply=>reply.audienceId)).size!==item.replies.length)fail('ROUTER_ARGUMENT_INVALID')
+          sharedOutcomes.set(item.eventId,item)
         }
       }
       const reuseConversations=new Set()
@@ -1053,13 +1070,12 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
         if(row.deliveryHold||row.sharedHold)fail('ROUTER_EVENT_DELIVERY_HELD')
         const event=row.taskEventId?readEvent(row.taskEventId):null
         if(row.trackOutcome===true){
+          const choice=sharedOutcomes.get(eventId)
           row.outcomeDisposition=outcomeDisposition(row,event)
-          for(const id of queueReuseOutcomes(row,event,sharedOutcomes.get(eventId)))reuseConversations.add(id)
+          if(choice?.replyOriginal===false&&row.outcomeDisposition.kind==='not-reported'&&currentReuseAudiences(read('tasks',row.taskId,true)).length)
+            row.outcomeDisposition={kind:'router-chose-no-reply'}
+          for(const id of queueReuseOutcomes(row,event,choice))reuseConversations.add(id)
         }else if(sharedOutcomes.has(eventId))fail('ROUTER_REUSE_PROJECTION_INVALID')
-        if(row.kind==='router.reuse.result'){
-          const delivery=reuseDelivery({conversationId:a.conversationId,eventId:row.id})
-          if(delivery&&!read('notifications',delivery.notificationId,true))fail('ROUTER_REUSE_REPLY_REQUIRED')
-        }
         if(event?.kind==='task.inspection'&&event.reason==='wait-overdue'){
           const task=read('tasks',row.taskId),inspection=task.inspection
           const reviews=(a.inspectionReviews??[]).filter(review=>review.taskId===task.taskId&&review.inspectionKey===event.inspectionKey)
@@ -1201,10 +1217,13 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       return event?JSON.parse(event.body):null
     }
     if(q.kind==='router.reuse-delivery')return reuseDelivery(q)
-    if(q.kind==='router.has-reuse-audience'){
-      const task=read('tasks',required(q.taskId),true),record=task?.metadata?.routerReuse
-      if(task?.groupId!==q.conversationId||!record||!reusableTask(task,record))return false
-      return reuseAudiences(task.taskId).some(a=>a.requirementRevision===record.requirementRevision&&a.contextRevision===record.contextRevision)
+    if(q.kind==='router.reuse-audiences'){
+      const task=read('tasks',required(q.taskId),true)
+      if(task?.groupId!==q.conversationId)return []
+      return currentReuseAudiences(task).map(a=>{
+        const source=read('sources',a.sourceId)
+        return {id:a.id,conversationId:a.conversationId,actorId:a.actorId,...source.senderName?{senderName:source.senderName}:{}}
+      })
     }
     if(q.kind==='router.get')return read('conversations',q.conversationId,true)
     if(q.kind==='router.dependency-recheck.inspect'){
