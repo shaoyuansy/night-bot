@@ -6,12 +6,12 @@ import {readFile} from 'node:fs/promises'
 import {Readable} from 'node:stream'
 import {pipeline} from 'node:stream/promises'
 import {parse} from 'yaml'
-import {residentRouterHost,channelMessage} from '../../../../test/fixtures/resident-router-host.js'
+import {residentRouterHost,channelMessage,requestEnvelope,requestText} from '../../../../test/fixtures/resident-router-host.js'
 import {GLOBAL_ROUTER_SESSION} from '../../../../src/channels/router-identity.js'
 import {classifyPiFailure} from '../../../../src/pi-provider-events.js'
 
 const [configPath,mode,selected]=process.argv.slice(2)
-assert.ok(configPath&&['--check','--run'].includes(mode)&&[undefined,'survey','delivery'].includes(selected),'需要配置路径、--check 或 --run，可选 survey 或 delivery')
+assert.ok(configPath&&['--check','--run'].includes(mode)&&[undefined,'survey','delivery','dependency-recheck','dependency-still-waiting'].includes(selected),'需要配置路径及 --check 或 --run，可选场景名')
 const modelId='cortex-cowork',profiles=[]
 function findProfile(value){
   if(!value||typeof value!=='object')return
@@ -35,9 +35,10 @@ const cases=[{
   id:'delivery',target:'BR-VENUE',members:5,terminal:'cancelled',
   text:`制作一次合成展览的交付清单，先只启动三个执行会话，标题保留代号：BR-VENUE 核主场地（主方案：瓷塔厅，限 26 人）；BR-REG 核对报名（有效名单共 32 人，且有两件需冷藏的展品）；BR-REPORT 收集并核对各人反馈，只汇报一份清单。主场地会话中断且无法继续时，不再重试它；让汇总人按原事项向 Router 补请场地替代核对员（备选星灯厅，限 38 人）。收到报名材料后，只有发现需要冷藏才补请冷链核对员（箱签 COLD-48，交接 09:40）。把备选资料在补配时交给对应成员；每个核对员把各自依据发回汇总人。最终交代主方案被替代、32 人是否容纳、冷链箱签和交接时间。不使用外部工具，不真的预约、通知或运送。`,
   expected:[/星灯/u,/38/u,/32/u,/COLD-48/u,/09:40/u],
-}]
+  id:'dependency-recheck',recheck:true,
+},{id:'dependency-still-waiting',recheck:true,requireCertificate:true}]
 
-for(const scenario of cases.filter(row=>mode==='--run'&&(!selected||row.id===selected)))test(scenario.id,{timeout:480000},async t=>{
+for(const scenario of cases.filter(row=>mode==='--run'&&(selected?row.id===selected:!row.recheck)))test(scenario.id,{timeout:480000},async t=>{
   let h,failed,forwards=0
   const faults=[],upstreamStatus=new Set()
   const server=createServer(async(req,res)=>{
@@ -49,7 +50,7 @@ for(const scenario of cases.filter(row=>mode==='--run'&&(!selected||row.id===sel
       if(req.method!=='POST'||req.url!=='/v1/messages?beta=true'||body.model!==modelId){res.writeHead(400);res.end();return}
       const work=body.messages.flatMap(row=>typeof row.content==='string'?[row.content]:row.content.filter(part=>part.type==='text').map(part=>part.text))
         .flatMap(text=>{try{const data=JSON.parse(text);return data.task?.work?[data.task]:[]}catch{return []}}).at(-1)
-      if(work){
+      if(work&&!scenario.recheck){
         const task=await h.query('task.get',{taskId:work.taskId})
         if(!failed&&task?.title?.includes(scenario.target)&&!task.metadata.work.reportsFinal)failed=task
         if(failed?.taskId===work.taskId&&(!faults.length||scenario.terminal==='cancelled')){
@@ -72,10 +73,40 @@ for(const scenario of cases.filter(row=>mode==='--run'&&(!selected||row.id===sel
   })
   await new Promise((resolve,reject)=>server.listen(0,'127.0.0.1',resolve).once('error',reject))
   t.after(()=>new Promise(resolve=>{server.close(resolve);server.closeAllConnections()}))
-  const provider='verification-relay',key='NIGHT_VERIFY_RELAY_KEY'
-  h=await residentRouterHost(t,()=>undefined,{config:{globalRouter:true,maxConcurrentTasks:3},
+  const provider='verification-relay',key='NIGHT_VERIFY_RELAY_KEY',route={provider,model:modelId}
+  const main='hall-certificate',alternate='alternate-capacity',summaryTask='venue-summary'
+  const mainEvidence='主厅材料缺少签章容量单，不能核实容量。',alternateEvidence='星灯厅上限 38，12 加 20 共 32 人，剩余 6 个名额。'
+  const condition=scenario.requireCertificate?'必须核实主厅容量，须有主厅签章容量单。':'已核查主厅材料并报告是否可采用；缺材料要如实说明。'
+  const historical=new Set()
+  const legacyTurn=body=>{
+    const input=requestEnvelope(body,'Router 请求：'),last=body.messages.at(-1)?.role==='tool'?body.messages.findLast(row=>row.role==='assistant')?.tool_calls?.at(-1)?.function?.name:undefined
+    const tool=(name,args)=>({tool:name,args})
+    if(input){
+      const source=input.events.find(event=>event.source)?.source
+      if(source&&!last)return tool('resident_task_plan',{operationId:'venue-plan',sourceId:source.sourceId,messageVersion:source.version,
+        tasks:[main,alternate,summaryTask].map((taskId,i)=>({taskId,title:taskId,objective:'核查合成场地材料',requirements:[],workRole:['investigation','verification','general'][i],reportsFinal:i===2,
+          handoff:['核查主厅是否有必需的签章容量单。','核算星灯厅 38 名额是否容纳 12 加 20 人。','汇总两份核验，用原证据回答主厅是否可用、星灯厅容量、报名人数和余量。'][i]})),
+        dependencies:[{taskId:summaryTask,prerequisiteTaskId:main,condition},{taskId:summaryTask,prerequisiteTaskId:alternate,condition:'已用给定人数核算星灯厅是否可容纳及余量。'}]})
+      const event=input.events.find(row=>row.kind==='task.completed'&&!historical.has(row.id))
+      if(event){
+        const edge=last==='resident_task_query'&&JSON.parse(body.messages.at(-1).content)?.dependencies?.find(row=>row.taskId===summaryTask&&row.prerequisiteTaskId===event.taskId)
+        if(!edge)return tool('resident_task_query',{taskId:event.taskId,detail:'full'})
+        historical.add(event.id)
+        return tool('resident_dependency_evaluate',{operationId:'legacy-wait:'+edge.id,dependencyId:edge.id,completionEventId:event.taskEventId,
+          prerequisiteRequirementRevision:edge.prerequisiteRequirementRevision,requirementRevision:edge.requirementRevision,controlRevision:edge.controlRevision,
+          arrangementRevision:edge.arrangementRevision,decision:'wait',evidence:['先等尚未启动的汇总会话接纳同行反馈。']})
+      }
+      return last==='resident_router_settle'?{text:'已结清'}:tool('resident_router_settle',{operationId:'settle:'+input.events.map(row=>row.id).join(','),eventIds:input.events.map(row=>row.id)})
+    }
+    const task=requestText(body).flatMap(text=>{try{const data=JSON.parse(text);return data.task?.taskId?[data.task]:[]}catch{return []}}).at(-1)
+    if(task?.taskId===alternate&&last!=='task_peer_send')return tool('task_peer_send',{taskId:summaryTask,messageId:'capacity-result',text:alternateEvidence})
+    assert.ok([main,alternate].includes(task?.taskId))
+    const summary=task.taskId===main?mainEvidence:alternateEvidence
+    return tool('task_result',{decision:{action:task.taskId===main?'blocked':'complete',summary,evidence:[summary],limitations:task.taskId===main?['缺少必需单据']:[]}})
+  }
+  h=await residentRouterHost(t,scenario.recheck?legacyTurn:()=>undefined,{config:{globalRouter:true,maxConcurrentTasks:3},
     transportCapabilities:{quotedReplies:['chat-room'],standaloneMarkdown:true},hostOptions:{
-    hostConfig:config=>({model:{provider,model:modelId},providers:{...config.providers,[provider]:{
+    hostConfig:config=>({...scenario.recheck?{}:{model:route},providers:{...config.providers,[provider]:{
       api:'anthropic-messages',baseURL:`http://127.0.0.1:${server.address().port}`,apiKeyEnv:key,
       models:[{id:modelId,input:['text'],contextWindow:model.contextWindow??200000,maxTokens:model.maxTokens??16000}]
     }}}),inheritedEnvironment:{[key]:'loopback-only'}
@@ -87,10 +118,54 @@ for(const scenario of cases.filter(row=>mode==='--run'&&(!selected||row.id===sel
       stop:message.stopReason,types:message.content.map(part=>part.type),failure:message.stopReason==='error'?classifyPiFailure(message).code:undefined,
     }))
   }
-  const msg=channelMessage(scenario.id,{conversationId:'team-'+scenario.id,text:scenario.text})
+  const msg=channelMessage(scenario.id,{conversationId:'team-'+scenario.id,text:scenario.recheck?
+    `合成展览场地核查。必须有签章容量单才能采用主厅，本轮没有提供。${condition}星灯厅限 38 人，已登记 12 加 20 人。请分别核查，只回复一条最终结论，说明主厅能否采用，并列明星灯厅的容量、报名总数与剩余名额。不要查外部资料。`:scenario.text})
   const conversationId=h.host.ctx.channels.identity(msg).sessionId
   const then=performance.now(),deadline=AbortSignal.timeout(430000)
   await h.receive(msg)
+  if(scenario.recheck){
+    await h.service.whenIdle()
+    const original=await get('task.get',{taskId:summaryTask})
+    assert.equal(original.leaseEpoch,0)
+    assert.deepEqual((await get('router.evaluations',{taskId:summaryTask})).map(row=>row.decision),['wait','wait'])
+    assert.equal(h.sent.length,0);assert.equal(forwards,0)
+    h.config.model=route
+    await h.restart(undefined,route)
+    const scope={conversationId,taskId:summaryTask,sourceId:original.sourceRefs[0],messageVersion:1}
+    const {digest,count}=await h.service.recheckRouterDependencies(scope)
+    assert.equal(count,2)
+    const {eventIds}=await h.service.recheckRouterDependencies({...scope,digest})
+    await h.service.whenIdle()
+    const reviews=await get('router.batch-events',{conversationId,eventIds})
+    assert.deepEqual(reviews.map(row=>row.state),['consumed','consumed'],JSON.stringify({forwards,upstreamStatus:[...upstreamStatus],routerStops:await routerStops(),
+      reviews:reviews.map(row=>[row.dependencyRecheck.prerequisiteTaskId,!!(row.sharedHold||row.deliveryHold),row.evaluations?.length??0]),
+      tools:h.results.slice(-12).map(row=>[row.name,row.result.isError?row.result.content?.[0]?.text:undefined]),alerts:h.service.listAlerts().map(row=>row.detail)}))
+    const summary=await get('task.get',{taskId:summaryTask})
+    const edges=await get('router.dependencies',{taskId:summaryTask}),wake=await get('wake.list',{taskId:summaryTask})
+    assert.equal(edges.find(row=>row.prerequisiteTaskId===alternate).state,'satisfied')
+    assert.equal(summary.sessionId,original.sessionId)
+    assert.ok(forwards>0&&upstreamStatus.has(200))
+    if(scenario.requireCertificate){
+      assert.equal(edges.find(row=>row.prerequisiteTaskId===main).state,'pending')
+      assert.equal(summary.leaseEpoch,0);assert.equal(h.sent.length,0)
+      assert.equal(wake.find(row=>row.kind==='task.peer.message')?.state,'pending')
+      await assert.rejects(h.service.recheckRouterDependencies(scope),{code:'ROUTER_DEPENDENCY_RECHECK_EMPTY'})
+    }else{
+      assert.equal(edges.find(row=>row.prerequisiteTaskId===main).state,'satisfied')
+      assert.equal(summary.leaseEpoch,1);assert.equal(summary.status,'completed');assert.equal(summary.drained,true)
+      assert.equal(wake.find(row=>row.kind==='task.peer.message')?.state,'acked')
+      const notices=await get('notification.list',{groupId:conversationId,state:'delivered'})
+      assert.equal(notices.length,1,JSON.stringify({tools:h.results.slice(-15).map(row=>[row.name,row.result.isError?row.result.content?.[0]?.text:undefined]),alerts:h.service.listAlerts().map(row=>row.detail)}))
+      assert.equal(notices[0].payload.completionBinding.commandId,summary.completion.commandId)
+      assert.equal(h.sent.length,1);assert.equal(h.sent[0].replyToMessageId,msg.messageId)
+      for(const expected of [/主厅/u,/签章|盖章/u,/(?:不能|不可|不宜|不应|不得|不建议|未能|无法|不予|不要).{0,4}(?:采用|使用|选用|安排)|排除主厅/u,/星灯厅/u,/38/u,/32/u,/(?:余|剩).{0,8}6|6.{0,8}(?:余|剩)/u])assert.match(h.sent[0].text,expected)
+    }
+    await h.restart(undefined,route);await h.service.whenIdle()
+    assert.equal(h.sent.length,scenario.requireCertificate?0:1)
+    console.log(JSON.stringify({case:scenario.id,forwards,upstreamStatus:[...upstreamStatus],settled:eventIds.length,
+      edges:edges.map(row=>row.state),summaryLease:summary.leaseEpoch,finalDeliveries:h.sent.length,elapsedMs:Math.round(performance.now()-then)}))
+    return
+  }
   let team,notice,inbox,previous
   for(;;){
     team=await get('task.list',{groupId:conversationId,archived:'all'})

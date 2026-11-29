@@ -2250,6 +2250,15 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
       ctx.get('channels').assertGroupTarget(conversationId)
       return query('router.operator.request',{conversationId,requestId,actorId:config.webActorId})
     },
+    async recheckRouterDependencies({conversationId,sourceId,messageVersion,taskId,digest}){
+      if(hostAgents?.currentInitiator?.()!==undefined)fail('TASK_SESSION_HOST_CONTEXT_REQUIRED')
+      ctx.get('channels').assertGroupTarget(conversationId)
+      const scope={conversationId,sourceId,messageVersion,taskId}
+      if(digest===undefined)return query('router.dependency-recheck.inspect',scope)
+      const receipt=await command('router.dependency-recheck.enqueue',{...scope,digest})
+      void hostScheduler(()=>residentRouter.schedule(conversationId)).catch(error=>recordRouterFailure(conversationId,error))
+      return receipt.result
+    },
     async inspectRouterBatch(args){
       if(hostAgents?.currentInitiator?.()!==undefined)fail('TASK_SESSION_HOST_CONTEXT_REQUIRED')
       return hostScheduler(()=>residentRouter.inspectRouterBatch(args))

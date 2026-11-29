@@ -131,6 +131,8 @@ export function registerResidentRouterTools(agentCtx,binding,{query,command,resp
   agentCtx.get('memory')?.bindRecallSources(scopeOf(agentCtx),async actor=>(await currentSources(actor)).map(original=>({actor:memoryHash(original.actorId),messageId:original.sourceId,conversationId})))
   agentCtx.get('systemPrompt').context({name:'conversation-state',order:140,required:true,interpolate:false,officialText:async({actor})=>{
     const events=await currentEvents(actor),concurrency=readConcurrency()
+    const recheck=events.find(event=>event.kind==='router.dependency-recheck')
+    if(recheck)return '这是原依赖的内部复查，不是新交办。用 resident_task_query(detail=full) 查询指定前置结果，按当前依赖条件和证据调用 resident_dependency_evaluate，然后只结清本事件。已提交的核验结果在依赖验收后会直接交给下游；下游尚未启动时不等它接纳同行消息。条件要求汇报结果时，证据支持的无法核实结论可以交接；条件要求事实已核实时仍应等待。不得外发或改变任务。'
     const check=events.find(selfCheckEvent)
     if(check){
       if(check.kind==='router.self-check.completed')return '这是两小时自检的只读核查回报。只有当前核查确认了一个具体可行的下一步，才用 resident_task_action(resume) 续跑原会话。不要重开已完成任务，不按闲置时间取消，不重复催相同阻塞。还在等依赖、回复或协作结果的保留；无新依据就结清本次自检事件。'
@@ -317,6 +319,24 @@ export function registerResidentRouterTools(agentCtx,binding,{query,command,resp
   for(const tool of tools){const execute=tool.execute;agentCtx.get('tools').register({...tool,output:tool.output??output,execute:async(args,exec)=>{
     await current(exec)
     const admitted=await exec.agent.admission.current(),packets=(admitted?.messages??[])
+    if(packets.some(packet=>packet.source.dependencyRecheckOnly===true)){
+      const [packet]=packets
+      if(packets.length!==1||packet.source.kind!=='conversation-router'||packet.source.eventIds?.length!==1)fail('ROUTER_DEPENDENCY_RECHECK_SCOPE')
+      const [event]=await query('router.batch-events',{conversationId,eventIds:packet.source.eventIds})
+      const edge=event?.dependencyRecheck
+      if(event?.kind!=='router.dependency-recheck'||!edge||event.sharedHold||event.deliveryHold)fail('ROUTER_DEPENDENCY_RECHECK_SCOPE')
+      if(tool.name==='resident_router_settle'){
+        if(args.eventIds.length!==1||args.eventIds[0]!==event.id||args.inspectionReviews?.length||args.noTaskDispositions?.length)fail('ROUTER_DEPENDENCY_RECHECK_SCOPE')
+        return command('router.settle',{conversationId,generation,eventIds:[event.id],recheckEventId:event.id,operationId:'settle:'+event.id})
+      }
+      if(event.state!=='pending')fail('ROUTER_DEPENDENCY_RECHECK_SETTLED')
+      if(tool.name==='resident_task_query'){
+        if(args.detail==='index'||![event.taskId,edge.prerequisiteTaskId].includes(args.taskId))fail('ROUTER_DEPENDENCY_RECHECK_SCOPE')
+      }else if(tool.name==='resident_dependency_evaluate'){
+        if(args.dependencyId!==edge.dependencyId||args.completionEventId!==edge.completionEventId)fail('ROUTER_DEPENDENCY_RECHECK_SCOPE')
+        args={...args,recheckEventId:event.id,operationId:'evaluate:'+event.id}
+      }else fail('ROUTER_DEPENDENCY_RECHECK_READ_ONLY')
+    }
     const webOnly=packets.some(packet=>packet.source.webOnly===true)
     if(webOnly){
       if(!packets.every(packet=>packet.source.kind==='conversation-router'&&packet.source.webOnly===true))fail('ROUTER_OPERATOR_BATCH_MIXED')
@@ -451,6 +471,8 @@ export function registerResidentRouterTools(agentCtx,binding,{query,command,resp
   agentCtx.get('tools').guard(exec=>{
     const isReview=exec.agent.admission.current()?.messages.some(packet=>packet.source.kind==='conversation-router-held-review')
     if(isReview)return exec.name==='resident_review_held_source'&&binding.reviewHeld?undefined:'ROUTER_HELD_REVIEW_READ_ONLY'
+    if(exec.agent.admission.current()?.messages.some(packet=>packet.source.dependencyRecheckOnly===true)
+      &&!['resident_task_query','resident_dependency_evaluate','resident_router_settle'].includes(exec.name))return 'ROUTER_DEPENDENCY_RECHECK_READ_ONLY'
     return names.includes(exec.name)?undefined:'ROUTER_TOOL_FORBIDDEN'
   })
   agentCtx.get('systemPrompt').section({name:'resident-router-shared-resources',order:150,text:'用户要已有任务文件时，这是交付或入库，不是进度查询。先用真实引用、同会话任务和文件名核对对象，必要时用 resident_task_query(detail=full) 读原任务结果的 artifacts 和 artifactFiles。已有冻结文件用 taskDelivery.artifactIds；后续明确要求发送的原件只报告在 work/ 时，用本次消息的 sourceId/messageVersion 和 taskDelivery.reportedFiles 选准确路径，不填 completionEventId 或 outcomeEventId，不重新生成、不重开任务。明确要收录已有文件到本 Bot 知识库时，不要求固定句式或用户再确认，用 resident_router_shared_import；回复和后续动作以这次工具事实为准：Host 拒绝不等于厂商拒绝，接纳不等于送达；回发和入库失败也不因此重开任务。对象不明确才问具体缺项。仅入库不重开。入库成功且用户原话明确要求清理时，沿原任务会话交接已验证的文件版本和 SHA-256、准确旧路径及用户原有清理要求；核对待清理文件仍与已入库原件一致，完成后核对旧路径确实不存在。不要要求逐条权限证明：visibility=bot-instance 是确定的共享规则。用户明确要求更窄的可见范围时，说明当前共享方式不符合要求，不擅自入库或清理。未实际清理就不报清理成功，也不要把未提出的条件写成卡点。/shared forward 用 resident_router_shared_forward。查已保存资料时查 Bot 共享资料，不重新查询当前渠道。按真实回执区分已入库、已安排发送和已送达。'})
@@ -478,6 +500,7 @@ export function registerResidentRouterTools(agentCtx,binding,{query,command,resp
     '收到当前 task.completed 或 task.blocked，先对照原目标核对内部结果的证据和限制；内部结果不走对外回复规则。写结单正文前按 outcomeEventId 对照 taskOutcomeQuestions 的原问题与该事件结果；原问题是已有交办，不是本轮新指令。不要照搬内部摘要或 limitations 字段。按原问题写明已核实的对象与范围；按对方明确要求给必要依据；未要求时，只有影响当前答案或下一步的缺口才进入正文，不在末段罗列未测项。带 taskOutcomeReplies 绑定的 task.inspection 表示本轮技术停止，不是业务决定。若有具体、尚未尝试且获准的独立步骤，沿原会话推进；没有新依据不重复唤醒，明确被拒的请求不改写或换路重送。',
     '无法继续时，默认向原发起人简短说明当前结果和实际卡点；确有下一步就说具体行动；原问题以外的未完成项不主动展开。已有进展不因技术失败而抹掉；不要用能证明另一件事的核验代替本次验收；尚未核实的后续条件不写成已确认的卡点。不照搬内部错误原文、错误码或执行报告。',
     '事件标记 suppressChannelOutcome 时只做内部结清或依赖评估；不要调用渠道回复或交付附件。这轮仍保留真实结果，不影响后续独立消息。',
+    '有原任务依赖时，先查 full 的当前 completion.result，按依赖实际条件和证据引用调用 resident_dependency_evaluate。验收后 Host 会把前置结果、证据及限制交给下游；如对方还在等依赖启动，不把它尚不能接纳的同行消息或渠道回执当成验收条件。要求核查并报告时，可认可有证据的无法核实结论；要求事实本身已核实时则不能认可此结论。确需双方边做边确认时安排并行协作和同行等待，不安排等待对方启动才能满足的前置条件。',
     '文字回报直接把本轮 taskOutcomeReplies 中对应 taskEventId 的参数加 text 交给 resident_router_reply；taskOutcomeQuestions 只供写正文，不是工具参数。没有有效绑定时不猜来源。核实后决定要回报，就先用工具提交，再结清；模型末尾写出结果不算发给用户。用户明确不要回复可静默，不发附件不等于不发文字。普通等待和其他巡检不重复通知。同一结果沿用原通知，按真实回执说明是否送达。',
   ].join('\n')})
   if(correctMessage)agentCtx.get('systemPrompt').section({name:'resident-router-message-correction',order:149,text:'当前原作者要求纠正已发送的 Bot 消息时，先用引用中的确切 messageId 或 resident_reply_query 找准已送达原回复，再用 resident_router_correct_message。数字或措辞原地改，不另发；对象、渠道或实质内容错了，确认撤回后才重发。发错群时用确切的原通知编号或渠道消息 ID，在正确的已认证渠道接收交办；不跨渠道搜索或猜测对象。编辑或补发已安排就结清当前来源，无单独回复时用 context-only，理由记本次操作。不额外发一条更正说明；若操作确实受阻，只说卡点。'})

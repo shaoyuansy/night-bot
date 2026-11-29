@@ -171,6 +171,17 @@ node bin/night-bot-router.js data/config/config.json resume --proposal data/temp
 
 若 `PI_ROUTER_RESUME_EFFECT_UNRESOLVED` 涉及已配对的只读排期查询或只针对原包且没有巡检评审的结清失败，原批次部分结清且不存在其它未通过的安全条件时，Host 可在同一会话有独立新来源后按[旧批次隔离合同](../CHANNELS.md#已接纳未结批次的安全续办)换代；不重放旧调用，不解除历史来源保护。没有独立新来源时仍可能保留告警，其他会话可以正常处理。不为消除告警补发消息、改 journal 或手工清状态。
 
+### 原依赖结果的精确复查
+
+用于原前置结果已提交并排空、完成事件已消费、当前依赖却仍留有 `wait` 的情况。核对原会话、原来源版本和后置任务 ID；CLI 连接运行中的本机 Host，自行读取安装的操作者凭据。
+
+```powershell
+node bin/night-bot-router.js data/config/config.json dependency-recheck CONVERSATION_ID --source SOURCE_ID --version VERSION --task TASK_ID --check
+node bin/night-bot-router.js data/config/config.json dependency-recheck CONVERSATION_ID --source SOURCE_ID --version VERSION --task TASK_ID --digest VERIFIED_DIGEST
+```
+
+`--check` 只返回 `{digest,count}`，不写入、不调模型。核对数量后才提交；状态变化导致摘要失效时重新检查。`eventIds` 表示已入队；回查实际评估、原任务终态与必要的渠道回执。`ROUTER_DEPENDENCY_RECHECK_EMPTY` 表示当前没有可新增的复查。响应未知时先查账本，不重试提交或重发交办。
+
 ## 文件工具纠错与未知效果
 
 Pi 编辑出现多处匹配、找不到匹配等错误，或底层文件系统在原子锁内、目录/暂存/发布前拒绝未观察覆盖和陈旧版本时，受信适配器在实际执行排空后提供未开始写入证明，Host 保留原始工具错误并提交 `isError: true, effect: not-started` 的失败收据。底层证明绑定实际文件系统及实际失败对象，不按错误码、错误文案或调用方字段放行。任务可重新读取、补足唯一上下文并发起独立修正调用，无需人工解除未知效果；唯一匹配、权限和版本检查保持不变，原调用不自动重放。

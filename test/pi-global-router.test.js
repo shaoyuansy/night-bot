@@ -1,6 +1,13 @@
 import {routerSessionView,taskSessionView,globalRouterSessionView} from '../packages/web-console/server/session-view.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import {execFile} from 'node:child_process'
+import {writeFile} from 'node:fs/promises'
+import {createServer} from 'node:http'
+import {join} from 'node:path'
+import {fileURLToPath} from 'node:url'
+import {promisify} from 'node:util'
+import {createRouterOperatorAuth,createRouterOperatorHttp} from '../src/channels/router-operator.js'
 import {setImmediate as nextTurn} from 'node:timers/promises'
 import {residentRouterHost,channelMessage,requestEnvelope,requestText} from './fixtures/resident-router-host.js'
 import {STANDALONE_SELF_CHECK_SCOPE} from '../src/channels/router-self-check.js'
@@ -207,6 +214,155 @@ test('a queued peer handoff survives a cold start and runs once after both depen
  assert.equal(accepted.id,before.wakeId);assert.equal(accepted.state,'acked');assert.equal(starts,1)
  assert.deepEqual(h.sent.map(row=>[row.text,row.replyToMessageId]),[[marker,msg.messageId]])
  await h.restart();await idle()
+ assert.equal(starts,1);assert.equal(h.sent.length,1)
+})
+
+test('recorded prerequisite results can be reviewed after their original completion events are settled', {timeout:nativeTestTimeout(60000)},async t=>{
+ const target='exhibit-summary',main='inspect-main',alternate='inspect-alternate'
+ const msg=channelMessage('exhibit-review',{text:'Report whether the main hall can be used without its required certificate, and whether the alternate seats 32 with 6 remaining. Report once.'})
+ const mainEvidence='The materials contain no signed capacity certificate.'
+ const alternateEvidence='12 + 20 = 32, and 38 - 32 = 6.'
+ const reply='Main hall cannot be used without the signed certificate. The alternate seats 32 out of 38, leaving 6.'
+ let source,starts=0
+ const completions=new Map(),attempted=new Set(),reviews=new Set()
+ const secondReview=Promise.withResolvers(),resumeReview=Promise.withResolvers()
+ const h=await residentRouterHost(t,async body=>{
+  const input=requestEnvelope(body,'Router 请求：'),last=lastCall(body)
+  if(input){
+   const review=input.events.find(row=>row.kind==='router.dependency-recheck')
+   if(review){
+    assert.equal(input.events.length,1)
+    const {sourceId,messageVersion,prerequisiteTaskId,condition,...edge}=review.dependencyRecheck
+    if(!attempted.has(review.id)){
+     reviews.add(review.id)
+     if(reviews.size===2){secondReview.resolve();await resumeReview.promise}
+     attempted.add(review.id)
+     return call('resident_router_reply',{operationId:'not-allowed',sourceId,messageVersion,text:'Unexpected reply'})
+    }
+    if(last==='resident_router_reply'){
+     assert.match(String(body.messages.at(-1)?.content),/ROUTER_DEPENDENCY_RECHECK_READ_ONLY/)
+     if(attempted.has(review.id+':post'))return {text:'Reviewed'}
+     return call('resident_task_query',{taskId:prerequisiteTaskId,detail:'full'})
+    }
+    if(last==='resident_task_query'){
+     const result=receipt(body)?.task?.completion?.result
+     assert.ok(result?.evidence?.length)
+     return call('resident_dependency_evaluate',{operationId:'verify-current',...edge,decision:'satisfied',evidence:result.evidence})
+    }
+    if(last==='resident_dependency_evaluate'){
+     assert.equal(receipt(body)?.result?.dependency?.state,'satisfied',String(body.messages.at(-1)?.content).slice(0,240))
+     return settle(input)
+    }
+    if(last==='resident_router_settle'&&!attempted.has(review.id+':post')){
+     attempted.add(review.id+':post')
+     return call('resident_router_reply',{operationId:'after-settle',sourceId,messageVersion,text:'Unexpected reply after settling'})
+    }
+    return {text:'Reviewed'}
+   }
+   if(last==='resident_router_settle')return {text:'Settled'}
+   const arrival=input.events.find(event=>event.source?.messageId===msg.messageId)
+   if(arrival&&!source){
+    source=arrival.source
+    return call('resident_task_plan',{operationId:'exhibit-team',sourceId:source.sourceId,messageVersion:source.version,
+     tasks:[main,alternate,target].map((taskId,i)=>({taskId,title:taskId,objective:'Check exhibit capacity',requirements:[],handoff:'Verify the synthetic exhibit capacity.',workRole:['investigation','verification','general'][i],reportsFinal:i===2})),
+     dependencies:[main,alternate].map(prerequisiteTaskId=>({taskId:target,prerequisiteTaskId,condition:'The assigned check result is available for the summary.'}))})
+   }
+   if(last==='resident_task_query'){
+    const state=receipt(body),event=input.events.find(row=>row.kind==='task.completed'&&row.taskId===state?.task?.taskId)
+    const edge=state?.dependencies?.find(row=>row.taskId===target)
+    assert.ok(event&&edge)
+    completions.set(event.id,event.taskEventId)
+    return call('resident_dependency_evaluate',{operationId:'wait:'+edge.id,dependencyId:edge.id,completionEventId:event.taskEventId,
+     prerequisiteRequirementRevision:edge.prerequisiteRequirementRevision,requirementRevision:edge.requirementRevision,
+     controlRevision:edge.controlRevision,arrangementRevision:edge.arrangementRevision,decision:'wait',evidence:['Peer acknowledgement not yet available']})
+   }
+   const event=input.events.find(row=>row.kind==='task.completed'&&row.taskId!==target&&!completions.has(row.id))
+   if(event)return call('resident_task_query',{taskId:event.taskId,detail:'full'})
+   const done=input.events.find(row=>row.kind==='task.completed'&&row.taskId===target)
+   if(done&&last!=='resident_router_reply'){
+    const state=requestText(body).flatMap(text=>text.split('\n')).find(line=>line.startsWith('{"asOf":')&&line.includes('"teamOutcomes"'))
+    const team=JSON.parse(state).teamOutcomes.find(row=>row.eventId===done.taskEventId)
+    assert.equal(team.needsReview,true)
+    assert.ok(team.members.find(member=>member.taskId===main)?.blocked)
+    assert.ok(team.feedback.some(row=>row.from===alternate&&row.to===target&&row.state==='acked'))
+    return call('resident_router_reply',{operationId:'exhibit-final',sourceId:source.sourceId,
+     messageVersion:source.version,text:reply,outcomeEventId:done.taskEventId,replyPurpose:'task-update',
+     teamReview:{snapshotId:team.snapshotId,decision:'limited',reason:mainEvidence}})
+   }
+   return settle(input)
+  }
+  const work=taskInput(body)
+  if(!work)return {text:'Idle'}
+  if(work.task.taskId===main)return call('task_result',{decision:{action:'blocked',summary:mainEvidence,evidence:[mainEvidence],limitations:['Capacity unverified']}})
+  if(work.task.taskId===alternate){
+   if(last!=='task_peer_send')return peerSend(target,'alternate-evidence',alternateEvidence)
+   return decision(alternateEvidence,[alternateEvidence])
+  }
+  starts++
+  const results=work.task.dependencies.map(edge=>edge.prerequisite.completion.result)
+  assert.equal(results.find(row=>row.action==='blocked').evidence[0],mainEvidence)
+  assert.equal(results.find(row=>row.action==='complete').evidence[0],alternateEvidence)
+  assert.ok(work.peerMessages?.some(row=>row.messageId==='alternate-evidence'))
+  return decision(reply,[mainEvidence,alternateEvidence])
+ },{config:{globalRouter:true,maxConcurrentTasks:3},transportCapabilities:{quotedReplies:['chat-room']}})
+ const conversationId=h.host.ctx.channels.identity(msg).sessionId
+ await h.receive(msg);await h.service.whenIdle()
+ const waiting=await h.query('task.get',{taskId:target})
+ assert.equal(waiting.leaseEpoch,0)
+ assert.equal(completions.size,2)
+ const original=await h.query('router.batch-events',{conversationId,eventIds:[...completions.keys()]})
+ assert.deepEqual(original.map(row=>row.state),['consumed','consumed'])
+ assert.deepEqual((await h.query('router.evaluations',{taskId:target})).map(r=>r.decision),['wait','wait'])
+ await h.restart();await h.service.whenIdle()
+ assert.equal((await h.query('task.get',{taskId:target})).sessionId,waiting.sessionId)
+ assert.equal((await h.query('task.get',{taskId:target})).leaseEpoch,0)
+ assert.equal((await h.query('wake.list',{taskId:target})).find(w=>w.kind==='task.peer.message')?.state,'pending')
+ assert.equal(h.sent.length,0)
+ const scope={conversationId,sourceId:source.sourceId,messageVersion:source.version,taskId:target}
+ await assert.rejects(h.service.recheckRouterDependencies({...scope,taskId:main}),{code:'ROUTER_DEPENDENCY_RECHECK_SCOPE'})
+ await assert.rejects(h.service.recheckRouterDependencies({...scope,messageVersion:source.version+1}),{code:'ROUTER_SOURCE_STALE'})
+ const paths=h.host.ctx.runtimePaths,auth=await createRouterOperatorAuth(paths)
+ const http=createRouterOperatorHttp({auth,getTasks:()=>h.service}),server=createServer((req,res)=>void http(req,res).catch(error=>res.destroy(error)))
+ await new Promise((resolve,reject)=>server.listen(0,'127.0.0.1',resolve).once('error',reject))
+ t.after(()=>new Promise(resolve=>server.close(resolve)))
+ const configFile=join(paths.temp,'router-config.json')
+ await writeFile(configFile,JSON.stringify({...h.config,resident:{host:'127.0.0.1',port:server.address().port}}))
+ const route='http://127.0.0.1:'+server.address().port+'/operator/router'
+ const unauthorized=await fetch(route,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({command:'dependency-recheck',...scope})})
+ assert.equal(unauthorized.status,403);await unauthorized.arrayBuffer()
+ const cli=async(...flags)=>JSON.parse((await promisify(execFile)(process.execPath,[
+  fileURLToPath(new URL('../bin/night-bot-router.js',import.meta.url)),configFile,'dependency-recheck',conversationId,
+  '--source',scope.sourceId,'--version',String(scope.messageVersion),'--task',target,...flags],{timeout:10000})).stdout)
+ const {digest,count}=await cli('--check')
+ assert.equal(count,2)
+ assert.deepEqual(await cli('--check'),{digest,count})
+ assert.equal(await h.query('router.inbox-count',{conversationId}),0)
+ await assert.rejects(cli('--digest','0'.repeat(64)),{stderr:/ROUTER_DEPENDENCY_RECHECK_STALE/})
+ assert.equal(await h.query('router.inbox-count',{conversationId}),0)
+ const {eventIds}=await cli('--digest',digest)
+ const idle=h.service.whenIdle();void idle.catch(()=>{})
+ try{
+  assert.equal(eventIds.length,2)
+  await Promise.race([secondReview.promise,idle.then(()=>assert.fail('The second review was not admitted'))])
+  assert.deepEqual((await h.query('router.dependencies',{taskId:target})).map(row=>row.state).sort(),['pending','satisfied'])
+  assert.equal((await h.query('task.get',{taskId:target})).leaseEpoch,0)
+  assert.equal(starts,0);assert.equal(h.sent.length,0)
+  await assert.rejects(cli('--digest',digest),{stderr:/ROUTER_DEPENDENCY_RECHECK_EMPTY/})
+ } finally{resumeReview.resolve()}
+ await idle
+ const summary=await h.query('task.get',{taskId:target})
+ assert.equal(summary.sessionId,waiting.sessionId)
+ assert.equal(summary.leaseEpoch,1)
+ assert.equal(summary.status,'completed')
+ assert.equal(summary.drained,true)
+ assert.equal(starts,1)
+ assert.equal((await h.query('wake.list',{taskId:target})).find(w=>w.kind==='task.peer.message')?.state,'acked')
+ assert.deepEqual((await h.query('router.evaluations',{taskId:target})).map(r=>r.decision).sort(),['satisfied','satisfied','wait','wait'])
+ assert.deepEqual(await h.query('router.batch-events',{conversationId,eventIds:[...completions.keys()]}),original)
+ assert.deepEqual((await h.query('router.batch-events',{conversationId,eventIds})).map(row=>row.state),['consumed','consumed'])
+ assert.equal(attempted.size,4)
+ assert.deepEqual(h.sent.map(row=>[row.text,row.replyToMessageId]),[[reply,msg.messageId]])
+ await h.restart();await h.service.whenIdle()
  assert.equal(starts,1);assert.equal(h.sent.length,1)
 })
 
