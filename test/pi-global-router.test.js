@@ -1,6 +1,7 @@
 import {routerSessionView,taskSessionView,globalRouterSessionView} from '../packages/web-console/server/session-view.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import {setImmediate as nextTurn} from 'node:timers/promises'
 import {residentRouterHost,channelMessage,requestEnvelope,requestText} from './fixtures/resident-router-host.js'
 import {STANDALONE_SELF_CHECK_SCOPE} from '../src/channels/router-self-check.js'
 import {nativeTestTimeout} from './fixtures/native-lifecycle.js'
@@ -58,7 +59,7 @@ test('cross-channel assistant/tool output and mixed compaction summaries never r
 })
 
 const call=(tool,args)=>({tool,args})
-const decision=(summary)=>call('task_result',{decision:{action:'complete',summary,evidence:[],limitations:[]}})
+const decision=(summary,evidence=[])=>call('task_result',{decision:{action:'complete',summary,evidence,limitations:[]}})
 const taskInput=body=>requestText(body).flatMap(text=>{try{const v=JSON.parse(text);return v.task?.taskId?[v]:[]}catch{return []}}).at(-1)
 const lastCall=body=>body.messages.at(-1)?.role==='tool'?body.messages.findLast(message=>message.role==='assistant')?.tool_calls?.at(-1)?.function?.name:undefined
 const receipt=body=>{try{return JSON.parse(body.messages.at(-1)?.content)}catch{return null}}
@@ -124,6 +125,89 @@ test('real Pi Work peers fix and verify directly; only final outcome reaches the
  assert.ok(seen.includes('verifier reads original candidate')&&seen.includes('developer reads verification feedback')&&seen.includes('verifier reads repaired candidate'))
  assert.deepEqual(h.sent.map(row=>[row.channelId,row.text,row.replyToMessageId,row.replyToParticipantId]),[['resident-fixture','验证通过。',msg.messageId,msg.senderId]])
  assert.ok(!h.results.filter(row=>row.name.startsWith('task_peer_')).some(item=>item.sessionId===GLOBAL_ROUTER_SESSION))
+})
+
+test('a queued peer handoff survives a cold start and runs once after both dependencies are accepted', {timeout:nativeTestTimeout(60000)},async t=>{
+ const target='capacity-summary', peers=['main-hall','alternate-hall'], marker='Alternate capacity is 38.'
+ const msg=channelMessage('capacity-check',{text:'Verify both halls and report once after accepting both results.'})
+ const spin=Promise.withResolvers()
+ let h,source,reads=0,observe=false,starts=0
+ const idle=()=>Promise.race([h.service.whenIdle(),spin.promise.then(()=>assert.fail('Blocked Work was repeatedly retried without a readiness change'))])
+ h=await residentRouterHost(t,async body=>{
+  const input=requestEnvelope(body,'Router 请求：'),last=lastCall(body)
+  if(input){
+   if(last==='resident_router_settle')return {text:'Settled'}
+   const event=input.events.find(event=>event.source?.messageId===msg.messageId)
+   if(event&&!source){
+    source=event.source
+    return call('resident_task_plan',{operationId:'capacity-team',sourceId:event.sourceId,messageVersion:event.messageVersion,
+     tasks:[...peers,target].map((taskId,i)=>({taskId,title:taskId,objective:'Check exhibit capacity',requirements:[],handoff:'Verify the synthetic exhibit capacity.',workRole:['investigation','verification','general'][i],reportsFinal:i===2})),
+     dependencies:peers.map(prerequisiteTaskId=>({taskId:target,prerequisiteTaskId,condition:'Hall capacity evidence accepted'}))})
+   }
+   const index=input.events.map(event=>event.source?.messageId).find(id=>id==='accept-first'||id==='accept-last')
+   if(index&&last!=='resident_dependency_evaluate'){
+    const prerequisiteTaskId=peers[index==='accept-first'?0:1]
+    const edge=(await h.query('router.dependencies',{taskId:target})).find(row=>row.prerequisiteTaskId===prerequisiteTaskId)
+    const prerequisite=await h.query('task.get',{taskId:prerequisiteTaskId}), summary=await h.query('task.get',{taskId:target})
+    const done=(await h.query('task.events')).events.find(event=>event.kind==='task.completed'&&event.taskId===prerequisiteTaskId)
+    return call('resident_dependency_evaluate',{operationId:index,dependencyId:edge.id,completionEventId:done.id,
+     prerequisiteRequirementRevision:prerequisite.requirementRevision,requirementRevision:summary.requirementRevision,
+     controlRevision:summary.controlRevision,arrangementRevision:edge.arrangementRevision,decision:'satisfied',evidence:prerequisite.completion.result.evidence})
+   }
+   const done=input.events.find(event=>event.kind==='task.completed'&&event.taskId===target)
+   if(done&&last!=='resident_router_reply')return call('resident_router_reply',{operationId:'capacity-answer',sourceId:source.sourceId,
+    messageVersion:source.version,text:marker,outcomeEventId:done.taskEventId,replyPurpose:'task-update'})
+   return event?call('resident_router_settle',{operationId:'settle-capacity-plan',eventIds:input.events.map(event=>event.id)}):settle(input)
+  }
+  const work=taskInput(body)
+  if(!work)return {text:'Done'}
+  if(work.task.taskId===peers[1]&&last!=='task_peer_send')return peerSend(target,'alternate-capacity',marker)
+  if(work.task.taskId===target){
+   starts++
+   assert.deepEqual(work.task.dependencies.map(edge=>edge.state),['satisfied','satisfied'])
+   assert.ok(work.peerMessages?.some(row=>row.messageId==='alternate-capacity'&&row.text===marker))
+   return decision(marker)
+  }
+  return decision('Verified '+work.task.taskId,['proof:'+work.task.taskId])
+ },{config:{globalRouter:true,maxConcurrentTasks:5},transportCapabilities:{quotedReplies:['chat-room']},wrapStore:base=>({...base,
+  async command(input){
+   const value=await base.command(input)
+   if(input.kind==='task.peer.send'&&value.result.targetTaskId===target)observe=true
+   return value
+  },
+  async query(input){
+   const value=await base.query(input)
+   // Keep a failing regression bounded so the original microtask loop cannot hang the runner.
+   if(observe&&input.kind==='task.get'&&input.taskId===target&&value.dependenciesReady===false&&++reads>=40){spin.resolve();await nextTurn()}
+   return value
+  }
+ })})
+ const peerWake=async()=>(await h.query('wake.list',{taskId:target})).find(row=>row.kind==='task.peer.message')
+ async function assertWaiting(){
+  const task=await h.query('task.get',{taskId:target})
+  assert.equal(task.dependenciesReady,false);assert.equal(task.leaseEpoch,0);assert.equal(starts,0)
+  const pending=await peerWake();assert.equal(pending?.state,'pending')
+  assert.equal(h.sent.length,0)
+  return {sessionId:task.sessionId,wakeId:pending.id}
+ }
+ await h.receive(msg);await idle()
+ assert.ok(reads>0,'Peer delivery entered the direct scheduler path')
+ const before=await assertWaiting()
+ reads=0
+ await Promise.race([h.restart(),spin.promise.then(()=>assert.fail('Cold recovery repeatedly retried blocked Work'))]);await idle()
+ assert.ok(reads>0,'Recovery entered the direct scheduler path')
+ assert.deepEqual(await assertWaiting(),before)
+ await h.receive(channelMessage('accept-first'));await idle()
+ assert.deepEqual((await h.query('router.dependencies',{taskId:target})).map(row=>row.state).sort(),['pending','satisfied'])
+ assert.deepEqual(await assertWaiting(),before)
+ await h.receive(channelMessage('accept-last'));await idle()
+ const completed=await h.query('task.get',{taskId:target}), accepted=await peerWake()
+ assert.equal(completed.sessionId,before.sessionId);assert.equal(completed.leaseEpoch,1)
+ assert.equal(completed.status,'completed');assert.equal(completed.drained,true);assert.equal(completed.completion.summary,marker)
+ assert.equal(accepted.id,before.wakeId);assert.equal(accepted.state,'acked');assert.equal(starts,1)
+ assert.deepEqual(h.sent.map(row=>[row.text,row.replyToMessageId]),[[marker,msg.messageId]])
+ await h.restart();await idle()
+ assert.equal(starts,1);assert.equal(h.sent.length,1)
 })
 
 test('a busy Work reads a peer handoff at the tool boundary in the same Pi execution', {timeout:nativeTestTimeout(40000)},async t=>{
