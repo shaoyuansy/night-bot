@@ -267,15 +267,16 @@ export class MarkdownMemoryStore {
       if(s.meta.seen.includes(seen))return {ok:true,duplicate:true,revision:s.meta.revision}
       const topicState=s.topics.get(topic)??{topic,entries:[]},entries=candidate?s.candidates:topicState.entries,prior=entries.find(e=>e.key===key&&(candidate?e.topic===topic:true))
       if(topic===STANDING_TOPIC&&(!Number.isSafeInteger(expectedRevision)||expectedRevision<0))throw failure('MEMORY_INSTRUCTION_REVISION_REQUIRED')
-      if(topic===STANDING_TOPIC&&prior&&JSON.stringify(prior.instructionScope)!==JSON.stringify(instructionScope))throw failure('MEMORY_INSTRUCTION_SCOPE_FORBIDDEN')
+      // Editing a shared record does not transfer the rule to the editor.
+      const effectiveInstructionScope=topic===STANDING_TOPIC?(prior?.instructionScope??instructionScope):undefined
       if(expectedRevision!==undefined&&(prior?.revision??0)!==expectedRevision)throw failure('MEMORY_REVISION_CONFLICT')
       if(preserveBody&&(!prior||!active(prior,this.now())))throw failure('MEMORY_NOT_FOUND')
       if(preserveBody){text=prior.text;context=prior.context}
       if(candidate&&(s.meta.forgotten.includes(hash(text))||topicState.entries.some(e=>e.key===key)))return {ok:false,code:'MEMORY_CANDIDATE_SUPPRESSED'}
       const expiry=expiresAt??(prior&&active(prior,this.now())?prior.expiresAt:undefined)
-      const now=new Date(this.now()).toISOString(),entry={id:prior?.id??randomUUID(),key,...candidate?{topic}: {},text,...context?{context}:{},...instructionScope?{instructionScope}:{},revision:(prior?.revision??0)+1,scope:scope.kind,createdAt:prior?.createdAt??now,updatedAt:now,source:{sessionId:source.sessionId,messageId:source.messageId,observedAt:source.observedAt??now,...source.quoteSha256?{quoteSha256:source.quoteSha256}:{},actor:scope.actor},...(provenance?{provenance:structuredClone(provenance)}:{}),origins:[...new Map([...(prior?.origins??[]),...prior?.provenance?[prior.provenance]:[],...provenance?[provenance]:[]].map(value=>[JSON.stringify(value),value])).values()].slice(-32),...expiry?{expiresAt:expiry}:{}}
+      const now=new Date(this.now()).toISOString(),entry={id:prior?.id??randomUUID(),key,...candidate?{topic}: {},text,...context?{context}:{},...effectiveInstructionScope?{instructionScope:effectiveInstructionScope}:{},revision:(prior?.revision??0)+1,scope:scope.kind,createdAt:prior?.createdAt??now,updatedAt:now,source:{sessionId:source.sessionId,messageId:source.messageId,observedAt:source.observedAt??now,...source.quoteSha256?{quoteSha256:source.quoteSha256}:{},actor:scope.actor},...(provenance?{provenance:structuredClone(provenance)}:{}),origins:[...new Map([...(prior?.origins??[]),...prior?.provenance?[prior.provenance]:[],...provenance?[provenance]:[]].map(value=>[JSON.stringify(value),value])).values()].slice(-32),...expiry?{expiresAt:expiry}:{}}
       if(prior)entry.previous=preserveBody?prior.previous:contentSnapshot(prior.text,prior.revision,prior.updatedAt)
-      originSource??=prior?.originSource??(editingIndex?prior?.source:undefined)
+      originSource??=prior?.originSource??(editingIndex||topic===STANDING_TOPIC?prior?.source:undefined)
       if(originSource)entry.originSource={sessionId:originSource.sessionId,messageId:originSource.messageId,observedAt:originSource.observedAt,quoteSha256:originSource.quoteSha256,actor:originSource.actor}
       if(prior){entries.splice(entries.indexOf(prior),1);if(prior.text!==text)s.meta.forgotten.push(hash(prior.text))}
       entries.push(entry)
@@ -293,7 +294,7 @@ export class MarkdownMemoryStore {
       return ()=>({ok:true,entry:withoutPrevious(entry),revision:s.meta.revision,candidate})
     })
   }
-  async forget(scope,{topic,key,expectedRevision,source,validate,reconciliation,instructionScope}={}){
+  async forget(scope,{topic,key,expectedRevision,source,validate,reconciliation}={}){
     if(!label(topic)||!label(key))throw failure('MEMORY_RECORD_INVALID')
     return this.transaction(scope,async s=>{
       await validate?.()
@@ -301,7 +302,7 @@ export class MarkdownMemoryStore {
       const seen=source?.messageId?hash(source.sessionId+':'+source.messageId+':forget:'+topic+':'+key):undefined
       if(seen&&s.meta.seen.includes(seen))return {ok:true,duplicate:true,revision:s.meta.revision}
       const entries=s.topics.get(topic)?.entries??[],prior=entries.find(e=>e.key===key)
-      if(topic===STANDING_TOPIC){if(!Number.isSafeInteger(expectedRevision)||expectedRevision<0)throw failure('MEMORY_INSTRUCTION_REVISION_REQUIRED');const selected=checkedInstructionScope(instructionScope);if(prior&&JSON.stringify(prior.instructionScope)!==JSON.stringify(selected))throw failure('MEMORY_INSTRUCTION_SCOPE_FORBIDDEN')}
+      if(topic===STANDING_TOPIC&&(!Number.isSafeInteger(expectedRevision)||expectedRevision<0))throw failure('MEMORY_INSTRUCTION_REVISION_REQUIRED')
       if(expectedRevision!==undefined&&(prior?.revision??0)!==expectedRevision)throw failure('MEMORY_REVISION_CONFLICT')
       for(const entry of [...entries,...s.candidates])if(entry.key===key&&(!entry.topic||entry.topic===topic))s.meta.forgotten.push(hash(entry.text))
       if(prior)entries.splice(entries.indexOf(prior),1)
