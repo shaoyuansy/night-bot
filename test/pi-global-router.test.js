@@ -787,3 +787,67 @@ test('scheduled self-check wakes the original idle execution without changing it
  assert.equal(sessions.size,1)
  assert.deepEqual(h.sent,[])
 })
+
+test('three-session source review checks the team before the real Router reply is frozen',{timeout:nativeTestTimeout(55000)},async t=>{
+  const evidence='Independent comparison: tickets A and B both reconcile to 117'
+  let started=false,faultSent=false,checked=false,replied=false,inspection
+  let h
+  h=await residentRouterHost(t,async body=>{
+    const batch=requestEnvelope(body,'Router 请求：'),last=lastCall(body)
+    if(batch){
+      if(last==='resident_router_settle')return {text:'Settled'}
+      const source=batch.events.find(event=>event.source)?.source
+      if(source&&!started){
+        started=true
+        return call('resident_task_plan',{operationId:'start-survey',sourceId:source.sourceId,messageVersion:source.version,dependencies:[],tasks:[
+          {taskId:'catalog',title:'Primary catalogue',objective:'Read source A',requirements:[],handoff:'Read source A.',workRole:'investigation',reportsFinal:false},
+          {taskId:'register',title:'Cross-check register',objective:'Read source B',requirements:[],handoff:'Compare two independent paper records and report 117 to summary.',workRole:'verification',reportsFinal:false},
+          {taskId:'summary',title:'Summarize records',objective:'Reconcile the figures',requirements:[],handoff:'Conclude after the cross-check.',workRole:'general',reportsFinal:true},
+        ]})
+      }
+      const fault=batch.events.find(event=>event.kind==='task.inspection'&&event.taskId==='catalog')
+      if(fault)inspection=fault
+      const outcome=batch.events.find(event=>event.kind==='task.completed'&&event.taskId==='summary')
+      if(outcome){
+        const state=requestText(body).flatMap(text=>text.split('\n')).find(line=>line.startsWith('{"asOf":')&&line.includes('"teamOutcomes"'))
+        const team=JSON.parse(state).teamOutcomes.find(value=>value.eventId===outcome.taskEventId)
+        assert.equal(team.needsReview,true)
+        assert.equal(team.members.length,3)
+        assert.equal(team.members.find(member=>member.taskId==='catalog').failed,true)
+        assert.ok(team.feedback.some(row=>row.from==='register'&&row.to==='summary'&&row.state==='acked'))
+        const task=await h.query('task.get',{taskId:'summary'})
+        const reply={sourceId:task.sourceRefs[0],messageVersion:1,outcomeEventId:outcome.taskEventId,text:'独立复核两份记录，合计 117。',replyPurpose:'task-update'}
+        if(!checked){checked=true;return call('resident_router_reply',{...reply,operationId:'missing-team-review'})}
+        if(!replied){
+          assert.match(JSON.stringify(body.messages.at(-1)),/ROUTER_TEAM_REVIEW_REQUIRED/)
+          assert.equal(h.sent.length,0)
+          replied=true
+          return call('resident_router_reply',{...reply,operationId:'checked-team-review',teamReview:{snapshotId:team.snapshotId,decision:'verified',evidence:[evidence]}})
+        }
+      }
+      return settle(batch)
+    }
+    const input=taskInput(body)
+    if(!input)return {text:'Idle'}
+    if(input.task.taskId==='catalog'&&!faultSent){faultSent=true;return {error:'Synthetic provider error in primary catalogue'}}
+    if(input.task.taskId==='register'){
+      if(last==='task_peer_send')return decision(evidence)
+      return peerSend('summary','archive-proof',evidence)
+    }
+    if(input.peerMessages?.some(row=>row.messageId==='archive-proof'))return call('task_result',{decision:{action:'complete',summary:'Verified by independent cross-check',evidence:[evidence],limitations:[]}})
+    if(last==='task_peer_send')return call('task_peer_wait',{receiptId:receipt(body).receiptId})
+    return peerSend('register','ask-register','Send the independent paper cross-check.')
+  },{config:{globalRouter:true,maxConcurrentTasks:1},transportCapabilities:{quotedReplies:['chat-room'],standaloneMarkdown:true}})
+  const message=channelMessage('survey-review',{text:'对照档案和名册，独立复核合计。'})
+  await h.receive(message)
+  await h.service.whenIdle()
+  const groupId=h.host.ctx.channels.identity(message).sessionId
+  const failed=await h.query('task.get',{taskId:'catalog'})
+  assert.equal(failed.technicalFailure.code,'TASK_PI_PROVIDER_ERROR')
+  assert.ok(failed.drained&&faultSent&&checked&&replied)
+  assert.ok(inspection)
+  const notices=await h.query('notification.list',{groupId,state:'delivered'})
+  assert.equal(notices.length,1)
+  assert.deepEqual(notices[0].payload.teamReview.evidence,[evidence])
+  assert.deepEqual(h.sent.map(row=>[row.text,row.replyToMessageId]),[['独立复核两份记录，合计 117。',message.messageId]])
+})

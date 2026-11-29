@@ -1162,7 +1162,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
       assertNoConversationReplySecrets(args.text)
       exec?.signal.throwIfAborted()
     }
-    const receipt=await measure('router-reply-register',()=>command('notification.prepare',{notificationId,...attachmentDeliveryUnsupported?{attachmentDeliveryUnsupported:true}:{},...args.milestoneBinding?{milestoneBinding:args.milestoneBinding}:{},...exec?{routerGeneration:args.generation}:{},taskId:selection?.taskId??null,requirementRevision:selection?.requirementRevision??1,kind,
+    const receipt=await measure('router-reply-register',()=>command('notification.prepare',{notificationId,...args.teamReview!==undefined?{teamReview:args.teamReview}:{},...attachmentDeliveryUnsupported?{attachmentDeliveryUnsupported:true}:{},...args.milestoneBinding?{milestoneBinding:args.milestoneBinding}:{},...exec?{routerGeneration:args.generation}:{},taskId:selection?.taskId??null,requirementRevision:selection?.requirementRevision??1,kind,
       payload:{text,...standaloneMarkdown?{textFormat:'markdown'}:{},...bindings,...privateRecipient===undefined?{}:{privateFileRecipientActorId:privateRecipient},conversationId:source.groupId,sourceId:source.sourceId,sourceVersion:source.version,sourceMessageId:replyToMessageId,actorId:replyToActorId,
         sourceRef:{messageId:source.messageId,messageVersion:source.version,actorId:source.actorId},replyToMessageId,replyToActorId,
         recipientActorIds:recipients,...(args.atAll?{atAll:true}:{}),replyKind:'substantive',taskIds:selection?[selection.taskId]:[],topicRefs:[],replyRequest:request,...(args.replyPurpose?{replyPurpose:args.replyPurpose}:{}),

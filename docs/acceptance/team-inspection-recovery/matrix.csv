@@ -1,0 +1,10 @@
+case,round-1,evidence
+三人档案调查原会话恢复,PASS,bb02wbp4s；原会话接纳核对要求；汇总人接纳两路反馈；巡检结清并仅送一次
+展览交付按缺口从三人补到五人,PASS,bw1ja8cme；两条独立补位回执；三位有效成员的反馈获接纳；verified 团队审阅；仅送一次
+拒绝缺失或过期的团队审阅,PASS,bkp022prt；真实 Host 和账本回归；无审阅零外发；旧快照及无关证据被拒绝
+已挂起失败巡检按原动作结清,PASS,bkp022prt；精确匹配已挂起巡检；重复取消幂等；后续动作保留原凭证；重启保持终态
+最新原生 Router 与账本组合,FAIL,bkp022prt；84 通过 2 失败；失败在基线 b60h3fydg 相同断言复现
+完整路由套件,FAIL,bm42orses；264 通过 1 失败；历史启动回执用例在基线 bliyuv1d7 同样失败
+完整运行态套件,FAIL,bid4fmhhi；123 通过 31 失败 12 跳过；与 b5you1sxs 基线的失败用例名单相同
+源码清单与差异检查,PASS,pnpm check 与 git diff --check
+UAT 现网发布和真实渠道发送,NOT_RUN,本轮仅使用隔离 Host 和模拟渠道

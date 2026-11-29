@@ -2,13 +2,15 @@
 
 In the portable Night Bot kit, a task has one durable Pi execution session. It
 uses native file, shell, web, memory and skill tools directly, and commits
-`task_result`. There is no separate task coordinator, business execution team or child-execution
-driver. A normal execution round may use temporary read-only Pi helpers, never as
+`task_result`. Complex requests can use several cooperating tasks, each with its own work and
+execution session. There is no separate task coordinator or child-execution driver. A normal execution round may use temporary read-only Pi helpers, never as
 additional task owners. New channel messages go straight to the durable Router. It
 decides what needs work, relays the request and sends the result; it is not
 another task execution session. Topic is no longer an active routing
 entity. A retrospective is a separate tool-free
 model request after completion, not another execution session.
+
+协作时直接把可核验材料、意见和返工要求发给同伴。依赖对方处理才能继续时，让出执行位等待同一会话恢复。负责最终结果的会话在 `task_result` 记录实际复验的证据和仍未完成的部分；队友已读消息不能当作返工已完成。
 
 ## 目标推进
 
