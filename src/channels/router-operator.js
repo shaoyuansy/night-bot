@@ -12,6 +12,11 @@ function proposal(value){
  if(!value||typeof value!=='object'||Array.isArray(value)||Object.keys(value).length!==proposalKeys.length||proposalKeys.some(key=>!Object.hasOwn(value,key))||!Number.isSafeInteger(value.generation)||value.generation<1||proposalKeys.filter(key=>key!=='generation').some(key=>typeof value[key]!=='string'||!value[key]||value[key].length>512)||! /^[a-f0-9]{64}$/.test(value.inboxDigest)||! /^[a-f0-9]{64}$/.test(value.checkpointRevision))throw fail('ROUTER_OPERATOR_PROPOSAL_INVALID')
  return value
 }
+function dependencyScope({conversationId,sourceId,messageVersion,taskId,digest}){
+ if([conversationId,sourceId,taskId].some(id=>typeof id!=='string'||!id||id.length>512)||!Number.isSafeInteger(messageVersion)||messageVersion<1
+   ||digest!==undefined&&(typeof digest!=='string'||! /^[a-f0-9]{64}$/.test(digest)))throw fail('ROUTER_DEPENDENCY_RECHECK_ARGUMENT_INVALID')
+ return {conversationId,sourceId,messageVersion,taskId,...digest===undefined?{}:{digest}}
+}
 function localRequest(request){
  if(!['127.0.0.1','::1','::ffff:127.0.0.1'].includes(request.socket?.remoteAddress)||request.headers.origin!==undefined)return false
  try{
@@ -45,6 +50,9 @@ export function createRouterOperatorHttp({auth,getTasks}){
     if(Object.keys(input).length!==2)throw fail('ROUTER_OPERATOR_REQUEST_INVALID')
     const expected=proposal(input.proposal)
     result=await (input.command==='check'?tasks.checkRouterBatch(expected):tasks.resumeRouterBatch(expected))
+   }else if(input.command==='dependency-recheck'){
+    if(Object.keys(input).some(k=>!['command','conversationId','sourceId','messageVersion','taskId','digest'].includes(k)))throw fail('ROUTER_OPERATOR_REQUEST_INVALID')
+    result=await tasks.recheckRouterDependencies(dependencyScope(input))
    }else throw fail('ROUTER_OPERATOR_REQUEST_INVALID')
    send(response,200,auth.redact(result))
   }catch(error){const code=safeError(error);send(response,/INVALID|REQUIRED|TOO_LARGE|SECRET_IN_REQUEST/.test(code)?400:409,{error:code})}
@@ -54,10 +62,17 @@ export function createRouterOperatorHttp({auth,getTasks}){
 
 /** 只连接已有 Host；inspect/check 不启动 Host，不触发恢复或模型请求。 */
 export async function runRouterOperatorCli(config,args,{signal,configPath}={}){
- const {values,positionals}=parseArgs({args,options:{proposal:{type:'string'},check:{type:'boolean'}},allowPositionals:true,strict:true})
+ const {values,positionals}=parseArgs({args,options:{proposal:{type:'string'},check:{type:'boolean'},source:{type:'string'},version:{type:'string'},task:{type:'string'},digest:{type:'string'}},allowPositionals:true,strict:true})
  const [command,conversationId,...extra]=positionals
- if(extra.length||!['inspect','resume'].includes(command)||command==='inspect'&&(!conversationId||values.proposal||values.check)||command==='resume'&&(conversationId||!values.proposal))throw fail('ROUTER_OPERATOR_COMMAND_INVALID')
- const body=command==='inspect'?{command,conversationId}:{command:values.check?'check':'resume',proposal:proposal(JSON.parse(await readFile(values.proposal,'utf8')))}
+ let body
+ if(command==='dependency-recheck'){
+  if(extra.length||values.proposal||!!values.check===(values.digest!==undefined)||!/^\d+$/.test(values.version??''))throw fail('ROUTER_OPERATOR_COMMAND_INVALID')
+  body={command,...dependencyScope({conversationId,sourceId:values.source,messageVersion:Number(values.version),taskId:values.task,digest:values.digest})}
+ }else{
+  if(extra.length||['source','version','task','digest'].some(key=>values[key]!==undefined)||!['inspect','resume'].includes(command)
+    ||command==='inspect'&&(!conversationId||values.proposal||values.check)||command==='resume'&&(conversationId||!values.proposal))throw fail('ROUTER_OPERATOR_COMMAND_INVALID')
+  body=command==='inspect'?{command,conversationId}:{command:values.check?'check':'resume',proposal:proposal(JSON.parse(await readFile(values.proposal,'utf8')))}
+ }
  const token=await capability.readToken(runtimePaths(config,configPath))
  if(JSON.stringify(body).includes(token))throw fail('ROUTER_OPERATOR_SECRET_IN_REQUEST')
  const host=config.resident?.host??'127.0.0.1',port=config.resident?.port??18998
@@ -75,7 +90,7 @@ export async function runRouterOperatorCli(config,args,{signal,configPath}={}){
   return result
  }catch(error){
   // 断线/取消不证明服务端未执行；不自动重试已发出的续办。
-  if(body.command==='resume'&&(!response||response.ok))throw fail('ROUTER_OPERATOR_RESULT_UNKNOWN')
+  if((body.command==='resume'||body.command==='dependency-recheck'&&body.digest)&&(!response||response.ok))throw fail('ROUTER_OPERATOR_RESULT_UNKNOWN')
   throw fail(safeError(error))
  }
 }
