@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {residentRouterHost,channelMessage,requestEnvelope,requestText,requestTools,eventually} from './fixtures/resident-router-host.js'
 import {nativeTestTimeout} from './fixtures/native-lifecycle.js'
-import {hash} from '../src/memory/format.js'
+import {hash,isStructuredMemory,renderLiteralMemory} from '../src/memory/format.js'
 import {STANDING_TOPIC,instructionSources} from '../src/memory/standing-instructions.js'
 
 function currentInstructions(body){
@@ -43,6 +43,8 @@ test('standing instruction CRUD is source-bound, reloads in Router and cold sess
  const scope={kind:'bot',id:hash('bot:shared')}
  const [entry]=(await h.host.ctx.memory.store.read(scope,{topic:STANDING_TOPIC,key:'report-style'})).entries
  assert.equal(entry.revision,2)
+ assert.ok(isStructuredMemory(entry.text))
+ assert.ok(entry.text.startsWith('Summary: '+revised+'\n'))
  const alice=hash(h.host.ctx.channels.identity(channelMessage('alice',{senderId:'alice'})).principal)
  const bob=hash(h.host.ctx.channels.identity(channelMessage('bob',{senderId:'bob'})).principal)
  assert.deepEqual(entry.instructionScope,{kind:'actor',id:alice})
@@ -75,7 +77,7 @@ test('next-batch Router source reloads exact source-scoped instructions',{timeou
   return {tool:'resident_router_settle',args:{operationId:'steer-'+eventIds.join('-'),eventIds}}
  })
  const scope={kind:'bot',id:hash('bot:shared'),actor:hash('fixture-writer')}
- for(const senderId of ['alice','bob'])await h.host.ctx.memory.store.remember(scope,{topic:STANDING_TOPIC,key:senderId+'-rule',text:'以后保留 '+senderId+' 的限定条件。',expectedRevision:0,instructionScope:{kind:'actor',id:hash(h.host.ctx.channels.identity(channelMessage('seed',{senderId})).principal)},source:{sessionId:'fixture-seed',messageId:senderId}})
+ for(const senderId of ['alice','bob'])await h.host.ctx.memory.store.remember(scope,{topic:STANDING_TOPIC,key:senderId+'-rule',text:renderLiteralMemory('以后保留 '+senderId+' 的限定条件。'),expectedRevision:0,instructionScope:{kind:'actor',id:hash(h.host.ctx.channels.identity(channelMessage('seed',{senderId})).principal)},source:{sessionId:'fixture-seed',messageId:senderId}})
  await h.receive(channelMessage('first'));await entered.promise
  await h.receive(channelMessage('late',{senderId:'bob'}))
  await eventually(async()=>(await h.query('router.inbox',{conversationId:h.host.ctx.channels.identity(channelMessage('first')).sessionId})).some(event=>event.source?.messageId==='late'),'late source reaches active Router',t.signal)

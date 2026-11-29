@@ -180,9 +180,18 @@ export function checkedMemoryContent(content){
  if(!isStructuredMemory(result))throw failure('MEMORY_STRUCTURE_INVALID')
  return result
 }
-export function routerAuthoredMemory(entry){
- const id=entry.source?.sessionId??''
- return entry.context?.version>=2||!!entry.provenance?.routerMaintenance||id==='router-global-v1'||/^router-[a-f0-9]{64}-g[1-9][0-9]*$/.test(id)
+const literalWhy='来源是已核对的原话，未另行推断原因。'
+const literalHow='按原话的条件和已保存的适用范围使用。'
+const literalSuffix=`\n\n**Why:** ${literalWhy}\n\n**How to apply:** ${literalHow}`
+export function renderLiteralMemory(text){
+ return checkedMemoryContent({summary:text,why:literalWhy,howToApply:literalHow})
+}
+export function memoryTextDigests(text){
+ return text.startsWith('Summary: ')&&text.endsWith(literalSuffix)?[hash(text),hash(text.slice('Summary: '.length,-literalSuffix.length))]:[hash(text)]
+}
+export function standingInstructionText(text){
+ if(!isStructuredMemory(text))return
+ return text.slice('Summary:'.length,text.search(/^\s*\*\*Why:\*\*/m)).trim()
 }
 export function renderRouterMemory(context){
   if(context.version===3)return renderMemoryContent(context)

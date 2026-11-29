@@ -5,7 +5,7 @@ import {readFile,access} from 'node:fs/promises'
 import {memoryHost} from './fixtures/memory-host.js'
 import {memoryScope} from '../src/memory/scope.js'
 import {atomicWrite} from '../src/runtime/files.js'
-import {hash} from '../src/memory/format.js'
+import {hash,renderLiteralMemory,checkedMemoryContent} from '../src/memory/format.js'
 import {recordUsage} from '../src/memory/evolution.js'
 
 const input=body=>JSON.parse(body.messages.findLast(row=>row.role==='user').content)
@@ -13,6 +13,7 @@ const reply=value=>({text:JSON.stringify(value)})
 const isIndex=body=>JSON.stringify(body).includes('NIGHT_BOT_MEMORY_MAINTENANCE_INDEX')
 const isPlan=body=>JSON.stringify(body).includes('NIGHT_BOT_MEMORY_MAINTENANCE_PLAN')
 const scope=memoryScope({actorId:'host'})
+const maintained=(topic,key,summary)=>({topic,key,content:{summary,why:'由本组原条目支持',howToApply:'保留原适用条件'}})
 async function remember(f,topic,key,text,{candidate=false}={}){
  return f.host.ctx.memory.store.remember(scope,{topic,key,text,candidate,source:{sessionId:'PRIVATE_SOURCE_SESSION',messageId:'source-'+topic+'-'+key}})
 }
@@ -23,13 +24,13 @@ test('默认 Host 的事件维护先索引后正文，保持来源隔离、无�
  let indexCount=0,planCount=0,readback=false
  const f=await memoryHost(t,body=>{
   if(isIndex(body)){indexCount++;const data=input(body);assert.equal(data.items.length,1);assert.equal(data.items[0].text,undefined);return reply({groups:[[data.items[0].id]],deferred:[]})}
-  if(isPlan(body)){planCount++;assert.equal(input(body).items[0].text,'简短回答');return reply({actions:[],deferred:['保留明确偏好，无需调整']})}
+  if(isPlan(body)){planCount++;assert.equal(input(body).items[0].text,renderLiteralMemory('简短回答'));return reply({actions:[],deferred:['保留明确偏好，无需调整']})}
   if(!readback){readback=true;return {tool:'memory_read',args:{topic:'preferences',key:'style'}}}
  },{hostConfig:{reflection:{maintenance:{enabled:true}}}})
  const a=await f.agent('maintainer',{actorId:'owner'})
  await f.say(a.agent,'记住 preferences/style：简短回答');await f.host.ctx.reflection.whenIdle()
  assert.equal(indexCount,1);assert.equal(planCount,1)
- const saved=await f.host.ctx.memory.read(a.agent,{topic:'preferences'});assert.equal(saved.entries[0].text,'简短回答')
+ const saved=await f.host.ctx.memory.read(a.agent,{topic:'preferences'});assert.equal(saved.entries[0].text,renderLiteralMemory('简短回答'))
  const status=await f.host.ctx.memory.status(a.agent);assert.equal(status.review.status,'deferred');assert.equal(status.review.deferredCount,1);assert.equal(status.review.running,false)
  const calls=f.requests.filter(body=>isIndex(body)||isPlan(body))
  for(const body of calls){assert.equal(body.tools,undefined);assert.doesNotMatch(JSON.stringify(body),/PRIVATE_SOURCE_SESSION/)}
@@ -44,7 +45,7 @@ test('周期复盘对记忆和受管 Skill 执行四种动作，候选不晋升�
   if(isIndex(body)){assert.equal(input(body).usage.readCount,1);assert.ok(input(body).usage.entries.some(row=>row.readCount===1));return reply({groups:[input(body).items.map(item=>item.id)],deferred:[]})}
   if(!isPlan(body))return
   const items=input(body).items,id=(kind,key)=>items.find(item=>item.kind===kind&&item.key===key).id
-  const mem=(key,text)=>({topic:'preferences',key,text})
+  const mem=(key,text)=>maintained('preferences',key,text)
   const skill=(key,scenario)=>({key,guidance:'事项：证据核对。目标：结果与证据一致。环节：了解材料、判断适用场景、核对结果，可按实际情况调整。信息来源：当前产物和执行回执。正向示例：'+scenario+'。反向示例：照搬旧命令而不确认场景。',reason:'实际经验支持可复用步骤',applicability:'本地证据核对',evidenceBacked:true})
   const evidence=[id('memory','verified-experience')]
   return reply({actions:[
@@ -76,7 +77,7 @@ test('周期复盘对记忆和受管 Skill 执行四种动作，候选不晋升�
  assert.equal(m.status().code,null)
  const prefs=(await f.host.ctx.memory.store.read(scope,{topic:'preferences'})).entries
  assert.deepEqual(prefs.map(row=>row.key).sort(),['duplicate-a','format','latest-format','paragraphs','units'])
- assert.equal(prefs.find(row=>row.key==='format').text,'按最新明确要求分段回答')
+ assert.equal(prefs.find(row=>row.key==='format').text,checkedMemoryContent(maintained('preferences','format','按最新明确要求分段回答').content))
  assert.equal(prefs.find(row=>row.key==='duplicate-a').maintenanceSources.length,2)
  assert.equal((await f.host.ctx.memory.store.read(scope,{candidates:true})).entries.length,0)
  const learned=(await reflection.state(scope)).skills
@@ -97,10 +98,10 @@ test('来源版本并发变化或非法动作使整个维护计划拒绝，不�
    if(isIndex(body))return reply({groups:[input(body).items.map(row=>row.id)],deferred:[]})
    if(!isPlan(body))return
    planCalls++;const items=input(body).items,first=items.find(row=>row.kind==='memory'),candidate=items.find(row=>row.kind==='candidate')
-   const actions=[action('memory','update',[first.id],[{topic:'preferences',key:'original',text:'不得部分应用'}])]
+   const actions=[action('memory','update',[first.id],[maintained('preferences','original','不得部分应用')])]
    if(scenario==='race')await remember(f,'preferences','concurrent','并发新增的明确要求')
    if(scenario==='unknown')actions.push(action('memory','delete',['unknown'],[]))
-   if(scenario==='promote')actions.push(action('memory','update',[candidate.id],[{topic:'preferences',key:'pending',text:'不得自动晋升'}]))
+   if(scenario==='promote')actions.push(action('memory','update',[candidate.id],[maintained('preferences','pending','不得自动晋升')]))
    if(scenario==='collision')actions[0].outputs[0].key='occupied'
    if(scenario==='shape')actions[0].operation='split'
    if(scenario==='unsupported')actions.push(action('skill','update',[items.find(row=>row.kind==='skill').id],[{key:'supported',guidance:'事项与目标需要实际经验支持；信息来源和正反场景须先核实。',reason:'没有 experience 证据不能使用',applicability:'本地核对',evidenceBacked:true}],[first.id]))
@@ -143,14 +144,14 @@ test('维护索引或计划格式错误分阶段留据，拒绝非字符串暂�
 test('维护 journal 中断后恢复同一原子结果，冷启动不重复模型调用或重放动作',async t=>{
  const f=await memoryHost(t,body=>{
   if(isIndex(body))return reply({groups:[input(body).items.map(row=>row.id)],deferred:[]})
-  if(isPlan(body)){const row=input(body).items[0];return reply({actions:[action('memory','update',[row.id],[{topic:row.topic,key:row.key,text:'已验证更新'}])],deferred:[]})}
+  if(isPlan(body)){const row=input(body).items[0];return reply({actions:[action('memory','update',[row.id],[maintained(row.topic,row.key,'已验证更新')])],deferred:[]})}
  },{hostConfig:{reflection:{maintenance:{enabled:true}}}})
  await remember(f,'preferences','style','原始要求')
  const store=f.host.ctx.memory.store,m=f.host.ctx.reflection.maintenance
  store.beforeApply=()=>{throw new Error('simulate interruption after durable journal')}
  await m.trigger('manual');await f.host.ctx.reflection.whenIdle();assert.equal(m.status().code,'MEMORY_COMMIT_UNCERTAIN')
  store.beforeApply=undefined
- assert.equal((await store.read(scope,{topic:'preferences'})).entries[0].text,'已验证更新')
+ assert.equal((await store.read(scope,{topic:'preferences'})).entries[0].text,checkedMemoryContent(maintained('preferences','style','已验证更新').content))
  assert.equal((await audit(m)).status,'applied')
  const before=f.requests.length;await f.close();await f.boot();await f.host.ctx.reflection.whenIdle()
  assert.equal(f.requests.length,before);assert.equal(f.host.ctx.reflection.maintenance.status().status,'applied')
@@ -215,7 +216,7 @@ test('未获安装级显式启用时，不因普通写入启动自动整理',asy
  await f.say(a.agent,'记住 preferences/style：简短回答');await f.host.ctx.reflection.whenIdle()
  assert.equal(f.host.ctx.reflection.maintenance.status().enabled,false)
  assert.equal(f.requests.filter(body=>isIndex(body)||isPlan(body)).length,0)
- assert.equal((await f.host.ctx.memory.read(a.agent,{topic:'preferences'})).entries[0].text,'简短回答')
+ assert.equal((await f.host.ctx.memory.read(a.agent,{topic:'preferences'})).entries[0].text,renderLiteralMemory('简短回答'))
 })
 
 test('既有凭据格式和显式过期项在本地清理，绝不把凭据正文发给整理模型',async t=>{
