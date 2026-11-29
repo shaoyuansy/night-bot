@@ -91,7 +91,7 @@ test('Router sees dynamic delegation on its first request and can dispatch a sin
  for(const pattern of [/一个会话能做完就只派一个/,/不套固定流程，不预设角色或阶段/,/不等整棵任务树想清楚才开工/,/同一事项已有的合适会话/,/只为确需先取得前置结果的目标建立依赖/])
    assert.match(observed.prompt,pattern)
  assert.match(observed.plan.description,/交付物和完成条件/)
- assert.match(observed.plan.description,/汇报者要收齐哪些必需结果/)
+ assert.match(observed.plan.description,/汇报者的 handoff 必须写清要收齐哪些必需结果/)
  assert.match(observed.prompt,/收齐且核对必需结果后才给原渠道完整结论/)
  assert.ok(!Object.hasOwn(observed.plan.parameters.properties,'workflow'))
  const groupId=h.host.ctx.channels.identity(msg).sessionId
@@ -113,8 +113,8 @@ test('real Pi Work peers fix and verify directly; only final outcome reaches the
       planned=true
       return call('resident_task_plan',{operationId:'create-dev-review',sourceId:event.sourceId,messageVersion:event.messageVersion,dependencies:[],
         tasks:[
-          {taskId:'work-dev',title:'Develop',objective:'Implement change',requirements:[],handoff:'Implement the sample change.',workRole:'development',reportsFinal:false},
-          {taskId:'work-verify',title:'Verify',objective:'Review candidate',requirements:[],handoff:'Verify the sample change.',workRole:'verification',reportsFinal:true},
+          {taskId:'work-dev',title:'Develop',objective:'Implement change',requirements:['Internal-only plan note'],handoff:'Implement the sample change and send the candidate to work-verify.',workRole:'development',reportsFinal:false},
+          {taskId:'work-verify',title:'Verify',objective:'Review candidate',requirements:['Internal-only plan note'],handoff:'Wait for the candidate from work-dev, then verify and report the combined result.',workRole:'verification',reportsFinal:true},
         ]})
     }
     const done=input.events.find(event=>event.kind==='task.completed')
@@ -130,6 +130,13 @@ test('real Pi Work peers fix and verify directly; only final outcome reaches the
   const work=taskInput(body)
   if(!work)return {text:'Idle'}
   const id=work.task.taskId, messages=work.peerMessages??[]
+  if(!last&&!messages.length){
+    assert.equal(work.task.requirements,undefined)
+    assert.doesNotMatch(JSON.stringify(work),/Internal-only plan note/)
+    assert.ok(work.handoffs.some(({text})=>text===(
+      id==='work-dev'?'Implement the sample change and send the candidate to work-verify.':
+      'Wait for the candidate from work-dev, then verify and report the combined result.')))
+  }
   if(last==='task_peer_send'){
     const accepted=receipt(body)
     assert.equal(accepted?.status,'queued',JSON.stringify(body.messages.at(-1)))
