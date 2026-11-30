@@ -716,6 +716,10 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       const source=lookup.selfCheckEventId?null:read('sources',lookup.sourceId,true)
       const fresh=lookup.selfCheckEventId?true:source&&source.groupId===a.conversationId&&source.version===lookup.messageVersion&&latest(source)&&!source.retracted&&!source.authorizationRevoked&&!source.triageHold&&!source.archiveRestoreHold
       lookup.state=fresh?a.status:'discarded';lookup.completedAt=new Date().toISOString()
+      if(fresh&&a.diagnostics){
+        if(!Array.isArray(a.diagnostics)||a.diagnostics.length>2||a.diagnostics.some(d=>!d||!['history','summary'].includes(d.stage)||typeof d.code!=='string'||!(/^[A-Z][A-Z0-9_]{1,63}$/).test(d.code)))fail('ROUTER_LOOKUP_RESULT_INVALID')
+        lookup.diagnostics=a.diagnostics.map(({stage,code})=>({stage,code}))
+      }
       if(a.status==='completed'&&fresh){
         if(typeof a.summary!=='string'||!a.summary.trim()||a.summary.length>4000||!Array.isArray(a.limitations)||a.limitations.length>4||a.limitations.some(text=>typeof text!=='string'||text.length>300)||!Array.isArray(a.snapshots)||a.snapshots.length>3||lookup.taskIds.length>0&&a.snapshots.length!==lookup.taskIds.length||new Set(a.snapshots.map(row=>row.taskId)).size!==a.snapshots.length)fail('ROUTER_LOOKUP_RESULT_INVALID')
         for(const snap of a.snapshots){const task=read('tasks',snap.taskId,true);if(lookup.taskIds.length>0&&!lookup.taskIds.includes(snap.taskId)||!task||(lookup.selfCheckEventId?selfScope(task):taskScope(task))!==a.conversationId)fail('ROUTER_LOOKUP_SCOPE');if(task.requirementRevision!==snap.requirementRevision||task.controlRevision!==snap.controlRevision||(task.contextRevision??0)!==snap.contextRevision||(task.runSequence??0)!==snap.runSequence||task.status!==snap.status||(task.leaseEpoch??0)!==snap.leaseEpoch)lookup.state='stale'}

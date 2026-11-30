@@ -296,7 +296,7 @@ node bin/night-bot-dingtalk.js $config list
 
 登记前回声保护覆盖 Router/任务队列通知，与 `dingtalk_operator_notifications` 开关无关。若原发送身份未知，明确是其他发送者的消息照常入站；仅同账号或身份命名空间不明的候选及其已知直接引用单独暂缓。查看该渠道现有 `data/state/channels/.../ingress.json`：`backfillThroughAt` 是完整历史水位，`deferredMessages` 是未接纳的单条记录；精确读取失败会记录 `DINGTALK_DEFERRED_READ_FAILED`，不会清记录、推断未发送或触发重发。不要手工删记录、补写回执或注入旧消息。原生 shell 外发回声能力不在本次范围，见 [渠道合同](../CHANNELS.md)。
 
-核查 Router 只读查询时，区分原来源已接纳、查询收据终态、内部结果已消费、以及用户答复已送达。全实例同时执行两条，其余后台等待；30 秒包含等待，超时或重启中断不代表业务任务失败。此变更无需迁移或配置，不手改账本或重放中断查询。见[只读查询契约](../CHANNELS.md#router-的临时任务只读查询)。
+核查 Router 只读查询时，区分原来源已接纳、查询收据终态、内部结果已消费、以及用户答复已送达。全实例同时执行两条，其余后台等待；30 秒包含等待，超时或重启中断不代表业务任务失败。通过原查询的 `router.action` 收据核对 `lookup.state` 与可选 `lookup.diagnostics`：`history` 表示完整提交的执行过程暂不可读，`summary` 表示摘要提前失败。此时 `completed` 可仅表示已经读到账本事实，给用户的答复会说明缺少哪部分；诊断不保存模型错误原文。旧收据没有此字段，不按当前状态推断历史原因。此变更无需迁移或配置，不手改账本或重放中断查询。见[只读查询契约](../CHANNELS.md#router-的临时任务只读查询)。
 
 ## 停机中断后的 Router 恢复
 

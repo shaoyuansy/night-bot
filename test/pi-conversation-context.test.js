@@ -8,7 +8,7 @@ import {residentRouterHost,channelMessage,requestEnvelope,requestTools,eventuall
 
 function database(t){
  const db=new DatabaseSync(':memory:');t.after(()=>db.close())
- for(const name of ['tasks','archived_tasks','source_links','notifications'])db.exec(`CREATE TABLE dynamic_${name}(id TEXT PRIMARY KEY,body TEXT)`)
+ for(const name of ['tasks','archived_tasks','source_links','notifications','router_work_routes'])db.exec(`CREATE TABLE dynamic_${name}(id TEXT PRIMARY KEY,body TEXT)`)
  const put=(name,id,body)=>db.prepare(`INSERT OR REPLACE INTO dynamic_${name}(id,body) VALUES (?,?)`).run(id,JSON.stringify(body))
  return {db,put}
 }

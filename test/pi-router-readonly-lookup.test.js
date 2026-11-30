@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {createHash} from 'node:crypto'
-import {readFile,writeFile} from 'node:fs/promises'
+import {appendFile,readFile,writeFile} from 'node:fs/promises'
 import {join} from 'node:path'
 import {decodePiJournal,piJournalFilename} from '../src/runtime/pi-journal.js'
 import {residentRouterHost,channelMessage,requestEnvelope,requestTools,requestText,eventually} from './fixtures/resident-router-host.js'
@@ -46,6 +46,69 @@ test('real readonly lookup returns asynchronously to same Router after second me
  assert.equal(completion.lookupResult.state,'completed');assert.match(completion.lookupResult.summary,/paused/);assert.equal(completion.lookupResult.snapshots,undefined);const stored=await h.query('router.action',{conversationId,operationId:(await import('../src/channels/resident-router-business.js')).residentOperationId(conversationId,'lookup-existing')});assert.equal(stored.result.lookup.result.snapshots[0].leaseEpoch,before.leaseEpoch)
  assert.equal((await h.query('task.list')).length,1);assert.equal((await h.query('execution.list')).length,executions);assert.deepEqual(await h.query('task.get',{taskId:'existing-task'}),before);assert.equal(h.sent.length,1);assert.equal(h.results.filter(row=>row.name==='resident_router_reply'&&!row.result.isError).length,1)
  const count=h.requests.length;await h.restart();await h.service.whenIdle();assert.equal(h.requests.length,count);assert.equal(lookupCalls,1)
+})
+
+test('known completed task retains its verified ledger result when summary inference fails',{timeout:nativeTestTimeout(90000)},async t=>{
+ const taskId='summary-failure-task',fact='Synthetic export verified.',steps=new Map()
+ let lookupCalls=0,workRuns=0,lookupResult
+ const h=await residentRouterHost(t,body=>{
+  const tools=requestTools(body),last=body.messages.at(-1)?.role==='tool'&&body.messages.findLast(row=>row.role==='assistant')?.tool_calls?.at(-1)?.function?.name
+  if(system(body).includes('NIGHT_ROUTER_TASK_LOOKUP。')){
+   const {tasks}=JSON.parse(body.messages.findLast(row=>row.role==='user').content)
+   assert.equal(tasks[0].status,'completed');assert.equal(tasks[0].result,fact)
+   if(++lookupCalls===1)return {errorStatus:400,error:'invalid fixture response request'}
+   assert.deepEqual(tasks[0].progress,{coverage:'unavailable',activities:[]})
+   assert.doesNotMatch(JSON.stringify(tasks),/PRIVATE_UNCOMMITTED_FIXTURE/)
+   return {text:JSON.stringify({summary:'Synthetic export verified.',limitations:[]})}
+  }
+  if(tools.includes('task_result')){
+   if(last==='task_result')return {text:'Work done.'}
+   workRuns++;return call('task_result',{decision:{action:'complete',summary:fact,evidence:[],limitations:[]}})
+  }
+  if(!tools.includes('resident_router_settle')||done(body))return {text:'Done.'}
+  const packet=input(body),source=packet.events.find(e=>e.source),key=source?.source?.messageId??packet.events[0].id
+  const step=steps.get(key)??0;steps.set(key,step+1)
+  const settle=(extra={})=>call('resident_router_settle',{operationId:'settle:'+key,eventIds:packet.events.map(e=>e.id),...extra})
+  if(key==='start-summary-failure'&&step===0)return call('resident_task_plan',{operationId:'plan-summary-failure',sourceId:source.sourceId,messageVersion:source.messageVersion,tasks:[{taskId,title:'Export check',objective:'Verify synthetic export',requirements:[],handoff:'Verify fixture only.'}],dependencies:[]})
+  if(key.startsWith('query-')){
+   if(step===0)return call('resident_task_lookup_async',{operationId:'lookup:'+key,sourceId:source.sourceId,messageVersion:source.messageVersion,taskIds:[taskId]})
+   return settle({noTaskDispositions:[{eventId:source.id,outcome:'async-query',lookupId:JSON.parse(body.messages.at(-1).content).lookupId,sourceQuote:source.source.text,reason:'Read the current task.'}]})
+  }
+  const result=packet.events.find(e=>e.kind==='router.lookup.completed')?.lookupResult
+  if(result){
+   lookupResult=result
+   if(result.state==='completed'&&last!=='resident_router_reply')return call('resident_router_reply',{operationId:'reply:'+result.sourceId,sourceId:result.sourceId,messageVersion:result.messageVersion,text:result.summary})
+  }
+  return settle()
+ })
+ await h.receive(channelMessage('start-summary-failure'));await h.service.whenIdle()
+ const baseline=await h.query('task.get',{taskId});assert.equal(baseline.status,'completed');assert.equal(baseline.drained,true)
+ await h.receive(channelMessage('query-summary-failure',{text:'查一下导出验证任务进展'}))
+ await eventually(()=>lookupResult,'lookup settles after early model error');await h.service.whenIdle()
+ assert.equal(lookupResult.state,'completed');assert.match(lookupResult.summary,/已完成/);assert.match(lookupResult.summary,/Synthetic export verified/)
+ const receipts=(await h.query('notification.list')).filter(n=>n.payload?.sourceId===lookupResult.sourceId)
+ assert.equal(receipts.length,1);assert.equal(receipts[0].state,'delivered');assert.equal(h.sent.filter(e=>e.text===lookupResult.summary).length,1)
+ const {residentOperationId}=await import('../src/channels/resident-router-business.js')
+ const conversationId=h.host.ctx.channels.identity(channelMessage('query-summary-failure')).sessionId
+ const receipt=async key=>(await h.query('router.action',{conversationId,operationId:residentOperationId(conversationId,'lookup:'+key)})).result.lookup
+ const stored=await receipt('query-summary-failure')
+ assert.equal(stored.result.snapshots[0].leaseEpoch,baseline.leaseEpoch)
+ assert.deepEqual(stored.diagnostics,[{stage:'summary',code:'INVALID_REQUEST'}])
+ assert.equal(lookupCalls,1);assert.equal(workRuns,1);assert.deepEqual(await h.query('task.get',{taskId}),baseline)
+
+ const file=h.host.ctx.get('sessionPersistence').path(baseline.sessionId),committed=await readFile(file),tail='{"PRIVATE_UNCOMMITTED_FIXTURE":'
+ const firstSource=lookupResult.sourceId
+ await appendFile(file,tail)
+ try{
+  await h.receive(channelMessage('query-uncommitted-history',{text:'再查一下导出验证任务进展'}))
+  await eventually(()=>lookupResult.sourceId!==firstSource,'lookup settles with history temporarily unavailable');await h.service.whenIdle()
+  assert.equal(lookupResult.state,'completed');assert.match(lookupResult.limitations.join(''),/未读取到完整的已提交执行记录/)
+  assert.deepEqual((await receipt('query-uncommitted-history')).diagnostics,[{stage:'history',code:'PI_SESSION_UNCOMMITTED_TAIL'}])
+  assert.deepEqual(await readFile(file),Buffer.concat([committed,Buffer.from(tail)]))
+  const delivered=(await h.query('notification.list')).filter(n=>n.payload?.sourceId===lookupResult.sourceId)
+  assert.equal(delivered.length,1);assert.equal(delivered[0].state,'delivered')
+ }finally{await writeFile(file,committed)}
+ assert.equal(lookupCalls,2);assert.equal(workRuns,1);assert.deepEqual(await h.query('task.get',{taskId}),baseline)
 })
 
 test('accepted-but-not-launched lookup becomes one interrupted event on restart without new input or model work',{timeout:nativeTestTimeout(30000)},async t=>{
