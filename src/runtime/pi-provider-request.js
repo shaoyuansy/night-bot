@@ -49,14 +49,14 @@ export function providerRequestDiagnostics(model,options,log){
   catch(error){code=networkCode(error);throw error}
  }
  const supported=httpApis.has(model.api)
+ const identifiers=()=>({requestId,...Number.isInteger(status)?{httpStatus:status}:{},...upstreamRequestId?{upstreamRequestId}:{}})
  const details=extra=>({
-  requestId,...safeId(options.sessionId)?{sessionId:options.sessionId}:{},
+  ...identifiers(),...safeId(options.sessionId)?{sessionId:options.sessionId}:{},
   provider:model.provider,model:model.id,api:model.api,stage,elapsedMs:Math.round((performance.now()-started)*10)/10,
-  ...supported?{httpAttempts:attempts}:{},...Number.isInteger(status)?{httpStatus:status}:{},
-  ...upstreamRequestId?{upstreamRequestId}:{},...code?{transportCode:code}:{},...extra,
+  ...supported?{httpAttempts:attempts}:{},...code?{transportCode:code}:{},...extra,
  })
  return {
-  requestId,
+  requestId,identifiers,
   options:{...supported?{fetch}:{},onResponse:async(response,current)=>{capture(response);return options.onResponse?.(response,current)}},
   preflight(){stage='before-dispatch'},
   async *observe(source,{idleExpired,externallyAborted}){

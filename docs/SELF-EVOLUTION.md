@@ -103,7 +103,7 @@ Skill 说明何时适用、要达到什么目标、主要环节、遇到不同�
 
 撤销推进 Skill 墓碑版本；保留原来源、previous 与生成收据，旧幂等操作不能复活被替换版本。合并经验时，被吸收条目的 Skill 支持关系和已结单复盘指向保留的条目，不改 Skill 正文或版本。自检不自动拆分仍被 Skill 引用的经验，因为无法唯一决定引用应指向哪条新经验。维护撤销经验时，如果派生 Skill 因此失去最后的有效支持，同一份维护回执分别记录撤销的经验和 Skill，并用经验条目 ID 串联；仍有有效支持的 Skill 保留。经验撤销使用实际 reflection memoryKey 并推进遗忘代次，档案回调失败进入现有 archivePending。旧技能文件不物理删除，以免影响运行中工作；有效状态和历史加载授权以当前 state 为准。秘密来源的原始审计、Pi 历史、已有离线备份不承诺安全擦除。
 
-`memory_status.review` 显示 enabled、running、nextDueAt、lastRunId、status、code、deferredCount。持久水位位于 evolution/maintenance.json，每次收据位于 evolution/maintenance/<runId>.json，保留动作、来源版本和前后 hash，不重复保存正文。维护推理沿用 Pi 路由的传输限制和流空闲超时。索引和计划的 `deferred` 均为简短原因字符串数组；不合规的 JSON 或结构分别记为 `MEMORY_MAINTENANCE_INDEX_INVALID`、`MEMORY_MAINTENANCE_PLAN_INVALID`，不应用无效模型计划，也不在回执中保存模型原文；若周期自检已识别出可由 Host 判定的清理项，即使模型计划的目标或适用范围校验失败，仍按版本核对后提交，收据为 `applied-cleanup-only` 并保留模型失败代码。失败、取消和提交不确定分别报告；Host 关闭取消并排空维护。开启定时器或读取索引不等于完成一次现有数据的完整实质复盘；格式清理由现有两小时自检触发，不增加渠道手动维护 API。
+`memory_status.review` 显示 enabled、running、nextDueAt、lastRunId、status、code、deferredCount。持久水位位于 evolution/maintenance.json，每次收据位于 evolution/maintenance/<runId>.json，保留动作、来源版本和前后 hash，不重复保存正文。维护推理沿用 Pi 路由的传输限制和流空闲超时。索引和计划的 `deferred` 均为简短原因字符串数组。模型返回无效 JSON、类型不符或明确达到输出上限时，按具体原因用同一份输入重新生成一次，不传原回复。不额外重试上游错误、取消、意外工具调用或来源/范围校验失败。持续失败不应用模型计划；收据的 `failure` 记录失败阶段、分组序号（如适用）及可取得的解析类别、Pi 停止原因、请求标识和 token 计数，不保存模型原文。若周期自检已识别出可由 Host 判定的清理项，模型计划失败时仍按版本核对后提交，收据为 `applied-cleanup-only` 并保留失败详情。失败、取消和提交不确定分别报告；Host 关闭取消并排空维护。开启定时器或读取索引不等于完成一次现有数据的完整实质复盘；格式清理由现有两小时自检触发，不增加渠道手动维护 API。
 
 ## Durability, failures and forgetting
 

@@ -135,9 +135,55 @@ test('维护索引或计划格式错误分阶段留据，拒绝非字符串暂�
   const m=f.host.ctx.reflection.maintenance,before=(await m.store.index(scope)).revision
   await m.trigger('manual');await f.host.ctx.reflection.whenIdle()
   const code=`MEMORY_MAINTENANCE_${stage.toUpperCase()}_INVALID`
-  assert.equal(planCalls,Number(stage==='plan'));assert.equal(m.status().status,'failed');assert.equal(m.status().code,code)
+  assert.equal(planCalls,stage==='plan'?2:0);assert.equal(m.status().status,'failed');assert.equal(m.status().code,code)
   const report=await audit(m);assert.equal(report.code,code);assert.doesNotMatch(JSON.stringify(report),/格式不符/)
+  assert.equal(report.failure.stage,stage);assert.equal(report.failure.attempt,2);assert.equal(report.failure.problem,'schema')
   const view=await m.store.read(scope,{topic:'experience'});assert.equal(view.revision,before);assert.equal(view.entries[0].text,'必须保留的原经验');assert.ok(prior.ok)
+ })
+})
+
+test('自检只修正可恢复的模型输出，原子提交通过校验的计划',async t=>{
+ for(const problem of ['json','schema','length','provider','tool'])await t.test(problem,async t=>{
+  let indexCalls=0,planCalls=0,initialInput
+  const checks=[]
+  const f=await memoryHost(t,body=>{
+   if(isIndex(body)){
+    indexCalls++;checks.push(body)
+    return reply({groups:[input(body).items.map(row=>row.id)],deferred:[]})
+   }
+   if(!isPlan(body))return
+   const data=input(body),row=data.items[0];checks.push(body)
+   if(++planCalls===1){
+    initialInput=data
+    if(problem==='json')return {text:'{PRIVATE_MODEL_REPLY'}
+    if(problem==='schema')return reply({actions:[action('memory','update',[row.id],[{topic:row.topic,key:row.key,text:'PRIVATE_MODEL_REPLY'}])]})
+    if(problem==='length')return {text:'{PRIVATE_MODEL_REPLY',finishReason:'length'}
+    if(problem==='provider')return {error:'PRIVATE_MODEL_REPLY',errorStatus:401,headers:{'x-request-id':'fixture-gateway-reject'}}
+    return {tool:'unexpected_tool',args:{value:'PRIVATE_MODEL_REPLY'}}
+   }
+   assert.deepEqual(data,initialInput)
+   return reply({actions:[action('memory','update',[row.id],[maintained(row.topic,row.key,'用本轮证据核实的结论')])]})
+  })
+  const prior=await remember(f,'experience','original',renderLiteralMemory('原经验'))
+  const {reflection}=f.host.ctx,m=reflection.maintenance,before=(await m.store.index(scope)).revision,at=Date.now()
+  m.scheduleSelfCheck(at,at+7200000);await reflection.whenIdle()
+  const report=await audit(m), view=await m.store.read(scope,{topic:'experience'})
+  assert.equal(indexCalls,1)
+  for(const body of checks){assert.equal(body.tools,undefined);assert.doesNotMatch(JSON.stringify(body.messages),/空 lessons|PRIVATE_MODEL_REPLY/)}
+  const recoverable=['json','schema','length'].includes(problem)
+  assert.equal(planCalls,recoverable?2:1)
+  assert.equal(report.status,recoverable?'applied':'failed')
+  assert.equal(view.revision,before+Number(recoverable));assert.ok(prior.ok)
+  assert.equal(report.changes?.length??0,Number(recoverable));assert.equal(report.occurrenceAt,at)
+  assert.match(view.entries[0].text,recoverable?/用本轮证据核实的结论/:/原经验/)
+  assert.doesNotMatch(JSON.stringify(report),/PRIVATE_MODEL_REPLY/)
+  if(recoverable)assert.match(checks.at(-1).messages[0].content,/重新生成/)
+  else{
+   assert.equal(report.code,'REFLECTION_MODEL_INCOMPLETE')
+   assert.equal(report.failure.stage,'plan');assert.equal(report.failure.group,1)
+   assert.equal(report.failure.stopReason,problem==='provider'?'error':'toolUse')
+   if(problem==='provider')assert.equal(report.failure.upstreamRequestId,'fixture-gateway-reject')
+  }
  })
 })
 
