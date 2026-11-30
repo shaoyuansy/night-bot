@@ -1,4 +1,6 @@
 import {learnedTemperatureId,readTemperature,resourceTemperature,setResourceTemperature} from '../src/memory/temperature.js'
+import {mkdir, readFile, writeFile} from 'node:fs/promises'
+import {join} from 'node:path'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {hash} from '../src/memory/format.js'
@@ -55,4 +57,31 @@ test('authenticated channel Router edits a learned Skill through the existing to
  assert.equal(edited?.body,instructions)
  assert.equal((await h.host.ctx.reflection.readSkills(scope,{key})).entries.length,0)
  assert.deepEqual(await h.query('task.list'),[])
+})
+
+test('Router edits an installed Skill using the inventory identity and revision', {timeout:nativeTestTimeout(90000)},async t=>{
+ const key='fixture-installed-review',body='# Review\n\nAdd comments to new columns.'
+ let step=0,result
+ const h=await residentRouterHost(t,request=>{
+  if(!requestTools(request).includes('resident_router_settle'))return {text:'No additional action'}
+  const {events}=requestEnvelope(request,'Router 请求：'),event=events.find(item=>item.source),source=event.source
+  switch(step++){
+   case 0:return {tool:'resident_skill_query',args:{inventory:true,key}}
+   case 1:{
+    const item=JSON.parse(request.messages.at(-1).content).items.find(x=>x.name===key)
+    assert.equal(item.editable,true)
+    return {tool:'resident_skill_mutate',args:{action:'upsert',operationId:'installed-edit',installedId:item.id,expectedSha256:item.revision,body}}
+   }
+   case 2:result=JSON.parse(request.messages.at(-1).content);return {tool:'resident_router_reply',args:{operationId:'installed-reply',sourceId:source.sourceId,messageVersion:source.version,text:'技能维护已结束。'}}
+   case 3:return {tool:'resident_router_settle',args:{operationId:'installed-settle',eventIds:events.map(x=>x.id),noTaskDispositions:[{eventId:event.id,outcome:'handled-inline',reason:'直接维护技能',sourceQuote:source.text}]}}
+   default:return {text:'Completed directly'}
+  }
+ },{strictModelDecisions:true})
+ const dir=join(h.host.ctx.runtimePaths.skills,key),path=join(dir,'SKILL.md')
+ await mkdir(dir,{recursive:true})
+ const header=`---\nname: ${key}\ndescription: Review database changes\n---\n`
+ await writeFile(path,header+'# Original\n')
+ await h.receive(channelMessage('installed-edit',{text:'更新已安装的审查技能，要求新增字段写备注。'}));await h.service.whenIdle()
+ assert.equal(result?.persisted,true)
+ assert.equal(await readFile(path,'utf8'),header+body+'\n')
 })

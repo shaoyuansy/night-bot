@@ -85,7 +85,7 @@ Skill 说明何时适用、要达到什么目标、主要环节、遇到不同�
 
 同一事实有稳定权威入口时，保留可用的查询指针；旧聊天、过程文件和工具输出只是证据，并非权威入口。不要把一次性执行流程、业务快照或临时流水写成 Skill；业务快照若有追溯价值或用户明确要求，应单独保存为有时间和范围的历史记录。猜测的方法、未经验证的绕过、秘密和一次授权不沉淀。新任务候选使用 guidance，正文仍必须经实际 creator 生成；Router 现有 steps 参数代表主要环节候选，不是机械执行清单。既有持久化重试和历史 Skill 不被批量改写，无证据判断或适用性缺失的新 Skill 在生成前省略。
 
-已有受管 Skill 的 `newKey`、`description` 和 `body` 可以独立修改；精确编辑直接提交，只在新稿使用内置 `skill-creator`。`resident_skill_query(inventory=true)` 盘点安装项；Router 可按 `installedId` 和原文件 SHA 修改当前 Bot 自有安装 Skill，或只撤下加载入口。保留脚本、素材和原审计；仓库内置、其它实例及外部配置目录不纳入。后台自动整理仍只改受管 learned 项。
+已有受管 Skill 的 `newKey`、`description` 和 `body` 可以独立修改；精确编辑直接提交，只在新稿使用内置 `skill-creator`。修改安装 Skill 时，先用 `resident_skill_query(inventory=true, key=技能名称)` 查询。对 `editable=true` 的目标，把同一条结果的 `id` 和 `revision` 原样传为 `installedId` 和 `expectedSha256`，不传来源字段；Host 绑定当前来源。正文只传 Markdown，不含 YAML 头。删除只撤下加载入口。保留脚本、素材和原审计；仓库内置、其它实例及外部配置目录不纳入。后台自动整理仍只改受管 learned 项。
 
 ## 事件与周期维护
 
