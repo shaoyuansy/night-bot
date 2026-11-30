@@ -139,6 +139,17 @@ test('real DWS runner -> adapter -> bridge -> plugin -> unified application -> d
   const facts=channels.groupContext(directId).messageFacts
   assert.equal(facts['private-live-self'].actorId,selfIdentity.principal);assert.equal(facts['private-message'].actorId,peerActor)
   assert.ok(![...channels.contexts.values()].some(context=>context.messageFacts?.['foreign-peer']))
+  const groupActor=channels.identity(input).principal
+  const formatGroupReply=channels.transports.get('dingtalk-dws').formatNewReplyText
+  const groupText=formatGroupReply('\n\n---\n\n群聊回复。\n\n保留正文段落。')
+  assert.equal(groupText,'群聊回复。\n\n保留正文段落。')
+  const groupReply={id:'group-send-key',payload:{conversationId:groupId,actorId:groupActor,
+    recipientActorIds:[groupActor],text:groupText,sourceMessageId:event.message_id}}
+  await channels.transportCall('send',groupReply)
+  const groupSend=calls.find(args=>args.includes('--ref-msg-id'))
+  assert.ok(groupSend)
+  assert.equal(groupSend[groupSend.indexOf('--content')+1],'<@peer> 群聊回复。\n\n保留正文段落。')
+  assert.equal(groupSend[groupSend.indexOf('--at-open-dingtalk-ids')+1],'peer')
   const notification={id:'private-send-key',payload:{conversationId:directId,actorId:peerActor,text:'private answer',sourceMessageId:'private-message'}}
   const ack=await channels.transportCall('send',notification)
   const send=calls.find(args=>args.includes('+messages-reply'));assert.ok(send,'actual quoted direct send must exist independently of private history reads');assert.equal(send[send.indexOf('--open-dingtalk-id')+1],'peer');assert.ok(!send.includes('--group'));assert.ok(send.includes('+messages-reply'));assert.equal(send[send.indexOf('--conversation-id')+1],'private');assert.equal(send[send.indexOf('--message-id')+1],'private-message')

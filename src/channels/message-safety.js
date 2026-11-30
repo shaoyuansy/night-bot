@@ -27,7 +27,7 @@ export const communicationReplyPrinciple = [
 // Router 回复时机与通用 ELI5 文风独立；不添加上线专用模板。
 export const routerReplyOutcomeRule = 'Router 先处理再回复：不发收悉、承诺或查询计划。只发可核实的阶段或最终结果、实际阻塞或必要澄清，不必等长任务全部完成。'
 
-export const routerReplyFormatRule = '面向人的正文使用 Markdown，直接输出正文，不把整条回复包进代码围栏。短答用一段或逐问分行；明确要求展开时才按需要用标题、列表或表格。命令、字段和路径使用行内代码，完整片段使用带语言标记的代码块。链接使用 [可读名称](已核实且接收者可访问的地址)，不猜地址、不使用原始 HTML。按内容选择语法，不为凑格式增加内容。'
+export const routerReplyFormatRule = '面向人的正文使用 Markdown，开头直接写正文，不用分隔线或引用式链接定义起头，不把整条回复包进代码围栏。短答用一段或逐问分行；明确要求展开时才按需要用标题、列表或表格。命令、字段和路径使用行内代码，完整片段使用带语言标记的代码块。链接使用 [可读名称](已核实且接收者可访问的地址)，不猜地址、不使用原始 HTML。按内容选择语法，不为凑格式增加内容。'
 
 // Facts, audience and authority boundaries are separate from expression style.
 export const channelReplyWritingRules = [

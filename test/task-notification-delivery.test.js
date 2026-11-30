@@ -321,7 +321,7 @@ test('exact quote-guard refusal is durable not-sent, waits, and retries the same
   assert.equal(row.state, 'delivered'); assert.equal(row.sendAttemptCount, 2); assert.equal(reads, 1)
   assert.equal(calls.length, 2)
   assert.deepEqual(calls[0], calls[1], 'Retry preserves quote, owner mention, text and outbound idempotency key')
-  assert.equal(calls[1][calls[1].indexOf('--content') + 1], '<@owner>\n\n'+signed)
+  assert.equal(calls[1][calls[1].indexOf('--content') + 1], '<@owner> '+signed)
   assert.deepEqual(calls[1].slice(0, 3), ['chat', 'message', 'reply'])
   assert.equal(calls[1][calls[1].indexOf('--ref-msg-id') + 1], 'source')
   assert.equal(calls[1][calls[1].indexOf('--at-open-dingtalk-ids') + 1], 'owner')

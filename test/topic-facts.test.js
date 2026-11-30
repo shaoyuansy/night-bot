@@ -217,7 +217,7 @@ for (const contextReference of [true, false]) test('事实回复保留多人原�
   assert.equal(argument('--as'), 'user')
   assert.equal(argument('--at-open-dingtalk-ids'), 'user,open-reviewer')
   assert.equal(argument('--msg-type'), 'markdown')
-  assert.equal(argument('--markdown'), '<@user> <@open-reviewer>\n\n' + markdown + '\n\n- 验收助理')
+  assert.equal(argument('--markdown'), '<@user> <@open-reviewer>\n' + markdown + '\n\n- 验收助理')
   assert.equal(args.includes('--text'), false, 'The DWS plain-text branch loses Markdown rendering')
   assert.equal(argument('--format'), 'json', 'Output serialization is independent of the Markdown message type')
   assert.equal(args.includes('--at-all'), false)

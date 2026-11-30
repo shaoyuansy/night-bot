@@ -37,16 +37,43 @@ function nativeMentionIds(values) {
   return [...new Set(values)].join(',')
 }
 
+function stripLeadingBlankLines(text) {
+  return text.replace(/^(?:[ \t]*(?:\r\n|[\r\n]))+/u, '')
+}
+
+export function formatDwsGroupReplyText(text) {
+  text = stripLeadingBlankLines(text)
+  const openingDivider = /^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*(?:\r\n|[\r\n]|$)/u
+  for (let match; (match = openingDivider.exec(text));) {
+    text = stripLeadingBlankLines(text.slice(match[0].length))
+  }
+  return formatDwsReplyText(text)
+}
+
+function nativeMentionSeparator(text) {
+  const [first, second = ''] = text.split(/\r\n?|\n/u, 2)
+  const orderedStart = /^ {0,3}(\d{1,9})[.)][ \t]/u.exec(first)
+  // A blank line is only needed when Markdown would otherwise change the opening block.
+  if (/^ {0,3}\[(?:\\.|[^\]\\])+\]:/u.test(first)
+    || /^(?: {4}| {0,3}\t| {0,3}-{2,}[ \t]*$)/u.test(first)
+    || (orderedStart && Number(orderedStart[1]) !== 1)
+    || /^ {0,3}(?:=+|-+)[ \t]*$/u.test(second)
+    || (first.includes('|') && /^ {0,3}\|?[ \t]*:?-+:?[ \t]*(?:\||$)/u.test(second))) return '\n\n'
+  return orderedStart || /^ {0,3}([*_])(?:[ \t]*\1){2,}[ \t]*$/u.test(first) || /^ {0,3}(?:#{1,6}(?:\s|$)|>|[`]{3,}|~{3,}|[-+*](?:[ \t]|$)|<(?:!--|\/?[A-Za-z]))/u.test(first)
+    ? '\n' : ' '
+}
+
 // Business text stays channel-neutral. The adapter owns both halves of a native mention.
 function nativeMentionText(text, ids, atAll) {
   assertStableId(text, 'text')
+  text = stripLeadingBlankLines(text)
   if (typeof atAll !== 'boolean' || atAll && ids.length) throw new Error('group_reply_audience_conflict')
   const mentions = nativeMentionIds(ids)
   const selected = new Set(mentions ? mentions.split(',') : [])
   for (const match of text.matchAll(/<@([^<>]+)>/gu))
     if (!selected.has(match[1])) throw new Error('dws_mention_placeholder_without_recipient')
   const missing = [...selected].filter(id => !text.includes(`<@${id}>`))
-  return {mentions, content: missing.length ? `${missing.map(id => `<@${id}>`).join(' ')}\n\n${text}` : text}
+  return {mentions, content: missing.length ? `${missing.map(id => `<@${id}>`).join(' ')}${nativeMentionSeparator(text)}${text}` : text}
 }
 
 function assertFileName(value) {
@@ -171,7 +198,7 @@ function comparableMessageText(value) {
 // prose reply, send literal identifiers and paths without that conversion.
 // Keep structured Markdown, quotations and arbitrary code untouched.
 export function formatDwsReplyText(text){
-  text = text.replace(/^(?:[ \t]*\r?\n)+/u, '')
+  text = stripLeadingBlankLines(text)
   if (text.includes('\\') || /[\r\n\t<>\[\]~*]/u.test(text) || /^ {4}|^\s*(?:#|[-+] |\d+[.)] )/u.test(text)) return text
   const parts=text.split('`')
   if(parts.length<3||parts.length%2===0||parts.some((part,i)=>i%2===1

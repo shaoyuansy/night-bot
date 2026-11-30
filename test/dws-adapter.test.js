@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createHash } from 'node:crypto'
-import { createDwsAdapter, dispatchOutbox, dwsIdempotencyKey, formatDwsReplyText, matchesOutbound } from '../packages/dingtalk-core/dws-adapter.js'
+import { createDwsAdapter, dispatchOutbox, dwsIdempotencyKey, formatDwsGroupReplyText, formatDwsReplyText, matchesOutbound } from '../packages/dingtalk-core/dws-adapter.js'
 import { assertGroupReply, persistedUuidSendRejectionProof, sendWorkflowNotification } from '../packages/dingtalk-core/group-message.js'
 
 test('DWS only unmarks literal identifiers and paths in a new single-line prose reply', () => {
@@ -29,8 +29,57 @@ test('DingTalk new replies remove only leading blank lines before formatting and
   assert.equal(direct[direct.indexOf('--text')+1],plain)
   const reply = adapter.compileGroupReply({...source,text,replyToMessageId:'original',
     replyToSenderOpenDingTalkId:'peer',atOpenDingTalkIds:['peer']})
-  assert.equal(reply[reply.indexOf('--content')+1],'<@peer>\n\n'+markdown)
+  assert.equal(reply[reply.indexOf('--content')+1],'<@peer>\n'+markdown)
   assert.equal(reply[reply.indexOf('--at-open-dingtalk-ids')+1],'peer')
+})
+
+test('group send and quoted reply remove blank lines at the DWS boundary without changing stored text', async () => {
+  const commands = []
+  const adapter = createDwsAdapter({enabled:true,writesAuthorized:true,runner:{run:async args=>{
+    commands.push(args)
+    return {exitCode:0,stdout:'{}'}
+  }}})
+  for (const quoted of [false,true]) {
+    for (const [body, recipients, expected] of [
+      ['已完成。\n\n接下来复测。', ['peer'], '<@peer> 已完成。\n\n接下来复测。'],
+      ['## 结果\n\n- **完成**', ['peer'], '<@peer>\n## 结果\n\n- **完成**'],
+      ['> 原文\n\n```js\nlet n = 1;\n```', ['peer'], '<@peer>\n> 原文\n\n```js\nlet n = 1;\n```'],
+      ['标题\n====\n\n正文', ['peer'], '<@peer>\n\n标题\n====\n\n正文'],
+      ['| 项目 | 结果 |\n| --- | --- |\n| A | OK |', ['peer'], '<@peer>\n\n| 项目 | 结果 |\n| --- | --- |\n| A | OK |'],
+      ['    let n = 1;\n', ['peer'], '<@peer>\n\n    let n = 1;\n'],
+      ['已完成。', [], '已完成。'],
+    ]) {
+      const text = '\n \t\r\n'+body
+      const notification = {id:'notification',payload:{conversationId:'group',text,atOpenDingTalkIds:recipients,
+        ...(quoted?{sourceMessageId:'original',actorId:'peer'}:{})}}
+      await sendWorkflowNotification(adapter,notification)
+      const args = commands.at(-1), option = quoted?'--content':'--markdown'
+      assert.equal(args[args.indexOf(option)+1],expected)
+      assert.equal(args.includes('--at-open-dingtalk-ids'),recipients.length>0)
+      if(recipients.length)assert.equal(args[args.indexOf('--at-open-dingtalk-ids')+1],recipients.join(','))
+      assert.equal(notification.payload.text,text)
+    }
+  }
+})
+
+test('DingTalk starts with the body, without dropping later dividers or breaking existing reference links', () => {
+  const adapter = createDwsAdapter({runner:{}})
+  const base = {groupId:'room',idempotencyKey:'new-request',replyToMessageId:'original',replyToSenderOpenDingTalkId:'peer'}
+  const body = '已完成。\n\n___\n\n下一段。'
+  const reference = '[文档]: https://example.com/docs\n\n请看[文档]。'
+  for (const [method, flag] of [['compileGroupSend','--markdown'],['compileGroupReply','--content']]) {
+    for (const ids of [[],['peer']]) {
+      const rendered = text => {
+        const args = adapter[method]({...base,text:formatDwsGroupReplyText(text),atOpenDingTalkIds:ids})
+        return args[args.indexOf(flag)+1]
+      }
+      assert.equal(rendered('\r\n---\r\n\r\n * * *\r\n__ __ __\r\n'+body), (ids.length?'<@peer> ':'')+body)
+      assert.equal(rendered('请看[文档]。\n\n[文档]: https://example.com/docs'), (ids.length?'<@peer> ':'')+'请看[文档]。\n\n[文档]: https://example.com/docs')
+      assert.equal(rendered(reference), (ids.length?'<@peer>\n\n':'')+reference)
+      const literal = '```text\n***\n```'
+      assert.equal(rendered(literal), (ids.length?'<@peer>\n':'')+literal)
+    }
+  }
 })
 
 test('钉钉单聊 Markdown 保留原文和幂等键，原生引用仍使用原参数', () => {
@@ -131,7 +180,7 @@ test('普通群发显式使用Markdown保留链接段落列表与签名，原生
     await sendWorkflowNotification(adapter, notification)
     const args = commands.at(-1)
     assert.equal(args[args.indexOf('--at-open-dingtalk-ids') + 1], recipients.join(','))
-    assert.equal(args[args.indexOf(quoted ? '--content' : '--markdown') + 1], `<@open-person-a> <@open-person-b>\n\n${text}`)
+    assert.equal(args[args.indexOf(quoted ? '--content' : '--markdown') + 1], `<@open-person-a> <@open-person-b>\n${text}`)
     assert.equal(args.includes('--at-user-ids'), false)
     assert.equal(args.includes('--at-all'), false)
     assert.deepEqual(args.slice(-2), ['--profile', 'corp:user'])
@@ -160,7 +209,7 @@ test('当前DWS引用通道保留作者的显式mention，作者和其他成员�
       atOpenDingTalkIds: recipients, ...(quoted ? { sourceMessageId: 'source', actorId: 'open-author' } : {}) } })
     const args = commands.at(-1)
     assert.equal(args[args.indexOf('--at-open-dingtalk-ids') + 1], 'open-author,open-reviewer,open-observer')
-    assert.equal(args[args.indexOf(quoted ? '--content' : '--markdown') + 1], '<@open-author> <@open-reviewer> <@open-observer>\n\n请查收核验结果。')
+    assert.equal(args[args.indexOf(quoted ? '--content' : '--markdown') + 1], '<@open-author> <@open-reviewer> <@open-observer> 请查收核验结果。')
     assert.equal(args.includes('--at-all'), false)
   }
   // The CLI only maps explicit IDs to mentions; ref-sender is a quote identity.
@@ -622,7 +671,7 @@ test('DWS edit updates its exact message with the full text and paired native me
   }}})
   const edit={messageId:'old-msg',groupId:'group-id',text:'全量更正：6 个。',atOpenDingTalkIds:['open-owner','open-owner']}
   assert.deepEqual(await adapter.editMessage(edit),{messageId:'old-msg',conversationId:'group-id',edited:true})
-  assert.deepEqual(calls[0],['chat','+messages-edit','--message-id','old-msg','--group','group-id','--text','<@open-owner>\n\n全量更正：6 个。','--format','json','--at-open-dingtalk-ids','open-owner','--yes','--profile','corp:user'])
+  assert.deepEqual(calls[0],['chat','+messages-edit','--message-id','old-msg','--group','group-id','--text','<@open-owner> 全量更正：6 个。','--format','json','--at-open-dingtalk-ids','open-owner','--yes','--profile','corp:user'])
   assert.throws(()=>adapter.compileMessageEdit({...edit,text:'<@open-other> 6 个。'}),/placeholder_without_recipient/)
   assert.equal(adapter.compileMessageEdit({...edit,text:'<@open-owner> 6 个。'})[7],'<@open-owner> 6 个。')
   await assert.rejects(()=>adapter.editMessage({...edit,messageId:'other'}),/edit_unconfirmed/)
