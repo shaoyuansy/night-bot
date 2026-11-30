@@ -18,7 +18,7 @@ test('15 days is inclusive; only creation and confirmed reactivation count',()=>
  assert.equal(resourceTemperature(null,'a',[undefined,'broken'],now),'cold')
 })
 
-test('self-check uses task evidence, not ordinary updates or successful usage, to reheat cold resources', {timeout:50000},async t=>{
+test('daily review uses task evidence, not ordinary updates or successful usage, to reheat cold resources', {timeout:50000},async t=>{
  const scope=memoryScope({actorId:'host'}),observed=[],explicit=[]
  let target,analysis=0
  const h=await residentRouterHost(t,body=>{
@@ -68,9 +68,8 @@ test('self-check uses task evidence, not ordinary updates or successful usage, t
  await atomicWrite(join(ctx.runtimePaths.skills,'old-test-skill','SKILL.md'),'---\nname: old-test-skill\ndescription: Cold injected skill fixture\n---\n\nCold skill instructions.\n')
  const installed=(await installedSkills(ctx.runtimePaths)).items.find(item=>item.name==='old-test-skill')
  assert.ok(installed)
- await h.service.routerSelfCheck(check-2*3600000)
- await h.service.routerSelfCheck(check)
- await eventually(async()=>(await readTemperature(store))?.checkedAt===check,'temperature updated by two-hour self-check')
+ await h.service.curateDailyReview({cutoff:check,firstReviewDay:'2026-01-01',timezone:'UTC'})
+ assert.equal((await readTemperature(store))?.checkedAt,check)
  await ctx.reflection.whenIdle()
  const snapshot=await readTemperature(store)
  assert.equal(resourceTemperature(snapshot,memoryTemperatureId(items.find(row=>row.key==='old-anchor-cold').id),[items[0].updatedAt]),'cold')
@@ -82,10 +81,10 @@ test('self-check uses task evidence, not ordinary updates or successful usage, t
  assert.doesNotMatch(observed[0],/old-anchor-cold|old-test-skill/)
  assert.match(explicit.join('\n'),/Cold memory body/)
  assert.match(explicit.join('\n'),/Cold skill instructions/)
- const next=check+2*3600000
+ const next=check+24*3600000
  t.mock.timers.setTime(next)
- await h.service.routerSelfCheck(next)
- await eventually(async()=>(await readTemperature(store))?.checkedAt===next,'next self-check updates snapshot')
+ await h.service.curateDailyReview({cutoff:next,after:check,firstReviewDay:'2026-01-01',timezone:'UTC'})
+ assert.equal((await readTemperature(store))?.checkedAt,next)
  const updated=await readTemperature(store)
  const before=(await store.read(scope,{topic:'standing-instructions',key:'old-anchor-cold'})).entries[0]
  assert.equal(resourceTemperature(updated,memoryTemperatureId(before.id),[before.createdAt]),'cold')

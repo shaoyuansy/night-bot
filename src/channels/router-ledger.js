@@ -593,10 +593,9 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       write('router_upgrade_audit',{id:ROUTER_SELF_CHECK_CLOCK,nextAt,...prior?{lastOccurrenceAt:a.now}:{}})
       if(!prior)return changed({nextAt,conversations:[]})
       const scoped=new Map()
-      const since=new Date(prior.nextAt-ROUTER_SELF_CHECK_INTERVAL).toISOString()
       for(const task of rows('tasks')){
         const scope=selfScope(task)
-        if(!scope||task.archivedAt||task.archiveRestoreHold||task.archiveRestore?.reviewRequired||!(selfCheckIdleCandidate(task,a.now)&&dependenciesReady(task)&&!taskMilestonePending(task,id=>read('notifications',id,true))||task.status==='completed'&&(task.completion?.at??'')>=since))continue
+        if(!scope||task.archivedAt||task.archiveRestoreHold||task.archiveRestore?.reviewRequired||!selfCheckIdleCandidate(task,a.now)||!dependenciesReady(task)||taskMilestonePending(task,id=>read('notifications',id,true)))continue
         if(!scoped.has(scope))scoped.set(scope,[])
         scoped.get(scope).push(task.taskId)
       }
@@ -1326,16 +1325,22 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
     if(q.kind==='router.upgrade-held')return {sources:rows('sources').filter(row=>row.triageHold&&(!q.conversationId||row.groupId===q.conversationId)),audit:rows('router_upgrade_audit').filter(row=>!q.conversationId||row.conversationId===q.conversationId)}
     if(q.kind==='router.source-status')return {triage:read('triage',`triage:${q.sourceId}`,true),event:rows('router_inbox').find(row=>row.sourceId===q.sourceId)??null}
     if(q.kind==='router.self-check.clock')return read('router_upgrade_audit',ROUTER_SELF_CHECK_CLOCK,true)??null
-    if(q.kind==='router.self-check.completion'){
-      const task=read('tasks',q.taskId,true)
-      if(!task||selfScope(task)!==q.conversationId||task.archivedAt||task.archiveRestoreHold||task.archiveRestore?.reviewRequired||task.status!=='completed'||!task.drained||!task.completion)return null
+    if(q.kind==='router.daily-review.completion'){
+      const commandId=required(q.commandId),event=readEvent('task-completed:'+commandId)
+      const task=read('receipts',commandId,true)?.result?.task,current=read('tasks',q.taskId,true)
+      if(event?.kind!=='task.completed'||event.taskId!==q.taskId||event.commandId!==commandId
+        ||task?.taskId!==q.taskId||task.completion?.commandId!==commandId||!current
+        ||current.archiveRestoreHold||current.archiveRestore?.reviewRequired||current.archiveRestore?.completionEventIds?.includes(event.id))return null
+      const scope=selfScope(task)
+      if(!scope)return null
       const sources=(task.sourceRefs??[]).map(id=>read('sources',id,true))
-      const sourceInScope=source=>q.conversationId===STANDALONE_SELF_CHECK_SCOPE
-        ?source.channel==='web'&&source.actorId===task.ownerActorId:source.groupId===q.conversationId
+      const sourceInScope=source=>scope===STANDALONE_SELF_CHECK_SCOPE
+        ?source.channel==='web'&&source.actorId===task.ownerActorId:source.groupId===scope
       if(!sources.length||sources.some(source=>!source||!sourceInScope(source)||!latest(source)||source.retracted
         ||source.authorizationRevoked||source.triageHold||source.archiveRestoreHold))return null
-      const event=db.prepare("SELECT body FROM dynamic_task_events WHERE json_extract(body,'$.taskId')=? AND json_extract(body,'$.kind')='task.completed' AND json_extract(body,'$.commandId')=? LIMIT 1").get(task.taskId,task.completion.commandId)
-      return event?JSON.parse(event.body):null
+      const drain=read('receipts',`task-drained:${task.taskId}:${task.completion.leaseEpoch}`,true)?.result?.task
+      return {event,task,drained:drain?.taskId===task.taskId&&drain.drained===true
+        ||current.completion?.commandId===commandId&&current.drained===true}
     }
     if(q.kind==='router.reuse-delivery')return reuseDelivery(q)
     if(q.kind==='router.reuse-audiences'){

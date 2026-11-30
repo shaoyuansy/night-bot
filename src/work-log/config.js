@@ -1,7 +1,7 @@
 import {failure} from '../runtime/files.js'
 
 export const WORK_LOG_ENV_NAMES=Object.freeze({enabled:'NIGHT_BOT_WORK_LOG_ENABLED',time:'NIGHT_BOT_WORK_LOG_TIME',timezone:'NIGHT_BOT_WORK_LOG_TIMEZONE'})
-export const defaultWorkLogConfig=Object.freeze({enabled:true,time:'23:59',timezone:'local'})
+export const defaultWorkLogConfig=Object.freeze({enabled:true,time:'00:00',timezone:'local'})
 export function validateWorkLogConfig(value){
  if(value===undefined)return
  if(!value||typeof value!=='object'||Array.isArray(value)||Object.keys(value).some(key=>!Object.hasOwn(defaultWorkLogConfig,key)))throw failure('NIGHT_BOT_WORK_LOG_CONFIG_INVALID')

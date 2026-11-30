@@ -6,12 +6,13 @@ import {summarizeWorkLog} from './summary.js'
 import {workLogSecrets} from './redaction.js'
 
 /** Private operator-owned diary. No message delivery, model tools, business
- * mutation, credential export or additional task is created by this service. */
+ * mutation, credential export or additional task is created by the diary.
+ * Its daily tick also invokes the separate Host curation job. */
 export default class WorkLog extends Service {
  static inject=['runtimePaths','sessionPersistence','schedule','credentials']
  constructor(ctx,config={}){
   super(ctx,'workLog');this.host=ctx;this.config=resolveWorkLogConfig(config,{env:ctx.get('launchEnvironment')??process.env});this.runner=null;this.closed=false;this.abort=new AbortController()
-  ctx.on('night/ready',application=>this.attach(application))
+  ctx.on('night/ready',application=>{void this.attach(application).catch(error=>ctx.logger.warn('daily work log: '+(error.code??'WORK_LOG_START_FAILED')))})
   ctx.on('night/stopping',()=>this.close())
   ctx.effect(()=>()=>this.close(),'daily work log drain')
   this.fullConfig=config
@@ -31,6 +32,7 @@ export default class WorkLog extends Service {
     }
     return evidence
    },
+   curate:application.tasks.curateDailyReview?options=>application.tasks.curateDailyReview({...options,signal:this.abort.signal}):undefined,
    secrets:()=>workLogSecrets(this.fullConfig,this.host.credentials,this.host.get('launchEnvironment')),
    onError:code=>this.host.logger.warn('daily work log: '+code)})
   await this.runner.start()

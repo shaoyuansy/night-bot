@@ -130,16 +130,16 @@ Night Bot 按启动进程的操作系统账号权限直接执行，不提权，�
 
 ## 每日工作日志
 
-设置弹窗的「工作日志」可开启/关闭每日记录，并修改执行时间和时区。默认开启，每天 23:59，`local` 表示 Bot 服务器本地时区（不是浏览器时区），也可指定 `Asia/Shanghai` 等 IANA 时区。保存后需正常重启 Bot；当前工作不中断。页面区分保存值、运行值和环境变量覆盖，环境变量优先于网页/CLI 保存值。
+设置弹窗的「工作日志」可开启/关闭每日记录，并修改执行时间和时区。默认开启，每天 00:00 汇总前一天，`local` 表示 Bot 服务器本地时区（不是浏览器时区），也可指定 `Asia/Shanghai` 等 IANA 时区。保存后需正常重启 Bot；当前工作不中断。页面区分保存值、运行值和环境变量覆盖，环境变量优先于网页/CLI 保存值。
 
 日志为 Markdown，固定保存到安装根目录 `data/work-logs/YYYY/MM/YYYY-MM-DD.md`；显式旧式 stateDir 布局则保存到 `stateDir/work-logs`。没有消息也没有工作的一天不生成日志。日志只依据当天已记录的事实总结进展、明确的次日安排、问题与阻塞；没有证据的安排不会编造。文件属于私有安装数据，不提交 Git。
 
 CLI 与网页共用配置接口（运行中的服务加 `--live`，仅验证加 `--check`）：
 
 ```sh
-node bin/night-bot-settings.js CONFIG work-log --time 23:59 --timezone local --enabled true
+node bin/night-bot-settings.js CONFIG work-log --time 00:00 --timezone local --enabled true
 ```
 
-配置文件：`workLog: { "enabled": true, "time": "23:59", "timezone": "local" }`。可通过 `NIGHT_BOT_WORK_LOG_ENABLED`（严格 `true`/`false`）、`NIGHT_BOT_WORK_LOG_TIME`（HH:mm）和 `NIGHT_BOT_WORK_LOG_TIMEZONE` 覆盖。优先级为进程环境、安装 `.env`、用户 `.env`、配置文件、默认值；环境覆盖不写回配置文件。修改环境变量后同样需要正常重启。
+配置文件：`workLog: { "enabled": true, "time": "00:00", "timezone": "local" }`。可通过 `NIGHT_BOT_WORK_LOG_ENABLED`（严格 `true`/`false`）、`NIGHT_BOT_WORK_LOG_TIME`（HH:mm）和 `NIGHT_BOT_WORK_LOG_TIMEZONE` 覆盖。优先级为进程环境、安装 `.env`、用户 `.env`、配置文件、默认值；环境覆盖不写回配置文件。修改环境变量后同样需要正常重启。
 
 渠道与 Web 对话只显示消息收发。Router 上下文与工作动态在独立的「Router」页查看。

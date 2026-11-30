@@ -42,6 +42,9 @@ import {roleModelSelection} from '../../src/role-models.js'
 import { createStartupMetrics, createCloseObservation, observeClose } from './startup-metrics.js'
 import { createTaskSessionObservability, createTaskObservationQueue } from './task-session-observability.js'
 import { activeFixedUnits, fixedTopicIds, fixedUnitRequestId, platformScheduleSessionId, platformScheduleOutboundId } from './fixed-topics.js'
+import {inDay,localStamp} from '../../src/work-log/calendar.js'
+import {collectRouterDay} from '../../src/work-log/router-evidence.js'
+import {taskDayEvents} from '../../src/work-log/task-evidence.js'
 import {ROUTER_SELF_CHECK_INTERVAL,selfCheckTaskScope} from '../../src/channels/router-self-check.js'
 import {GLOBAL_ROUTER_SCOPE,GLOBAL_ROUTER_SESSION,openGlobalRouterLifecycle} from '../../src/channels/global-router.js'
 import {openRouterLifecycle} from '../../src/channels/router-lifecycle.js'
@@ -194,7 +197,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
   const archives=new TaskArchives({paths:ctx.get('runtimePaths'),store,routes:ctx.get('taskSessionRoutes'),onSuccess:taskId=>failures.delete('task-archive:'+taskId),onFailure:(taskId,error)=>{failures.set('task-archive:'+taskId,{id:taskId,code:error.code??'TASK_ARCHIVE_CAPTURE_FAILED'});ctx.logger?.warn?.('task archive '+taskId+': '+(error.code??'TASK_ARCHIVE_CAPTURE_FAILED'))}})
   const responsibilityFor=()=>''
   const reflection=ctx.get?.('reflection')
-  const selfCheckCuration=new Map()
+  let dailyReviewFlight
   let nextSelfCheckAt=0,selfCheckFlight
   const stopReflection=config.globalRouter===true?undefined:reflection?.attachStore(store,{ownerActorId:config.ownerActorId,responsibilityFor,onReview:archives?(taskId,report)=>archives.recordReview(taskId,report):undefined,model:{provider:config.provider,model:config.model,...config.reasoningEffort?{reasoningEffort:config.reasoningEffort}:{}}})
 
@@ -1313,29 +1316,46 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
     notify:undefined})
   const lookupTimezone=groupId=>residentStore.getGroup(groupId)?.timezone??legacy.getAgentConfig().timezone??Intl.DateTimeFormat().resolvedOptions().timeZone
   readonlyLookups=createRouterReadonlyLookups({ctx,query,command,timezone:lookupTimezone,models:()=>roleModels('router'),schedule:groupId=>kickGroup(groupId)})
-  async function learnFromSelfCheck({conversationId,taskId,kind,name,body,indexPath}){
-    const task=await query('task.get',{taskId}),event=await query('router.self-check.completion',{conversationId,taskId})
-    if(!event||((await workScope(task))??selfCheckTaskScope(task))!==conversationId||event.commandId!==task.completion?.commandId)fail('ROUTER_SELF_CHECK_COMPLETION_STALE')
-    if(kind==='knowledge'){
-      if(!shared||!name?.trim()||!body?.trim())fail('ROUTER_SELF_CHECK_KNOWLEDGE_INVALID')
-      if((await query('router.self-check.completion',{conversationId,taskId}))?.id!==event.id)fail('ROUTER_SELF_CHECK_COMPLETION_STALE')
-      return shared.execute({actorId:task.ownerActorId??config.ownerActorId,conversationId},
-        {action:'publish',kind:'knowledge',name,body,...indexPath?{indexPath}:{}},
-        {source:{kind:'router-self-check',taskId,eventId:event.id},operation:'self-check-knowledge:'+hash([event.id,name])}).result
-    }
-    if(kind!=='memory-skill'||!reflection||reflection.config?.enabled===false)fail('ROUTER_SELF_CHECK_LEARNING_UNAVAILABLE')
-    if(selfCheckCuration.has(event.id))return {status:'queued'}
-    if(selfCheckCuration.size>=2)return {status:'busy'}
-    const job=hostScheduler(async()=>{
-      if((await query('router.self-check.completion',{conversationId,taskId}))?.id!==event.id)return
-      await reflection.review({store,selfCheck:true,ownerActorId:config.ownerActorId,model:roleModels('router'),
-        readProgress:task=>routerTaskProgress(task,{persistence:ctx.get('sessionPersistence'),limit:40}).catch(()=>({coverage:'unavailable',activities:[]})),
-        validate:async()=>!closed&&(await query('router.self-check.completion',{conversationId,taskId}))?.id===event.id,
-        onReview:archives?(id,report)=>archives.recordReview(id,report):undefined},event)
-    })
-    selfCheckCuration.set(event.id,job);void job.catch(error=>ctx.logger?.warn?.(error.code??'ROUTER_SELF_CHECK_LEARNING_FAILED'))
-      .finally(()=>selfCheckCuration.delete(event.id)).catch(()=>{})
-    return {status:'queued'}
+  function curateDailyReview({day,timezone,cutoff,after,firstReviewDay,pendingTasks=[],maintain=true,signal}){
+    if(closed||config.globalRouter!==true||!reflection||reflection.config?.enabled===false)return pendingTasks
+    return dailyReviewFlight??=(async()=>{
+      day??=localStamp(cutoff,timezone)?.day
+      const pending=[],candidates=new Map(pendingTasks.map(row=>[row.commandId,row]))
+      if(maintain&&day&&(!firstReviewDay||day>=firstReviewDay)){
+        for await(const event of taskDayEvents(store,{day,timezone,cutoff})){
+          if(closed||signal?.aborted)return pendingTasks
+          if(event.kind!=='task.completed'||!event.commandId||Date.parse(event.recordedAt)<=after)continue
+          if(!candidates.has(event.commandId))candidates.set(event.commandId,{taskId:event.taskId,commandId:event.commandId,day,timezone,cutoff})
+        }
+      }
+      for(const candidate of candidates.values()){
+        if(closed||signal?.aborted)return pendingTasks
+        const {taskId,commandId}=candidate
+        const reviewDay=candidate.day??day,reviewTimezone=candidate.timezone??timezone,reviewCutoff=candidate.cutoff??cutoff
+        const acceptTimestamp=value=>inDay(value,reviewDay,reviewTimezone,reviewCutoff)
+        const identity={taskId,commandId,day:reviewDay,timezone:reviewTimezone,cutoff:reviewCutoff}
+        try{
+          const completion=()=>query('router.daily-review.completion',{taskId,commandId})
+          const record=await completion()
+          if(!record||!acceptTimestamp(record.event.recordedAt))continue
+          if(!record.drained){pending.push(identity);continue}
+          const evidenceAt=value=>acceptTimestamp(value)&&(typeof value==='number'?value:Date.parse(value))<=Date.parse(record.event.recordedAt)
+          if(!await reflection.review({store,taskSnapshot:record.task,selfCheck:true,ownerActorId:config.ownerActorId,model:roleModels('router'),signal,acceptTimestamp:evidenceAt,
+            readProgress:task=>routerTaskProgress(task,{persistence:ctx.get('sessionPersistence'),limit:40,acceptTimestamp:evidenceAt}).catch(()=>({coverage:'unavailable',activities:[]})),
+            validate:async()=>!closed&&!signal?.aborted&&(await completion())?.drained===true,
+            onReview:archives?(id,report)=>archives.recordReview(id,report):undefined},record.event))pending.push(identity)
+        }catch(error){
+          pending.push(identity)
+          ctx.logger?.warn?.(error.code??'DAILY_TASK_REVIEW_FAILED')
+        }
+      }
+      if(closed||signal?.aborted)return pendingTasks
+      if(maintain){
+        const routerFacts=day?await collectRouterDay({persistence:ctx.get('sessionPersistence'),day,timezone,cutoff}):[]
+        await reflection.maintenance?.scheduleDailyReview(cutoff,cutoff+86400000,signal,{day,routerFacts})
+      }
+      return pending
+    })().finally(()=>{dailyReviewFlight=undefined})
   }
   function continueStandaloneSelfCheck(args){
     return admitTask(args.taskId,async()=>{
@@ -1350,10 +1370,9 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
     return selfCheckFlight??=(async()=>{
       const prev=await query('router.self-check.clock')
       if(closed)return
-      if(prev?.nextAt>now){nextSelfCheckAt=prev.nextAt;reflection?.maintenance?.scheduleSelfCheck(prev.lastOccurrenceAt,nextSelfCheckAt);return}
+      if(prev?.nextAt>now){nextSelfCheckAt=prev.nextAt;return}
       const result=(await command('router.self-check.tick',{now},'router-self-check:'+String(prev?.nextAt??now))).result
       nextSelfCheckAt=result.nextAt??now+ROUTER_SELF_CHECK_INTERVAL
-      reflection?.maintenance?.scheduleSelfCheck(result.lastOccurrenceAt,nextSelfCheckAt)
       for(const id of result.conversations)void kickGroup(id).catch(()=>{})
     })().finally(()=>{selfCheckFlight=undefined})
   }
@@ -1431,7 +1450,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
     const platformPages=new Map()
     return registerResidentRouterTools(agentCtx,binding,{
     query,command,responsibilityFor,followUpGrantActive,...binding.global?{routerSchedules,sendCrossChannel,outcomeAssessment}:{},correctMessage,startLookup:args=>readonlyLookups.submit(args),
-    ...binding.global?{startSelfCheck:args=>readonlyLookups.submit({...args,operationId:'self-check-review:'+hash([args.selfCheckEventId,[...args.taskIds].sort()])}),learnFromSelfCheck,continueStandaloneSelfCheck}:{},
+    ...binding.global?{startSelfCheck:args=>readonlyLookups.submit({...args,operationId:'self-check-review:'+hash([args.selfCheckEventId,[...args.taskIds].sort()])}),continueStandaloneSelfCheck}:{},
     applyTaskAction:applyDirectTaskAction,maintainShared:shared?routerMaintainShared:undefined,importShared:shared?importReportedWorkFile:undefined,publishShared:shared?routerPublishShared:undefined,forwardShared:(source,args,exec,validate)=>routerForwardShared(source,args,binding,exec,validate),prepareReply:(args,exec)=>{if([...platformPages.values()].some(page=>page.consumed<page.total))fail('platform_task_pages_unread');return prepareDirectReply(args,exec)},
     platformQuery:async(groupId,args)=>{
       const key=JSON.stringify([args.state??'all',args.day??null,args.limit??50])
@@ -2585,7 +2604,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
       await cancelLiveTask(task.taskId,inflightTasks.get(task.taskId),inflightExecutions);return taskDTO(await requireTask(task.taskId))
     },
     hasPendingTopicFacts: groupId => query('topic.fact.unsettled', { groupId }),
-    routerSelfCheck,
+    routerSelfCheck,curateDailyReview,
     async whenIdle() {
       const notificationAttempts = new Set()
       await schedulePending()
@@ -2605,7 +2624,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
       await attempt(()=>stopReflection?.())
       await attempt(()=>detachRouterSchedule?.())
       await attempt(()=>detachIngress?.())
-      await attempt(()=>Promise.allSettled([...selfCheckCuration.values(),...selfCheckFlight?[selfCheckFlight]:[]]))
+      await attempt(()=>Promise.allSettled([dailyReviewFlight,selfCheckFlight].filter(Boolean)))
       await attempt(()=>reflection?.whenIdle())
       await attempt(()=>nativeDws.close())
       await attempt(()=>readonlyLookups.close())

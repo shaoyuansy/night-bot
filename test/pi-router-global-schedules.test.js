@@ -149,3 +149,28 @@ test('channel-free Router can find, update and cancel a timer without rearming a
   assert.equal((await scheduler.catalog()).find(row=>row.id==='retired-legacy-fixture').status,'inactive')
   assert.deepEqual(h.sent,[])
 })
+
+test('daily work log reads actual committed Router schedule registrations, not the live catalog',{timeout:nativeTestTimeout(30000)},async t=>{
+ const {collectWorkLogEvidence}=await import('../src/work-log/evidence.js')
+ const {localStamp,shiftDay}=await import('../src/work-log/calendar.js')
+ const day=localStamp(Date.now(),'UTC').day,tomorrow=shiftDay(day),at=tomorrow+'T09:00:00.000Z'
+ let registered
+ const h=await residentRouterHost(t,body=>{
+  const input=requestEnvelope(body,'Router 请求：'),last=lastCall(body)
+  if(!input||last==='resident_router_settle')return {text:'Settled'}
+  if(last==='platform_schedule_submit'){
+   registered=JSON.parse(body.messages.at(-1).content).scheduleId
+   return settle(input,{noTaskDispositions:input.events.filter(row=>row.source).map(row=>({eventId:row.id,sourceQuote:row.source.text,outcome:'context-only',reason:'Fixture scheduled.'}))})
+  }
+  return call('platform_schedule_submit',{operationId:'work-log-registration',title:'Tomorrow verification',prompt:'Unique private fixture instructions',at})
+ },{config:{globalRouter:true}})
+ await h.receive(channelMessage('register-plan-for-diary'));await h.service.whenIdle()
+ assert.ok(registered)
+ const observedAt=Date.parse(tomorrow+'T00:00:00.000Z')
+ const evidence=await collectWorkLogEvidence({store:h.service.store,persistence:h.host.ctx.sessionPersistence,
+  day,timezone:'UTC',cutoff:observedAt-1,observedAt})
+ assert.equal(evidence.plans.length,1)
+ assert.ok(evidence.plans[0].text.includes(registered))
+ assert.ok(evidence.plans[0].text.includes(tomorrow+' 09:00'))
+ assert.doesNotMatch(evidence.plans[0].text,/Unique private fixture instructions/)
+})

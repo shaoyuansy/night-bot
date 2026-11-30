@@ -166,7 +166,7 @@ test('自检只修正可恢复的模型输出，原子提交通过校验的计�
   })
   const prior=await remember(f,'experience','original',renderLiteralMemory('原经验'))
   const {reflection}=f.host.ctx,m=reflection.maintenance,before=(await m.store.index(scope)).revision,at=Date.now()
-  m.scheduleSelfCheck(at,at+7200000);await reflection.whenIdle()
+  m.scheduleDailyReview(at,at+7200000);await reflection.whenIdle()
   const report=await audit(m), view=await m.store.read(scope,{topic:'experience'})
   assert.equal(indexCalls,1)
   for(const body of checks){assert.equal(body.tools,undefined);assert.doesNotMatch(JSON.stringify(body.messages),/空 lessons|PRIVATE_MODEL_REPLY/)}

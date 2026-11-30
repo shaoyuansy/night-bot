@@ -84,7 +84,7 @@ export default class Reflection extends Service {
   async state(scope){return this.host.memory.store.locked(scope,async()=>JSON.parse(await readRegular(join(this.directory(scope),'state.json'))??'{"version":1,"reviews":{},"skills":{}}'))}
   directory(scope){return join(this.host.memory.store.directory(scope),'evolution')}
   async review(source,event){
-    const task=await source.store.query({kind:'task.get',taskId:event.taskId})
+    const task=source.taskSnapshot??await source.store.query({kind:'task.get',taskId:event.taskId})
     if(!task||source.validate&&!await source.validate(task,event)||task.archiveRestore?.reviewRequired||task.archiveRestore?.completionEventIds?.includes(event.id)||typeof source.ownerActorId!=='string')return true
     const binding={actorId:task.ownerActorId??source.ownerActorId,...task.groupId&&task.metadata?.channelType!=='chat'?{groupId:task.metadata?.memoryGroupId??task.groupId,groupWrite:true}:{}}
     const scope=memoryScope(binding,{scope:binding.groupId?'group':'personal'},true),directory=this.directory(scope),id=hash(event.id)
@@ -102,11 +102,11 @@ export default class Reflection extends Service {
       const revoked=previous?.forgetGeneration!==undefined&&previous.forgetGeneration!==generation&&(refresh||previous.lessons===undefined)
       const forgetGeneration=previous?previous.forgetGeneration:generation
       let inputRecord=previous?.input,input,snapshot,lessons=refresh?undefined:structuredClone(previous?.lessons),reactivations=refresh?undefined:structuredClone(previous?.reactivations),reactivationAt=refresh?undefined:previous?.reactivationAt,preparationError
-      const signal=this.abort.signal
+      const signal=source.signal?AbortSignal.any([this.abort.signal,source.signal]):this.abort.signal
       if(!revoked)try{
         const executions=await source.store.query({kind:'execution.list',taskId:task.taskId}),operations=await source.store.query({kind:'operation.list',taskId:task.taskId})
         const progress=source.selfCheck&&source.readProgress?await source.readProgress(task):undefined
-        input=reflectionInput(task,event,executions,operations,progress);const known=new Set(input.facts.map(f=>f.id))
+        input=reflectionInput(task,event,executions,operations,progress,source.acceptTimestamp);const known=new Set(input.facts.map(f=>f.id))
         if(!lessons)inputRecord={sha256:hash(JSON.stringify(input)),coverage:input.coverage}
         snapshot=await this.host.memory.store.index(scope,{topic:'experience',includeExpired:true})
         if(!lessons){

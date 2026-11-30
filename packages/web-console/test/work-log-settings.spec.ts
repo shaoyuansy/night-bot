@@ -6,7 +6,7 @@ async function login(page:Page){await page.goto('/#/settings');await page.getByL
 const card=(page:Page)=>page.locator('.settings-card').filter({has:page.getByRole('heading',{name:'每日工作日志',exact:true})})
 test('工作日志保存、读取、校验、键盘和窄屏无障碍',async({page})=>{
  await login(page);const section=card(page)
- await expect(section).toContainText('服务器本地时区');await expect(page.getByLabel('每天执行时间（24 小时制）',{exact:true})).toHaveValue('23:59')
+ await expect(section).toContainText('服务器本地时区');await expect(page.getByLabel('每天执行时间（24 小时制）',{exact:true})).toHaveValue('00:00')
  await page.getByLabel('每天执行时间（24 小时制）',{exact:true}).fill('25:00');await section.getByRole('button',{name:'保存工作日志配置',exact:true}).click()
  await expect(page.getByLabel('每天执行时间（24 小时制）',{exact:true})).toBeFocused();await expect(section).toContainText('请填写 00:00 至 23:59')
  await page.getByLabel('每天执行时间（24 小时制）',{exact:true}).fill('22:45');await page.getByLabel('执行时区（local = 服务器时区）',{exact:true}).fill('Asia/Shanghai');await selectOption(page.getByLabel('自动记录',{exact:true}),'false')

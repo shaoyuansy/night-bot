@@ -142,7 +142,7 @@ Router 的业务工具按实际职责区分：
 - `resident_task_query`、`resident_source_get`：按当前 conversation 查询任务/依赖与完整原始来源；不能跨群读取。
 - `resident_task_plan`：依据当前来源原子保存新任务和依赖；`resident_task_action`：按要求/控制版本补充、修订、重开、暂停/恢复、取消原任务，或经安排版本 CAS 重安排。
 - `resident_dependency_evaluate`：绑定完成事件、前后置版本、安排版本和证据，提交 `satisfied`、`continue` 或 `wait`，不能以通知送达替代业务评估。
-- `resident_memory_remember` / `resident_memory_forget`：Router 在当前认证消息、完成结果或两小时自检中直接维护普通共享记忆，按目标和当前修订提交，不要求新人工授权。已保存偏好的原话证据及主体照旧保留。正文由 Host 渲染为 `Summary:`、`**Why:**`、`**How to apply:**`。只在 `ok:true,persisted:true` 后确认保存。
+- `resident_memory_remember` / `resident_memory_forget`：Router 在当前认证消息或完成结果中直接维护普通共享记忆，按目标和当前修订提交，不要求新人工授权。已保存偏好的原话证据及主体照旧保留。正文由 Host 渲染为 `Summary:`、`**Why:**`、`**How to apply:**`。只在 `ok:true,persisted:true` 后确认保存。
 - `resident_skill_query` / `resident_skill_mutate`：Router 直接维护 Bot 共享 learned Skill，无需空任务、先写经验或另设授权模型。查询目标及版本，按稳定 operationId 和 expectedRevision 新增、更新或删除；Host 保留完整来源、秘密拒绝、受管名称、版本、持久回执及旧操作不重放，派生文件失败如实反馈。不能改安装模板、写任意路径或执行脚本。
 - `resident_router_reply`：冻结和可靠发送有来源的回复，可用 `taskDelivery` 显式选择当前已完成单任务的冻结文件；`resident_router_settle`：必要动作已有收据后结清本批事件，不表示任务或发送已完成。
 - `platform_task_query`：不创建空任务的状态/日期查询；`platform_schedule_submit`：依据原消息安排一次未来平台事项，时间须带明确偏移，过期不自动改排次日，收到 `scheduled` 后才可确认安排。
@@ -467,6 +467,8 @@ Router 压缩图复用既有有界 Host performance trace 的 foreground/backgro
 同源多 Work 由一位汇报成员提交最终结果。Router 从 `conversation-state` 或任务精确查询对照成员的中断、阻塞、结果及同行消息接纳。普通未读消息不阻塞回报；已发现成员未解决的中断或业务阻塞时，Router 先决定恢复原会话、按缺口补配、凭独立证据验收，或只交付已核实部分。此时新冻结的最终回报保存当前团队快照及证据引用或实际限制，旧快照不能结单。旧冻结通知按原 ID 回查。
 
 已由 Router 调度取代的失败巡检，Host 按同一任务、会话、巡检键及版本，用原调度回执结清对应事件；保留原挂起信息和动作证据，已冻结通知状态不改。周期自检同样对账历史残留；仍有效的异常和挂起用户来源继续保留。
+
+两小时自检只做任务推进、纠偏和必要反馈，不整理记忆、Skill 或知识库。经验复盘、冷热刷新及记忆和 Skill 整理跟随每日工作日志的配置时间，在后台独立处理；没有日报正文也会整理，不占 Router。
 
 两小时自检若已有具体证据、原目标确实缺少可用执行会话，Router 可通过 `resident_task_plan.selfCheck` 按本轮事件和原任务现行版本补派成员。Host 沿用原任务的有效授权来源和协作组；不补造用户交办、不附加其他来源、依赖或里程碑。独立任务保持无渠道。相同目标的同轮重复补派会被拒绝。
 

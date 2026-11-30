@@ -12,7 +12,7 @@ const scope=memoryScope({actorId:'host'})
 const merged={summary:'只用于已核验的 CSV 表头。',why:'有明确的表头核验证据。',howToApply:'不适用于 XLSX。'}
 const reply=value=>({text:JSON.stringify(value)})
 const input=body=>JSON.parse(body.messages.findLast(row=>row.role==='user').content)
-test('two-hour Router wake curates shared memory and learned skills once, without blocking Router or replay on restart',{timeout:45000},async t=>{
+test('daily curation cleans shared memory and learned skills once without blocking Router or replay on restart',{timeout:45000},async t=>{
  const hold=Promise.withResolvers();t.after(()=>hold.resolve())
  let h,indexCalls=0,planCalls=0,routerWakes=0
  h=await residentRouterHost(t,async body=>{
@@ -20,7 +20,7 @@ test('two-hour Router wake curates shared memory and learned skills once, withou
   if(text.includes('NIGHT_BOT_MEMORY_MAINTENANCE_INDEX')){
    const data=input(body);indexCalls++
    assert.equal(body.tools,undefined)
-   assert.equal(data.reason,'router-self-check')
+   assert.equal(data.reason,'daily-work-log')
    assert.equal(data.items.some(row=>row.key==='keep-preference'||row.key==='legacy-router-bad'),false)
    assert.ok(data.usage.skillEntryTrackingSince)
    assert.equal(data.usage.skills.find(row=>row.id==='skill:rare-but-valid').loadCount,1)
@@ -67,6 +67,8 @@ test('two-hour Router wake curates shared memory and learned skills once, withou
  await h.service.routerSelfCheck(nextAt-1);assert.equal(indexCalls,0)
  try{
   await h.service.routerSelfCheck(nextAt)
+  await h.service.whenIdle();assert.equal(indexCalls,0)
+  void h.service.curateDailyReview({cutoff:nextAt,firstReviewDay:'2026-01-01',timezone:'UTC'})
   await eventually(()=>routerWakes===1&&indexCalls===1,'Router and background maintenance both run')
   await h.receive(channelMessage('live-during-maintenance'))
   await h.service.whenIdle()
@@ -95,34 +97,9 @@ test('two-hour Router wake curates shared memory and learned skills once, withou
  assert.equal(evolved.reviews[historical].destinations[0].memory.key,'original')
  assert.notEqual(evolved.reviews[historical].forgotten,true)
  assert.equal(await readFile(installed,'utf8'),'INSTALLER_MANAGED')
- assert.equal((await m.state()).lastSelfCheckAt,nextAt)
+ assert.equal((await m.state()).lastDailyReviewAt,nextAt)
  await h.restart();await h.host.ctx.reflection.whenIdle()
  assert.equal(indexCalls,1)
-})
-
-test('a restart after the self-check clock commits but before the cleaner starts picks up that occurrence',{timeout:45000},async t=>{
- let indexCalls=0
- const h=await residentRouterHost(t,body=>{
-  if(requestText(body).join('\n').includes('NIGHT_BOT_MEMORY_MAINTENANCE_INDEX')){
-   indexCalls++;return reply({groups:[],deferred:[]})
-  }
-  const envelope=requestEnvelope(body,'Router 请求：')
-  return envelope&&body.messages.at(-1)?.role!=='tool'?{tool:'resident_router_settle',args:{operationId:'recover-'+envelope.events[0].id,eventIds:envelope.events.map(row=>row.id)}}:{text:'完成'}
- },{config:{globalRouter:true}})
- await h.host.ctx.memory.store.remember(scope,{topic:'experience',key:'check',text:renderLiteralMemory('核对版本号。'),source:{sessionId:'fixture',messageId:'source'}})
- const now=Date.now()
- await h.service.routerSelfCheck(now-2*60*60*1000)
- const {nextAt}=await h.query('router.self-check.clock')
- // Simulate losing the in-process handoff after the durable wake was committed.
- h.host.ctx.reflection.maintenance.scheduleSelfCheck=()=>{}
- await h.service.routerSelfCheck(nextAt)
- await h.service.whenIdle()
- assert.equal(indexCalls,0)
- assert.equal((await h.query('router.self-check.clock')).lastOccurrenceAt,nextAt)
- await h.restart()
- await h.host.ctx.reflection.whenIdle()
- assert.equal(indexCalls,1)
- assert.equal((await h.host.ctx.reflection.maintenance.state()).lastSelfCheckAt,nextAt)
 })
 
 test('scheduled curation defers an ambiguous split of experience still used by a Skill',{timeout:30000},async t=>{
@@ -141,8 +118,7 @@ test('scheduled curation defers an ambiguous split of experience still used by a
  const initial=await r.state(scope)
  initial.skills['file-check']={active:true,steps:['核对文件'],reason:'已有证据',applicability:'文件核对',revision:1,supports:[{taskId:'fixture',memoryKey:'combined'}],memoryKeys:['combined']}
  await atomicWrite(join(m.directory,'state.json'),JSON.stringify(initial))
- await h.service.routerSelfCheck(Date.now()-2*60*60*1000)
- await h.service.routerSelfCheck((await h.query('router.self-check.clock')).nextAt)
+ await h.service.curateDailyReview({cutoff:Date.now(),firstReviewDay:'2026-01-01',timezone:'UTC'})
  await r.whenIdle()
  assert.equal(m.status().status,'deferred')
  assert.equal(m.status().deferredCount,1)
@@ -169,12 +145,11 @@ for(const variant of ['plain-text','wrong-topic'])test('invalid '+variant+' plan
  await store.remember(scope,{topic:'standing-instructions',key:'old-instruction',text:'单段旧指令。',instructionScope:{kind:'actor',id:scope.actor},expectedRevision:0,source:{sessionId:'router-global-v1',messageId:'old-rule'}})
  await store.remember(scope,{topic:'preferences',key:'old-preference',text:'单段旧偏好。',source:{sessionId:'fixture',messageId:'old-pref'}})
  await store.remember(scope,{topic:'projects',key:'keep-clean',text:'Summary: 核对有效日期。\n\n**Why:** 日期可能变更。\n\n**How to apply:** 查看最新版。',source:{sessionId:'router-global-v1',messageId:'clean'}})
- await h.service.routerSelfCheck(Date.now()-2*60*60*1000)
- const {nextAt}=await h.query('router.self-check.clock');await h.service.routerSelfCheck(nextAt);await reflection.whenIdle()
+ const nextAt=Date.now();await h.service.curateDailyReview({cutoff:nextAt,firstReviewDay:'2026-01-01',timezone:'UTC'});await reflection.whenIdle()
  const isSchemaError=variant==='plain-text'
  assert.equal(planReads,isSchemaError?2:1)
  const saved=await m.state()
- assert.equal(saved.status,'applied-cleanup-only');assert.equal(saved.code,isSchemaError?'MEMORY_MAINTENANCE_PLAN_INVALID':'MEMORY_MAINTENANCE_TARGET_INVALID');assert.equal(saved.lastSelfCheckAt,nextAt)
+ assert.equal(saved.status,'applied-cleanup-only');assert.equal(saved.code,isSchemaError?'MEMORY_MAINTENANCE_PLAN_INVALID':'MEMORY_MAINTENANCE_TARGET_INVALID');assert.equal(saved.lastDailyReviewAt,nextAt)
  assert.deepEqual((await store.read(scope,{topic:'projects'})).entries.map(row=>row.key),['keep-clean'])
  const receipt=JSON.parse(await readFile(join(m.directory,'maintenance',saved.lastRunId+'.json'),'utf8'))
  assert.equal(receipt.failure.stage,isSchemaError?'plan':'apply')

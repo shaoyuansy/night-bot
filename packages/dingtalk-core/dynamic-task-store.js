@@ -2408,14 +2408,14 @@ export async function openDynamicTaskStore({ dbPath, instanceId, initialize = fa
             leaseEpoch: args.binding.leaseEpoch, requirementRevision: args.binding.requirementRevision,
             controlRevision: args.binding.controlRevision, contextRevision: args.binding.contextRevision ?? 0,
             runSequence: value.result.task.runSequence,
-            recordedAt: now(), triggers, decision: clone(decision) }
+            recordedAt: kind==='task.complete'?value.result.task.completion.at:now(), triggers, decision: clone(decision) }
           if (kind === 'task.complete') {
             const task = get('dynamic_tasks', args.binding.taskId)
             const instructionCoverage = []
             value.taskDecision.instructionCoverage = instructionCoverage
             const event = { id: `task-completed:${id}`, eventVersion: 1, kind: 'task.completed', taskId: task.taskId,
               commandId: id, taskDecisionReceiptId: id, ...taskVersion(task),
-              instructionCoverage, result: clone(task.completion.result), recordedAt: now(),
+              instructionCoverage, result: clone(task.completion.result), recordedAt: task.completion.at,
               ...(suppressChannelOutcome(task)?{suppressChannelOutcome:true}:{}) }
             const inserted = db.prepare('INSERT INTO dynamic_task_events(id,body) VALUES (?,?)').run(event.id, canonical(event))
             value.completionEvent = { ...event, sequence: Number(inserted.lastInsertRowid) }
