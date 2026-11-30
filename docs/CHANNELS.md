@@ -10,7 +10,7 @@ this is a Host API, not an unauthenticated public HTTP endpoint. Stable namespac
 separate channel providers, conversations, private senders and rooms. All authenticated bound sessions share the Bot memory/skills store; channel and
 room identity remain source metadata. Every
 room message retains its actual sender in durable source metadata and model input.
-No other conversation transcript is injected. Models cannot select another principal;
+Channel provenance and authenticated recipients remain distinct. Models cannot select another principal;
 shared memory is reference data, not identity or authority.
 
 Display names are presentation metadata, never identity or permission keys. The
@@ -71,7 +71,7 @@ channel conversation and authenticated sender for that conversion.
 
 ## 升级到单 Router
 
-停机并离线备份。在启用新版本前，检查各旧 Router 的待处理批次；已接纳但效果不明确的事件会保留核对标记，不自动重放。新 Router 接管尚未接纳的输入，后续消息不被挂起批次堵住。旧会话和已提交效果仍留作审计，不复制到新模型上下文。回滚须用匹配的旧代码和备份。Web 记录按来源显示新 Router 已提交的历史，不展示全局实时原始流。
+停机并离线备份。在启用新版本前，检查各旧 Router 的待处理批次；已接纳但效果不明确的事件会保留核对标记，不自动重放。新 Router 接管尚未接纳的输入，后续消息不被挂起批次堵住。旧会话和已提交效果仍留作审计，不复制到新模型上下文。回滚须用匹配的旧代码和备份。Web 在独立「Router」菜单显示当前统一 Router 的会话记录和工作动态，不按来源拆页；渠道会话只展示实际收发。
 
 ## 钉钉消息编辑与撤回
 
@@ -93,11 +93,11 @@ channel conversation and authenticated sender for that conversion.
 
 Router 直接读新消息及引用，判断是匹配原任务、创建任务、查证后回复，还是保留为背景。受话对象或范围不清、原文与引用冲突时再针对性核对。恢复升级前的已分诊批次时，原文和当前权限仍优先；已静默处置的旧消息不重新入队，已有首答不重复发送。
 
-一个 Bot 只有一个常驻 Pi Router。物理会话和生命周期共用，收件箱、来源版本、任务、授权和发送目标仍按认证渠道/对话隔离。模型每轮只看到当前对话可见的历史；Web 不直接读全局原始流。不同渠道可排队，Router 轮间交替处理。
+一个 Bot 只有一个常驻 Pi Router。Pi 会话和生命周期共用。入站来源、版本和实际回复目标仍按认证会话记录与校验；执行任务本身不绑定渠道。不同渠道可排队，Router 轮间交替处理。Web 的 Router 页显示当前统一会话经过服务端处理的记录，不向渠道投递内部执行内容。
 
 跨渠道的目标可以相同或仅相关。对于各来源独立有权请求、又不依赖原渠道私有资料的单项只读排查，Router 可在派发时登记规范化的 `reusableObjective`。其他渠道后来提出同对象、环境、时间范围和所需结论时，传相同键，Host 在建任务的同一事务内关联当前提问者，不再启动第二个执行会话。未登记的任务、私有任务或不同目标不自动复用；同项目的不同任务可登记 `relatedSubject`，各自执行交付，Router 只看到匿名的相关性提示。键只存摘要，不把原渠道历史、附件、私有证据或授权交给新来源。Router 按上下文决定回哪条原消息、分别写什么；同一人问同一件事只选一处，不同人分别回复。同一人问了相关但不同的事也各自回复。Host 按各来源版本及原引用投递，不另加跨渠道内容审批。汇报责任交给新成员时迁移尚未交付的回复关联；原任务取消或目标/上下文变更时结束关联，不把后续任务的结果带到另一渠道。
 
-独立任务可以不提供渠道。由渠道交办的任务保留原来源和回复地址。定时核查允许 `delivery_mode=silent`，到期只记录内部结清，不生成渠道回复；默认 `origin` 按已有方式回原对话。来源仍用于校验原授权和任务访问范围，不会因为没有回报地址而开放跨渠道读写。
+执行任务不绑定渠道。需要回复时由 Router 使用来源和回复记录，不让执行会话持有渠道地址。定时任务没有默认渠道；到期按提示内容判断是否回报以及回报位置。旧 `silent` / `origin` 收据仍可核对，但不是统一 Router 新定时的配置方式。
 
 共享 Router 的输入用原事件 ID 归档，尚未交给 Pi 的投递包作废后可用新包 ID 重投。已交给 Pi 的旧事件保留原收据，按事件复查：经原日志证明没有副作用才重送；已有动作或结果不明时不重跑。任务的完成提交与同伴入队互斥：先入队的反馈要先处理，已完成的会话不接收新的同伴消息。
 
@@ -176,7 +176,7 @@ Router 的业务工具按实际职责区分：
 
 ## 持续 Router 会话、Pi 压缩与旧交接恢复
 
-每个认证 conversation 持续复用自己的 Pi 会话，队列排空或任务结清不再触发额外无工具交接/换代。Host 启动时，先调度真实待办，再在后台逐个打开已存在的活跃 Router；空闲加载沿用原代际、严格原生会话和同会话队列，不补造会话、不触发模型、不重放消息或解除历史 hold。定时巡检不重复预热。任务状态、依赖、来源和回执仍以 SQLite 账本为准，原始 Pi journal 留存；压缩仅改变后续模型上下文投影，不删除历史，不授予新权限。
+统一 Router 持续复用同一个 Pi 会话，队列排空或任务结清不再触发额外无工具交接/换代。Host 启动时先处理待办，无待办时后台恢复已存在的 Router；空闲加载沿用原代际及严格原生会话，不补造会话、不触发模型、不重放消息或解除历史 hold。定时巡检不重复预热。任务状态、依赖、来源和回执仍以 SQLite 账本为准，原始 Pi journal 留存；压缩仅改变后续模型上下文投影，不删除历史，不授予新权限。
 
 Router 采用 **472,000 token** 目标预算，通过 Pi 1.5.0 原生 `compaction.modelOverrides[provider/model]` 配置前台水位，不伪造模型真实 `contextWindow`。模型窗口为 C 时预算 B=min(C,472000)，输出余量 R=max(16384,实际配置的输出上限)，前台水位 H=min(floor(0.8×B),B−R)，`reserveTokens=C−H`；Pi 在估算 token **大于 H** 时自动压缩。普通大窗口的后台/前台水位分别为283,200/377,600 token。后台水位为min(floor(0.6×B),floor(0.75×H))，确保小窗口提前启动且保留原生输出余量。这是检查水位，不是每次输入或工具返回的硬上限。
 
@@ -433,7 +433,7 @@ Router 给人的新回复使用 Markdown：短答可用一段，较长内容按�
 
 ## 渠道 Router 的 Web 操作者对话
 
-渠道会话路由 tab 的网页发送入口已撤下，仅保留历史查看。以下是保留的后端接口及已接纳 Web-only 事件恢复合同，不是当前 UI 入口。HTTP 入口复用 Web 登录、同源与 CSRF 校验，并只允许当前可见且有真实渠道 context 的目标；身份由 Host 的 webActorId 决定，不接受浏览器提供来源作者、权限或发送目的地。消息以独立 operator.message 写入现有 router_inbox，原 requestId/目标/正文绑定幂等，不经过 channels.receive 或分诊，不伪装成渠道成员。
+旧渠道路由 tab 已撤下。当前统一 Router 页面只查看记录，不提供发送入口。以下是保留的后端接口及已接纳 Web-only 事件恢复合同，不是当前 UI 入口。HTTP 入口复用 Web 登录、同源与 CSRF 校验，并只允许当前可见且有真实渠道 context 的目标；身份由 Host 的 webActorId 决定，不接受浏览器提供来源作者、权限或发送目的地。消息以独立 operator.message 写入现有 router_inbox，原 requestId/目标/正文绑定幂等，不经过 channels.receive 或分诊，不伪装成渠道成员。
 
 沿用同一 Router Pi 会话，但 Web-only 与真实渠道事件分批，恢复时亦分别接纳；完整待办快照仍用于版本与分页检查。此入口当前仅查询和网页对话：Host 动态拒绝任务创建/控制、依赖释放、记忆/Skill 写入、排期变更以及 resident_router_reply 等渠道外发工具，不能引用历史群来源借权。resident_operator_reply 只为当前 Web 事件冻结一份本地回复，工具重试按事件幂等，历史投影只显示一次；router.settle 必须校验 Web-only 范围及每条回复存在，不能用渠道批次消费这些事件。不会创建 notification 或触碰渠道出箱。原群消息照常使用原能力与权限。
 

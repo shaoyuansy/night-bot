@@ -6,15 +6,15 @@ const guide = path => withBase(`/guide/${path}.html`)
 const github = 'https://github.com/zzusp/night-bot'
 const workGuide = guide('usage') + '#记忆、技能与定时工作'
 const capabilities = [
-  { icon: 'task', label: '任务', title: '任务', text: '发句话，或把文件、截图发过来。要求改了，就在原任务里补一句。进度和结果也在那儿看。', link: guide('usage') + '#发起任务与补充信息', action: '怎么跟进任务' },
-  { icon: 'channel', label: '渠道', title: '渠道', text: '除了网页，也能接入你常用的渠道。可以自己写渠道插件，各个渠道的聊天记录分开。', link: guide('channels'), action: '怎么接入渠道' },
-  { icon: 'time', label: '定时', title: '定时任务', text: '可以让 Bot 明早提醒一次，也可以让它每周五整理周报。什么时候跑，打开「定时任务」就能看到。', link: workGuide, action: '怎么设定时任务' },
-  { icon: 'memory', label: '记忆', title: '记忆', text: '比如你说「周报先写结论」，Bot 可以记住，下次写周报时照着来。记错了也能改。', link: workGuide, action: '记忆怎么用' },
-  { icon: 'skill', label: 'Skills', title: 'Skills', text: '把常做的事写成一套步骤，比如排查服务日志。可以用自带的技能，也可以自己写。', link: workGuide, action: '技能怎么用' },
-  { icon: 'evolution', label: '自进化', title: '自进化', text: '做完后回头看看，哪些办法确实管用，哪些路走不通。下次还用得上的就记下来，或者更新 Bot 自己的技能。', link: github + '/blob/main/docs/SELF-EVOLUTION.md', action: '复盘怎么做', external: true }
+  { icon: 'task', label: '任务', title: '任务', text: '简单的事交给一个执行会话；复杂的事拆开，让几个会话协作。要求变了，打开原任务补一句。', link: guide('usage') + '#发起任务与补充信息', action: '怎么跟进任务' },
+  { icon: 'channel', label: '渠道', title: '渠道', text: '可以接入常用渠道，也可以自己写插件。所有消息由一个 Router 处理，各渠道保留自己的收发记录。', link: guide('channels'), action: '怎么接入渠道' },
+  { icon: 'time', label: '定时', title: '定时任务', text: '可以让 Bot 明早提醒一次，也可以每隔十分钟核查。要通知谁，直接写在定时任务里。', link: workGuide, action: '怎么设定时任务' },
+  { icon: 'memory', label: '记忆', title: '记忆', text: '记住下次用得上的约定和经验。只有 hot 条目自动带入对话；记错了可以直接改。', link: workGuide, action: '记忆怎么用' },
+  { icon: 'skill', label: 'Skills', title: 'Skills', text: '把排查日志这类常做的事写成可复用的步骤。可用自带的 Skills，也可以自己写或让 Bot 更新。', link: workGuide, action: '技能怎么用' },
+  { icon: 'evolution', label: '自进化', title: '自进化', text: 'Router 每两小时自检。确实踩了坑、找到更好的做法，才补记忆或更新 Skill。', link: github + '/blob/main/docs/SELF-EVOLUTION.md', action: '复盘怎么做', external: true }
 ]
 const comparisons = [
-  { name: 'Night Bot', href: guide('usage'), use: '让自己的 Bot 接任务', notes: '可以接自定义渠道。每个任务都有执行记录，做完还能复盘，把有用的经验写进记忆或 Skills。' },
+  { name: 'Night Bot', href: guide('usage'), use: '让自己的 Bot 接任务', notes: '一个 Router 接所有渠道。执行会话可以分工，结果由 Router 回报。按周期复盘可复用的经验。' },
   { name: 'OpenClaw', href: 'https://docs.openclaw.ai/start/openclaw', use: '在常用聊天软件里用个人助手', notes: '自己部署 Gateway，把聊天软件和 AI 助手接起来。' },
   { name: 'Harness AI', href: 'https://github.com/harness-home/harness-ai-desktop', use: '在桌面上交给 Agent 做事', notes: '桌面端内置 DeepSeek Harness。离开电脑后，也能在手机上看记录、批操作。' },
   { name: 'DeepSeek Harness', href: 'https://www.deepseek.com/harness/en/', use: '运行或开发自己的 Agent', notes: '可以用桌面版，也可以接进自己的程序；用插件扩展能力。' },
@@ -53,7 +53,7 @@ const faq = [
       <p class="nb-eyebrow">开源，可自己安装</p>
       <h1 id="home-title">Night Bot</h1>
       <p class="nb-tagline">在自己的电脑或服务器上跑的 AI 助手</p>
-      <p class="nb-lead">用自己的模型，在网页或你接入的渠道里交代任务。做完有记录，下次还能用上这次的经验。</p>
+      <p class="nb-lead">用自己的模型，在网页或常用渠道交代任务。Router 接活和回报，执行会话负责做事。</p>
       <div class="nb-actions">
         <a class="nb-button nb-button-primary" :href="guide('getting-started')">安装指南 <HomeIcon name="arrow" /></a>
         <a class="nb-button nb-button-secondary" :href="github">看源码 <HomeIcon name="external" /></a>
@@ -63,7 +63,7 @@ const faq = [
     <section class="nb-story" aria-labelledby="story-title">
       <div class="nb-story-copy">
         <h2 id="story-title">复盘任务，<br>完成自进化。</h2>
-        <p>任务做完后，Bot 会回看执行记录。只有确认过、下次还能用上的做法，才值得记下来或写进 Skill。</p>
+        <p>Bot 每两小时自检。发现任务走了弯路，才把验证过、下次能用的办法记下来；顺利做完的任务不用硬凑一条经验。</p>
         <a class="nb-text-link" :href="github + '/blob/main/docs/SELF-EVOLUTION.md'">看复盘怎么做 <HomeIcon name="external" /></a>
       </div>
       <figure class="nb-demo">
@@ -73,7 +73,7 @@ const faq = [
           <span>示例</span>
         </div>
         <ol class="nb-review">
-          <li><HomeIcon name="check" /><div><strong>任务做完了</strong><p>在对应服务的日志里找到了报错。</p></div></li>
+          <li><HomeIcon name="check" /><div><strong>发现走了弯路</strong><p>按 Pod 名找日志，先找错了服务。</p></div></li>
           <li><HomeIcon name="memory" /><div><strong>这次学到什么</strong><p>别只凭名字找 Pod，先确认是哪一个服务。</p></div></li>
           <li><HomeIcon name="skill" /><div><strong>更新「排查服务日志」Skill</strong><p>下次先确认命名空间和 Service，再找对应的 Pod。</p></div></li>
         </ol>
@@ -95,8 +95,8 @@ const faq = [
       <h2 id="advantages-title">为什么用 Night Bot？</h2>
       <dl>
         <div><dt>轻量，好部署</dt><dd>核心服务可以单独运行，不用另装 Pi CLI。先连上自己的模型，网页和渠道用到再开。</dd></div>
-        <div><dt>流程简单，不只用来写代码</dt><dd>整理资料、排查问题、设定时任务，都在你选的入口交代。一个任务一个会话，要改要求就回原任务补一句。常要提醒的事，可以写进<a class="nb-text-link" :href="guide('configuration') + '#工作原则'">工作原则</a>，让 Bot 更贴合你的业务做法。</dd></div>
-        <div><dt>做完有结果，下次还能用</dt><dd>材料、过程和产物都留在原任务。做完再复盘，确认管用的做法可以记下来，也可以更新成 Skill。</dd></div>
+        <div><dt>流程简单，不只用来写代码</dt><dd>整理资料、排查问题、设定时任务，都在你选的入口交代。小任务直接做，复杂任务可以拆给多个会话。要改要求，回原任务补一句。常要提醒的事，可以写进<a class="nb-text-link" :href="guide('configuration') + '#工作原则'">工作原则</a>，让 Bot 更贴合你的业务做法。</dd></div>
+        <div><dt>做完有结果，下次还能用</dt><dd>材料、过程和产物都留在原任务。团队要反复用的资料放进<a class="nb-text-link" :href="guide('usage') + '#共享知识库'">共享知识库</a>，走过弯路才复盘方法。</dd></div>
       </dl>
     </section>
 

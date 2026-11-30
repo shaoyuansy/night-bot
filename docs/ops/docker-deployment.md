@@ -1,4 +1,4 @@
-# Docker 隔离部署
+# Docker 部署
 
 ## 范围与支持状态
 
@@ -8,17 +8,17 @@
 
 **Docker daemon ready、源码核查、镜像定义和基础探针均不能代替 build、实际任务、隔离与业务验收。** 当前结果以[唯一目标](../acceptance/resident-conversation-routing/goal.md)最新轮次为准；未完成的真实模型、登录、厂商交付和 Web 浏览器验证独立报告。
 
-本次实施与验收范围为操作者明确选择的 `full`；`ask`/`auto` 合同及历史结果保留，但受限执行尚未完成、本次不交付。下方示例显式选择 `full`，不改变产品默认 `full`（显式 `ask` / `auto` 保持不变），也不隐式修改未提供模式参数的已有实例。
+当前版本按容器启动账号已有的权限运行，不提供 Bot 内置进程隔离、权限档位或逐次审批。旧 `permissionMode` 和 `NIGHT_BOT_PERMISSION_MODE` 不影响当前版本的工具权限。升级前核对容器账号可以读写哪些挂载、可以使用哪些凭据；如果旧部署依赖应用层隔离，请先收紧外层运行边界。
 
-## 沙箱与运行前置
+## 容器运行边界
 
-受限 `ask`/`auto` 档的模型进程隐私使用真实 bwrap，容器不替代应用沙箱。所有档位入口均检查非 root 与受控卷；受限档另检查当前应用基础 bwrap profile，失败返回 `NIGHT_DOCKER_BWRAP_UNAVAILABLE`，不进入应用、不自动切为 `full`。显式 `full` 不执行该应用 bwrap 前置，也不承诺应用层进程隔离；父容器约束仍保持。镜像移除 bwrap setuid 位，不依赖提权。
+新容器使用非 root 用户和专属数据卷。下面保留固定 seccomp 配方供沿用既有部署；它是 Docker 层的系统调用过滤，不是 Bot 权限模式，也不能隔离同一容器账号可访问的文件与凭据。
 
-目标 Docker Engine 26 的内建 `seccomp=builtin` 已实测阻断本应用 bwrap。生产启动明确传入下述固定本地策略，不再把已证失败的 builtin 当作最终路线，也不继承 daemon 可能已有的 `unconfined` 设置。宿主 user namespace、AppArmor、内核和运行模式仍可能阻断 bwrap；策略加载成功不代表这些条件或当前应用已通过。失败保留具体 errno/原始错误，不自动扩大规则。
+旧版在 Docker Engine 26 上测试过 bwrap 和 builtin seccomp 的兼容性。那是历史证据，当前应用不会按旧权限档位启用 bwrap。既有部署继续核对实际加载的容器策略，不继承未预期的 daemon 设置。
 
-本页始终保留非 root、`--cap-drop=ALL`、`no-new-privileges` 和只读根。不得修改 daemon 或加 `--privileged`、`SYS_ADMIN`、Docker socket、整宿主挂载、`seccomp=unconfined`、关闭 AppArmor 或关闭应用沙箱来通过检查。不要为验收安装 WSL/系统组件、重启机器或改动其他实例。
+本页始终保留非 root、`--cap-drop=ALL`、`no-new-privileges` 和只读根。不得修改 daemon 或加 `--privileged`、`SYS_ADMIN`、Docker socket、整宿主挂载、`seccomp=unconfined`或关闭 AppArmor 来通过检查。不要为验收安装 WSL/系统组件、重启机器或改动其他实例。
 
-### 固定 seccomp 资产与精确差量
+### 既有部署的 seccomp 资产与历史差量
 
 Moby 官方 annotated tag `v26.0.0`（tag object `008fecccdeb62da47dbf77d6266458e26e1d5424`）指向 commit `8b79278316b532d396048bc8c2fa015a85d53a53`；下列基线、LICENSE 与 NOTICE 均按该 commit 的原文核摘要，来源链接固定到该 commit。
 
@@ -51,7 +51,7 @@ Moby 官方 annotated tag `v26.0.0`（tag object `008fecccdeb62da47dbf77d6266458
 | umount2 | arg0 = P；arg1 = `2`（MNT_DETACH） |
 | unshare | arg0 = `268435456`（仅 CLONE_NEWUSER） |
 
-bind-remount 的可变位只为 `{1,4,8,1024,2048,2097152}`，保留 bwrap 从 mountinfo 继承的 readonly/noexec/atime 等标志。64 位 mask 必须保留精确整数，禁止经 JavaScript 不安全 Number 或不保证 uint64 的 JSON 工具解析后重写。未新增无条件 mount、setns、任意 namespace 组合或新 mount API；原 clone3 的 ENOSYS 回退不变。classic seccomp 不读取路径、fstype 或 data 字符串，也不能验证两个路径是否相等；此策略不声称只允许 tmpfs/proc/devpts。受限 `ask`/`auto` 档的路径、传播和业务读写边界仍由独立 user/mount namespace、外层无宿主业务挂载、cap-drop 与应用 bwrap/Host 隐私层共同落实；该应用隔离说明不适用于显式 `full`。
+bind-remount 的可变位只为 `{1,4,8,1024,2048,2097152}`，保留 bwrap 从 mountinfo 继承的 readonly/noexec/atime 等标志。64 位 mask 必须保留精确整数，禁止经 JavaScript 不安全 Number 或不保证 uint64 的 JSON 工具解析后重写。未新增无条件 mount、setns、任意 namespace 组合或新 mount API；原 clone3 的 ENOSYS 回退不变。classic seccomp 不读取路径、fstype 或 data 字符串，也不能验证两个路径是否相等；此策略不声称只允许 tmpfs/proc/devpts。这项差量属于旧版 bwrap 验收记录，不证明当前 Bot 有应用层隔离。
 
 策略由宿主 Docker CLI 读取并交给 daemon，不是业务 bind mount，不写入 data、不复制到镜像。`.dockerignore` 继续排除 docs；不要为读取策略挂载仓库、安装根或 Docker socket。基线、内核或 bwrap 版本变化时，先核实际差异和拒绝证据，不沿用“旧版本通过”结论。
 
@@ -108,7 +108,6 @@ playwright screenshot --browser chromium https://example.com/ ./page.png
 
 ```dotenv
 NIGHT_BOT_ACTOR_ID=local-operator
-NIGHT_BOT_PERMISSION_MODE=full
 NIGHT_BOT_MODEL_PROVIDER=openai
 NIGHT_BOT_MODEL=YOUR_MODEL
 NIGHT_BOT_MODEL_KEY_ENV=OPENAI_API_KEY
@@ -137,7 +136,7 @@ OPENAI_API_KEY=REPLACE_LOCALLY
 | `NIGHT_BOT_WEB_PUBLIC_ORIGIN` | 上述 `0.0.0.0` 监听必填 | 必须是浏览器使用的准确 `http://127.0.0.1:宿主端口` |
 | `NIGHT_BOT_WEB_CHANNEL_ID`、`NIGHT_BOT_WEB_SENDER_ID` | 建议明确填写 | 稳定 Web 渠道标识与操作者身份，sender 应与本安装 actor 一致 |
 | `NIGHT_BOT_WEB_OPERATOR_NAME` | 可选 | Web 操作者显示名称 |
-| 九个 `NIGHT_BOT_{TRIAGE,ROUTER,TASK}_{PROVIDER,MODEL,REASONING_EFFORT}` | 可选 | 启动时覆盖各角色，不保存配置；精确键名和允许值见 [角色模型](../ROLE-MODELS.md#环境变量) |
+| `NIGHT_BOT_{ROUTER,TASK}_{PROVIDER,MODEL,REASONING_EFFORT}` | 可选 | 启动时覆盖 Router 或执行会话，不保存配置；精确键名见 [角色模型](../ROLE-MODELS.md#环境变量) |
 | `GITHUB_TOKEN` | 需要 GitHub 业务时 | 按下节运行时注入，不打印值 |
 | `DINGTALK_*` | 仅启用可选钉钉渠道时 | 单渠道或多渠道二选一，详见下节；没有钉钉需求就全部省略 |
 
@@ -155,7 +154,7 @@ Docker daemon 管理者可读取容器环境，env 文件与 daemon 权限均属
 
 需要 `gh` 环境认证时，由操作者通过秘密管理器或受控宿主会话提供 `GITHUB_TOKEN`，按下方启动命令只传 `-e GITHUB_TOKEN`，不在命令中写 token 值；不使用 GitHub 时去掉该选项。环境认证无需 `gh auth login`。镜像没有 token build ARG/ENV，入口不将 token 保存到应用配置，也不把它放进工具参数或持久 Job 描述。
 
-Host 仅在已授权、绑定 `full` 的 bash/pwsh 最终 spawn 边界继承可信启动进程快照的业务环境，包含实际部署的对象存储、数据库及其他业务凭据，不按厂商变量名特判。`NIGHT_BOT_*` / `DSH_*` 私有执行命名空间仍排除；显式调用环境覆盖及 GitHub 凭据服务既有优先级保持。普通进程、`grep` 等非 shell 工具及受限档沿用过滤/隐私策略，不全局放开秘密继承。凭据不进入工具参数或持久 Job 描述，shell 子孙按正常环境继承。不要用完整 env/printenv 验证；仅检查所需变量存在性、非空性或假凭据哈希，真实签名请求只输出脱敏状态。以下结果是旧 GitHub 专项的历史基线，不证明新传递行为已验收：最终镜像 `e1a5708cb893` 的真实默认 task 已通过 bash/token、正式 task_result、Job `completed`/`producerReported` 与 task `completed/drained` 验证，独立冷读确认原执行及镜像七源一致。此结果来自独立默认 `--check` 后的 direct Host 夹具，不覆盖默认 `run` 全链；无真实 GitHub 或厂商调用，不宣称全部 `full` 通过，证据统一见[第45轮](../acceptance/resident-conversation-routing/round-45.md)。
+Bash/PowerShell 启动时可能继承 Bot 进程的业务环境，包括配置给它的外部服务凭据。只注入当前实例确实需要的值；验证时检查变量是否存在或用假凭据对照，不打印完整环境或真实 token。旧镜像的 GitHub 工具专项结果见[第45轮](../acceptance/resident-conversation-routing/round-45.md)，不代表当前镜像已完成业务验收。
 
 Docker daemon 管理者可读取容器 env。Linux 私有单次 launch 文件会短暂承载 env，消费后删除，因此不能承诺 token 绝对不落盘。目标程序若主动打印 token，stdout/stderr 可进入工具结果、Pi 历史及 spill，没有通用自动脱敏保证；不要 echo token、打印完整环境或用 `gh auth token` 将真值输出到日志/验收材料。
 
@@ -305,7 +304,7 @@ docker run --rm --network none @common night-bot:sg12 --check
 - 离线方式：仅在确需离线分发且已核准时，对同一发布镜像执行 `docker save` / `docker load`，校验传输文件 SHA-256 与加载后 image ID。大 tar 仅作本次传输材料，放受控 `docs/tmp/` 或安装外私有目录，不提交。`save` 不包含卷，不替代业务数据备份。
 - 云厂商托管容器方式：先确认能提供非 root UID、专属可写卷、只读根、tmpfs、cap-drop、no-new-privileges 和固定 seccomp。不能表达这些参数的平台不能直接套用本规程；不通过 privileged、host network、Docker socket 或关闭应用检查绕过。
 
-Kubernetes 项目工作负载使用独立的 [Kubernetes 新安装规程](kubernetes-deployment.md)：当前仅验 RuntimeDefault 下的 full 子集，不等于本文固定 seccomp/bwrap 合同，也不声明 ask/auto 可用。
+Kubernetes 项目工作负载使用独立的 [Kubernetes 新安装规程](kubernetes-deployment.md)，不要把下面的 Docker 运行参数直接套到 Kubernetes。
 
 云端 Linux 自建 Docker 的运行参数与上文本地规程相同：专属卷挂到 `/opt/night-bot/data`，镜像摘要固定，seccomp 文件单独从匹配源码发布并核摘要，先 `--network none ... --check` 再启动。依赖的基础镜像/厂商二进制虽声明 amd64/arm64，不代表两个架构均已实跑；本轮实际架构见 [Docker 准备验收](../acceptance/docker-cloud-readiness/goal.md)。云端必须再次实跑自检和业务验收。
 
@@ -346,7 +345,7 @@ ssh -N -L 127.0.0.1:3080:127.0.0.1:3080 OPERATOR@CLOUD_HOST
 
 1. build 成功，Node/pnpm 版本与构建固定的 DWS 发行资产、摘要匹配来源；镜像不含私有 data/技能/密钥或宿主 node_modules，Web dist 存在但默认未启用。默认 `--check` 不执行 DWS CLI。
 2. 核宿主传入的正式 `docker-bwrap-seccomp.json` 摘要与容器实际加载过滤对象，原官方 31 条 + 13 条精确差量、UID/GID 1000、cap-drop ALL、no-new-privileges 和只读根保持；新卷 copy-up 的 data/temp 0700、恢复卷缺 temp 的失败关闭及离线补建后自检分别实测。对照入口 `--check` 前后卷内容：fresh 专属卷应仍只有原有空 `temp`，已有卷/恢复卷不得新增或改写原内容，包括 Node 编译缓存和 DWS runtime-context；仅退出 0/PREFLIGHT_OK 不能证明零写。复用已过 raw 机制证据，不重跑同一原语；当前应用失败仍记录具体 errno/syscall，不继承 daemon unconfined 或提权。
-3. 在受限 `ask`/`auto` 下，真正 Host/Pi 默认任务在受控 work/tmp 写出结果，并验证 secrets/raw memory/其他任务 session 和材料的隐私隔离；范围外业务写进入审批，获批调用实际获得仅该范围的访问。显式 `full` 独立验证容器内 OS 账号访问，不作上述应用隔离承诺，也不抵替受限验收。各档 shell/管道/后台作业完成、取消和 drain 均核实际终态。
+3. 用当前容器账号运行一个带文件和 Shell 的测试任务，核对工作目录可写、只读根不可写、未挂载的宿主路径不在容器内。实际检查任务结果、后台作业结束与停机排空；不把容器级限制说成容器内任务间隔离。
 4. 本地隔离模型与 fake DWS 验默认 env、多渠道及 waiting-auth→同容器登录态出现→自动接入；断言通用 Bot/Web 未被未登录钉钉阻塞，其他错误不误归认证等待。
 5. 浏览器从宿主 127.0.0.1 发布端口登录真实 Web，实际 Host 数据可读，错误 Origin/CSRF/未授权读取被拒绝；不以静态页和端口开放代替验收。
 6. 停机再起同一卷，实例、直接来源/版本/actor、渠道绑定、Pi 历史和投递账本保留，无重复发送/重放/身份混淆。真实模型、真实认证/厂商交付另报，不从 fake 外推。
