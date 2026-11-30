@@ -171,6 +171,7 @@ function comparableMessageText(value) {
 // prose reply, send literal identifiers and paths without that conversion.
 // Keep structured Markdown, quotations and arbitrary code untouched.
 export function formatDwsReplyText(text){
+  text = text.replace(/^(?:[ \t]*\r?\n)+/u, '')
   if (text.includes('\\') || /[\r\n\t<>\[\]~*]/u.test(text) || /^ {4}|^\s*(?:#|[-+] |\d+[.)] )/u.test(text)) return text
   const parts=text.split('`')
   if(parts.length<3||parts.length%2===0||parts.some((part,i)=>i%2===1

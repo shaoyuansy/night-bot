@@ -158,7 +158,7 @@
       "source": "dws-adapter.js",
       "sourceSha256": "591384cee4b1f9ec2fdeaf79131e107f33b49e1b5a58792e382a075a8801ca54",
       "status": "adapted",
-      "sha256": "0e176b0faa0644a5cc73764f083842c670b3246eea3a9a04b04296f01a7f117d",
+      "sha256": "dd8830d683b289aef60a504e447296842aec87223f6d00b62871c2ddb134a622",
       "adaptation": " Channel plugins: neutral source scope and metadata persistence, full DWS quote identity normalization, optional direct receive/send, compatible historical Topic field translation. Private ingress requires explicit peer IDs; use per-peer o2o events, disable default listener/polling and reject foreign group/sender scopes. 通用未解析附件按原始文件交付；Host 校验并冻结 file 描述符，模型仅获得受控只读路径及名称/MIME/字节/哈希，保留文本图片表格及严格可迁移路径。 整合主线图片下载的受控临时目录、realpath 和大小边界，不恢复按厂商路径删除任意文件。"
     },
     {

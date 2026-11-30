@@ -14,6 +14,25 @@ test('DWS only unmarks literal identifiers and paths in a new single-line prose 
   }
 })
 
+test('DingTalk new replies remove only leading blank lines before formatting and sending', () => {
+  const adapter = createDwsAdapter({enabled:true,writesAuthorized:true,runner:{}})
+  const markdown = '## 结果\n\n- **完成**'
+  const source = {groupId:'group',openDingTalkId:'peer',conversationId:'room',idempotencyKey:'key'}
+  const text = formatDwsReplyText('\n \t\r\n'+markdown)
+  const plain = formatDwsReplyText('\n\n已完成。')
+  assert.equal(plain,'已完成。')
+  assert.equal(text,markdown)
+  assert.equal(formatDwsReplyText('\n    const value = 1;\n\n'),'    const value = 1;\n\n')
+  const group = adapter.compileGroupSend({...source,text})
+  assert.equal(group[group.indexOf('--markdown')+1],markdown)
+  const direct = adapter.compileDirectSend({...source,text:plain})
+  assert.equal(direct[direct.indexOf('--text')+1],plain)
+  const reply = adapter.compileGroupReply({...source,text,replyToMessageId:'original',
+    replyToSenderOpenDingTalkId:'peer',atOpenDingTalkIds:['peer']})
+  assert.equal(reply[reply.indexOf('--content')+1],'<@peer>\n\n'+markdown)
+  assert.equal(reply[reply.indexOf('--at-open-dingtalk-ids')+1],'peer')
+})
+
 test('钉钉单聊 Markdown 保留原文和幂等键，原生引用仍使用原参数', () => {
   const adapter = createDwsAdapter({enabled: true, writesAuthorized: true, runner: {}})
   const request = {openDingTalkId:'peer-open', conversationId:'direct-room', text:'## 结果\n\n- **完成**，参见 [说明](https://example.org/detail)。', idempotencyKey:'synthetic-key'}
