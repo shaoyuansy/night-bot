@@ -92,7 +92,7 @@ export class OfficialPiModelRuntime {
   }:keyAuth?{...keyAuth,...keyAuth.check?{check:input=>keyAuth.check({...input,ctx:authContext})}:{},resolve:input=>keyAuth.resolve({...input,ctx:authContext})}:undefined
   const auth={...provider.auth,...apiKey?{apiKey:{...apiKey,...apiKey.check?{check:input=>this.#track(()=>apiKey.check({...input,signal:this.#signal(input.signal)}))}:{},resolve:input=>this.#track(()=>apiKey.resolve({...input,signal:this.#signal(input.signal)}))}}:{}}
   if(auth.oauth){const oauth=auth.oauth;auth.oauth={...oauth,refresh:(credential,signal)=>this.#track(()=>oauth.refresh(credential,this.#signal(signal))),login:(interaction,options)=>this.#track(()=>oauth.login({...interaction,signal:this.#signal(interaction.signal)},options))}}
-  const dispatch=(method,model,context,options={})=>{
+  const dispatch=(method,model,context,{onRequestDiagnostics,...options}={})=>{
    const current=this.profiles().get(profile.provider)
    const canonical=current?.models.find(candidate=>candidate.id===model.id)
    const endpointBound=profile.apiKeyEnv!==undefined||!provider.auth.oauth
@@ -122,7 +122,10 @@ export class OfficialPiModelRuntime {
     return diagnostics.observe(source,{idleExpired:()=>controller.signal.reason?.code==='STREAM_IDLE_TIMEOUT',externallyAborted:()=>this.#lifetime.signal.aborted||options.signal?.aborted})
    },{onEvent:touch,onResult:result=>{
     clearTimeout(timer)
-    try{diagnostics.record(result,{...budget,...controller.signal.reason?.code==='STREAM_IDLE_TIMEOUT'?{timeoutKind:'stream-idle'}:{}})}
+    try{
+     diagnostics.record(result,{...budget,...controller.signal.reason?.code==='STREAM_IDLE_TIMEOUT'?{timeoutKind:'stream-idle'}:{}})
+     onRequestDiagnostics?.(diagnostics.identifiers())
+    }
     finally{controller.abort(new Error('Official provider stream settled'));this.#active.delete(record);record.done.resolve()}
    }})
   }

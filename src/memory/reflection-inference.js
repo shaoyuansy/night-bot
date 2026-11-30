@@ -1,9 +1,10 @@
 import {ModelRuntime,estimateTokens} from '@earendil-works/pi-coding-agent'
 import {failure} from '../runtime/files.js'
+import {classifyPiFailure} from '../pi-provider-events.js'
 import {MEMORY_RETENTION_POLICY} from './extraction.js'
 
 export const SKILL_RETENTION_POLICY=[
- 'Skill 筛选规则：只沉淀已实际验证、可执行、适用条件明确的可复用方法；没有合格经验时返回空 lessons，不为完成复盘制造产物。',
+ 'Skill 筛选规则：只沉淀已实际验证、可执行、适用条件明确的可复用方法；没有合格经验时不生成 Skill。',
  '不把未经验证的方法、猜测的最佳实践、偶然跑通的结果或未经验证的临时绕过写成 Skill。',
  '不把某次任务的执行流水、业务数据、身份、临时路径和当前进度写成 Skill；同一事实可从权威、稳定来源可靠重查时优先引用；旧任务过程文件、工具输出和聊天是证据，不是使用 Skill 的前置读物。保留已验证且能改变下一次操作的做法，不把历史快照写成操作规则。',
  'Skill 应说明要做的事、目标、需要经过的主要环节、所需信息及获取来源、情况不同怎么选以及如何验证结果，并用正向和反向示例阐明适用边界；正文使用自由 Markdown 指引，不强制固定标题或执行顺序。',
@@ -29,7 +30,7 @@ export function reflectionInputFits(resolved,groupResponsibility=''){
 }
 /** One tool-free background request. Pi owns native messages and streaming;
  * there is no AgentSession, history converter or application tool loop here. */
-export async function officialReflectionText(resolved,input,{signal,groupResponsibility='',instructions=REFLECTION_PROMPT}={}){
+export async function officialReflectionText(resolved,input,{signal,groupResponsibility='',instructions=REFLECTION_PROMPT,onResult}={}){
  if(!(resolved?.modelRuntime instanceof ModelRuntime)||!resolved.model)throw failure('REFLECTION_OFFICIAL_MODEL_REQUIRED')
  signal?.throwIfAborted()
  const controller=new AbortController(),control=signal?AbortSignal.any([signal,controller.signal]):controller.signal
@@ -37,7 +38,8 @@ export async function officialReflectionText(resolved,input,{signal,groupRespons
  if(!Number.isSafeInteger(maxTokens)||maxTokens<=0)throw failure('REFLECTION_OFFICIAL_MODEL_REQUIRED')
  const responsibility=responsibilityText(groupResponsibility)
  const messages=[{role:'system',content:instructions+responsibility,timestamp:Date.now()},{role:'user',content:JSON.stringify(input),timestamp:Date.now()}]
- const stream=resolved.modelRuntime.streamSimple(resolved.model,{messages},{...resolved.requestOptions,maxTokens,reasoning:resolved.thinkingLevel,signal:control})
+ let request
+ const stream=resolved.modelRuntime.streamSimple(resolved.model,{messages},{...resolved.requestOptions,maxTokens,reasoning:resolved.thinkingLevel,signal:control,...onResult?{onRequestDiagnostics:value=>{request=value}}:{}})
  let length=0,oversized=false
  // Drain after cancellation/overflow before releasing the background job.
  for await(const event of stream)if(event.type==='text_delta'){
@@ -46,8 +48,17 @@ export async function officialReflectionText(resolved,input,{signal,groupRespons
  }
  const result=await stream.result()
  signal?.throwIfAborted()
+ const unexpectedTool=result.content.some(part=>part.type==='toolCall')||result.stopReason==='toolUse'
+ if(onResult){
+  const {input:inputTokens,output:outputTokens}=result.usage??{}
+  const stopReason=['pending','stop','length','toolUse','error','aborted','deferred'].includes(result.stopReason)?result.stopReason:'unknown'
+  onResult({...request,stopReason,unexpectedTool,maxTokens,
+   ...Number.isSafeInteger(inputTokens)?{inputTokens}:{},...Number.isSafeInteger(outputTokens)?{outputTokens}:{},
+   ...stopReason==='error'?{providerCode:classifyPiFailure(result,resolved.model.contextWindow)?.code}:{},
+  })
+ }
  if(oversized)throw failure('REFLECTION_TOO_LARGE')
- if(result.stopReason!=='stop'||result.content.some(part=>part.type==='toolCall'))throw failure('REFLECTION_MODEL_INCOMPLETE')
+ if(result.stopReason!=='stop'||unexpectedTool)throw failure('REFLECTION_MODEL_INCOMPLETE')
  const raw=result.content.filter(part=>part.type==='text').map(part=>part.text).join('')
  if(raw.length>12000)throw failure('REFLECTION_TOO_LARGE')
  return raw
