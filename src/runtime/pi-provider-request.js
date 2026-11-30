@@ -43,8 +43,18 @@ export function providerRequestDiagnostics(model,options,log){
   upstreamRequestId=safeId(get('x-request-id'))??safeId(get('request-id'))
   stage='response-headers'
  }
+ let requestShape
  const fetch=async(...args)=>{
   attempts++;status=undefined;upstreamRequestId=undefined;code=undefined;stage='awaiting-http-response'
+  requestShape=undefined
+  const body=args[1]?.body
+  if(model.api==='anthropic-messages'&&typeof body==='string'){
+   try{
+    const {messages,system,tools}=JSON.parse(body)
+    const bytes=value=>value===undefined?0:Buffer.byteLength(JSON.stringify(value))
+    if(Array.isArray(messages))requestShape={bodyBytes:Buffer.byteLength(body),messageCount:messages.length,messagesBytes:bytes(messages),systemBytes:bytes(system),toolsBytes:bytes(tools)}
+   }catch{}
+  }
   try{const response=await (options.fetch??globalThis.fetch)(...args);capture(response);return response}
   catch(error){code=networkCode(error);throw error}
  }
@@ -74,7 +84,8 @@ export function providerRequestDiagnostics(model,options,log){
   record(result,extra={}){
    if(result?.stopReason!=='error')return
    try{
-    const record=details({firstOutput,failureCode:classifyPiFailure(result,model.contextWindow)?.code,...extra})
+    const overflow=result.errorMessage?.match(/prompt is too long: (\d+) tokens > (\d+) maximum/i)
+    const record=details({firstOutput,failureCode:classifyPiFailure(result,model.contextWindow)?.code,...overflow?{requestShape,upstreamInputTokens:Number(overflow[1]),upstreamInputLimit:Number(overflow[2])}:{},...extra})
     log?.('NIGHT_MODEL_REQUEST_FAILED '+JSON.stringify(record))
    }catch{}
   },

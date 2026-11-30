@@ -175,6 +175,25 @@ test('unspecified reasoning delegates to official SDK initialization for a high-
 })
 
 const diagnosticBody=entry=>JSON.parse(entry.slice('NIGHT_MODEL_REQUEST_FAILED '.length))
+test('Anthropic overflow diagnostics record the actual outbound shape without its content',async t=>{
+ let wire
+ const base=await serverFixture(t,async(req,res)=>{
+  let body='';for await(const chunk of req)body+=chunk
+  const {messages,system,tools}=JSON.parse(body)
+  const bytes=value=>Buffer.byteLength(JSON.stringify(value))
+  wire={bodyBytes:Buffer.byteLength(body),messageCount:messages.length,messagesBytes:bytes(messages),systemBytes:bytes(system),toolsBytes:bytes(tools)}
+  res.writeHead(400,{'content-type':'application/json'})
+  res.end(JSON.stringify({type:'error',error:{type:'invalid_request_error',message:'prompt is too long: 274574 tokens > 272000 maximum'}}))
+ })
+ const f=fixture({fixture:{api:'anthropic-messages',baseURL:base,apiKeyEnv:'FIXTURE_KEY',models:[{id:'m'}]}})
+ const r=await f.runtime.resolve({provider:'fixture',model:'m'})
+ await r.modelRuntime.streamSimple(r.model,{systemPrompt:'fixture-system-private',messages:[{role:'user',content:'fixture-user-private',timestamp:1}],tools:[{name:'fixture_tool',description:'fixture-tool-private',parameters:{type:'object',properties:{}}}]},r.requestOptions).result()
+ assert.ok(wire)
+ const record=diagnosticBody(f.diagnostics.at(-1))
+ assert.deepEqual(record.requestShape,wire)
+ assert.equal(record.upstreamInputTokens,274574);assert.equal(record.upstreamInputLimit,272000)
+ assert.doesNotMatch(f.diagnostics.at(-1),/fixture-(system|user|tool)-private/)
+})
 test('real HTTP timeout records a correlatable, privacy-safe failed attempt across the SDK',async t=>{
  const seen=[]
  const base=await serverFixture(t,async(req,res)=>{seen.push(req.headers['x-night-request-id']);for await(const _ of req){};void res})
