@@ -9,13 +9,73 @@ import {fileURLToPath} from 'node:url'
 import {promisify} from 'node:util'
 import {createRouterOperatorAuth,createRouterOperatorHttp} from '../src/channels/router-operator.js'
 import {setImmediate as nextTurn} from 'node:timers/promises'
-import {residentRouterHost,channelMessage,requestEnvelope,requestText,requestTools} from './fixtures/resident-router-host.js'
+import {residentRouterHost,channelMessage,requestEnvelope,requestText,requestTools,eventually} from './fixtures/resident-router-host.js'
 import {STANDALONE_SELF_CHECK_SCOPE} from '../src/channels/router-self-check.js'
 import {nativeTestTimeout} from './fixtures/native-lifecycle.js'
-import {GLOBAL_ROUTER_SESSION,scopedRouterMessages,freshRouterPacket} from '../src/channels/global-router.js'
+import {GLOBAL_ROUTER_SESSION,scopedRouterMessages,freshRouterPacket,selectRouterConversation} from '../src/channels/global-router.js'
 
 const settle=input=>({tool:'resident_router_settle',args:{operationId:'settle:'+input.events.map(event=>event.id).join(','),eventIds:input.events.map(event=>event.id),
   noTaskDispositions:input.events.filter(event=>event.source).map(({id,source})=>({eventId:id,sourceQuote:source.text,outcome:'context-only',reason:'Only context'}))}})
+test('shared Router queue gives older users priority and alternates aged internal work',()=>{
+  const stamp=ms=>new Date(ms).toISOString(),now=120000
+  const heads=[{id:'new',userAt:stamp(115000)},{id:'older',userAt:stamp(95000)},{id:'background',internalAt:stamp(61000)}]
+  assert.equal(selectRouterConversation(heads,now),'older')
+  heads[2].internalAt=stamp(60000)
+  assert.equal(selectRouterConversation(heads,now),'background')
+  assert.equal(selectRouterConversation(heads,now,true),'older')
+  assert.equal(selectRouterConversation([heads[2]],now,true),'background')
+})
+
+test('shared Router releases a settled dispatch without a final model call and promotes other users', {timeout:nativeTestTimeout(45000)},async t=>{
+  const backgroundStarted=Promise.withResolvers(),finishBackground=Promise.withResolvers(),frontStarted=Promise.withResolvers(),finishFront=Promise.withResolvers()
+  t.after(()=>{finishBackground.resolve();finishFront.resolve()})
+  const seen=[]
+  let unnecessaryCalls=0
+  const h=await residentRouterHost(t,async body=>{
+    const last=body.messages.at(-1),tool=last.role==='tool'?body.messages.findLast(message=>message.role==='assistant')?.tool_calls?.at(-1)?.function?.name:undefined
+    if(requestTools(body).includes('task_result')){
+      if(tool==='task_result')return {text:'Done'}
+      if(requestText(body).join(' ').includes('Background item')){backgroundStarted.resolve();await finishBackground.promise}
+      return {tool:'task_result',args:{decision:{action:'complete',summary:'Checked.',evidence:[],limitations:[]}}}
+    }
+    const input=requestEnvelope(body,'Router 请求：')
+    if(!input)return {text:'Done'}
+    const ids=input.events.flatMap(event=>event.source?[event.source.messageId]:event.kind==='task.completed'?[event.taskId]:[])
+    if(tool==='resident_router_settle'){
+      if(ids.includes('front'))unnecessaryCalls++
+      return {text:'Model wrap-up after settling.'}
+    }
+    if(!tool&&ids.length)seen.push(ids)
+    const source=input.events.find(event=>['front','background'].includes(event.source?.messageId))
+    if(source&&!tool){
+      const front=source.source.messageId==='front'
+      if(front){frontStarted.resolve();await finishFront.promise}
+      return {tool:'resident_task_plan',args:{operationId:source.source.messageId,sourceId:source.sourceId,
+        messageVersion:source.messageVersion,tasks:[{taskId:front?'front-work':'background-work',title:'Check item',objective:'Check the evidence',
+          requirements:[],handoff:front?'Front item':'Background item'}],dependencies:[]}}
+    }
+    return settle(input)
+  },{config:{globalRouter:true},strictModelDecisions:true})
+  const message=channelMessage('background',{conversationId:'background-room',text:'Check background.'})
+  await h.receive(message)
+  await backgroundStarted.promise
+  await h.receive(channelMessage('front',{conversationId:'front-room',text:'Check foreground.'}))
+  await frontStarted.promise
+  finishBackground.resolve()
+  const background=h.host.ctx.channels.identity(message).sessionId
+  await eventually(async()=> (await h.query('router.inbox',{conversationId:background})).some(event=>event.kind==='task.completed'&&event.taskId==='background-work'),'background result queued')
+  await h.service.recover({waitForRouter:false})
+  await h.receive(channelMessage('user-1',{conversationId:'other-room',text:'First update.'}))
+  await h.receive(channelMessage('user-2',{conversationId:'other-room',text:'Second update.'}))
+  finishFront.resolve()
+  await h.service.whenIdle()
+  assert.equal(unnecessaryCalls,0)
+  const user=seen.findIndex(batch=>batch.includes('user-1')),completed=seen.findIndex(batch=>batch.includes('background-work'))
+  assert.ok(user>=0&&completed>user,JSON.stringify(seen))
+  assert.deepEqual(seen[user],['user-1','user-2'])
+  assert.equal((await h.query('task.list')).filter(row=>row.taskId==='front-work').length,1)
+})
+
 test('Router can dispatch 16 normal tasks in one plan', {timeout:nativeTestTimeout(45000)}, async t=>{
   let plans=0
   const tasks=Array.from({length:16},(_,i)=>({taskId:'batch-'+i,title:'Batch item '+i,objective:'Complete item '+i,requirements:[],handoff:'Complete independent item '+i}))

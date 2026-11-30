@@ -423,3 +423,42 @@ test('Router resumes the admitted outcome past page one before another channel a
  assert.equal(settled.state,'consumed')
  assert.deepEqual(h.sent.map(row=>row.text),['核查完成。'])
 })
+
+test('an aged outcome waiting for assessment cannot advance a newer user message in its scope',
+ {timeout:nativeTestTimeout(45000)},async t=>{
+ const entered=Promise.withResolvers(),release=Promise.withResolvers(),order=[]
+ t.after(()=>release.resolve())
+ const front=channelMessage('front',{conversationId:'front-room'})
+ const older=channelMessage('older',{conversationId:'older-room'})
+ const newer=channelMessage('newer',{conversationId:'newer-room'})
+ const h=await residentRouterHost(t,async body=>{
+  const events=requestEnvelope(body,'Router 请求：')?.events
+  if(!events||latestTool(body)==='resident_router_settle')return {text:'Done'}
+  const event=events[0]
+  assert.ok(event.source,'parked result must not reach the model')
+  order.push(event.source.messageId)
+  if(event.source.messageId==='front'){entered.resolve();await release.promise}
+  return settle(events,{noTaskDispositions:events.map(({id,source})=>({
+   eventId:id,sourceQuote:source.text,outcome:'context-only',reason:'Only context'}))})
+ },{config:{globalRouter:true,asyncOutcomeAssessment:true},strictModelDecisions:true,
+  wrapStore:store=>({...store,query:args=>args.kind==='router.assessment-input'&&args.eventId==='parked-queue-head'
+   ?Promise.resolve({key:'parked'}):store.query(args)})})
+ await h.receive(front)
+ await entered.promise
+ await h.receive(older)
+ await h.receive(newer)
+ const conversationId=h.host.ctx.channels.identity(newer).sessionId
+ const {version:principlesVersion}=await readRouterPrinciples(h.host.ctx.runtimePaths)
+ const db=new DatabaseSync(join(h.host.ctx.runtimePaths.state,'tasks.sqlite'))
+ const id='parked-queue-head'
+ try{db.prepare('INSERT INTO dynamic_router_inbox(id,body) VALUES (?,?)').run(id,JSON.stringify({
+  id,eventId:id,conversationId,kind:'task.completed',state:'pending',trackOutcome:true,taskId:'parked',
+  createdAt:new Date(Date.now()-120000).toISOString(),
+  outcomeAssessment:{key:'parked',principlesVersion,decision:{action:'wait'}}
+ }))}finally{db.close()}
+ release.resolve()
+ await h.service.whenIdle()
+ assert.deepEqual(order,['front','older','newer'])
+ const [parked]=await h.query('router.batch-events',{conversationId,eventIds:[id]})
+ assert.equal(parked.state,'pending')
+})

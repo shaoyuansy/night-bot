@@ -30,7 +30,10 @@ test('discovered Web plugin reaches direct channel Router and durable reply read
     }
     if(body.messages.at(-1)?.role==='tool'&&body.messages.findLast(message=>message.role==='assistant')?.tool_calls?.some(call=>call.function.name==='resident_router_settle'))return {text:'Settled'}
     return {tool:'resident_router_settle',args:{operationId:'web-settle:'+input.events.map(event=>event.id).join(','),eventIds:input.events.map(event=>event.id),noTaskDispositions:input.events.filter(event=>event.source).map(event=>({eventId:event.id,outcome:'handled-inline',sourceQuote:event.source.text,reason:'Actual Router answer recorded'}))}}
-  })
+  },{hostConfig:config=>{
+    // This integration exercises durable recovery, not context-window limits.
+    config.providers.fixture.models[0].contextWindow=262144
+  }})
   await f.close()
   const channelId = 'web-integration', senderId = 'configured-web-operator', port = await availablePort()
   const config = {...f.config,
@@ -100,8 +103,8 @@ test('discovered Web plugin reaches direct channel Router and durable reply read
     assert.equal((await api('/api/tasks')).body.total, 0)
     const requestCount = f.requests.length
     assert.equal(f.requests.filter(body=>requestTools(body).includes('channel_triage_submit')).length,0,'no pre-Router inference')
-    assert.equal(f.requests.filter(body=>requestTools(body).includes('resident_router_settle')).length,3,'reply, settle and final Router response')
-    assert.equal(requestCount-scheduleReadsBefore,3,'a Web reply does not request a second model for review')
+    assert.equal(f.requests.filter(body=>requestTools(body).includes('resident_router_settle')).length,2,'reply and settle, with no extra Router inference')
+    assert.equal(requestCount-scheduleReadsBefore,2,'a Web reply does not request a second model for review')
     const channels = host.ctx.channels
     await host.close(); host = undefined
     assert.equal(channels.transports.has(channelId), false, 'Host stop must release optional HTTP transport')
