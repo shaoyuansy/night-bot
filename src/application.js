@@ -16,7 +16,7 @@ export async function apply(ctx,config){
   const paths=ctx.get('runtimePaths'),resident=config.resident??{},taskConfig={...config.model,...resident.taskSessions,globalRouter:true,workspaceDir:paths.workspaces,dbPath:join(paths.state,'tasks.sqlite')}
   for(const field of ['instanceId','ownerActorId','webActorId'])if(typeof taskConfig[field]!=='string'||!taskConfig[field].trim())throw Error('TASK_SESSION_CONFIGURATION_REQUIRED:'+field)
   if(!Number.isFinite(Date.parse(taskConfig.ingressEpoch)))throw Error('TASK_SESSION_INGRESS_EPOCH_INVALID')
-  const store=await openResidentStore(ctx.storageDomain),runtime=await openTaskResidentRuntime(ctx,store,paths.workspaces,{agentPreset:'night-bot',agentWorkspaceDir:paths.workspaces,taskSessionModel:taskConfig,maxConcurrentTasks:resident.maxConcurrentTasks??5})
+  const store=await openResidentStore(ctx.storageDomain),runtime=await openTaskResidentRuntime(ctx,store,paths.workspaces,{agentPreset:'night-bot',agentWorkspaceDir:paths.workspaces,taskSessionModel:taskConfig,maxConcurrentTasks:resident.maxConcurrentTasks??undefined})
   runtime.setGroupMessageReader((...args)=>ctx.get('channels').readResource('readMessage',...args));runtime.setGroupResourceReader(async(...args)=>{const value=await ctx.get('channels').readResource('readResource',...args);if(!value?.image)return value;return {...value,imageRefs:await ctx.attachments.saveImages([value.image])}})
   let tasks,server,timer,closing
   const close=()=>closing??=(async()=>{

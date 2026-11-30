@@ -148,8 +148,8 @@ export default class NativeMemory extends Service {
     if(agent?.piSession?.isStreaming)throw failure('MEMORY_BINDING_BUSY')
     await withLock(join(this.root,'.bindings.lock'),async()=>{const saved=JSON.parse(await readRegular(join(this.root,'bindings.json'))??'{}');Object.defineProperty(saved,id,{value:validated,enumerable:true,configurable:true,writable:true});await atomicWrite(join(this.root,'bindings.json'),JSON.stringify(saved,null,2)+'\n')})
     this.bindings.set(id,validated)
-    this.host.get('skills')?.invalidateCache()
-    if(agent)this.contexts.delete(agent)
+    // Bindings affect only this actor's catalog; concurrent task starts must not invalidate each other.
+    if(agent){this.host.get('skills')?.invalidateCache(agent);this.contexts.delete(agent)}
   }
   async binding(agent){await this.bindingReady;const official=agent&&this.officialActors.get(agent);if(!official)throw failure('MEMORY_OFFICIAL_ACTOR_REQUIRED');assertOfficialLive(agent,official.isLive);return this.bindings.get(this.actorId(agent))}
   async scope(agent,selector,write=false){const binding=await this.binding(agent);if(!binding)throw failure('MEMORY_SESSION_UNBOUND');return memoryScope(binding,{...selector,scope:selector?.scope??'bot'},write)}

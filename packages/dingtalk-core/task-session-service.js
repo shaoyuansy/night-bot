@@ -168,8 +168,9 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
     && taskWorkspaceReady(task) && (!task.milestoneDeliveryPending || pendingDialogue(task))
     && !inspectionHoldsExecution(task) && task.dependenciesReady !== false
     && !task.effectReconciliations?.some(row => row.state === 'prepared')
-  const taskLimit = () => legacy.getAgentConfig().maxConcurrentTasks ?? config.maxConcurrentTasks ?? 5
-  const reserveTask = taskId => taskSlots.has(taskId) || taskSlots.size < taskLimit() && (taskSlots.add(taskId), true)
+  const taskLimit = () => legacy.getAgentConfig().maxConcurrentTasks ?? config.maxConcurrentTasks
+  const taskCapacityAvailable = taskId => taskSlots.has(taskId) || taskSlots.size < (taskLimit() ?? Infinity)
+  const reserveTask = taskId => taskCapacityAvailable(taskId) && (taskSlots.add(taskId), true)
   const retryReady = id => {
     // Only the retired execution driver wrote dynamic_operations. Official Single
     // effects use native typed receipts; retained SQL rows never authorize replay.
@@ -727,7 +728,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
           if (!taskAdmissionReady(task) || !retryReady(task.taskId) || inflightTasks.has(task.taskId) || !task.drained || task.recovering) continue
           const pending = await query('wake.list', { taskId: task.taskId })
           if (!pendingDialogue(task) && !pendingTaskHumanReview(task, pending) && taskHumanWait(task)) continue
-          if (!taskSlots.has(task.taskId) && taskSlots.size >= taskLimit()) continue
+          if (!taskCapacityAvailable(task.taskId)) continue
           if (pending.some(item => item.state !== 'acked')) void kickTask(task.taskId)
         }
 
@@ -1441,7 +1442,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
       snapshot.consumed=Math.max(snapshot.consumed,page.nextOffset);snapshot.total=page.total
       return page
     },
-    platformConfig:groupId=>({responsibility:responsibilityFor(groupId),timezone:lookupTimezone(groupId),model:roleModels('router'),agentPreset:legacy.getAgentConfig().agentPreset,maxConcurrentTasks:taskLimit()}),
+    platformConfig:groupId=>({responsibility:responsibilityFor(groupId),timezone:lookupTimezone(groupId),model:roleModels('router'),agentPreset:legacy.getAgentConfig().agentPreset,maxConcurrentTasks:taskLimit()??null}),
     platformScheduleList:groupId=>platformSchedules.list(groupId),
     platformScheduleUpdate:args=>platformSchedules.update({sourceMode:'direct',sourceId:args.source.sourceId,actorId:args.source.actorId,groupId:args.conversationId,requestId:args.requestId,messageId:args.source.messageId,messageVersion:args.source.version,timezone:residentStore.getGroup(args.conversationId)?.timezone??legacy.getAgentConfig().timezone??Intl.DateTimeFormat().resolvedOptions().timeZone},{scheduleId:args.scheduleId,change:args.change}),
     platformScheduleDelete:args=>platformSchedules.delete({sourceMode:'direct',sourceId:args.source.sourceId,actorId:args.source.actorId,groupId:args.conversationId,requestId:args.requestId,messageId:args.source.messageId,messageVersion:args.source.version,timezone:residentStore.getGroup(args.conversationId)?.timezone??legacy.getAgentConfig().timezone??Intl.DateTimeFormat().resolvedOptions().timeZone},{scheduleId:args.scheduleId}),

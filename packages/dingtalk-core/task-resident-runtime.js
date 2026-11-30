@@ -11,7 +11,7 @@ const validateExecutionBackend = value => {
   return value
 }
 /** Group transport/configuration facade. It has no legacy task scheduler, stage engine or Owner. */
-export async function openTaskResidentRuntime(ctx, store, cwd, { agentWorkspaceDir, agentPreset = 'standard', agentReplySignature, maxConcurrentTasks = 5, taskSessionModel = {}, executionBackend = 'dsh' } = {}) {
+export async function openTaskResidentRuntime(ctx, store, cwd, { agentWorkspaceDir, agentPreset = 'standard', agentReplySignature, maxConcurrentTasks, taskSessionModel = {}, executionBackend = 'dsh' } = {}) {
   const piOnly = !!ctx.get?.('officialAgentFactory')
   const initialExecutionBackend = piOnly ? 'pi' : validateExecutionBackend(store.getExecutionBackend?.() ?? executionBackend)
   const initialSignature = normalizeReplySignature(store.getReplySignature?.() ?? agentReplySignature)

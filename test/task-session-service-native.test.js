@@ -356,12 +356,13 @@ test('official service requirement changes fence old provider results and resume
  }finally{release.resolve()}
 }))
 
-for(const [maxConcurrentTasks,maxConcurrentExecutions]of [[1,1],[1,2],[2,1],[2,3]])test(`official service capacity promotes sole task sessions without child slots: tasks=${maxConcurrentTasks}, legacyExecutions=${maxConcurrentExecutions}`,{timeout:nativeLifecycleTimeout(25000)},nativeLifecycle(25000,async t=>{
+for(const [maxConcurrentTasks,maxConcurrentExecutions]of [[1,1],[1,2],[2,1],[2,3],[undefined,undefined]])test(`official service capacity promotes sole task sessions without child slots: tasks=${maxConcurrentTasks??'unlimited'}, legacyExecutions=${maxConcurrentExecutions}`,{timeout:nativeLifecycleTimeout(25000)},nativeLifecycle(25000,async t=>{
+ const total=maxConcurrentTasks===undefined?31:4,limit=maxConcurrentTasks??total
  const gate=Promise.withResolvers();t.after(()=>gate.resolve());const f=await officialCase(t,'single-service-capacity-');let entered=0,active=0,peak=0
  const h=await f.host(async request=>{const input=singleInput(request);assert.ok(!request.tools.some(tool=>['task_delegate','execution_submit'].includes(tool.name)));entered++;active++;peak=Math.max(peak,active);try{await gate.promise;return[singleResult('complete','Completed '+input.task.objective)]}finally{active--}},{config:{maxConcurrentTasks,maxConcurrentExecutions}})
- await t.beginBusiness();for(let i=0;i<4;i++)await h.service.createTask({requestId:'capacity-'+i,objective:'Independent capacity task '+i})
- try{await waitUntil(()=>entered===maxConcurrentTasks,'available task slots admitted');assert.equal((await h.query('task.list')).filter(row=>!row.drained).length,maxConcurrentTasks);assert.equal(peak,maxConcurrentTasks)}finally{gate.resolve()}
- await h.service.whenIdle();const rows=await h.query('task.list');assert.equal(entered,4);assert.ok(peak<=maxConcurrentTasks);assert.ok(rows.every(row=>row.status==='completed'&&row.drained));assert.equal(new Set(rows.map(row=>row.sessionId)).size,4);assert.deepEqual(await h.query('execution.list'),[])
+ await t.beginBusiness();for(let i=0;i<total;i++)await h.service.createTask({requestId:'capacity-'+i,objective:'Independent capacity task '+i})
+ try{await waitUntil(()=>entered===limit,'available task slots admitted').catch(async error=>{t.diagnostic(JSON.stringify({entered,active,peak,alerts:h.service.listAlerts().map(row=>row.detail)}));throw error});assert.equal((await h.query('task.list')).filter(row=>!row.drained).length,limit);assert.equal(peak,limit)}finally{gate.resolve()}
+ await h.service.whenIdle();const rows=await h.query('task.list');assert.equal(entered,total);assert.ok(peak<=limit);assert.ok(rows.every(row=>row.status==='completed'&&row.drained));assert.equal(new Set(rows.map(row=>row.sessionId)).size,total);assert.deepEqual(await h.query('execution.list'),[])
  for(const row of rows){const saved=await h.ctx.sessionPersistence.readNative(row.sessionId,{requireComplete:true});assert.equal(saved.audit.filter(r=>r.domain==='task'&&r.kind==='identity').length,1)}
 }))
 
@@ -460,7 +461,7 @@ test('official service application boots and disposes with declared channel-neut
  const probe=createServer();await new Promise(resolve=>probe.listen(0,'127.0.0.1',resolve));const port=probe.address().port;await new Promise(resolve=>probe.close(resolve))
  const config={model:{provider:'native-task-test',model:'controlled'},resident:{host:'127.0.0.1',port,taskSessions:{instanceId:'app-native',ownerActorId:'native-user',webActorId:'native-user',ingressEpoch:new Date().toISOString(),initialize:true,recoveryIntervalMs:60000}}}
  await application.apply(h.ctx,config);const app=h.ctx.get('application'),read=path=>new Promise((resolve,reject)=>httpGet(`http://127.0.0.1:${port}${path}`,{agent:false},response=>{let body='';response.on('data',chunk=>body+=chunk);response.on('end',()=>resolve({status:response.statusCode,body:JSON.parse(body)}))}).on('error',reject))
- assert.equal((await read('/health')).body.status,'ok');assert.equal((await read('/state/agent-config')).body.workspaceDir,h.ctx.runtimePaths.workspaces);assert.equal(h.ctx.get('dingtalkChannel'),undefined);assert.equal(h.requests.length,0)
+ assert.equal((await read('/health')).body.status,'ok');const settings=(await read('/state/agent-config')).body;assert.equal(settings.workspaceDir,h.ctx.runtimePaths.workspaces);assert.equal(settings.maxConcurrentTasks,undefined);assert.equal(h.ctx.get('dingtalkChannel'),undefined);assert.equal(h.requests.length,0)
  await app.close();await assert.rejects(read('/health'),{code:'ECONNREFUSED'})
 }))
 

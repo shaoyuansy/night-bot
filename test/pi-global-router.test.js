@@ -9,13 +9,36 @@ import {fileURLToPath} from 'node:url'
 import {promisify} from 'node:util'
 import {createRouterOperatorAuth,createRouterOperatorHttp} from '../src/channels/router-operator.js'
 import {setImmediate as nextTurn} from 'node:timers/promises'
-import {residentRouterHost,channelMessage,requestEnvelope,requestText} from './fixtures/resident-router-host.js'
+import {residentRouterHost,channelMessage,requestEnvelope,requestText,requestTools} from './fixtures/resident-router-host.js'
 import {STANDALONE_SELF_CHECK_SCOPE} from '../src/channels/router-self-check.js'
 import {nativeTestTimeout} from './fixtures/native-lifecycle.js'
 import {GLOBAL_ROUTER_SESSION,scopedRouterMessages,freshRouterPacket} from '../src/channels/global-router.js'
 
 const settle=input=>({tool:'resident_router_settle',args:{operationId:'settle:'+input.events.map(event=>event.id).join(','),eventIds:input.events.map(event=>event.id),
   noTaskDispositions:input.events.filter(event=>event.source).map(({id,source})=>({eventId:id,sourceQuote:source.text,outcome:'context-only',reason:'Only context'}))}})
+test('Router can dispatch 16 normal tasks in one plan', {timeout:nativeTestTimeout(45000)}, async t=>{
+  let plans=0
+  const tasks=Array.from({length:16},(_,i)=>({taskId:'batch-'+i,title:'Batch item '+i,objective:'Complete item '+i,requirements:[],handoff:'Complete independent item '+i}))
+  const h=await residentRouterHost(t,body=>{
+    const last=body.messages.at(-1),tool=last.role==='tool'?body.messages.findLast(message=>message.role==='assistant')?.tool_calls?.at(-1)?.function?.name:undefined
+    if(requestTools(body).includes('task_result'))return tool==='task_result'?{text:'Done'}:{tool:'task_result',args:{decision:{action:'complete',summary:'Completed fixture item.',evidence:[],limitations:[]}}}
+    const input=requestEnvelope(body,'Router 请求：')
+    if(!input||tool==='resident_router_settle')return {text:'Done'}
+    const source=input.events.find(event=>event.source)
+    if(source&&!tool){
+      plans++
+      return {tool:'resident_task_plan',args:{operationId:'batch-over-former-limit',sourceId:source.sourceId,messageVersion:source.messageVersion,tasks,dependencies:[]}}
+    }
+    return settle(input)
+  },{config:{globalRouter:true,maxConcurrentTasks:2},strictModelDecisions:true})
+  await h.receive(channelMessage('large-plan',{text:'完成这 16 份独立资料的检查。'}))
+  await h.service.whenIdle()
+  assert.equal(plans,1)
+  const rows=await h.query('task.list')
+  assert.deepEqual(rows.map(row=>row.taskId).sort(),tasks.map(row=>row.taskId).sort())
+  assert.ok(rows.every(row=>row.status==='completed'&&row.drained))
+})
+
 test('one official Pi Router persists across channels and restart while filtering foreign history',{timeout:nativeTestTimeout(35000)}, async t=>{
   const seen=new Map()
   const h=await residentRouterHost(t,body=>{

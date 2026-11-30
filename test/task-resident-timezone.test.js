@@ -22,6 +22,7 @@ test('actual resident timezone roundtrip survives cold reopen and invalid IANA i
  }
  let store=await start()
  assert.equal(runtime.getAgentConfig().timezone,undefined)
+ assert.equal(runtime.getAgentConfig().maxConcurrentTasks,undefined)
  const first=await runtime.updateAgentConfig({timezone:'America/New_York',agentNames:['Night'],maxConcurrentTasks:3})
  assert.equal(first.timezone,'America/New_York');assert.equal(store.getTimezone(),'America/New_York')
  const before=runtime.getAgentConfig()
