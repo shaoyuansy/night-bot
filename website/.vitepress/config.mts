@@ -3,7 +3,7 @@ import { defineConfig } from 'vitepress'
 export default defineConfig({
   lang: 'zh-CN',
   title: 'Night Bot',
-  description: 'Night Bot 是可以装在自己电脑或服务器上的开源 AI 助手，支持任务对话、记忆、技能和定时任务。',
+  description: 'Night Bot 是可以装在自己电脑或服务器上的开源 AI 助手，用一个 Router 接多个渠道，让执行会话分工，并共享记忆、技能和知识库。',
   base: '/night-bot/',
   srcExclude: ['README.md', 'node_modules/**', 'test-results/**', 'tests/**', 'scripts/**'],
   cleanUrls: false,

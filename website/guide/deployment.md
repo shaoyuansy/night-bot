@@ -6,11 +6,10 @@
 
 [快速开始](./getting-started)给出核心与可选 Web 的启动步骤。正式常驻运行、停机与诊断应按平台手册执行：
 
-- [Linux 隔离运行前置](https://github.com/zzusp/night-bot/blob/main/docs/ops/linux-contained-runtime.md)
 - [Windows 本机运行](https://github.com/zzusp/night-bot/blob/main/docs/ops/windows-local-runtime.md)
 - [macOS 本机运行](https://github.com/zzusp/night-bot/blob/main/docs/ops/mac-local-runtime.md)
 
-当前新安装默认 `full`，按启动账号权限直接运行，不提供应用工作区或进程隔离。受限 `ask` / `auto` 仍有未完成的交付验收；macOS 命令执行与长轮次续办也有未通过项，不应将某平台的安装通过外推为完整生产可用。
+Night Bot 使用启动账号已有的权限，不提供 Bot 内置工作区或进程隔离。使用专用账号，把可访问的文件和服务限制在任务需要的范围内。模型、命令和渠道分别在实际部署平台验证。
 
 ## Docker
 
@@ -20,7 +19,7 @@
 
 遵循规程保留非 root、移除 capabilities、`no-new-privileges`、只读根与受控数据卷。不要通过特权容器、挂载 Docker socket、挂载整台宿主或关闭安全策略绕过失败。
 
-`full` 不执行应用层受限沙箱前置，也不提供应用进程隔离；外层容器限制仍有效。`ask` / `auto` 需要目标环境实际支持隔离后端，容器不能替代它。文档中的已审 seccomp 差量只覆盖指定 amd64 路径，不自动适用于 arm64。
+应用不额外提供沙箱；容器的用户、挂载与安全策略仍然有效。按对应平台的部署规程核对这些设置。
 
 ## Kubernetes
 

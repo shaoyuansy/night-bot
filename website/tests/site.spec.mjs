@@ -22,6 +22,7 @@ test('homepage is accessible, responsive and links to the real quick start', asy
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('Night Bot')
   await expect(page.getByRole('heading', { name: /复盘任务，.*完成自进化。/ })).toBeVisible()
   await expect(page.getByText('示例', { exact: true })).toBeVisible()
+  await expect(page.getByRole('region', { name: /复盘任务，.*完成自进化。/ })).toContainText('每两小时自检')
   await expect(page.getByRole('heading', { name: '搭建自己的 Night Bot' })).toBeVisible()
   await expect(page.getByRole('region', { name: '为什么用 Night Bot？' }).locator('dt')).toHaveCount(3)
   const comparison = page.getByRole('table', { name: '和其他工具怎么选？' })
@@ -143,4 +144,15 @@ test('homepage FAQ expands by keyboard and dark homepage stays readable', async 
   await page.keyboard.press('Enter')
   await expect(answer).not.toBeVisible()
   expect((await new AxeBuilder({ page }).withTags(['wcag2a', 'wcag2aa', 'wcag21aa', 'wcag22aa']).analyze()).violations).toEqual([])
+})
+
+test('shared knowledge link opens the current workflow documentation', async ({ page }) => {
+  await page.goto('./')
+  await page.getByRole('link', { name: '共享知识库', exact: true }).click()
+  await expect.poll(() => decodeURIComponent(new URL(page.url()).hash)).toBe('#共享知识库')
+  await expect(page.locator('h2#共享知识库')).toBeInViewport()
+  await expect(page.getByText('只有 hot 条目自动带入上下文', { exact: false })).toBeVisible()
+  await expect(page.getByText('定时任务交给 Router，不跟创建时的渠道绑定', { exact: false })).toBeVisible()
+  await expect(page.getByText('侧栏「Router」显示当前 Router 的统一记录', { exact: false })).toBeVisible()
+  await noOverflow(page)
 })

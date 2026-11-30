@@ -7,8 +7,8 @@ execution session. There is no separate task coordinator or child-execution driv
 additional task owners. New channel messages go straight to the durable Router. It
 decides what needs work, relays the request and sends the result; it is not
 another task execution session. Topic is no longer an active routing
-entity. A retrospective is a separate tool-free
-model request after completion, not another execution session.
+entity. Completion does not automatically trigger a retrospective. The two-hour
+Router self-check may request an evidence-based review of work worth learning from.
 
 协作时直接把可核验材料、意见和返工要求发给同伴。依赖对方处理才能继续时，让出执行位等待同一会话恢复。负责最终结果的会话在 `task_result` 记录实际复验的证据和仍未完成的部分；队友已读消息不能当作返工已完成。
 

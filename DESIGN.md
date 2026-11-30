@@ -440,7 +440,7 @@ Web 盘点允许与普通记忆 read/index/search 事务并发，不因其作用
 
 `website/` 是公开介绍与静态文档站，不是 Bot 控制台，不读取运行数据、不提供登录或真实执行入口。中文读者先了解产品，再进入快速开始、配置、渠道与使用指南。只发布 `website/.vitepress/dist`；现有面向用户文档按主题精选整理，深层参考链接回仓库，不批量发布验收记录、运行数据或私有配置。
 
-官网延续现有蓝白视觉与浅深色层级。`website/.vitepress/theme/index.ts` 直接引入 `packages/web-console/src/styles/boardui.css`，`style.css` 仅把 `--board-*` 映射到 VitePress 的颜色/字体 token，不另建配色来源。首页展示字体为本机 Bahnschrift / DIN Alternate，再回退到 `--board-font`，不下载第三方字体；中文正文继续使用现有本机字体栈。首页参考 DSBOT 的居中主视觉和信息节奏，使用 Night Bot 自己的月牙标志与任务、渠道、定时、记忆、Skills、自进化六个轨道标签。先给出产品名、用途和搭建入口，再用任务复盘示例说明如何把可验证的做法写回 Skills；不伪造产品截图、实时进度或在线状态。首页局部视觉由 `home.css` 实现，光晕和轨道从现有语义色派生，不改控制台或文档的配色。功能与风险使用真实文字，安全提醒不因营销版式省略。
+官网延续现有蓝白视觉与浅深色层级。`website/.vitepress/theme/index.ts` 直接引入 `packages/web-console/src/styles/boardui.css`，`style.css` 仅把 `--board-*` 映射到 VitePress 的颜色/字体 token，不另建配色来源。首页展示字体为本机 Bahnschrift / DIN Alternate，再回退到 `--board-font`，不下载第三方字体；中文正文继续使用现有本机字体栈。首页参考 DSBOT 的居中主视觉和信息节奏，使用 Night Bot 自己的月牙标志与任务、渠道、定时、记忆、Skills、自进化六个轨道标签。先给出产品名、用途和搭建入口，再用 Router 周期自检示例说明如何从实际绕路中核实可复用的做法并写回 Skills；不伪造产品截图、实时进度或在线状态。首页局部视觉由 `home.css` 实现，光晕和轨道从现有语义色派生，不改控制台或文档的配色。功能与风险使用真实文字，安全提醒不因营销版式省略。
 
 文档导航、搜索、主题、移动目录和 404 复用 VitePress 默认主题；`Layout.vue` 仅修补本地搜索显式关闭后的触发器焦点恢复，不在选择结果时抢焦点。首页使用语义链接、按用途对照的原生表格与原生 FAQ 折叠，不加入假按钮、动画或数据仪表盘。首屏居中，场景与 FAQ 宽屏双栏、767px 以下单栏，技术内容在自身容器滚动，原生焦点、共享滚动条、减弱动效与高对比规则继续生效。官网维护说明在 `website/README.md`，不另建平行设计合同。
 

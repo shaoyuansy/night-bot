@@ -30,12 +30,12 @@ Night Bot 按启动进程的操作系统账号权限直接执行，不提权，�
 
 | 平台 | 开始前阅读 | 注意事项 |
 | --- | --- | --- |
-| Linux | [Linux 运行前置](https://github.com/zzusp/night-bot/blob/main/docs/ops/linux-contained-runtime.md) | `ask` / `auto` 的受限执行需要实际可用的隔离后端，安装了 bubblewrap 不等于验证通过。 |
-| Windows | [Windows 本机运行](https://github.com/zzusp/night-bot/blob/main/docs/ops/windows-local-runtime.md) | 按手册准备 PowerShell 等工具；受限执行与撤权仍有未完成项。 |
-| macOS | [macOS 本机运行](https://github.com/zzusp/night-bot/blob/main/docs/ops/mac-local-runtime.md) | 已验证安装、服务及部分无命令任务；命令执行和长轮次续办仍有未通过项。 |
+| Linux | [部署与运维](./deployment#本机运行) | 为 Bot 选一个专用运行账号，验证数据目录可写、模型服务可达。 |
+| Windows | [Windows 本机运行](https://github.com/zzusp/night-bot/blob/main/docs/ops/windows-local-runtime.md) | 按手册准备 PowerShell 等工具，并用实际启动账号验证命令。 |
+| macOS | [macOS 本机运行](https://github.com/zzusp/night-bot/blob/main/docs/ops/mac-local-runtime.md) | 按手册核对本机依赖与运行账号，再分别验证任务执行和续办。 |
 | 容器 | [部署指南](./deployment) | 容器约束不等于应用沙箱；模型与渠道仍需单独验证。 |
 
-平台测试结果不能互相替代。部分历史手册描述的是当时的权限默认值；当前新安装默认 `full`，已有显式 `ask` / `auto` 不被覆盖。
+旧安装里的权限模式不会改变当前执行方式。升级前核对 Bot 实际使用的操作系统账号和可访问范围。
 
 ## 保留数据再升级
 
