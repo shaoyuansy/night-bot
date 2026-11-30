@@ -134,6 +134,68 @@ test('missing requirement makes Router continue the same goal and cannot send a 
 })
 
 
+for(const mode of ['simple','complex-known','complex-unknown'])test('scope probe: '+mode,{timeout:nativeTestTimeout(45000)},async t=>{
+ const started=[],plans=[]
+ let source
+ const scope='清单与导出分别需要核对；导出与清单可独立开始。'
+ const final='已完成约定的核对。'
+ const plan=(id,tasks)=>call('resident_task_plan',{operationId:id,sourceId:source.sourceId,messageVersion:source.messageVersion,tasks,dependencies:[]})
+ const work=(taskId,objective,handoff,team)=>({taskId,title:objective,objective,requirements:[],handoff,...team})
+ const split=()=>plan('split',[
+  work('list','核对清单','核对清单；把结果交给 export。',{workRole:'investigation',reportsFinal:false}),
+  work('export','核对导出并汇总','核对导出；收齐清单会话结果后汇报。',{workRole:'verification',reportsFinal:true})])
+ const h=await residentRouterHost(t,body=>{
+  const text=requestText(body).join('\n'),last=latestTool(body),tools=requestTools(body)
+  if(text.includes('NIGHT_ROUTER_OUTCOME_REVIEW')){
+   assert.match(text,/只完成摸底不等于原交办已完成/)
+   const {result}=JSON.parse(body.messages.at(-1).content)
+   return {text:JSON.stringify(result.summary===scope?{met:['范围已查清'],gaps:[{item:'清单和导出均未验收',nextStep:'分别核对两个独立工作面'}]}:{met:['原目标已核对'],gaps:[]})}
+  }
+  if(text.includes('NIGHT_ROUTER_OUTCOME_DECIDE')){
+   assert.match(text,/原目标适合拆分时选 delegate/)
+   const {review}=JSON.parse(body.messages.at(-1).content)
+   return {text:JSON.stringify(review.gaps.length?{action:'delegate',handoff:scope}:{action:'reply',text:final})}
+  }
+  if(tools.includes('task_result')){
+   if(last==='task_result')return {text:'Done'}
+   const input=requestText(body).map(value=>{try{return JSON.parse(value)}catch{return null}}).findLast(value=>value?.task)
+   const id=input.task.taskId
+   started.push(id)
+   if(id==='scope')assert.match(input.handoffs.map(item=>item.text).join('\n'),/只摸底/)
+   return call('task_result',{decision:{action:'complete',summary:id==='scope'?scope:id==='list'?'清单已核对。':final,evidence:[],limitations:[]}})
+  }
+  const events=requestEnvelope(body,'Router 请求：')?.events
+  if(!events||last==='resident_router_settle')return {text:'Done'}
+  const result=events.find(event=>event.outcomeAssessment)
+  if(result?.outcomeAssessment.decision.action==='delegate'){
+   assert.match(text,/摸底完成不等于原目标完成/)
+   if(last==='resident_task_plan')return settle(events)
+   plans.push('split')
+   return split()
+  }
+  if(result){
+   if(last==='resident_router_reply')return settle(events)
+   return call('resident_router_reply',{operationId:'final-'+result.id,sourceId:source.sourceId,messageVersion:source.messageVersion,outcomeEventId:result.taskEventId,text:final})
+  }
+  const fresh=events.find(event=>event.source)
+  if(!fresh||last==='resident_task_plan')return settle(events)
+  assert.match(text,/简单明确就派一个会话在原约束内直接完成/)
+  assert.match(text,/已有足够证据且确需拆分就直接拆派/)
+  assert.match(text,/关键信息时才派一个会话只摸底/)
+  source=fresh
+  if(mode==='complex-known'){plans.push('split');return split()}
+  plans.push('first')
+  return plan('first',mode==='complex-unknown'?[work('scope','查清工作范围','只摸底：核对现状、分项和依赖，回报 Router。')]:[work('list-only','核对清单','直接核对这份清单并返回结果。')])
+ },{config:{globalRouter:true,asyncOutcomeAssessment:true},strictModelDecisions:true})
+ await h.receive(channelMessage('scope-request',{text:mode==='complex-known'?'核对清单项是否齐全，并独立核对现成导出样本格式，汇总结果。':mode==='complex-unknown'?'推进工单里的验收，做完回报。':'核对这份清单，做完回报。'}))
+ await eventually(()=>h.sent.length===1,'only the final result reaches the channel')
+ await h.service.whenIdle()
+ assert.deepEqual(plans,mode==='complex-unknown'?['first','split']:mode==='complex-known'?['split']:['first'])
+ assert.deepEqual(started.sort(),mode==='complex-unknown'?['export','list','scope']:mode==='complex-known'?['export','list']:['list-only'])
+ assert.deepEqual(h.sent.map(item=>item.text),[final])
+})
+
+
 for(const action of ['continue','delegate'])test('cold restart settles a committed assessment '+action+' without replay', {timeout:nativeTestTimeout(45000)},async t=>{
  const committed=Promise.withResolvers(),release=Promise.withResolvers()
  t.after(()=>release.resolve())
