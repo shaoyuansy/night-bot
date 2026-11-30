@@ -50,6 +50,8 @@ export function ExecutionHistory({ endpoint, router = false, sessionKind, status
   const sessionEmpty = !!sessionKind && !query.error && !blocked && (query.data?.status === 'pending' && query.data.reason === 'SESSION_NOT_STARTED' || query.data?.status === 'ready' && query.data.total === 0 && !query.data.items.length && !query.data.live?.items.length && !live?.active && !live?.notice);
   const hasRecords = !blocked && query.data?.status === 'ready' && !!query.data.items.length;
   const readFailed = blocked || !!query.error && !hasRecords || query.data?.status === 'unavailable';
+  const routerCommitWaiting = router && !readFailed && !query.error && !localInputs.length && !hasRecords
+    && (query.committing || query.data?.status === 'pending' && query.data.reason === 'SESSION_COMMIT_PENDING');
   const latest = query.refresh;
   const refreshedInput = useRef(refreshAfterInput);
   useEffect(() => {
@@ -104,12 +106,13 @@ export function ExecutionHistory({ endpoint, router = false, sessionKind, status
     {controlsTarget === undefined ? controls : controlsTarget ? createPortal(controls, controlsTarget) : null}
     {router && !blocked && query.data?.routingMode === 'shared' && query.data.scope !== 'global-router-transcript' && <div className="execution-scope router-conversation-scope">统一 Router · 当前对话</div>}
     {query.error && hasRecords && <Notice read stale error={query.error} message={query.error instanceof TypeError ? '连接已断开，当前显示上次记录' : '更新失败，当前显示上次记录'} onRetry={query.loading ? undefined : latest} />}
-    {!blocked && query.committing && <div className="execution-scope" role="status">记录正在提交，当前显示上次已提交记录。</div>}
+    {!blocked && query.committing && !routerCommitWaiting && <div className="execution-scope" role="status">记录正在提交，当前显示上次已提交记录。</div>}
     {!router && !blocked && query.data?.status === 'ready' && query.data.todos && <AgentProgress key={endpoint} items={query.data.todos.items} title={taskTitle} status={taskState} />}
 
     {!blocked && !query.error && query.data?.status === 'ready' && <ExecutionSearch key={`search:${endpoint}:${query.epoch}:${readerEpoch}`} messages={searchable} onLocate={locate} />}
     {query.loading && !query.data && !localInputs.length ? <Loading>{router ? '正在读取会话记录…' : '正在读取正式执行记录…'}</Loading>
       : readFailed ? <Notice read source={!query.error ? endpoint : undefined} error={query.error ?? unavailableRecord} title={blocked ? '无权查看会话记录' : sessionKind === 'router' ? '路由记录加载失败' : '执行记录加载失败'} onRetry={query.loading ? undefined : latest} />
+      : routerCommitWaiting ? <Loading description="新记录写入后会自动显示。">正在同步路由记录</Loading>
       : sessionEmpty && !localInputs.length ? <EmptyState title={emptyTitle} />
       : query.data?.status === 'pending' && !localInputs.length ? <EmptyState title={query.data.reason === 'SESSION_NOT_STARTED' ? router ? emptyTitle : '执行尚未开始' : '执行记录正在提交'} />
       : <HistoryMessageList key={`messages:${endpoint}:${query.epoch}:${readerEpoch}`} messages={messages} live={live} userLabel="用户" presentation="execution"

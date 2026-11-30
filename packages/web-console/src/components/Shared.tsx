@@ -50,8 +50,11 @@ export function Notice({ error, onRetry, stale = false, message, read, title, so
   return <div className="notice" role="alert"><span>{title && <strong>{title}。 </strong>}{stale ? '当前显示上次获取的数据。' : ''}{message ?? ((read ?? !!onRetry) ? errorText(error) : operationErrorText(error))}</span>
     {onRetry && <Button variant="ghost" onClick={onRetry} icon={<RiRefreshLine size={16} />}>重新获取</Button>}</div>;
 }
-export function Loading({ children = '正在获取…' }: { children?: ReactNode }) {
-  return <div className="loading" role="status"><Spinner /><span>{children}</span></div>;
+export function Loading({ children = '正在获取…', description }: { children?: ReactNode; description?: string }) {
+  return description ? <div className="loading loading--described" role="status">
+    <span className="loading-mark"><Spinner /></span>
+    <span className="loading-copy"><strong>{children}</strong><span>{description}</span></span>
+  </div> : <div className="loading" role="status"><Spinner /><span>{children}</span></div>;
 }
 export function Search({ value, onChange, label = '筛选当前页' }: { value: string; onChange: (value: string) => void; label?: string }) {
   const ref = useRef<HTMLInputElement>(null);
