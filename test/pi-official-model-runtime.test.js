@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {createServer} from 'node:http'
+import {Context} from '@deepseek-ai/cordis'
 import {OfficialPiModelRuntime} from '../src/pi-official-model-runtime.js'
 import {registerHooks} from 'node:module'
 import {preloadPiProtocols,resolvePiProfiles} from '../src/pi-provider-catalog.js'
@@ -9,11 +10,17 @@ import {createAgentSession,SessionManager,SettingsManager,DefaultResourceLoader}
 import {mkdtemp,mkdir,rm} from 'node:fs/promises'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
+test.afterEach(()=>test.mock.restoreAll())
 const declaration=baseURL=>({fixture:{api:'openai-completions',baseURL,apiKeyEnv:'FIXTURE_KEY',headers:{'x-profile':'preserved'},streamIdleTimeoutMs:process.platform==='win32'?5000:1000,models:[{id:'m',maxTokens:64,contextWindow:8192,compat:{supportsDeveloperRole:false}}]}})
 function fixture(raw,environment={FIXTURE_KEY:'private-fixture-key'},diagnostics=[]) {
+ const write=process.stderr.write
+ test.mock.method(process.stderr,'write',function(chunk,...args){
+  if(String(chunk).startsWith('NIGHT_MODEL_REQUEST_FAILED ')){diagnostics.push(String(chunk));return true}
+  return write.call(this,chunk,...args)
+ })
  let profiles=resolvePiProfiles(raw,{deferred:true})
  const auth=piAuthentication({getEnvironment:name=>environment[name],fileExists:async()=>{throw Error('home file access forbidden')}})
- const runtime=new OfficialPiModelRuntime({get:()=>undefined,logger:{warn:message=>diagnostics.push(message)}},()=>profiles,auth)
+ const runtime=new OfficialPiModelRuntime({get:()=>undefined},()=>profiles,auth)
  return {runtime,diagnostics,update(value){profiles=resolvePiProfiles(value,{deferred:true})}}
 }
 async function serverFixture(t,handler) {const server=createServer(handler);await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));t.after(()=>{server.closeAllConnections();return new Promise(resolve=>server.close(resolve))});return `http://127.0.0.1:${server.address().port}/v1`}
@@ -185,7 +192,16 @@ test('Anthropic overflow diagnostics record the actual outbound shape without it
   res.writeHead(400,{'content-type':'application/json'})
   res.end(JSON.stringify({type:'error',error:{type:'invalid_request_error',message:'prompt is too long: 274574 tokens > 272000 maximum'}}))
  })
- const f=fixture({fixture:{api:'anthropic-messages',baseURL:base,apiKeyEnv:'FIXTURE_KEY',models:[{id:'m'}]}})
+ test.mock.restoreAll()
+ const output=[]
+ const write=process.stderr.write
+ t.mock.method(process.stderr,'write',function(chunk,...args){
+  if(String(chunk).startsWith('NIGHT_MODEL_REQUEST_FAILED ')){output.push(String(chunk));return true}
+  return write.call(this,chunk,...args)
+ })
+ const profiles=resolvePiProfiles({fixture:{api:'anthropic-messages',baseURL:base,apiKeyEnv:'FIXTURE_KEY',models:[{id:'m'}]}},{deferred:true})
+ const runtime=new OfficialPiModelRuntime(new Context(),()=>profiles,piAuthentication({getEnvironment:()=> 'private-fixture-key'}))
+ const f={runtime,diagnostics:output}
  const r=await f.runtime.resolve({provider:'fixture',model:'m'})
  await r.modelRuntime.streamSimple(r.model,{systemPrompt:'fixture-system-private',messages:[{role:'user',content:'fixture-user-private',timestamp:1}],tools:[{name:'fixture_tool',description:'fixture-tool-private',parameters:{type:'object',properties:{}}}]},r.requestOptions).result()
  assert.ok(wire)
