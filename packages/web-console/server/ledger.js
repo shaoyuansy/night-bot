@@ -18,6 +18,7 @@ export async function openWebLedger(directory, scope) {
     CREATE INDEX IF NOT EXISTS request_conversation ON requests(conversation,created_at);
     CREATE TABLE IF NOT EXISTS replies (id TEXT PRIMARY KEY, conversation TEXT NOT NULL, payload TEXT NOT NULL, text TEXT NOT NULL, created_at TEXT NOT NULL, message_id TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS web_conversation (scope TEXT PRIMARY KEY, conversation TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS conversation_names (owner TEXT NOT NULL, group_id TEXT NOT NULL, name TEXT NOT NULL, PRIMARY KEY(owner,group_id));
     CREATE INDEX IF NOT EXISTS reply_conversation ON replies(conversation,created_at); CREATE INDEX IF NOT EXISTS reply_message ON replies(conversation,message_id);`)
     // 接纳期间退出既不能证明拒绝，也不能授权重新提交。
     db.prepare("UPDATE requests SET status='unknown' WHERE status='pending'").run()
@@ -38,6 +39,8 @@ export async function openWebLedger(directory, scope) {
       return id
     } catch (error) {db.exec('ROLLBACK'); throw error}
   }
+  const nameOwner = scope ? JSON.stringify([scope.channelId, scope.senderId]) : '';
+  const conversationName = groupId => db.prepare('SELECT name FROM conversation_names WHERE owner=? AND group_id=?').get(nameOwner,groupId)?.name ?? null
   const request = id => {
     const row = db.prepare('SELECT * FROM requests WHERE id=?').get(id)
     return row && {requestId: row.id, conversationId: row.conversation, groupId: row.group_id, status: row.status}
@@ -63,6 +66,14 @@ export async function openWebLedger(directory, scope) {
     .map(({sequence, ...message}) => message)
   return {
     canonical,
+    conversationName,
+    renameConversation(groupId,name,expectedName) {
+      const changed=db.prepare(`INSERT INTO conversation_names(owner,group_id,name)
+        SELECT ?,?,? WHERE (SELECT name FROM conversation_names WHERE owner=? AND group_id=?) IS ?
+        ON CONFLICT(owner,group_id) DO UPDATE SET name=excluded.name`)
+        .run(nameOwner,groupId,name,nameOwner,groupId,expectedName).changes
+      if(!changed&&conversationName(groupId)!==name)fail('CONVERSATION_NAME_CONFLICT',409)
+    },
     selected(conversationId, messageId) {
       const user=db.prepare('SELECT id,text FROM requests WHERE conversation=? AND id=?').get(conversationId,messageId)
       const replies=db.prepare('SELECT id FROM replies WHERE conversation=? AND message_id=? LIMIT 2').all(conversationId,messageId)
@@ -85,19 +96,19 @@ export async function openWebLedger(directory, scope) {
     },
     request,
     chatSummary(conversationId) {
-      const first = db.prepare('SELECT text FROM requests WHERE conversation=? ORDER BY rowid LIMIT 1').get(conversationId)
+      const first = db.prepare('SELECT text,group_id FROM requests WHERE conversation=? ORDER BY rowid LIMIT 1').get(conversationId)
       if (!first) return conversationId === canonical() ? {id:conversationId,title:'',updatedAt:'',status:'ready'} : null
       const latest = db.prepare('SELECT MAX(created_at) AS updated_at FROM (SELECT created_at FROM requests WHERE conversation=? UNION ALL SELECT created_at FROM replies WHERE conversation=?)').get(conversationId,conversationId)
       const state = db.prepare('SELECT status FROM requests WHERE conversation=? ORDER BY rowid DESC LIMIT 1').get(conversationId).status
-      return {id:conversationId,title:first.text.slice(0,80),updatedAt:latest.updated_at,status:state==='accepted'?'ready':state}
+      return {id:conversationId,title:conversationName(first.group_id)??first.text.slice(0,80),updatedAt:latest.updated_at,status:state==='accepted'?'ready':state}
     },
     chats({offset = 0, limit = 30} = {}) {
       const total = db.prepare('SELECT COUNT(DISTINCT conversation) AS n FROM requests').get().n
       const rows = db.prepare('SELECT conversation,MAX(created_at) AS updated_at FROM (SELECT conversation,created_at FROM requests UNION ALL SELECT conversation,created_at FROM replies) GROUP BY conversation ORDER BY updated_at DESC,conversation LIMIT ? OFFSET ?').all(limit, offset)
       const items = rows.map(row => {
-        const first = db.prepare('SELECT text FROM requests WHERE conversation=? ORDER BY rowid LIMIT 1').get(row.conversation)
+        const first = db.prepare('SELECT text,group_id FROM requests WHERE conversation=? ORDER BY rowid LIMIT 1').get(row.conversation)
         const latest = db.prepare('SELECT status FROM requests WHERE conversation=? ORDER BY rowid DESC LIMIT 1').get(row.conversation)
-        return {id: row.conversation, title: first.text.slice(0, 80), updatedAt: row.updated_at, status: latest.status === 'accepted' ? 'ready' : latest.status}
+        return {id: row.conversation, title: conversationName(first.group_id)??first.text.slice(0, 80), updatedAt: row.updated_at, status: latest.status === 'accepted' ? 'ready' : latest.status}
       }).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
       return {items, total, nextOffset: offset + items.length < total ? offset + items.length : null}
     },

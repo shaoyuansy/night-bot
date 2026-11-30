@@ -1710,3 +1710,25 @@ test('unified Router HTTP exposes one verified committed branch in order, includ
  snapshot.header.conversationId='not-the-router'
  assert.equal((await f.fetchApi('/api/router/session')).status,503)
 })
+
+test('conversation display name is authenticated, conflict-safe, and durable without changing messages', async t => {
+  const f=await fixture(t),path='/api/conversations/room-one/name';
+  const write=(body,headers)=>f.fetchApi(path,{method:'PATCH',body,headers});
+  const first={name:'  项目对接  ',expectedName:null};
+  assert.equal((await write(first)).status,401);
+  await f.login();
+  assert.equal((await write(first,{'x-csrf-token':'invalid'})).status,403);
+  assert.equal((await f.fetchApi('/api/conversations/no-such-room/name',{method:'PATCH',body:first})).status,404);
+  assert.equal((await write({name:'bad\u0000name',expectedName:null})).status,400);
+  const messages=(await f.fetchApi('/api/conversations/room-one/messages')).body;
+  assert.deepEqual((await write(first)).body,{id:'room-one',name:'项目对接'});
+  assert.equal((await write(first)).status,200,'same desired name is safe after an uncertain response');
+  assert.equal((await write({name:'覆盖旧值',expectedName:null})).status,409);
+  const rows=(await f.fetchApi('/api/conversations')).body.items;
+  assert.equal(rows[0].name,'项目对接');
+  assert.equal((await f.fetchApi('/api/recent-conversations')).body.items.find(row=>row.id==='room-one').title,'项目对接');
+  assert.deepEqual((await f.fetchApi('/api/conversations/room-one/messages')).body,messages);
+  await f.restart();await f.login();
+  assert.equal((await f.fetchApi('/api/conversations')).body.items[0].name,'项目对接');
+  assert.deepEqual(f.received,[]);
+});

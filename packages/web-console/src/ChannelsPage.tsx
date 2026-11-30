@@ -1,7 +1,7 @@
 import {BoardSelect} from './components/BoardSelect';
 import {ReadErrorScope, ReadErrorOutlet, ReadErrorVisibility} from './components/ReadErrors';
 import { useEffect, useLayoutEffect, useId, useRef, useState, type FormEvent, type Ref } from 'react';
-import { RiChat3Line, RiGroupLine, RiArrowRightLine, RiGlobalLine, RiAddLine, RiCloseLine, RiCheckboxCircleFill, RiErrorWarningLine, RiQuestionLine } from '@remixicon/react';
+import { RiChat3Line, RiGroupLine, RiArrowRightLine, RiGlobalLine, RiAddLine, RiCloseLine, RiCheckboxCircleFill, RiErrorWarningLine, RiQuestionLine, RiPencilLine, RiRefreshLine } from '@remixicon/react';
 import { api, ApiError, type Channel, type ChannelSettings, type Conversation, type DingtalkChannelCreated, type DingtalkChannelDetail, type DingtalkChannelEdit, type DingtalkChannelInput, type DingtalkChannelUpdated, type Message } from './api';
 import { useResource } from './hooks';
 import { useChannelMessages } from './useChannelMessages';
@@ -16,6 +16,7 @@ import { ActionMenu } from './components/ActionMenu';
 import { CustomChannelForm } from './components/CustomChannelForm';
 import { ConversationFrame } from './components/ConversationFrame';
 import { ConversationMessages } from './components/ConversationMessages';
+import { ConversationRenameDialog } from './components/ConversationRenameDialog';
 import { Badge, Button, EmptyState, IconButton } from './components/BoardPrimitives';
 import { Loading, Notice, Search, Status } from './components/Shared';
 
@@ -41,7 +42,9 @@ function ChannelConfiguration({ onSaved, channelId, onDelete, onIngress, ingress
   const [open, setOpen] = useState(false);
   const plugins = useResource<ChannelSettings>(editing ? null : '/settings/channels');
   const [type, setType] = useState(''), [customBusy, setCustomBusy] = useState(false);
-  const selectedPlugin = plugins.data?.items.find(item => item.type === type);
+  // Web Console is the built-in web entry, not an addable channel type.
+  const addablePlugins = plugins.data?.items.filter(item => item.type !== 'web-console');
+  const selectedPlugin = addablePlugins?.find(item => item.type === type);
   const showingDingtalk = editing || type === 'dingtalk-dws';
   const [draft, setDraft] = useState(() => ({ ...emptyChannel(), channelId: channelId ?? '' }));
   const [loadedDetail, setLoadedDetail] = useState<DingtalkChannelDetail | null>(null);
@@ -204,15 +207,15 @@ function ChannelConfiguration({ onSaved, channelId, onDelete, onIngress, ingress
       <div className="channel-create-body"><ReadErrorOutlet/>
         {!editing && <div className="channel-create-field">
           <label htmlFor={`${prefix}-type`}>渠道类型</label>
-          <BoardSelect ref={typeSelect} id={`${prefix}-type`} value={type} disabled={!!busy || customBusy} onChange={event => setType(event.target.value)}>
+          <div className="channel-type-controls"><BoardSelect ref={typeSelect} id={`${prefix}-type`} value={type} disabled={!!busy || customBusy} onChange={event => setType(event.target.value)}>
             <option value="">选择渠道类型</option><option value="dingtalk-dws">钉钉</option>
-            {plugins.data?.items.map(item => <option key={item.type} value={item.type}>{item.name}{item.configurable ? '' : '（未提供网页表单）'}</option>)}
+            {addablePlugins?.map(item => <option key={item.type} value={item.type}>{item.name}{item.configurable ? '' : '（未提供网页表单）'}</option>)}
           </BoardSelect>
+          <IconButton label="重新发现插件" disabled={plugins.loading || !!busy || customBusy} onClick={plugins.refresh}><RiRefreshLine size={18}/></IconButton></div>
 
           {plugins.loading && !plugins.data && <Loading>正在发现渠道插件…</Loading>}
           {plugins.error && <Notice error={plugins.error} onRetry={plugins.refresh} stale={!!plugins.data}/>}
-          {!plugins.loading && plugins.data?.items.length === 0 && <p className="field-help">暂无自定义插件</p>}
-          <Button variant="secondary" disabled={plugins.loading || !!busy || customBusy} onClick={plugins.refresh}>重新发现插件</Button>
+          {!plugins.loading && addablePlugins?.length === 0 && <p className="field-help">暂无自定义插件</p>}
         </div>}
         <div hidden={!showingDingtalk}>
         <dl className="channel-account"><dt>账号</dt><dd>{editing ? '已保存账号' : 'Bot 当前登录账号'}</dd></dl>
@@ -254,7 +257,7 @@ function ChannelConfiguration({ onSaved, channelId, onDelete, onIngress, ingress
           {busy && <p className="field-help" role="status">{busy === 'saving' ? '正在保存…' : busy === 'loading' ? '正在读取配置…' : '正在核对保存状态…'}</p>}
         </form>
         </div>
-        {!editing && plugins.data?.items.filter(item => item.configurable).map(item => <div key={item.type} hidden={type !== item.type}>
+        {!editing && addablePlugins?.filter(item => item.configurable).map(item => <div key={item.type} hidden={type !== item.type}>
           <CustomChannelForm plugin={item} snapshot={plugins.data!} onSaved={() => { plugins.refresh(); onSaved(); }} onBusyChange={setCustomBusy}/>
         </div>)}
         {!editing && selectedPlugin && !selectedPlugin.configurable && <p className="field-help">此插件不支持网页配置</p>}
@@ -317,11 +320,12 @@ function ChannelCardHealth({ item }: { item: Channel }) {
   </span>;
 }
 
-export default function ChannelsPage({ id }: { id?: string }) {
+export default function ChannelsPage({ id, onConversationRenamed }: { id?: string; onConversationRenamed: () => void }) {
   const endpoint = id ? `/conversations/${encodeURIComponent(id)}` : null;
   const channels = useResource<{ items: Channel[] }>('/channels', 10000);
   const conversations = useResource<{ items: Conversation[] }>('/conversations', 5000);
   const [search, setSearch] = useState('');
+  const [rename,setRename]=useState<{item:Conversation;trigger:HTMLButtonElement}|null>(null);
   const [channel, setChannel] = useState('');
   const addChannelTrigger = useRef<HTMLButtonElement>(null);
   const [removalRequest, setRemovalRequest] = useState<ChannelRemovalRequest | null>(null), [channelFeedback, setChannelFeedback] = useState<ActionFeedback | null>(null);
@@ -335,6 +339,9 @@ export default function ChannelsPage({ id }: { id?: string }) {
     {query.loading && !query.data ? <Loading /> : !query.data && query.error ? null : <ConversationMessages endpoint={endpoint} accessError={query.error} accessUpdatedAt={query.updatedAt} onRefresh={query.refresh} key={id} older={query.older} messages={query.data?.items || []} userLabel="渠道成员" empty={<EmptyState title="暂无消息" />} />}
   </ConversationFrame>;
   return <div className="page-content channels-page">
+    {rename&&<ConversationRenameDialog item={rename.item} trigger={rename.trigger}
+      onClose={()=>{setRename(null);conversations.refresh()}}
+      onSaved={()=>{setRename(null);conversations.refresh();onConversationRenamed()}}/>}
     {channelFeedback && <ActionNotification feedback={channelFeedback} onDismiss={() => setChannelFeedback(null)} />}
     <ChannelRemovalDialog focusAfterRemoval={() => addChannelTrigger.current?.focus({ preventScroll: true })} request={removalRequest} onDismiss={() => setRemovalRequest(null)} onChanged={message => { setChannelFeedback({ title: '渠道配置已更新', description: message }); if (channel === removalRequest?.item.channelId) setChannel(''); channels.refresh(); conversations.refresh(); }} />
     <ChannelIngressDialog focusFallback={() => addChannelTrigger.current?.focus({ preventScroll: true })} request={ingressRequest} onDismiss={() => setIngressRequest(null)} onChanged={message => { setChannelFeedback(message); channels.refresh(); }}
@@ -359,6 +366,13 @@ export default function ChannelsPage({ id }: { id?: string }) {
     <div className="section-heading"><div><h2>渠道会话 <span>{!conversations.data ? '—' : items.length}</span></h2>{channel && <Badge>{channel}</Badge>}</div><Search value={search} onChange={setSearch} label="搜索会话" /></div>
     {conversations.error && <Notice error={conversations.error} onRetry={conversations.refresh} stale={!!conversations.data} />}
     {!conversations.data && conversations.loading ? <Loading /> : !conversations.data && conversations.error ? null : !items.length ? <EmptyState title={search || channel ? '没有匹配的会话' : '等待第一条消息'} action={(search || channel) ? <Button variant="secondary" onClick={() => { setSearch(''); setChannel(''); }}>清除筛选</Button> : undefined} /> :
-    <div className="conversation-list">{items.map(item => <a href={`#/channels/${encodeURIComponent(item.id)}`} className="conversation-row" key={item.id}><span className="conversation-symbol">{item.type === 'chat-room' ? <RiGroupLine size={21} /> : <RiChat3Line size={21} />}</span><div><strong>{item.name || '未命名会话'}</strong><span>{item.channelId} · {conversationType(item.type)}</span></div><RiArrowRightLine size={18} /></a>)}</div>}
+    <div className="conversation-list">{items.map(item => <div className="conversation-row-actions" key={item.id}>
+      <a href={`#/channels/${encodeURIComponent(item.id)}`} className="conversation-row">
+        <span className="conversation-symbol">{item.type === 'chat-room' ? <RiGroupLine size={21} /> : <RiChat3Line size={21} />}</span>
+        <div><strong>{item.name || '未命名会话'}</strong><span>{item.channelId} · {conversationType(item.type)}</span></div>
+        <RiArrowRightLine size={18} />
+      </a>
+      <IconButton label={`重命名会话：${item.name || '未命名会话'}`} aria-haspopup="dialog" onClick={event=>setRename({item,trigger:event.currentTarget})}><RiPencilLine size={17}/></IconButton>
+    </div>)}</div>}
   </div>;
 }

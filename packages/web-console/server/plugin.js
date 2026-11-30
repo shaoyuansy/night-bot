@@ -379,7 +379,20 @@ export async function createWebConsole({channels, paths, config, getApplication,
       const channel = configuredChannels(app, channels, [result.channel]).items[0]
       return send(response, 200, {ok: true, changed: result.changed, restartRequired: channel.restartRequired, liveApplied: channel.liveApplied, channel})
     }
-    if (request.method === 'GET' && path === '/api/conversations') return send(response, 200, conversations(application(), channels))
+    if (request.method === 'GET' && path === '/api/conversations') return send(response, 200, conversations(application(), channels, ledger))
+    const conversationNameRoute = /^\/api\/conversations\/([^/]+)\/name$/.exec(path)
+    if (request.method === 'PATCH' && conversationNameRoute) {
+      const id=identifier(decodeURIComponent(conversationNameRoute[1]))
+      const {name:raw,expectedName}=await jsonBody(request,['name','expectedName'],2048)
+      const name=typeof raw==='string'?raw.trim():''
+      const valid=value=>typeof value==='string'&&value.length>0&&value.length<=80&&!/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/u.test(value)
+      if (!valid(name)||expectedName!==null&&!valid(expectedName)) fail('CONVERSATION_NAME_INVALID')
+      const protectedValues=await historySecrets()
+      if(visibleText(name,protectedValues,{maxLength:80}).text!==name)fail('CONVERSATION_NAME_INVALID')
+      executionContext('conversations',id)
+      ledger.renameConversation(id,name,expectedName)
+      return send(response,200,{id,name})
+    }
     if (request.method === 'GET' && path === '/api/schedules') {
       if ([...url.searchParams.keys()].some(key => !['state', 'offset', 'limit'].includes(key) || url.searchParams.getAll(key).length !== 1)) fail('PAGE_INVALID')
       const state = url.searchParams.get('state') ?? 'active'

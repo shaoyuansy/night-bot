@@ -125,10 +125,11 @@ export function configuredChannels(application, channels, savedRows = applicatio
 // Names are display-only. Never substitute a known provider/internal identity for a missing name.
 const displayName = (candidates, ids, fallback) => candidates.map(value => typeof value === 'string' ? value.trim() : '').find(value => value && !ids.includes(value)) || fallback
 
-export function conversations(application, channels) {
+export function conversations(application, channels, ledger) {
   return {items: application.tasks.listObserverGroups().map(group => {
     const context = channels.groupContext(group.groupId)
-    return {id: group.groupId, name: displayName([context?.conversationName, group.name], [context?.conversationId, group.groupId, context?.channelId], context?.type === 'chat-room' ? '未命名群聊' : '未命名会话'),
+    const customName=ledger?.conversationName(group.groupId)??null
+    return {id: group.groupId, ...customName?{customName}:{}, name: customName??displayName([context?.conversationName, group.name], [context?.conversationId, group.groupId, context?.channelId], context?.type === 'chat-room' ? '未命名群聊' : '未命名会话'),
       channelId: context?.channelId ?? null, type: context?.type ?? null,
       ...((context?.updatedAt ?? group.updatedAt) ? {updatedAt: context?.updatedAt ?? group.updatedAt} : {})}
   })}
@@ -137,7 +138,7 @@ export function conversations(application, channels) {
 // Merge only this Web ledger with visible channel conversations; IDs remain route keys.
 export function recentConversations(application, channels, ledger, webChannelId, {offset = 0, limit = 20} = {}) {
   const web = ledger.chats({offset: 0, limit: offset + limit})
-  const remote = conversations(application, channels).items.filter(item => item.channelId !== webChannelId)
+  const remote = conversations(application, channels, ledger).items.filter(item => item.channelId !== webChannelId)
     .map(item => ({id: item.id, title: item.name, updatedAt: item.updatedAt ?? '', kind: 'channel'}))
   const items = [...web.items.map(item => ({...item, kind: 'web'})), ...remote]
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.kind.localeCompare(b.kind) || a.id.localeCompare(b.id))

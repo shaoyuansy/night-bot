@@ -1,0 +1,34 @@
+import {expect,test} from '@playwright/test';
+import {FIXTURE_TOKEN} from './preview.mjs';
+
+test('渠道会话可改显示名称，链接和记录不变，刷新后仍保留',async({page},testInfo)=>{
+  await page.setViewportSize({width:390,height:844});
+  await page.goto('/#/channels');
+  await page.getByLabel('访问令牌',{exact:true}).fill(FIXTURE_TOKEN);
+  await page.getByRole('button',{name:'连接工作空间',exact:true}).click();
+  const list=page.locator('.conversation-list');
+  const original=list.getByRole('link',{name:/产品协作/});
+  const href=await original.getAttribute('href');
+  const rename=list.getByRole('button',{name:'重命名会话：产品协作',exact:true});
+  await rename.click();
+  const dialog=page.getByRole('dialog',{name:'重命名会话',exact:true});
+  const name=dialog.getByLabel('会话名称',{exact:true});
+  await expect(name).toBeFocused();
+  await expect(name).toHaveValue('产品协作');
+  await name.fill('  ');
+  await dialog.getByRole('button',{name:'保存名称',exact:true}).click();
+  await expect(dialog.getByRole('alert')).toContainText('请输入');
+  await name.fill('项目沟通');
+  await page.screenshot({path:testInfo.outputPath('重命名会话.png')});
+  await name.press('Enter');
+  await expect(dialog).toHaveCount(0);
+  const renamed=list.getByRole('link',{name:/项目沟通/});
+  await expect(renamed).toHaveAttribute('href',href!);
+  expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
+  await renamed.click();
+  await expect(page.getByRole('heading',{name:'项目沟通',exact:true})).toBeVisible();
+  await page.reload();
+  await expect(page.getByRole('heading',{name:'项目沟通',exact:true})).toBeVisible();
+  await page.getByRole('button',{name:'打开导航',exact:true}).click();
+  await expect(page.getByRole('navigation',{name:'最近对话'}).getByRole('link',{name:'项目沟通',exact:true})).toHaveAttribute('href',href!);
+});

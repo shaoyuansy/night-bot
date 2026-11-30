@@ -151,3 +151,29 @@ test('旧版本冲突保留草稿并要求重读，新增不能覆盖同名停�
   expect(await collision.json()).toMatchObject({error: 'CHANNEL_INSTANCE_EXISTS'})
   expect((await page.request.get('/api/settings/channels').then(response => response.json())).channels.find((row: {channelId: string}) => row.channelId === 'generic-conflict').config.room).toBe('generic-test-room')
 })
+
+test('内置 Web Console 保留为默认入口，不出现在添加渠道的类型列表', async ({page}) => {
+  let onlyBuiltIn = true;
+  await page.route(endpoint, async route => {
+    const response = await route.fetch(), data = await response.json();
+    const builtin = {type:'web-console', name:'Web Console', configurable:false, fields:null};
+    return route.fulfill({response, json:{...data, items:onlyBuiltIn ? [builtin] : [builtin, ...data.items.filter((item:{type:string})=>item.type!=='web-console')]}});
+  });
+  const dialog = await open(page);
+  await expect(dialog).toContainText('暂无自定义插件');
+  const kind = dialog.getByLabel('渠道类型',{exact:true});
+  await kind.click();
+  await expect(page.getByRole('option',{name:'钉钉',exact:true})).toBeVisible();
+  await expect(page.getByRole('option',{name:/web.console/i})).toHaveCount(0);
+  await page.keyboard.press('Escape');
+
+  onlyBuiltIn = false;
+  await dialog.getByRole('button',{name:'重新发现插件',exact:true}).click();
+  await expect(dialog.getByText('暂无自定义插件',{exact:true})).toHaveCount(0);
+  await kind.click();
+  await expect(page.getByRole('option',{name:'自定义测试渠道',exact:true})).toBeVisible();
+  await expect(page.getByRole('option',{name:/web.console/i})).toHaveCount(0);
+  await page.keyboard.press('Escape');
+  await dialog.getByRole('button',{name:'关闭添加渠道',exact:true}).click();
+  await expect(page.locator('.channel-cards').getByText('Web 对话',{exact:true})).toHaveCount(1);
+});

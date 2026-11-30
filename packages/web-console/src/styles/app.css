@@ -706,3 +706,14 @@ label:has(input:checked) > .model-reasoning-check { visibility: visible; }
 @media (max-width: 600px) { .model-reasoning-levels { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @media (forced-colors: active) { .settings-card .model-reasoning-modes label:has(input:checked) { outline: 1px solid Highlight; } }
 .work-origin-link { color: var(--board-info); text-decoration: underline; text-underline-offset: 2px; overflow-wrap: anywhere; }
+
+/* Channel actions stay separate from navigation, including on touch screens. */
+.channel-type-controls { display: flex; align-items: center; gap: 8px; }
+.channel-type-controls .board-select { flex: 1; min-width: 0; }
+.channel-type-controls .board-icon-button { border-color: var(--board-border-strong); }
+.channel-type-controls + .field-help { margin-top: 8px; }
+.conversation-row-actions { display: flex; align-items: center; min-width: 0; border-bottom: 1px solid var(--board-border); padding-inline-end: 10px; }
+.conversation-row-actions:last-child { border-bottom: 0; }
+.conversation-row-actions .conversation-row { flex: 1; min-width: 0; border-bottom: 0; }
+.conversation-row-actions .conversation-symbol { flex-shrink: 0; }
+.conversation-rename-dialog { width: min(420px, calc(100vw - 32px)); }
