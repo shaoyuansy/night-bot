@@ -2,6 +2,7 @@ import {Service} from '@deepseek-ai/cordis'
 import {z} from 'zod'
 import {join} from 'node:path'
 import {hash} from '../memory/format.js'
+import {normalizeDeliveryDestination} from './router-task-context.js'
 import {notificationAudience} from '../../packages/dingtalk-core/group-notification.js'
 import {isDeepStrictEqual} from 'node:util'
 import {failure,privateDirectory,readRegular,atomicWrite,withLock} from '../runtime/files.js'
@@ -44,6 +45,24 @@ export default class Channels extends Service {
   }
   routerDeliveryTargets(){
     return [...this.contexts.keys()].filter(id=>this.routerDeliveryTarget(id)).map(id=>this.routerOrigin(id))
+  }
+  resolveRouterGroupDestination(name,sourceText){
+    const match=normalizeDeliveryDestination(name)
+    if(!match)return {status:'destination-unavailable'}
+    // Resolve before checking connectivity: a disabled or paused namesake must
+    // not silently turn another group into an unambiguous destination.
+    const groups=[...this.contexts.keys()].map(id=>this.routerOrigin(id)).filter(item=>item.conversationType==='chat-room')
+    const scopes=groups.filter(item=>normalizeDeliveryDestination(item.conversationName)===match
+      ||(item.conversationId===name&&sourceText.includes(name)))
+    if(scopes.length!==1)return {status:scopes.length?'ambiguous':'destination-unavailable'}
+    const candidate=scopes[0]
+    const request=normalizeDeliveryDestination(sourceText)
+    const moreSpecific=groups.some(group=>group.scopeId!==candidate.scopeId&&[group.conversationName,group.conversationId].some(value=>{
+      const other=normalizeDeliveryDestination(value)
+      return other.length>match.length&&other.includes(match)&&request.includes(other)
+    }))
+    if(moreSpecific)return {status:'ambiguous'}
+    return this.routerDeliveryTarget(candidate.scopeId)?{scopeId:candidate.scopeId}:{status:'destination-unavailable'}
   }
   responsibility(){return undefined}
   replySurface(id){return this.transports.get(this.contexts.get(id)?.channelId)?.capabilities?.replySurface}
@@ -219,8 +238,8 @@ export default class Channels extends Service {
   deliveryEnvelope(notification){
     const payload=notification.payload??notification,context=this.groupContext(payload.conversationId)
     if(!context)return undefined
-    if(notification.kind==='schedule-reply'){
-      const d=payload.scheduleDestination
+    if(['schedule-reply','cross-channel-reply'].includes(notification.kind)){
+      const d=payload.scheduleDestination??payload.channelDestination
       if(!d||context.channelId!==d.channelId||context.conversationId!==d.conversationId||context.type!==d.type
         ||context.type==='chat'&&this.privateScopeActor(context,payload.conversationId)!==payload.actorId)return undefined
     }

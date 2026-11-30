@@ -1901,13 +1901,16 @@ export async function openDynamicTaskStore({ dbPath, instanceId, initialize = fa
     }
     if (kind === 'notification.prepare') {
       if (a.kind === 'coordination') fail('INDEPENDENT_COORDINATION_RETIRED')
-      const task = ['triage-reply','router-reply','schedule-reply','platform-reply','topic-reply', 'fixed-topic-reply', 'routing-clarification'].includes(a.kind) ? null : get('dynamic_tasks', a.taskId), id = text(a.notificationId, 'notificationId')
-      if (!['question','status','triage-reply','router-reply','schedule-reply','platform-reply','topic-reply','fixed-topic-reply','routing-clarification'].includes(a.kind)) fail('DYNAMIC_ARGUMENT_INVALID', 'kind')
+      const task = ['triage-reply','router-reply','schedule-reply','cross-channel-reply','platform-reply','topic-reply', 'fixed-topic-reply', 'routing-clarification'].includes(a.kind) ? null : get('dynamic_tasks', a.taskId), id = text(a.notificationId, 'notificationId')
+      if (!['question','status','triage-reply','router-reply','schedule-reply','cross-channel-reply','platform-reply','topic-reply','fixed-topic-reply','routing-clarification'].includes(a.kind)) fail('DYNAMIC_ARGUMENT_INVALID', 'kind')
       integer(a.requirementRevision, 'requirementRevision')
       // 在实际冻结事务中再次核对当前代际和来源。
       if(a.kind==='schedule-reply'){
         if(a.taskId||!Number.isSafeInteger(a.routerGeneration))fail('ROUTER_SCHEDULE_REPLY_INVALID')
         routerLedger.assertScheduleReply(id,record(a.payload),a.routerGeneration)
+      }else if(a.kind==='cross-channel-reply'){
+        if(a.taskId||!Number.isSafeInteger(a.routerGeneration))fail('ROUTER_CROSS_CHANNEL_REPLY_INVALID')
+        routerLedger.assertCrossChannelReply(id,record(a.payload),a.routerGeneration)
       }else if(a.routerGeneration!==undefined){
         const p=record(a.payload)
         routerLedger.assertReplySource({conversationId:p.conversationId,generation:a.routerGeneration,sourceId:p.sourceId,messageVersion:p.sourceVersion})
@@ -2109,6 +2112,10 @@ export async function openDynamicTaskStore({ dbPath, instanceId, initialize = fa
       if (kind === 'notification.start') {
         if (notification.state !== 'prepared') return changed({ notification })
         if(notification.archiveRestoreHold)fail('TASK_ARCHIVE_RESTORE_REVIEW_REQUIRED')
+        if(notification.kind==='cross-channel-reply'&&!routerLedger.crossChannelSourceCurrent(notification.payload.crossChannelRequest)){
+          notification.state='superseded';notification.updatedAt=stamp
+          put('dynamic_notifications',notification);return changed({notification})
+        }
         if(notification.payload.milestoneTaskId){
           const owner=get('dynamic_tasks',notification.payload.milestoneTaskId,true), m=currentTaskMilestone(owner)
           const source=get('dynamic_sources',notification.payload.sourceId,true)
@@ -2134,7 +2141,7 @@ export async function openDynamicTaskStore({ dbPath, instanceId, initialize = fa
           put('dynamic_notifications', notification)
           return changed({ notification, topicFacts: topicFacts.requeueUnsent(notification) })
         }
-        const task = ['triage-reply','router-reply','schedule-reply','platform-reply','topic-reply','fixed-topic-reply','routing-clarification','coordination'].includes(notification.kind) ? null : get('dynamic_tasks', notification.taskId)
+        const task = ['triage-reply','router-reply','schedule-reply','cross-channel-reply','platform-reply','topic-reply','fixed-topic-reply','routing-clarification','coordination'].includes(notification.kind) ? null : get('dynamic_tasks', notification.taskId)
         const request = notification.kind === 'question' && task.humanRequests?.find(item => item.requestId === notification.payload.humanRequestId)
         if (notification.kind === 'question' && (notification.requirementRevision !== task.requirementRevision || task.status !== 'active' || task.control !== 'active'
           || !request || request.status !== 'waiting-reply' || request.requirementRevision !== task.requirementRevision

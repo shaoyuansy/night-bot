@@ -5,6 +5,12 @@ import {routerTaskSummary} from './router-task-view.js'
 
 const replyId=parts=>'router-operation:'+createHash('sha256').update(JSON.stringify(parts)).digest('hex')
 export const completionReplyId=(conversationId,eventId,sourceId,messageVersion)=>replyId([conversationId,'completion-reply',eventId,sourceId,messageVersion])
+export const crossChannelReplyId=(eventId,scopeId)=>replyId(['cross-channel-reply',eventId,scopeId])
+export const normalizeDeliveryDestination=value=>typeof value==='string'?value.normalize('NFKC').replace(/\s+/gu,'').toLowerCase():''
+export const hasNamedDeliveryDestination=(source,name)=>{
+ const target=normalizeDeliveryDestination(name)
+ return !!target&&normalizeDeliveryDestination(source?.text).includes(target)
+}
 export const blockedReplyId=(conversationId,eventId)=>replyId([conversationId,'continued-blocked-reply',eventId])
 const stoppedExecution=event=>event?.kind==='task.inspection'&&event.reason==='execution-failed'&&event.expected?.drained===true&&(!!event.sessionId||!!event.brief?.technicalFailure)
 export const isTaskOutcome=event=>event?.kind==='task.completed'||event?.kind==='task.blocked'&&event.resultSource==='pi-task-result'||stoppedExecution(event)

@@ -1,3 +1,4 @@
+import {crossChannelReplyId,hasNamedDeliveryDestination} from '../../src/channels/router-task-context.js'
 import {routerTaskProgress} from '../../src/channels/router-progress.js'
 import {createMessageCorrection} from '../../src/channels/message-correction.js'
 import {currentTaskMilestone,taskMilestoneId} from '../../src/tasks/milestone-notification.js'
@@ -139,8 +140,9 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
     return residentStore.listPlatformSchedules(notification.payload.conversationId).some(binding=>binding.managementKey&&
       (id===platformScheduleOutboundId(binding.requestId)||id.startsWith(binding.requestId+':')&&id.endsWith('-scheduled-delivery')))
   }
+  const directChannelNotice=notification=>['schedule-reply','cross-channel-reply'].includes(notification.kind)
   const originalNotifications=notifications
-  notifications={...notifications,canDisclose:notification=>notification.kind==='schedule-reply'?!!ctx.get('channels').deliveryEnvelope(notification)&&ctx.get('channels').canDeliver(notification):ctx.get('channels').deliveryEnvelope(notification)?ctx.get('channels').canDeliver(notification):originalNotifications.canDisclose?originalNotifications.canDisclose(notification):true,send:async notification=>{
+  notifications={...notifications,canDisclose:notification=>directChannelNotice(notification)?!!ctx.get('channels').deliveryEnvelope(notification)&&ctx.get('channels').canDeliver(notification):ctx.get('channels').deliveryEnvelope(notification)?ctx.get('channels').canDeliver(notification):originalNotifications.canDisclose?originalNotifications.canDisclose(notification):true,send:async notification=>{
     // 来源只从 Host 账本取得；不改冻结 payload，也不接受模型提供的公开标记声明。
     const p=notification.payload,source=p.sourceId?await store.query({kind:'source.get',sourceId:p.sourceId}):null,ref=p.sourceRef
     const replySourceText=source&&source.groupId===p.conversationId&&source.version===p.sourceVersion
@@ -149,8 +151,8 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
     const outgoing={...notification,replySourceText}
     if(scheduleNotificationCancelled(notification))cancelNotificationBeforeSend()
     for(const file of p.artifactFiles??[])await checkSharedSend(notification,file.artifact)
-    return notification.kind==='schedule-reply'||ctx.get('channels').deliveryEnvelope(outgoing)?ctx.get('channels').transportCall('send',outgoing):originalNotifications.send(outgoing)
-  },readback:notification=>notification.kind==='schedule-reply'||ctx.get('channels').deliveryEnvelope(notification)?ctx.get('channels').transportCall('readback',notification):originalNotifications.readback(notification),sendFile:async(notification,file)=>{if(scheduleNotificationCancelled(notification))cancelNotificationBeforeSend();await checkSharedSend(notification,notification.payload.artifact);return ctx.get('channels').deliveryEnvelope(notification)?ctx.get('channels').transportCall('sendFile',notification,file):originalNotifications.sendFile?.(notification,file)},readbackFile:notification=>ctx.get('channels').deliveryEnvelope(notification)?ctx.get('channels').transportCall('readbackFile',notification):originalNotifications.readbackFile?.(notification)}
+    return directChannelNotice(notification)||ctx.get('channels').deliveryEnvelope(outgoing)?ctx.get('channels').transportCall('send',outgoing):originalNotifications.send(outgoing)
+  },readback:notification=>directChannelNotice(notification)||ctx.get('channels').deliveryEnvelope(notification)?ctx.get('channels').transportCall('readback',notification):originalNotifications.readback(notification),sendFile:async(notification,file)=>{if(scheduleNotificationCancelled(notification))cancelNotificationBeforeSend();await checkSharedSend(notification,notification.payload.artifact);return ctx.get('channels').deliveryEnvelope(notification)?ctx.get('channels').transportCall('sendFile',notification,file):originalNotifications.sendFile?.(notification,file)},readbackFile:notification=>ctx.get('channels').deliveryEnvelope(notification)?ctx.get('channels').transportCall('readbackFile',notification):originalNotifications.readbackFile?.(notification)}
   notifications = withTaskFileNotifications(notifications, deliveryFiles)
   const inflightTasks = new Map(), inflightExecutions = new Map(), inflightGroups = new Map(), inflightNotifications = new Map()
   let nativeDws, residentRouter, readonlyLookups
@@ -1368,29 +1370,51 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
       return {status:receipt.deleted?'cancelled':'not-found',scheduleId}
     },
     destinations:()=>ctx.get('channels').routerDeliveryTargets(),
-    reply:async(event,{scopeId,text},exec,generation)=>{
-      const channels=ctx.get('channels'),target=channels.routerDeliveryTarget(scopeId)
-      if(!target)fail('ROUTER_SCHEDULE_DESTINATION_UNAVAILABLE')
-      const outboundId=residentOperationId(GLOBAL_ROUTER_SCOPE,JSON.stringify(['schedule-reply',event.taskEventId??event.id,scopeId]))
-      const existing=await query('notification.get',{notificationId:outboundId})
-      if(existing)return {notification:{id:existing.id,state:existing.state}}
-      const origin=channels.routerOrigin(scopeId)
-      const transport=channels.transports.get(target.scheduleDestination.channelId)
-      const presented=transport?.formatNewReplyText?transport.formatNewReplyText(text):text
-      assertConversationReply(presented,[scopeId,outboundId]);assertNoConversationReplySecrets(text);exec.signal.throwIfAborted()
-      if(!residentStore.getGroup(scopeId))await residentStore.subscribe({groupId:scopeId,name:origin.conversationName??(origin.conversationType==='chat-room'?'未命名群聊':'未命名单聊')})
-      const {result}=await command('notification.prepare',{notificationId:outboundId,routerGeneration:generation,
-        kind:'schedule-reply',taskId:null,requirementRevision:1,payload:{...target,conversationId:scopeId,scheduleEventId:event.id,text:presented,
-          ...(transport?.capabilities?.standaloneMarkdown?{textFormat:'markdown'}:{}),replyKind:'substantive',replyPurpose:'task-update',recipientActorIds:[]}},
-      'prepare-notification:'+outboundId)
-      void deliverNotifications();return result
+    reply:(event,{scopeId,text},exec,generation)=>prepareStandaloneChannelReply({
+      scopeId,text,kind:'schedule-reply',generation,outboundId:residentOperationId(GLOBAL_ROUTER_SCOPE,JSON.stringify(['schedule-reply',event.taskEventId??event.id,scopeId])),
+      metadata:{scheduleEventId:event.id},signal:exec.signal
+    })
+  }
+  async function prepareStandaloneChannelReply({scopeId,text,kind,generation,outboundId,metadata,signal,sourceText}){
+    const channels=ctx.get('channels'),target=channels.routerDeliveryTarget(scopeId)
+    if(!target){
+      if(kind==='schedule-reply')fail('ROUTER_SCHEDULE_DESTINATION_UNAVAILABLE')
+      return {status:'destination-unavailable'}
     }
+    const existing=await query('notification.get',{notificationId:outboundId})
+    if(existing)return {notification:{id:existing.id,state:existing.state}}
+    const origin=channels.routerOrigin(scopeId)
+    const transport=channels.transports.get(target.scheduleDestination.channelId)
+    const destination=kind==='schedule-reply'?target:{channelDestination:target.scheduleDestination}
+    const payload={...destination,...metadata,conversationId:scopeId,text:transport?.formatNewReplyText?transport.formatNewReplyText(text):text,
+      ...(transport?.capabilities?.standaloneMarkdown?{textFormat:'markdown'}:{}),replyKind:'substantive',replyPurpose:'task-update',recipientActorIds:[]}
+    assertConversationReply(payload.text,[scopeId,outboundId]);assertNoConversationReplySecrets(text);signal.throwIfAborted()
+    if(kind==='cross-channel-reply'&&!channels.canDeliver({id:outboundId,kind,payload,state:'prepared'}))return {status:'destination-unavailable'}
+    if(!residentStore.getGroup(scopeId))await residentStore.subscribe({groupId:scopeId,name:origin.conversationName??(origin.conversationType==='chat-room'?'未命名群聊':'未命名单聊')})
+    signal.throwIfAborted()
+    if(kind==='cross-channel-reply'){
+      const current=channels.resolveRouterGroupDestination(metadata.destinationName,sourceText)
+      if(current.scopeId!==scopeId)return {status:current.status??'destination-unavailable'}
+    }
+    const {result}=await command('notification.prepare',{notificationId:outboundId,routerGeneration:generation,
+      kind,taskId:null,requirementRevision:1,payload},'prepare-notification:'+outboundId)
+    void deliverNotifications();return kind==='schedule-reply'?result:{notification:{id:result.notification.id,state:result.notification.state}}
+  }
+  async function sendCrossChannel(conversationId,generation,{eventId,destination,destinationSourceId,text},exec){
+    const bound=await query('router.cross-channel-request',{conversationId,eventId,destinationSourceId})
+    const destinationSource=bound?.destinationSource??bound?.source
+    if(!hasNamedDeliveryDestination(destinationSource,destination))return {status:'destination-not-in-request'}
+    const resolved=ctx.get('channels').resolveRouterGroupDestination(destination,destinationSource.text)
+    if(!resolved.scopeId)return resolved
+    if(resolved.scopeId===conversationId)return {status:'use-origin-reply'}
+    return prepareStandaloneChannelReply({scopeId:resolved.scopeId,text,kind:'cross-channel-reply',generation,
+      outboundId:crossChannelReplyId(bound.request.effectId,resolved.scopeId),metadata:{crossChannelRequest:bound.request,destinationName:destination},signal:exec.signal,sourceText:destinationSource.text})
   }
   const correctMessage=createMessageCorrection({channels:ctx.get('channels'),query,prepareReply:prepareDirectReply,stateDirectory:ctx.get('runtimePaths').state})
   residentRouter=await (config.globalRouter===true?openGlobalRouterLifecycle:openRouterLifecycle)({ctx,store,root,settle:(args,id)=>command('router.settle',args,id),recordStage:recordResidentStage,models:()=>roleModels('router'),agentPreset:legacy.getAgentConfig().agentPreset,setupBusiness:(agentCtx,binding)=>{
     const platformPages=new Map()
     return registerResidentRouterTools(agentCtx,binding,{
-    query,command,responsibilityFor,followUpGrantActive,...binding.global?{routerSchedules}:{},correctMessage,startLookup:args=>readonlyLookups.submit(args),
+    query,command,responsibilityFor,followUpGrantActive,...binding.global?{routerSchedules,sendCrossChannel}:{},correctMessage,startLookup:args=>readonlyLookups.submit(args),
     ...binding.global?{startSelfCheck:args=>readonlyLookups.submit({...args,operationId:'self-check-review:'+hash([args.selfCheckEventId,[...args.taskIds].sort()])}),learnFromSelfCheck,continueStandaloneSelfCheck}:{},
     applyTaskAction:applyDirectTaskAction,maintainShared:shared?routerMaintainShared:undefined,importShared:shared?importReportedWorkFile:undefined,publishShared:shared?routerPublishShared:undefined,forwardShared:(source,args,exec,validate)=>routerForwardShared(source,args,binding,exec,validate),prepareReply:(args,exec)=>{if([...platformPages.values()].some(page=>page.consumed<page.total))fail('platform_task_pages_unread');return prepareDirectReply(args,exec)},
     platformQuery:async(groupId,args)=>{
@@ -1745,6 +1769,10 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
     if (notification.payload.afterNotificationId) {
       const previous = await query('notification.get', { notificationId: notification.payload.afterNotificationId })
       if (previous?.state !== 'delivered') return false
+    }
+    if(notification.kind==='cross-channel-reply'){
+      if(['unknown','starting'].includes(notification.state))return true
+      return query('router.cross-channel-source-current',{request:notification.payload.crossChannelRequest})
     }
     if(['triage-reply','router-reply','platform-reply'].includes(notification.kind)||notification.kind==='status'&&notification.payload.taskDelivery){
       const parent=notification.payload.artifact?await query('notification.get',{notificationId:notification.payload.deliveryId}):notification

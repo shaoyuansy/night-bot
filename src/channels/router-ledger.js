@@ -7,7 +7,7 @@ import {inspectionIsCurrent,taskWaitIdentity,MIN_WAIT_RECHECK_MS} from '../tasks
 import {checkArrangementRange,queryArrangementHistory} from './router-arrangement-history.js'
 import {queryTaskIndex,queryReplyHistory} from './conversation-context.js'
 import {createHash} from 'node:crypto'
-import {blockedReplyId,completionReplyId,completionResultView,currentOutcomeBinding,isOutcomeChannelSource,isTaskOutcome,outcomeOriginId,suppressChannelOutcome} from './router-task-context.js'
+import {crossChannelReplyId,hasNamedDeliveryDestination,blockedReplyId,completionReplyId,completionResultView,currentOutcomeBinding,isOutcomeChannelSource,isTaskOutcome,outcomeOriginId,suppressChannelOutcome} from './router-task-context.js'
 import {querySourceHistory,queryCurrentSource,sourceHistorySchema} from './source-history.js'
 import {normalizeRouterHandoff,recordRouterHandoff,ROUTER_HANDOFF_POLICY} from './router-handoff.js'
 import {assertConversationReply,assertNoConversationReplySecrets} from './message-safety.js'
@@ -31,6 +31,8 @@ const outcomeCandidates = `json_extract(body,'$.trackOutcome')=1 AND json_extrac
  AND (json_extract(body,'$.state')='pending' OR json_extract(body,'$.state')='consumed' AND (json_extract(body,'$.outcomeDisposition.kind')='not-reported' OR json_extract(body,'$.reuseDecisionPending')=1))`
 export const routerOutcomeInspectionIndex = `CREATE INDEX IF NOT EXISTS dynamic_router_outcome_pending_decision
  ON dynamic_router_inbox(json_extract(body,'$.state'),json_extract(body,'$.createdAt')) WHERE ${outcomeCandidates};
+CREATE INDEX IF NOT EXISTS dynamic_router_cross_channel_effect
+ ON dynamic_notifications(json_extract(body,'$.payload.crossChannelRequest.effectId')) WHERE json_extract(body,'$.kind')='cross-channel-reply';
 CREATE TABLE IF NOT EXISTS dynamic_reuse_audiences(id TEXT PRIMARY KEY,body TEXT NOT NULL CHECK(json_valid(body)));
 CREATE INDEX IF NOT EXISTS dynamic_router_reuse_task ON dynamic_tasks(json_extract(body,'$.metadata.routerReuse.key')) WHERE json_type(body,'$.metadata.routerReuse.key')='text';
 CREATE INDEX IF NOT EXISTS dynamic_router_related_task ON dynamic_tasks(json_extract(body,'$.metadata.routerRelated.key')) WHERE json_type(body,'$.metadata.routerRelated.key')='text';
@@ -509,6 +511,8 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       const notice=read('notifications',id,true),p=notice?.payload,b=p?.completionBinding??p?.blockedBinding
       if(b?.eventId===event.id&&b.taskId===task.taskId&&p.conversationId===row.conversationId&&(!p.taskDelivery||p.taskDelivery.taskId===task.taskId))return {kind:'notification-frozen',notificationId:id}
     }
+    const cross=all('dynamic_notifications',"WHERE json_extract(body,'$.kind')='cross-channel-reply' AND json_extract(body,'$.payload.crossChannelRequest.effectId')=? LIMIT 1",[event.id])[0]
+    if(cross)return {kind:'notification-frozen',notificationId:cross.id}
     const origin=sources.find(source=>source.sourceId===outcomeOriginId(task))
     if(!isOutcomeChannelSource(origin,row.conversationId)||origin.actorId!==task.ownerActorId||origin.authorizationRevoked||origin.retracted||origin.triageHold||origin.archiveRestoreHold||!latest(origin))return {kind:'channel-source-unavailable'}
     return {kind:'not-reported'}
@@ -1154,7 +1158,8 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
           const decision=matches[0], original=read('sources',row.sourceId)
           if(decision.sourceQuote!==original.text || !['handled-inline','clarification','not-assigned',...(row.directRouter?['context-only','async-query']:[])].includes(decision.outcome) || typeof decision.reason!=='string' || !decision.reason.trim())fail('ROUTER_SOURCE_DISPOSITION_INVALID')
           if(decision.outcome==='clarification' && (!Array.isArray(decision.missingInformation)||!decision.missingInformation.length||decision.missingInformation.some(value=>typeof value!=='string'||!value.trim())))fail('ROUTER_CLARIFICATION_INFORMATION_REQUIRED')
-          if(row.directRouter&&decision.outcome==='handled-inline'&&!rows('notifications').some(notice=>(notice.kind==='router-reply'||notice.kind==='status'&&notice.payload?.taskDelivery?.reportedFiles&&!notice.payload?.artifact)&&notice.payload?.replyPurpose!=='acknowledgement'&&notice.payload?.conversationId===a.conversationId&&notice.payload.sourceId===row.sourceId&&notice.payload.sourceVersion===row.messageVersion&&notice.state!=='failed'))fail('ROUTER_DIRECT_REPLY_REQUIRED')
+          if(row.directRouter&&decision.outcome==='handled-inline'&&!rows('notifications').some(notice=>(notice.kind==='router-reply'||notice.kind==='status'&&notice.payload?.taskDelivery?.reportedFiles&&!notice.payload?.artifact)&&notice.payload?.replyPurpose!=='acknowledgement'&&notice.payload?.conversationId===a.conversationId&&notice.payload.sourceId===row.sourceId&&notice.payload.sourceVersion===row.messageVersion&&notice.state!=='failed'
+            ||notice.kind==='cross-channel-reply'&&notice.payload.crossChannelRequest?.eventId===row.id&&notice.state!=='failed'))fail('ROUTER_DIRECT_REPLY_REQUIRED')
           if(decision.outcome==='async-query'){
             const lookup=typeof decision.lookupId==='string'?read('router_actions',decision.lookupId,true)?.result?.lookup:null
             if(!lookup||lookup.conversationId!==a.conversationId||lookup.sourceId!==row.sourceId||lookup.messageVersion!==row.messageVersion)fail('ROUTER_LOOKUP_RECEIPT_REQUIRED')
@@ -1249,6 +1254,8 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
     if(q.kind==='router.task-index')return queryTaskIndex(db,q,{dependenciesReady})
     if(q.kind==='router.reply-history')return queryReplyHistory(db,q)
     if(q.kind==='router.source-history')return querySourceHistory(db,q)
+    if(q.kind==='router.cross-channel-source-current')return crossChannelSourceCurrent(q.request)
+    if(q.kind==='router.cross-channel-request')return crossChannelRequest(q.conversationId,q.eventId,q.destinationSourceId)
     if(q.kind==='router.source-latest'){const source=read('sources',q.sourceId,true);return !!source&&source.groupId===q.conversationId&&source.version===q.messageVersion&&latest(source)}
     if(q.kind==='router.source-current')return queryCurrentSource(db,q)
     if(q.kind==='triage.pending')return rows('triage').filter(row=>row.state==='pending'&&(!q.conversationId||row.conversationId===q.conversationId)).map(row=>read('sources',row.sourceId)).filter(row=>!row.routed&&!row.authorizationRevoked&&!row.triageHold&&!row.archiveRestoreHold&&latest(row)).slice(0,bounded(q.limit))
@@ -1345,9 +1352,59 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       ||id!=='router-operation:'+hash([GLOBAL_ROUTER_SCOPE,JSON.stringify(['schedule-reply',row.taskEventId??row.id,p.conversationId])]))
       fail('ROUTER_SCHEDULE_REPLY_INVALID')
   }
+  function crossChannelSourceCurrent(request){
+    if(!request?.sourceId)return false
+    const source=read('sources',request.sourceId,true)
+    if(source?.version!==request.sourceVersion||!activeChannelSource(source,request.conversationId))return false
+    if(request.destinationSourceId===undefined)return true
+    const context=read('sources',request.destinationSourceId,true)
+    return context?.version===request.destinationSourceVersion&&isCrossChannelDestinationContext(context,source,request.conversationId)
+  }
+  function isCrossChannelDestinationContext(context,source,conversationId){
+    return !!activeChannelSource(context,conversationId)&&context.actorId===source.actorId&&context.sourceId!==source.sourceId
+      &&Date.parse(context.receivedAt??context.timestamp)<=Date.parse(source.receivedAt??source.timestamp)
+  }
+  function crossChannelRequest(conversationId,eventId,destinationSourceId){
+    const row=read('router_inbox',required(eventId),true)
+    if(!row||row.conversationId!==conversationId||row.state!=='pending'||row.sharedHold||row.deliveryHold||row.suppressChannelOutcome)return null
+    let sourceId,sourceVersion,effectId=row.id
+    if(row.kind==='source.message'&&row.directRouter)({sourceId,messageVersion:sourceVersion}=row)
+    else if(row.kind==='router.lookup.completed'){
+      const lookup=row.lookupResult
+      if(lookup?.state!=='completed')return null
+      sourceId=lookup.sourceId;sourceVersion=lookup.messageVersion
+    }else if(row.trackOutcome&&row.taskEventId){
+      const task=read('tasks',row.taskId,true), event=readEvent(row.taskEventId)
+      if(!outcomeBinding(task,event,conversationId)||event.suppressChannelOutcome)return null
+      sourceId=outcomeOriginId(task)
+      const source=sourceId&&read('sources',sourceId,true)
+      if(!source||source.actorId!==task.ownerActorId||!task.sourceRefs.includes(sourceId))return null
+      sourceVersion=source.version
+      effectId=event.id
+    }else return null
+    const request={conversationId,eventId,sourceId,sourceVersion,effectId}
+    if(!crossChannelSourceCurrent(request))return null
+    const source=read('sources',sourceId)
+    if(destinationSourceId===undefined)return {request,source}
+    const context=read('sources',destinationSourceId,true)
+    if(!isCrossChannelDestinationContext(context,source,conversationId))return null
+    return {request:{...request,destinationSourceId,destinationSourceVersion:context.version},source,destinationSource:context}
+  }
+  function assertCrossChannelReply(id,p,generation){
+    const request=p.crossChannelRequest,d=p.channelDestination
+    if(!request||!d)fail('ROUTER_CROSS_CHANNEL_REPLY_INVALID')
+    conversationOf({conversationId:request.conversationId,generation})
+    const current=crossChannelRequest(request.conversationId,request.eventId,request.destinationSourceId)
+    if(!current||digest(request)!==digest(current.request)||!hasNamedDeliveryDestination(current.destinationSource??current.source,p.destinationName)
+      ||p.conversationId===request.conversationId||typeof p.conversationId!=='string'||typeof p.text!=='string'||!p.text.trim()
+      ||typeof d.channelId!=='string'||typeof d.conversationId!=='string'||d.type!=='chat-room'
+      ||p.actorId||p.sourceId||p.sourceRef||p.sourceMessageId||p.replyToMessageId||p.replyToActorId||p.atAll||p.artifactFiles||p.taskDelivery
+      ||p.recipientActorIds?.length||p.completionBinding||p.blockedBinding||id!==crossChannelReplyId(request.effectId,p.conversationId))
+      fail('ROUTER_CROSS_CHANNEL_REPLY_INVALID')
+  }
   function assertReplySource({conversationId,generation,sourceId,messageVersion}) {
     conversationOf({conversationId,generation})
     sourceOf({conversationId,sourceId,messageVersion})
   }
-  return {command,query,dependenciesReady,taskEvent,taskMutation,assertReplySource,assertScheduleReply,routeSource,checkTeamOutcome,endChangedReuse,taskScope,outcomeBinding}
+  return {command,query,dependenciesReady,taskEvent,taskMutation,assertReplySource,assertScheduleReply,assertCrossChannelReply,crossChannelSourceCurrent,routeSource,checkTeamOutcome,endChangedReuse,taskScope,outcomeBinding}
 }
