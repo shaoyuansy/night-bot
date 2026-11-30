@@ -712,8 +712,5 @@ label:has(input:checked) > .model-reasoning-check { visibility: visible; }
 .channel-type-controls .board-select { flex: 1; min-width: 0; }
 .channel-type-controls .board-icon-button { border-color: var(--board-border-strong); }
 .channel-type-controls + .field-help { margin-top: 8px; }
-.conversation-row-actions { display: flex; align-items: center; min-width: 0; border-bottom: 1px solid var(--board-border); padding-inline-end: 10px; }
-.conversation-row-actions:last-child { border-bottom: 0; }
-.conversation-row-actions .conversation-row { flex: 1; min-width: 0; border-bottom: 0; }
-.conversation-row-actions .conversation-symbol { flex-shrink: 0; }
+.conversation-row .conversation-symbol { flex-shrink: 0; }
 .conversation-rename-dialog { width: min(420px, calc(100vw - 32px)); }

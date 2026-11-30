@@ -4,7 +4,7 @@ import {api, ApiError, type Conversation} from '../api';
 import {Button, IconButton} from './BoardPrimitives';
 
 export function ConversationRenameDialog({item, trigger, onClose, onSaved}: {
-  item: Conversation;
+  item: Pick<Conversation, 'id' | 'name' | 'customName'>;
   trigger: HTMLButtonElement;
   onClose: () => void;
   onSaved: () => void;
@@ -43,8 +43,8 @@ export function ConversationRenameDialog({item, trigger, onClose, onSaved}: {
   };
   return <dialog ref={dialog} className="channel-create-dialog conversation-rename-dialog" aria-labelledby={titleId}
     onCancel={event=>{event.preventDefault();if(!working.current)onClose()}}>
-    <header className="channel-create-heading"><h2 id={titleId}>重命名会话</h2>
-      <IconButton label="关闭重命名" disabled={busy} onClick={onClose}><RiCloseLine size={19}/></IconButton>
+    <header className="channel-create-heading"><h2 id={titleId}>编辑设置</h2>
+      <IconButton label="关闭编辑设置" disabled={busy} onClick={onClose}><RiCloseLine size={19}/></IconButton>
     </header>
     <form className="channel-create-body" onSubmit={submit}
       onCompositionStart={()=>{composing.current=true}} onCompositionEnd={()=>{composing.current=false}}
@@ -52,13 +52,12 @@ export function ConversationRenameDialog({item, trigger, onClose, onSaved}: {
       <div className="channel-create-field">
         <label htmlFor={fieldId}>会话名称</label>
         <input ref={input} id={fieldId} value={name} maxLength={80} autoFocus disabled={busy} autoComplete="off"
-          aria-describedby={fieldId+'-help'+(error?' '+fieldId+'-error':'')}
+          aria-describedby={error?fieldId+'-error':undefined}
           onChange={event=>{setName(event.target.value);if(!stale)setError('')}} />
-        <p className="field-help" id={fieldId+'-help'}>只改控制台显示名称，不会修改渠道里的名称。</p>
         {error&&<p className="field-error" role="alert" id={fieldId+'-error'}>{error}</p>}
       </div>
       <div className="channel-create-actions">
-        <Button type="submit" variant="primary" busy={busy} disabled={stale}>保存名称</Button>
+        <Button type="submit" variant="primary" busy={busy} disabled={stale}>保存</Button>
         <Button variant="ghost" disabled={busy} onClick={onClose}>取消</Button>
       </div>
     </form>

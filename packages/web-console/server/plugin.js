@@ -126,10 +126,11 @@ export async function createWebConsole({channels, paths, config, getApplication,
     const configuration = getChannelConfiguration()
     return configuredChannels(app, channels, configuration ? await configuration.read() : undefined)
   }
+  const webConversationGroup = id => channels.identity({type: 'chat', channelId, senderId, conversationId: id, messageId: 'session-view', text: 'session-view'}).sessionId
   const chatContext = id => {
     const chat = ledger.chat(identifier(id))
     if (!chat) fail('CHAT_NOT_FOUND', 404)
-    const conversationId = channels.identity({type: 'chat', channelId, senderId, conversationId: id, messageId: 'session-view', text: 'session-view'}).sessionId
+    const conversationId = webConversationGroup(id)
     return {chat, conversationId}
   }
   const executionContext = (kind, id) => {
@@ -389,7 +390,8 @@ export async function createWebConsole({channels, paths, config, getApplication,
       if (!valid(name)||expectedName!==null&&!valid(expectedName)) fail('CONVERSATION_NAME_INVALID')
       const protectedValues=await historySecrets()
       if(visibleText(name,protectedValues,{maxLength:80}).text!==name)fail('CONVERSATION_NAME_INVALID')
-      executionContext('conversations',id)
+      // The authenticated Web identity can rename its default chat before it has any messages.
+      if(id!==webConversationGroup(ledger.canonical()))executionContext('conversations',id)
       ledger.renameConversation(id,name,expectedName)
       return send(response,200,{id,name})
     }
@@ -564,7 +566,10 @@ export async function createWebConsole({channels, paths, config, getApplication,
       }, channels))
     }
     if (request.method === 'GET' && path === '/api/recent-conversations') return send(response, 200, recentConversations(application(), channels, ledger, channelId, page(url.searchParams)))
-    if (request.method === 'GET' && path === '/api/chat-current') return send(response, 200, {conversationId: ledger.canonical()})
+    if (request.method === 'GET' && path === '/api/chat-current') {
+      const conversationId=ledger.canonical(),groupId=webConversationGroup(conversationId)
+      return send(response, 200, {conversationId,groupId,channelId,customName:ledger.conversationName(groupId)})
+    }
     if (request.method === 'GET' && path === '/api/chat') return send(response, 200, ledger.chats(page(url.searchParams)))
     const conversationTasks = /^\/api\/conversations\/([^/]+)\/tasks$/.exec(path)
     if (request.method === 'GET' && conversationTasks) {

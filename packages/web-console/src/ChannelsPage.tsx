@@ -1,8 +1,8 @@
 import {BoardSelect} from './components/BoardSelect';
 import {ReadErrorScope, ReadErrorOutlet, ReadErrorVisibility} from './components/ReadErrors';
 import { useEffect, useLayoutEffect, useId, useRef, useState, type FormEvent, type Ref } from 'react';
-import { RiChat3Line, RiGroupLine, RiArrowRightLine, RiGlobalLine, RiAddLine, RiCloseLine, RiCheckboxCircleFill, RiErrorWarningLine, RiQuestionLine, RiPencilLine, RiRefreshLine } from '@remixicon/react';
-import { api, ApiError, type Channel, type ChannelSettings, type Conversation, type DingtalkChannelCreated, type DingtalkChannelDetail, type DingtalkChannelEdit, type DingtalkChannelInput, type DingtalkChannelUpdated, type Message } from './api';
+import { RiChat3Line, RiGroupLine, RiArrowRightLine, RiGlobalLine, RiAddLine, RiCloseLine, RiCheckboxCircleFill, RiErrorWarningLine, RiQuestionLine, RiRefreshLine } from '@remixicon/react';
+import { api, ApiError, type Channel, type ChannelSettings, type Conversation, type CurrentWebConversation, type DingtalkChannelCreated, type DingtalkChannelDetail, type DingtalkChannelEdit, type DingtalkChannelInput, type DingtalkChannelUpdated, type Message } from './api';
 import { useResource } from './hooks';
 import { useChannelMessages } from './useChannelMessages';
 import { channelHealthPresentation, channelRecoveryError } from './channel-health';
@@ -324,8 +324,9 @@ export default function ChannelsPage({ id, onConversationRenamed }: { id?: strin
   const endpoint = id ? `/conversations/${encodeURIComponent(id)}` : null;
   const channels = useResource<{ items: Channel[] }>('/channels', 10000);
   const conversations = useResource<{ items: Conversation[] }>('/conversations', 5000);
+  const currentWeb = useResource<CurrentWebConversation>(id ? null : '/chat-current');
   const [search, setSearch] = useState('');
-  const [rename,setRename]=useState<{item:Conversation;trigger:HTMLButtonElement}|null>(null);
+  const [rename,setRename]=useState<{item:Pick<Conversation, 'id' | 'name' | 'customName'>;trigger:HTMLButtonElement}|null>(null);
   const [channel, setChannel] = useState('');
   const addChannelTrigger = useRef<HTMLButtonElement>(null);
   const [removalRequest, setRemovalRequest] = useState<ChannelRemovalRequest | null>(null), [channelFeedback, setChannelFeedback] = useState<ActionFeedback | null>(null);
@@ -340,39 +341,47 @@ export default function ChannelsPage({ id, onConversationRenamed }: { id?: strin
   </ConversationFrame>;
   return <div className="page-content channels-page">
     {rename&&<ConversationRenameDialog item={rename.item} trigger={rename.trigger}
-      onClose={()=>{setRename(null);conversations.refresh()}}
-      onSaved={()=>{setRename(null);conversations.refresh();onConversationRenamed()}}/>}
+      onClose={()=>{setRename(null);currentWeb.refresh()}}
+      onSaved={()=>{setRename(null);currentWeb.refresh();conversations.refresh();onConversationRenamed()}}/>}
     {channelFeedback && <ActionNotification feedback={channelFeedback} onDismiss={() => setChannelFeedback(null)} />}
     <ChannelRemovalDialog focusAfterRemoval={() => addChannelTrigger.current?.focus({ preventScroll: true })} request={removalRequest} onDismiss={() => setRemovalRequest(null)} onChanged={message => { setChannelFeedback({ title: '渠道配置已更新', description: message }); if (channel === removalRequest?.item.channelId) setChannel(''); channels.refresh(); conversations.refresh(); }} />
     <ChannelIngressDialog focusFallback={() => addChannelTrigger.current?.focus({ preventScroll: true })} request={ingressRequest} onDismiss={() => setIngressRequest(null)} onChanged={message => { setChannelFeedback(message); channels.refresh(); }}
       onPending={(channelId, pending) => setPendingIngress(previous => { const next = new Set(previous); if (pending) next.add(channelId); else next.delete(channelId); return next; })} />
     {channels.error && <Notice error={channels.error} onRetry={channels.refresh} stale={!!channels.data} />}
     {!channels.data && channels.loading ? <Loading /> : !channels.data && channels.error ? null : null}
-    <div className="channel-cards">{channels.data?.items.map(item => <div className={`channel-card${channel === item.channelId ? ' selected' : ''}`} key={item.channelId}>
+    <div className="channel-cards">{channels.data?.items.map(item => {
+      const isWeb = item.type === 'web-console', current = currentWeb.data;
+      const webTarget = isWeb && current?.channelId === item.channelId ? current : undefined;
+      const name = webTarget?.customName || item.name || item.channelId;
+      return <div className={`channel-card${channel === item.channelId ? ' selected' : ''}`} key={item.channelId}>
       <button type="button" className="channel-card-select" aria-pressed={channel === item.channelId} onClick={() => setChannel(channel === item.channelId ? '' : item.channelId)}>
         <span className="sr-only">查看渠道会话：</span>
         <span className="channel-card-heading"><span aria-hidden="true" className={`channel-symbol ${item.type === 'dingtalk-dws' ? 'dingtalk' : ''}`}><RiGlobalLine size={21} /></span>
-          <span className="channel-card-identity"><strong>{item.name || item.channelId}</strong><span>{channelTypeLabel(item)}</span></span>
+          <span className="channel-card-identity"><strong>{name}</strong><span>{channelTypeLabel(item)}</span></span>
           <ChannelCardTag item={item} />
         </span>
         <span className="channel-card-bottom"><ChannelCardHealth item={item} /></span>
         {channelRecoveryError(item.runningErrorCode ?? item.errorCode) && <span className="channel-card-error">{channelRecoveryError(item.runningErrorCode ?? item.errorCode)}</span>}
-      </button>{(item.type === 'dingtalk-dws' || (item.type !== 'web-console' && item.savedVersion)) && <div className="channel-card-actions">{item.type === 'dingtalk-dws'
+      </button>{(isWeb || item.type === 'dingtalk-dws' || item.savedVersion) && <div className="channel-card-actions">{isWeb
+        ? <ActionMenu label={`渠道操作：${item.channelId}`} actions={[{
+          label: '编辑设置', disabled: !webTarget || !!currentWeb.error,
+          description: currentWeb.error ? '会话设置暂不可用。' : undefined,
+          onSelect: trigger => { if (webTarget && trigger) setRename({item:{id:webTarget.groupId,name,customName:webTarget.customName},trigger}); },
+        }]} />
+        : item.type === 'dingtalk-dws'
         ? <ChannelConfiguration channelId={item.channelId} channelStatus={item} onSaved={channels.refresh} onDelete={trigger => setRemovalRequest({ item, trigger })} onIngress={trigger => setIngressRequest({ item, trigger })} ingressPending={pendingIngress.has(item.channelId)} />
         : <ActionMenu label={`渠道操作：${item.channelId}`} actions={[
           { label: pendingIngress.has(item.channelId) ? '核对接收状态' : ingressAction(item), disabled: !pendingIngress.has(item.channelId) && !!ingressUnavailable(item), description: pendingIngress.has(item.channelId) ? '上次操作结果未确认，只读核对后才能继续。' : ingressUnavailable(item), onSelect: trigger => setIngressRequest({ item, trigger }) },
           { label: '删除渠道', danger: true, onSelect: trigger => setRemovalRequest({ item, trigger }) }]} />}</div>}
-    </div>)}<ChannelConfiguration addTriggerRef={addChannelTrigger} onSaved={channels.refresh} /></div>
+    </div>;})}<ChannelConfiguration addTriggerRef={addChannelTrigger} onSaved={channels.refresh} /></div>
     <div className="section-heading"><div><h2>渠道会话 <span>{!conversations.data ? '—' : items.length}</span></h2>{channel && <Badge>{channel}</Badge>}</div><Search value={search} onChange={setSearch} label="搜索会话" /></div>
     {conversations.error && <Notice error={conversations.error} onRetry={conversations.refresh} stale={!!conversations.data} />}
     {!conversations.data && conversations.loading ? <Loading /> : !conversations.data && conversations.error ? null : !items.length ? <EmptyState title={search || channel ? '没有匹配的会话' : '等待第一条消息'} action={(search || channel) ? <Button variant="secondary" onClick={() => { setSearch(''); setChannel(''); }}>清除筛选</Button> : undefined} /> :
-    <div className="conversation-list">{items.map(item => <div className="conversation-row-actions" key={item.id}>
-      <a href={`#/channels/${encodeURIComponent(item.id)}`} className="conversation-row">
+    <div className="conversation-list">{items.map(item =>
+      <a key={item.id} href={`#/channels/${encodeURIComponent(item.id)}`} className="conversation-row">
         <span className="conversation-symbol">{item.type === 'chat-room' ? <RiGroupLine size={21} /> : <RiChat3Line size={21} />}</span>
         <div><strong>{item.name || '未命名会话'}</strong><span>{item.channelId} · {conversationType(item.type)}</span></div>
         <RiArrowRightLine size={18} />
-      </a>
-      <IconButton label={`重命名会话：${item.name || '未命名会话'}`} aria-haspopup="dialog" onClick={event=>setRename({item,trigger:event.currentTarget})}><RiPencilLine size={17}/></IconButton>
-    </div>)}</div>}
+      </a>)}</div>}
   </div>;
 }

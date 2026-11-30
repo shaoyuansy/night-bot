@@ -59,6 +59,7 @@ export interface DingtalkChannelUpdated {
 }
 export interface Conversation { id: string; name: string; customName?: string | null; channelId: string; type: string; updatedAt?: string }
 export interface RecentConversation { id: string; title: string; updatedAt: string; kind: 'web' | 'channel' }
+export interface CurrentWebConversation { conversationId: string; groupId: string; channelId: string; customName: string | null }
 export interface ChatSummary { id: string; title: string; updatedAt: string; status: string }
 export interface MessageSource { sessionId: string; entryId: string; callId?: string }
 export interface MessageBodyPage { messageId: string; text: string; offset: number; nextOffset: number | null; total: number; revision: string; source: MessageSource; redacted: boolean }

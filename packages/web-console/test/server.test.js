@@ -1732,3 +1732,26 @@ test('conversation display name is authenticated, conflict-safe, and durable wit
   assert.equal((await f.fetchApi('/api/conversations')).body.items[0].name,'项目对接');
   assert.deepEqual(f.received,[]);
 });
+
+test('the default Web conversation can be renamed before the first message without creating another chat', async t => {
+  const f=await fixture(t), currentPath='/api/chat-current'
+  assert.equal((await f.fetchApi(currentPath)).status,401)
+  await f.login()
+  const initial=(await f.fetchApi(currentPath)).body
+  assert.equal(initial.customName,null)
+  const write=(id,body)=>f.fetchApi('/api/conversations/'+encodeURIComponent(id)+'/name',{method:'PATCH',body})
+  assert.equal((await write('other-chat',{name:'测试',expectedName:null})).status,404)
+  assert.equal((await write(initial.groupId,{name:'我的 Web 对话',expectedName:null})).status,200)
+  assert.equal((await write(initial.groupId,{name:'不覆盖',expectedName:null})).status,409)
+  assert.deepEqual((await f.fetchApi(currentPath)).body,{...initial,customName:'我的 Web 对话'})
+  assert.equal((await f.fetchApi('/api/chat')).body.total,0)
+  assert.deepEqual(f.received,[])
+  await f.restart();await f.login()
+  assert.deepEqual((await f.fetchApi(currentPath)).body,{...initial,customName:'我的 Web 对话'})
+  const first=await f.fetchApi('/api/chat',{method:'POST',body:{requestId:'first-after-rename',text:'第一条消息'}})
+  assert.equal(first.status,202)
+  assert.equal(first.body.conversationId,initial.conversationId)
+  assert.equal(first.body.groupId,initial.groupId)
+  const recent=(await f.fetchApi('/api/recent-conversations')).body.items.find(row=>row.kind==='web')
+  assert.equal(recent.title,'我的 Web 对话')
+});
