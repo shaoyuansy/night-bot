@@ -182,13 +182,22 @@ test('unspecified reasoning delegates to official SDK initialization for a high-
 })
 
 const diagnosticBody=entry=>JSON.parse(entry.slice('NIGHT_MODEL_REQUEST_FAILED '.length))
-test('Anthropic overflow diagnostics record the actual outbound shape without its content',async t=>{
- let wire
+test('Anthropic success and overflow diagnostics record the actual outbound shape without its content',async t=>{
+ let wire,success=false
  const base=await serverFixture(t,async(req,res)=>{
   let body='';for await(const chunk of req)body+=chunk
   const {messages,system,tools}=JSON.parse(body)
   const bytes=value=>Buffer.byteLength(JSON.stringify(value))
   wire={bodyBytes:Buffer.byteLength(body),messageCount:messages.length,messagesBytes:bytes(messages),systemBytes:bytes(system),toolsBytes:bytes(tools)}
+  if(success){
+   res.writeHead(200,{'content-type':'text/event-stream'})
+   const events=[
+    {type:'message_start',message:{id:'m1',type:'message',role:'assistant',model:'m',content:[],usage:{input_tokens:42,cache_read_input_tokens:128,cache_creation_input_tokens:16,output_tokens:0}}},
+    {type:'message_delta',delta:{stop_reason:'end_turn',stop_sequence:null},usage:{output_tokens:1}},
+    {type:'message_stop'},
+   ]
+   return res.end(events.map(e=>`event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join(''))
+  }
   res.writeHead(400,{'content-type':'application/json'})
   res.end(JSON.stringify({type:'error',error:{type:'invalid_request_error',message:'prompt is too long: 274574 tokens > 272000 maximum'}}))
  })
@@ -196,7 +205,7 @@ test('Anthropic overflow diagnostics record the actual outbound shape without it
  const output=[]
  const write=process.stderr.write
  t.mock.method(process.stderr,'write',function(chunk,...args){
-  if(String(chunk).startsWith('NIGHT_MODEL_REQUEST_FAILED ')){output.push(String(chunk));return true}
+  if(/^NIGHT_MODEL_REQUEST_(FAILED|SUCCEEDED) /.test(String(chunk))){output.push(String(chunk));return true}
   return write.call(this,chunk,...args)
  })
  const profiles=resolvePiProfiles({fixture:{api:'anthropic-messages',baseURL:base,apiKeyEnv:'FIXTURE_KEY',models:[{id:'m'}]}},{deferred:true})
@@ -208,7 +217,15 @@ test('Anthropic overflow diagnostics record the actual outbound shape without it
  const record=diagnosticBody(f.diagnostics.at(-1))
  assert.deepEqual(record.requestShape,wire)
  assert.equal(record.upstreamInputTokens,274574);assert.equal(record.upstreamInputLimit,272000)
- assert.doesNotMatch(f.diagnostics.at(-1),/fixture-(system|user|tool)-private/)
+ success=true
+ await r.modelRuntime.streamSimple(r.model,{systemPrompt:'fixture-system-private',messages:[{role:'user',content:'fixture-user-private',timestamp:1}],tools:[{name:'fixture_tool',description:'fixture-tool-private',parameters:{type:'object',properties:{}}}]},{...r.requestOptions,sessionId:'fixture-session'}).result()
+ assert.equal(output.length,2)
+ assert.match(output[1],/^NIGHT_MODEL_REQUEST_SUCCEEDED /)
+ const succeeded=JSON.parse(output[1].slice('NIGHT_MODEL_REQUEST_SUCCEEDED '.length))
+ assert.deepEqual(succeeded.requestShape,wire)
+ assert.deepEqual(succeeded.inputUsage,{input:42,cacheRead:128,cacheWrite:16})
+ assert.equal(succeeded.sessionId,'fixture-session')
+ assert.doesNotMatch(output.join(''),/fixture-(system|user|tool)-private|private-fixture-key/)
 })
 test('real HTTP timeout records a correlatable, privacy-safe failed attempt across the SDK',async t=>{
  const seen=[]

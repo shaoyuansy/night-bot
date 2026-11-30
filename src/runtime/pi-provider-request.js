@@ -82,8 +82,15 @@ export function providerRequestDiagnostics(model,options,log){
    }
   },
   record(result,extra={}){
-   if(result?.stopReason!=='error')return
    try{
+    if(result?.stopReason!=='error'){
+     if(requestShape&&status>=200&&status<300&&['stop','length','toolUse'].includes(result?.stopReason)){
+      const {input,cacheRead,cacheWrite}=result.usage??{}
+      const inputUsage=Object.fromEntries(Object.entries({input,cacheRead,cacheWrite}).filter(([,value])=>Number.isSafeInteger(value)&&value>=0))
+      log?.('NIGHT_MODEL_REQUEST_SUCCEEDED '+JSON.stringify(details({requestShape,inputUsage})))
+     }
+     return
+    }
     const overflow=result.errorMessage?.match(/prompt is too long: (\d+) tokens > (\d+) maximum/i)
     const record=details({firstOutput,failureCode:classifyPiFailure(result,model.contextWindow)?.code,...overflow?{requestShape,upstreamInputTokens:Number(overflow[1]),upstreamInputLimit:Number(overflow[2])}:{},...extra})
     log?.('NIGHT_MODEL_REQUEST_FAILED '+JSON.stringify(record))

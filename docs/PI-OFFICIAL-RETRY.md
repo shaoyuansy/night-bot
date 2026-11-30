@@ -39,9 +39,9 @@ Pi 按官方错误分类判断是否重试，不使用 Night 旧 failure-code �
 
 ## 排查模型请求超时或超限
 
-Bot 进程标准错误（容器日志）中的 `NIGHT_MODEL_REQUEST_FAILED` 是一条失败的模型请求记录，不代表任务已中断。用会话 ID 和时间对照任务的中断记录；同一会话在重试后成功时不会写入任务中断。每次逻辑请求生成一个 `requestId`，发出时随 `X-Night-Request-Id` 请求头传递。网关保留此头时可直接查；如果响应返回了可用的 `X-Request-Id` 或 `Request-Id`，也会记为 `upstreamRequestId`。支持 HTTP 观测的三个协议还会记录底层 HTTP 发起次数、可见响应状态和可识别的传输错误码。日志不复制请求、响应正文、URL 或鉴权信息。
+Bot 进程标准错误（UAT 部署重定向到 `data/logs/service.log`）中的 `NIGHT_MODEL_REQUEST_FAILED` 是一条失败的模型请求记录，不代表任务已中断。用会话 ID 和时间对照任务的中断记录；同一会话在重试后成功时不会写入任务中断。每次逻辑请求生成一个 `requestId`，发出时随 `X-Night-Request-Id` 请求头传递。网关保留此头时可直接查；如果响应返回了可用的 `X-Request-Id` 或 `Request-Id`，也会记为 `upstreamRequestId`。支持 HTTP 观测的三个协议还会记录底层 HTTP 发起次数、可见响应状态和可识别的传输错误码。日志不复制请求、响应正文、URL 或鉴权信息。
 
-Anthropic 协议返回 `prompt is too long` 时，失败日志额外记录接口报出的输入 token 数和上限。若 HTTP 请求体可见，还会记录实际出站请求的总字节数、消息条数，以及消息、系统提示和工具定义各自的序列化字节数。这些字节数不能当作供应商分词结果。
+Anthropic 协议返回 `prompt is too long` 时，失败日志额外记录接口报出的输入 token 数和上限。若 HTTP 请求体可见，还会记录实际出站请求的总字节数、消息条数，以及消息、系统提示和工具定义各自的序列化字节数。可观测到 HTTP 请求体与成功响应的 Anthropic 请求也会记录 `NIGHT_MODEL_REQUEST_SUCCEEDED`，包含同口径出站统计及接口返回的未缓存输入、缓存读取和缓存写入 token 数（`inputUsage`）。按会话 ID 对照成功与超限请求。字节数不能当作供应商分词结果。
 
 `elapsedMs` 是 Bot 侧这次逻辑请求的用时，不是网关排队或上游推理耗时。没有观测到 HTTP 响应时，不据此判断是哪一层超时；若只有旧版的 `Request timed out.`，又没有同一时段的网关记录，则根因仍未知。Bot 自己的流空闲超时也走 Pi 配置的有限重试；用户取消和关停不当作超时重试。
 
