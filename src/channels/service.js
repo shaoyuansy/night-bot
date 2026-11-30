@@ -34,9 +34,9 @@ export default class Channels extends Service {
     return {scopeId:id,channelId:context.channelId,channelName:typeof name==='string'&&name.trim()?name.trim().slice(0,256):context.channelId,
       conversationId:context.conversationId,conversationType:context.type,...context.conversationName?{conversationName:context.conversationName}:{}}
   }
-  routerDeliveryTarget(id){
+  routerDeliveryTarget(id,{allowDisconnected=false}={}){
     const context=this.groupContext(id)
-    if(!context||!this.transports.has(context.channelId))return
+    if(!context||!allowDisconnected&&!this.transports.has(context.channelId))return
     try{this.assertGroupTarget(id)}catch{return}
     const actorId=context.type==='chat'?this.privateScopeActor(context,id):undefined
     if(context.type==='chat'&&!actorId)return
@@ -46,7 +46,7 @@ export default class Channels extends Service {
   routerDeliveryTargets(){
     return [...this.contexts.keys()].filter(id=>this.routerDeliveryTarget(id)).map(id=>this.routerOrigin(id))
   }
-  resolveRouterGroupDestination(name,sourceText){
+  resolveRouterGroupDestination(name,sourceText,{allowDisconnected=false}={}){
     const match=normalizeDeliveryDestination(name)
     if(!match)return {status:'destination-unavailable'}
     // Resolve before checking connectivity: a disabled or paused namesake must
@@ -62,7 +62,7 @@ export default class Channels extends Service {
       return other.length>match.length&&other.includes(match)&&request.includes(other)
     }))
     if(moreSpecific)return {status:'ambiguous'}
-    return this.routerDeliveryTarget(candidate.scopeId)?{scopeId:candidate.scopeId}:{status:'destination-unavailable'}
+    return this.routerDeliveryTarget(candidate.scopeId,{allowDisconnected})?{scopeId:candidate.scopeId}:{status:'destination-unavailable'}
   }
   responsibility(){return undefined}
   replySurface(id){return this.transports.get(this.contexts.get(id)?.channelId)?.capabilities?.replySurface}

@@ -91,7 +91,7 @@ export function mountScopedRouterTools(ctx,setupBusiness,active){
   memory?.bindRecallSources(scopeOf(ctx),actor=>snapshot()?.recall?.(actor)??[])
 }
 
-export function openGlobalRouterLifecycle({ctx,store,root,models,setupBusiness,agentPreset='night-bot',recordStage}){
+export function openGlobalRouterLifecycle({ctx,store,root,models,setupBusiness,outcomeAssessment,agentPreset='night-bot',recordStage}){
   const agents=ctx.get('agents'), persistence=ctx.get('sessionPersistence')
   const query=(kind,args={})=>store.query({kind,...args})
   const command=(kind,args,id)=>store.command({kind,args,id:id??kind+':'+hash(args)})
@@ -157,16 +157,24 @@ export function openGlobalRouterLifecycle({ctx,store,root,models,setupBusiness,a
       expectedGeneration:row?.generation??null,eventIds:[...new Set(handled)]})).result.conversation
   }
 
-  async function resumeInterrupted(owner,row,inbox,admitted){
+  async function resumeInterrupted(owner){
     const branch=owner.session.sessionManager.getBranch()
     const input=branch.findLast(entry=>entry.customType==='night.business-input')
     const packet=owner.agent.admission.lookupPacket(input?.details?.packetId)
     const tail=branch.findLast(entry=>entry.type==='message'||entry.customType==='night.business-input')
-    if(!packet||packet.source.conversationId!==row.id||packet.source.kind!=='conversation-router'
-      ||packet.source.generation!==row.generation||owner.agent.admission.status(packet.id)!=='admitted'
+    if(!packet||packet.source.kind!=='conversation-router'||owner.agent.admission.status(packet.id)!=='admitted'
       ||!tail||tail.id!==input.id&&tail.message?.stopReason!=='aborted')return false
-    const batch=admitted.filter(event=>packet.source.eventIds.includes(event.id))
-    if(!isDeepStrictEqual(batch.map(event=>event.id),packet.source.eventIds)||!matchesRouterPacket(owner,routerPacketViews(row,batch),packet))return false
+    const conversationId=packet.source.conversationId
+    try{ctx.get('channels').assertGroupTarget(conversationId)}catch{return false}
+    const row=await query('router.get',{conversationId})
+    if(!row||row.phase!=='active'||row.sharedSessionId!==GLOBAL_ROUTER_SESSION||packet.source.generation!==row.generation)return false
+    // Recovery follows the exact durable packet, not the first inbox page.
+    const available=await query('router.inbox',{conversationId:row.id,eventIds:packet.source.eventIds,deliverable:true})
+    const byId=new Map(available.map(event=>[event.id,event]))
+    const batch=packet.source.eventIds.map(id=>byId.get(id))
+    if(!batch.length||batch.some(event=>!event||event.reviewedPacketIds?.includes(packet.id)))return false
+    if(batch.length===1&&await reconcileAssessedOutcome(row,batch[0]))return true
+    if(!matchesRouterPacket(owner,routerPacketViews(row,batch),packet))return false
     // Resume Pi's exact committed checkpoint. Never replay uncertain tools or
     // reuse a checkpoint after another channel has advanced the shared leaf.
     try{await owner.checkRouterBatch({packet,failedEntryId:tail.id})}
@@ -239,10 +247,26 @@ export function openGlobalRouterLifecycle({ctx,store,root,models,setupBusiness,a
     return true
   }
 
+  async function reconcileAssessedOutcome(row,event){
+    if(!outcomeAssessment||!event.outcomeAssessment)return false
+    const effectId=event.assessmentNotificationId??event.assessmentActionReceipt
+    if(!effectId)return false
+    // The committed outbox or task action is enough to settle the exact item.
+    // Recovery does not rerun the model, dispatch work, or send a message.
+    const receipt=await command('router.assessment.reconcile',{conversationId:row.id,generation:row.generation,
+      sessionId:GLOBAL_ROUTER_SESSION,eventId:event.id,effectId},'router-assessment-reconcile:'+hash([event.id,effectId,row.generation]))
+    return receipt.result.settled
+  }
+
+  async function recoverAssessedOutcome(row,event,packetId){
+    if(!outcomeAssessment||!event.outcomeAssessment)return false
+    if(await reconcileAssessedOutcome(row,event))return true
+    return outcomeAssessment.retryStalePacket(row.id,row.generation,GLOBAL_ROUTER_SESSION,event,packetId)
+  }
+
   async function drain(conversationId){
     check();ctx.get('channels').assertGroupTarget(conversationId)
-    const owner=await open(),row=await adopt(conversationId)
-    let inbox=await query('router.inbox',{conversationId,limit:30,deliverable:true})
+    const owner=await open()
     const pending=pendingBusinessInputs(owner.agent)[0]
     if(pending&&pending.source.conversationId!==conversationId){
       // A crash may leave just the durable enqueue. It has not entered Pi.
@@ -253,6 +277,19 @@ export function openGlobalRouterLifecycle({ctx,store,root,models,setupBusiness,a
       else if(!requests.has(pending.source.conversationId))schedule(pending.source.conversationId).catch(()=>failedPending.add(pending.id))
       return true
     }
+    // Process the latest safe checkpoint before admitting any channel's next
+    // input. Startup work (including self-check) can arrive in any order.
+    if(!pending&&await resumeInterrupted(owner))return true
+    const row=await adopt(conversationId)
+    let page, inbox
+    if(outcomeAssessment&&pending?.source.kind==='conversation-router'){
+      const deliverable=await query('router.inbox',{conversationId,eventIds:pending.source.eventIds,deliverable:true})
+      const byId=new Map(deliverable.map(event=>[event.id,event]))
+      inbox=pending.source.eventIds.map(id=>byId.get(id)).filter(Boolean)
+    }else if(outcomeAssessment){
+      page=await query('router.inbox-page',{conversationId})
+      inbox=page.events
+    }else inbox=await query('router.inbox',{conversationId,limit:30,deliverable:true})
     if(pending?.source.kind==='conversation-router-held-review'||!pending&&!inbox.length){
       const latest=owner.session.sessionManager.getBranch().findLast(entry=>entry.customType==='night.business-input')
       const candidate=await query('router.held-review.next',{conversationId,...pending?{eventId:pending.source.eventId,includeReviewed:true}:{}})
@@ -272,15 +309,36 @@ export function openGlobalRouterLifecycle({ctx,store,root,models,setupBusiness,a
       &&entry.details?.source?.conversationId===conversationId&&entry.details.source.kind==='conversation-router'){
       for(const id of entry.details.source.eventIds??[])packetOf.set(id,entry.details.packetId)
     }
-    const alreadyAdmitted=inbox.filter(event=>packetOf.has(event.id)&&!event.reviewedPacketIds?.includes(packetOf.get(event.id)))
-    if(alreadyAdmitted.length){
-      if(!pending&&await resumeInterrupted(owner,row,inbox,alreadyAdmitted))return true
-      const eventIds=alreadyAdmitted.map(event=>event.id)
-      for(const packetId of new Set(eventIds.map(id=>packetOf.get(id))))await command('router.shared.hold',{conversationId,sessionId:GLOBAL_ROUTER_SESSION,packetId,eventIds:eventIds.filter(id=>packetOf.get(id)===packetId)})
-      inbox=inbox.filter(event=>!eventIds.includes(event.id))
-      errors.set(conversationId,fail('ROUTER_ADMITTED_BATCH_REVIEW_REQUIRED'))
+    let handledAdmitted=false
+    async function excludeAdmitted(events){
+      const admitted=events.filter(event=>packetOf.has(event.id)&&!event.reviewedPacketIds?.includes(packetOf.get(event.id)))
+      if(!admitted.length)return events
+      handledAdmitted=true
+      const holds=[]
+      for(const event of admitted){
+        if(!pending&&await recoverAssessedOutcome(row,event,packetOf.get(event.id)))continue
+        holds.push(event.id)
+      }
+      for(const packetId of new Set(holds.map(id=>packetOf.get(id))))await command('router.shared.hold',{conversationId,sessionId:GLOBAL_ROUTER_SESSION,packetId,eventIds:holds.filter(id=>packetOf.get(id)===packetId)})
+      if(holds.length)errors.set(conversationId,fail('ROUTER_ADMITTED_BATCH_REVIEW_REQUIRED'))
+      const ids=new Set(admitted.map(event=>event.id))
+      return events.filter(event=>!ids.has(event.id))
     }
-    if(!inbox.length){if(pending)await owner.retireGlobalRouterPending(pending.id);return alreadyAdmitted.length>0}
+    inbox=await excludeAdmitted(inbox)
+    if(outcomeAssessment&&!pending){
+      const ready=[]
+      for(;;){
+        for(const event of inbox){
+          if(await outcomeAssessment.ready(conversationId,event))ready.push(event)
+          if(ready.length===30)break
+        }
+        if(!page?.next||ready.length>=30)break
+        page=await query('router.inbox-page',{conversationId,after:page.next})
+        inbox=await excludeAdmitted(page.events)
+      }
+      inbox=[...ready.filter(event=>event.kind==='source.message'),...ready.filter(event=>event.kind!=='source.message')]
+    }
+    if(!inbox.length){if(pending)await owner.retireGlobalRouterPending(pending.id);return handledAdmitted}
     let batch=routerModelBatch(row,inbox),packet=freshRouterPacket(routerPacketViews(row,batch)[0],id=>owner.agent.admission.status(id))
     if(pending){
       batch=inbox.filter(event=>pending.source.eventIds.includes(event.id))
@@ -305,7 +363,12 @@ export function openGlobalRouterLifecycle({ctx,store,root,models,setupBusiness,a
     check()
     const unreconciled=(await query('router.batch-events',{conversationId,eventIds:batch.map(event=>event.id)})).filter(event=>event.state==='pending')
     if(unreconciled.length){
-      const ids=unreconciled.map(event=>event.id)
+      const ids=[]
+      for(const event of unreconciled){
+        if(await recoverAssessedOutcome(row,event,packet.id))continue
+        ids.push(event.id)
+      }
+      if(!ids.length)return true
       if(owner.agent.admission.status(packet.id)==='admitted'){
         await command('router.shared.hold',{conversationId,sessionId:GLOBAL_ROUTER_SESSION,packetId:packet.id,eventIds:ids})
         errors.set(conversationId,fail('ROUTER_ADMITTED_BATCH_REVIEW_REQUIRED'))

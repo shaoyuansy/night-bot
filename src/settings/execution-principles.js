@@ -60,3 +60,9 @@ export const readExecutionPrinciples=paths=>readPrinciples(paths,'execution')
 export const saveExecutionPrinciples=(paths,body)=>savePrinciples(paths,'execution',body)
 export const readRouterPrinciples=paths=>readPrinciples(paths,'router')
 export const saveRouterPrinciples=(paths,body)=>savePrinciples(paths,'router',body)
+
+// Linearize a short durable commit with edits, not model inference or delivery.
+export const withRouterPrinciplesVersion=(paths,commit)=>withLock(lockOf(paths,'router'),async()=>{
+ const {version}=await readSnapshot(paths,'router')
+ return commit(version)
+})

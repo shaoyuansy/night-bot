@@ -1,4 +1,6 @@
-import {crossChannelReplyId,hasNamedDeliveryDestination} from '../../src/channels/router-task-context.js'
+import {withRouterPrinciplesVersion} from '../../src/settings/execution-principles.js'
+import {createRouterOutcomeAssessment} from '../../src/channels/router-outcome-assessment.js'
+import {crossChannelReplyId,reassessedReplyId,hasNamedDeliveryDestination} from '../../src/channels/router-task-context.js'
 import {routerTaskProgress} from '../../src/channels/router-progress.js'
 import {createMessageCorrection} from '../../src/channels/message-correction.js'
 import {currentTaskMilestone,taskMilestoneId} from '../../src/tasks/milestone-notification.js'
@@ -237,9 +239,14 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
       const notification = notificationCache.get(args.notificationId) ?? await query('notification.get', { notificationId: args.notificationId })
       if (notification?.kind === 'routing-clarification') clarification = notification.payload
     }
-    const settledEvents=kind==='router.settle'?(await query('router.inbox',{conversationId:args.conversationId,limit:30})).filter(event=>args.eventIds.includes(event.id)||args.eventIds.includes(event.eventId)):[]
+    const settledEvents=kind==='router.settle'?await query('router.inbox',{conversationId:args.conversationId,eventIds:args.eventIds}):[]
     const commandId=id??`${kind}:${randomUUID()}`
-    const commit = () => {if(targetCommandKinds.has(kind))ctx.get('channels').assertGroupTarget(targetGroup);return store.command({ id:commandId, kind, args: clean(args) })}
+    const persist = values => {if(targetCommandKinds.has(kind))ctx.get('channels').assertGroupTarget(targetGroup);return store.command({id:commandId,kind,args:clean(values)})}
+    const commit = () => args.assessmentRef?withRouterPrinciplesVersion(ctx.get('runtimePaths'),version=>{
+      if(kind==='router.settle')return persist({...args,livePrinciplesVersion:version})
+      if(version!==args.assessmentRef.principlesVersion)fail('ROUTER_OUTCOME_ASSESSMENT_STALE')
+      return persist(args)
+    }):persist(args)
     // 发送许可与待判版本在同一群锁内线性化；缓存/出箱投影必须留在锁外。
     let receipt
     if (clarification) {
@@ -291,6 +298,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
     observerGroupPage?.sourceChanged(receipt.result?.source ?? args.source)
     for(const row of receipt.result?.dispositions??[]){const source=await query('source.get',{sourceId:row.sourceId});observerGroupPage?.sourceChanged(source)}
     for(const event of settledEvents)if(event.source)observerGroupPage?.sourceChanged(event.source)
+    if(receipt.result?.assessmentConversationId)void kickGroup(receipt.result.assessmentConversationId).catch(error=>recordRouterFailure(receipt.result.assessmentConversationId,error))
     for(const id of receipt.result?.reuseConversations??[])void kickGroup(id).catch(error=>recordRouterFailure(id,error))
     // 幂等收据保存的是当时快照；通知当前态须独立回读，不能用旧 prepared 覆盖已送达缓存。
     if (receipt.replayed && receipt.result?.notification)
@@ -1078,7 +1086,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
         ...(args.kind==='arrange'?{expectedArrangementRevision:args.expectedArrangementRevision,dependencies:args.dependencies}:{})}
       if(args.replaceActiveGoalQuote!==undefined)action.replaceActiveGoalQuote=args.replaceActiveGoalQuote
       const hostLiveBinding=args.kind==='supplement'?taskSessions.liveBinding?.(task.taskId):undefined
-      const receipt=await command('router.task-action',{conversationId:args.conversationId,generation:args.generation,sourceId:source.sourceId,messageVersion:source.version,operationId:args.operationId,kind:'task.'+args.kind,action,inputSource:args.sourceId!==undefined,...(args.handoff!==undefined?{handoff:args.handoff}:{}),...(hostLiveBinding?{hostLiveBinding}:{}),...(args.sameGoal!==undefined?{sameGoal:args.sameGoal}:{})},'router-action:'+args.operationId)
+      const receipt=await command('router.task-action',{conversationId:args.conversationId,generation:args.generation,sourceId:source.sourceId,messageVersion:source.version,operationId:args.operationId,kind:'task.'+args.kind,action,inputSource:args.sourceId!==undefined,...(args.handoff!==undefined?{handoff:args.handoff}:{}),...(hostLiveBinding?{hostLiveBinding}:{}),...(args.sameGoal!==undefined?{sameGoal:args.sameGoal}:{}),...args.assessmentRef?{assessmentRef:args.assessmentRef}:{}},'router-action:'+args.operationId)
       // 重放只补排空尚未退出的原租约，不能取消后续已经合法启动的新轮次。
       const originalLease=!task.drained&&task.leaseEpoch===receipt.result.task.leaseEpoch&&task.requirementRevision===receipt.result.task.requirementRevision&&task.controlRevision===receipt.result.task.controlRevision
       if(!(args.kind==='supplement'||args.kind==='resume'&&args.humanRequestId!==undefined)&&(!receipt.replayed||originalLease))await cancelLiveTask(task.taskId,oldTask,oldExecutions)
@@ -1216,7 +1224,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
       assertNoConversationReplySecrets(args.text)
       exec?.signal.throwIfAborted()
     }
-    const receipt=await measure('router-reply-register',()=>command('notification.prepare',{notificationId,...args.teamReview!==undefined?{teamReview:args.teamReview}:{},...attachmentDeliveryUnsupported?{attachmentDeliveryUnsupported:true}:{},...args.milestoneBinding?{milestoneBinding:args.milestoneBinding}:{},...exec?{routerGeneration:args.generation}:{},taskId:selection?.taskId??null,requirementRevision:selection?.requirementRevision??1,kind,
+    const receipt=await measure('router-reply-register',()=>command('notification.prepare',{notificationId,...args.assessmentRef?{assessmentRef:args.assessmentRef}:{},...args.teamReview!==undefined?{teamReview:args.teamReview}:{},...attachmentDeliveryUnsupported?{attachmentDeliveryUnsupported:true}:{},...args.milestoneBinding?{milestoneBinding:args.milestoneBinding}:{},...exec?{routerGeneration:args.generation}:{},taskId:selection?.taskId??null,requirementRevision:selection?.requirementRevision??1,kind,
       payload:{text,...standaloneMarkdown?{textFormat:'markdown'}:{},...bindings,...privateRecipient===undefined?{}:{privateFileRecipientActorId:privateRecipient},conversationId:source.groupId,sourceId:source.sourceId,sourceVersion:source.version,sourceMessageId:replyToMessageId,actorId:replyToActorId,
         sourceRef:{messageId:source.messageId,messageVersion:source.version,actorId:source.actorId},replyToMessageId,replyToActorId,
         recipientActorIds:recipients,...(args.atAll?{atAll:true}:{}),replyKind:'substantive',taskIds:selection?[selection.taskId]:[],topicRefs:[],replyRequest:request,...(args.replyPurpose?{replyPurpose:args.replyPurpose}:{}),
@@ -1375,8 +1383,9 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
       metadata:{scheduleEventId:event.id},signal:exec.signal
     })
   }
-  async function prepareStandaloneChannelReply({scopeId,text,kind,generation,outboundId,metadata,signal,sourceText}){
-    const channels=ctx.get('channels'),target=channels.routerDeliveryTarget(scopeId)
+  async function prepareStandaloneChannelReply({scopeId,text,kind,generation,outboundId,metadata,signal,sourceText,assessmentRef,replacementScopeId}){
+    const channels=ctx.get('channels'),allowDisconnected=kind==='cross-channel-reply'&&!!assessmentRef
+    const target=channels.routerDeliveryTarget(scopeId,{allowDisconnected})
     if(!target){
       if(kind==='schedule-reply')fail('ROUTER_SCHEDULE_DESTINATION_UNAVAILABLE')
       return {status:'destination-unavailable'}
@@ -1389,32 +1398,38 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
     const payload={...destination,...metadata,conversationId:scopeId,text:transport?.formatNewReplyText?transport.formatNewReplyText(text):text,
       ...(transport?.capabilities?.standaloneMarkdown?{textFormat:'markdown'}:{}),replyKind:'substantive',replyPurpose:'task-update',recipientActorIds:[]}
     assertConversationReply(payload.text,[scopeId,outboundId]);assertNoConversationReplySecrets(text);signal.throwIfAborted()
-    if(kind==='cross-channel-reply'&&!channels.canDeliver({id:outboundId,kind,payload,state:'prepared'}))return {status:'destination-unavailable'}
+    // For assessed results, the normal outbox owns the transport retry. It
+    // keeps the exact authorized target and text; an unknown send is read back.
+    if(kind==='cross-channel-reply'&&!allowDisconnected&&!channels.canDeliver({id:outboundId,kind,payload,state:'prepared'}))return {status:'destination-unavailable'}
     if(!residentStore.getGroup(scopeId))await residentStore.subscribe({groupId:scopeId,name:origin.conversationName??(origin.conversationType==='chat-room'?'未命名群聊':'未命名单聊')})
     signal.throwIfAborted()
-    if(kind==='cross-channel-reply'){
-      const current=channels.resolveRouterGroupDestination(metadata.destinationName,sourceText)
+    if(kind==='cross-channel-reply'&&!replacementScopeId){
+      const current=channels.resolveRouterGroupDestination(metadata.destinationName,sourceText,{allowDisconnected})
       if(current.scopeId!==scopeId)return {status:current.status??'destination-unavailable'}
     }
-    const {result}=await command('notification.prepare',{notificationId:outboundId,routerGeneration:generation,
+    const {result}=await command('notification.prepare',{notificationId:outboundId,routerGeneration:generation,...assessmentRef?{assessmentRef}:{},
       kind,taskId:null,requirementRevision:1,payload},'prepare-notification:'+outboundId)
     void deliverNotifications();return kind==='schedule-reply'?result:{notification:{id:result.notification.id,state:result.notification.state}}
   }
-  async function sendCrossChannel(conversationId,generation,{eventId,destination,destinationSourceId,text},exec){
+  async function sendCrossChannel(conversationId,generation,{eventId,destination,destinationSourceId,text,assessmentRef},exec){
     const bound=await query('router.cross-channel-request',{conversationId,eventId,destinationSourceId})
     const destinationSource=bound?.destinationSource??bound?.source
     if(!hasNamedDeliveryDestination(destinationSource,destination))return {status:'destination-not-in-request'}
-    const resolved=ctx.get('channels').resolveRouterGroupDestination(destination,destinationSource.text)
+    const resolved=bound.replacementScopeId?{scopeId:bound.replacementScopeId}
+      :ctx.get('channels').resolveRouterGroupDestination(destination,destinationSource.text,{allowDisconnected:!!assessmentRef})
     if(!resolved.scopeId)return resolved
     if(resolved.scopeId===conversationId)return {status:'use-origin-reply'}
     return prepareStandaloneChannelReply({scopeId:resolved.scopeId,text,kind:'cross-channel-reply',generation,
-      outboundId:crossChannelReplyId(bound.request.effectId,resolved.scopeId),metadata:{crossChannelRequest:bound.request,destinationName:destination},signal:exec.signal,sourceText:destinationSource.text})
+      outboundId:reassessedReplyId(crossChannelReplyId(bound.request.effectId,resolved.scopeId),assessmentRef?.replacementId),metadata:{crossChannelRequest:bound.request,destinationName:destination},signal:exec.signal,sourceText:destinationSource.text,assessmentRef,replacementScopeId:bound.replacementScopeId})
   }
+  const outcomeAssessment=config.globalRouter===true&&config.asyncOutcomeAssessment!==false?createRouterOutcomeAssessment({
+    ctx,query,command,models:()=>roleModels('router'),schedule:kickGroup,reportFailure:recordRouterFailure
+  }):undefined
   const correctMessage=createMessageCorrection({channels:ctx.get('channels'),query,prepareReply:prepareDirectReply,stateDirectory:ctx.get('runtimePaths').state})
-  residentRouter=await (config.globalRouter===true?openGlobalRouterLifecycle:openRouterLifecycle)({ctx,store,root,settle:(args,id)=>command('router.settle',args,id),recordStage:recordResidentStage,models:()=>roleModels('router'),agentPreset:legacy.getAgentConfig().agentPreset,setupBusiness:(agentCtx,binding)=>{
+  residentRouter=await (config.globalRouter===true?openGlobalRouterLifecycle:openRouterLifecycle)({ctx,store,root,outcomeAssessment,settle:(args,id)=>command('router.settle',args,id),recordStage:recordResidentStage,models:()=>roleModels('router'),agentPreset:legacy.getAgentConfig().agentPreset,setupBusiness:(agentCtx,binding)=>{
     const platformPages=new Map()
     return registerResidentRouterTools(agentCtx,binding,{
-    query,command,responsibilityFor,followUpGrantActive,...binding.global?{routerSchedules,sendCrossChannel}:{},correctMessage,startLookup:args=>readonlyLookups.submit(args),
+    query,command,responsibilityFor,followUpGrantActive,...binding.global?{routerSchedules,sendCrossChannel,outcomeAssessment}:{},correctMessage,startLookup:args=>readonlyLookups.submit(args),
     ...binding.global?{startSelfCheck:args=>readonlyLookups.submit({...args,operationId:'self-check-review:'+hash([args.selfCheckEventId,[...args.taskIds].sort()])}),learnFromSelfCheck,continueStandaloneSelfCheck}:{},
     applyTaskAction:applyDirectTaskAction,maintainShared:shared?routerMaintainShared:undefined,importShared:shared?importReportedWorkFile:undefined,publishShared:shared?routerPublishShared:undefined,forwardShared:(source,args,exec,validate)=>routerForwardShared(source,args,binding,exec,validate),prepareReply:(args,exec)=>{if([...platformPages.values()].some(page=>page.consumed<page.total))fail('platform_task_pages_unread');return prepareDirectReply(args,exec)},
     platformQuery:async(groupId,args)=>{
@@ -2593,6 +2608,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
       await attempt(()=>reflection?.whenIdle())
       await attempt(()=>nativeDws.close())
       await attempt(()=>readonlyLookups.close())
+      await attempt(()=>outcomeAssessment?.close())
       const counts = () => ({ observationPending: observationQueue.pending, tasks: inflightTasks.size, executions: inflightExecutions.size, groups: inflightGroups.size,
         notifications: inflightNotifications.size, admissions: admissions.size, sourceProjections: sourceProjections.size,
         scheduling: !!scheduling, recovering: !!recovering, notificationScan: !!notificationScan })
