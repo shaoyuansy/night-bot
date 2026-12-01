@@ -135,7 +135,7 @@ for(const [label,legacy,scheduleFailure,settlementFailure] of [
 })
 
 for(const directlyHeld of [false,true])test(`fresh Router scheduling survives a prior hold (${directlyHeld?'task':'source only'})`,{timeout:nativeTestTimeout(90000)},async t=>{
- let h,heldSource,planned=false,step=0,runs=0
+ let h,heldSource,planned=false,step=0,runs=0,marked=false
  const taskId='handoff-scheduling-fixture'
  const wrapStore=store=>({...store,query:async q=>{
   const rows=await store.query(q)
@@ -155,10 +155,15 @@ for(const directlyHeld of [false,true])test(`fresh Router scheduling survives a 
    planned=true
    return {tool:'resident_task_plan',args:{operationId:'plan-original',sourceId:event.sourceId,messageVersion:event.messageVersion,tasks:[{taskId,title:'原任务',objective:'使用原执行会话',requirements:[],handoff:'在原执行会话处理当前任务。'}],dependencies:[]}}
   }
-  if(event?.source.messageId!=='new-instruction'||step>=5)return settle()
+  const completion=input.events.find(e=>e.kind==='task.completed'&&e.taskId===taskId)
+  if(completion&&heldSource&&runs===2&&!marked){
+   marked=true
+   return {tool:'resident_task_delivered',args:{eventId:completion.id,taskId}}
+  }
+  if(event?.source.messageId!=='new-instruction'||step>=6)return settle()
   const task=await h.query('task.get',{taskId}),attempt=step++
-  const provenance=attempt===0?{sourceId:heldSource,messageVersion:1}:attempt===4&&directlyHeld?{}:{sourceId:event.sourceId,messageVersion:attempt===1?2:event.messageVersion}
-  return {tool:'resident_task_action',args:{operationId:'action-'+attempt,kind:attempt===3?'arrange':'resume',taskId,...provenance,...(attempt!==3&&provenance.sourceId?{handoff:'继续核对原任务的实际结果。'}:{}),expectedRequirementRevision:task.requirementRevision,expectedControlRevision:task.controlRevision+(attempt===2?1:0),...attempt===3?{expectedArrangementRevision:task.arrangementRevision??1,dependencies:[]}:{} }}
+  const provenance=attempt===0?{sourceId:heldSource,messageVersion:1}:attempt===5&&directlyHeld?{}:{sourceId:event.sourceId,messageVersion:attempt===1?2:event.messageVersion}
+  return {tool:'resident_task_action',args:{operationId:'action-'+attempt,kind:[3,4].includes(attempt)?'arrange':'resume',taskId,...provenance,...(![3,4].includes(attempt)&&provenance.sourceId?{handoff:'继续核对原任务的实际结果。'}:{}),expectedRequirementRevision:task.requirementRevision,expectedControlRevision:task.controlRevision+(attempt===2?1:0),...[3,4].includes(attempt)?{expectedArrangementRevision:(task.arrangementRevision??1)+(attempt===3?1:0),dependencies:[]}:{} }}
  },{wrapStore})
  await h.receive(channelMessage('original-work'));await h.service.whenIdle()
  const original=await h.query('task.get',{taskId})
@@ -167,16 +172,20 @@ for(const directlyHeld of [false,true])test(`fresh Router scheduling survives a 
  assert.ok(heldSource)
  await h.receive(channelMessage('new-instruction',{text:'继续原任务核对实际结果'}));await h.service.whenIdle()
  const actions=h.results.filter(r=>r.name==='resident_task_action')
- assert.equal(actions.length,5)
- for(const [i,code] of ['ROUTER_PRIOR_SESSION_EFFECT_UNKNOWN','ROUTER_SOURCE_FORBIDDEN','DYNAMIC_TASK_REVISION_STALE','ROUTER_PRIOR_SESSION_EFFECT_UNKNOWN'].entries()){
+ assert.equal(actions.length,6)
+ for(const [i,code] of ['ROUTER_PRIOR_SESSION_EFFECT_UNKNOWN','ROUTER_SOURCE_FORBIDDEN','DYNAMIC_TASK_REVISION_STALE','ROUTER_ARRANGEMENT_STALE'].entries()){
   assert.equal(actions[i].result.isError,true)
   assert.match(JSON.stringify(actions[i].result),new RegExp(code),`第 ${i+1} 次调度应拒绝；实际 ${JSON.stringify(actions[i].result)}`)
  }
  assert.equal(actions[4].result.isError,false)
+ assert.equal(actions[5].result.isError,false)
  const resumed=await h.query('task.get',{taskId})
  assert.equal(resumed.sessionId,original.sessionId)
  assert.equal(resumed.status,'completed');assert.equal(resumed.completion?.result?.summary,'已完成第 2 次执行')
  assert.equal(resumed.drained,true)
+ assert.equal(resumed.arrangementRevision,2)
+ assert.ok(resumed.completion.goalDeliveredAt)
+ assert.equal(h.results.find(r=>r.name==='resident_task_delivered')?.result.isError,false)
  const journal=await h.host.ctx.sessionPersistence.readNative(original.sessionId,{requireComplete:true})
  assert.equal(journal.entries.filter(e=>e.type==='message'&&e.message.role==='toolResult'&&e.message.toolName==='task_result'&&!e.message.isError).length,2)
  assert.equal(runs,2);assert.equal(h.sent.length,0)

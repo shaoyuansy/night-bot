@@ -116,6 +116,8 @@ export function requireLocalRequest(request, origin, {allowRemote = false} = {})
 
 export async function jsonBody(request, fields, maxBytes = 132_000) {
   if (request.headers['content-type']?.split(';')[0].trim() !== 'application/json') fail('JSON_REQUIRED', 415)
+  const declaredSize=Number(request.headers['content-length'])
+  if(Number.isFinite(declaredSize)&&declaredSize>maxBytes)fail('REQUEST_TOO_LARGE',413)
   const chunks = []; let size = 0
   for await (const chunk of request) {
     size += chunk.length
@@ -123,7 +125,7 @@ export async function jsonBody(request, fields, maxBytes = 132_000) {
     chunks.push(chunk)
   }
   let value
-  try {value = JSON.parse(Buffer.concat(chunks).toString('utf8'))} catch {fail('JSON_INVALID')}
+  try {const bytes=Buffer.concat(chunks,size);chunks.length=0;value=JSON.parse(bytes.toString('utf8'))} catch {fail('JSON_INVALID')}
   if (!value || Array.isArray(value) || typeof value !== 'object' || Object.keys(value).some(key => !fields.includes(key))) fail('REQUEST_INVALID')
   return value
 }

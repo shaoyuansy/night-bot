@@ -2,7 +2,8 @@ import {createHash,randomUUID} from 'node:crypto'
 import {DatabaseSync} from 'node:sqlite'
 import {containsSecret} from '../memory/format.js'
 
-export const MAX_SHARED_FILE_BYTES=20*1024*1024
+import {SHARED_FILE_CHUNK_BYTES} from './file-input.js'
+const INLINE_RETURN_BYTES=8*1024*1024
 const text=(value,max=240)=>typeof value==='string'&&value.trim()===value&&value.length>0&&value.length<=max&&!/[\u0000-\u001f\u007f]/u.test(value)
 const actions=new Set(['index','search','read','publish','import','update','withdraw','forward','audit'])
 const refPattern=/^[a-f0-9-]{36}$/u
@@ -94,6 +95,10 @@ export function openSharedResources({dbPath,instanceId}){
    CREATE UNIQUE INDEX IF NOT EXISTS shared_current_names ON shared_items(kind,name_key) WHERE withdrawn=0;
    CREATE TABLE IF NOT EXISTS shared_versions(id TEXT NOT NULL,version INTEGER NOT NULL,body TEXT NOT NULL,bytes BLOB,
      PRIMARY KEY(id,version),FOREIGN KEY(id) REFERENCES shared_items(id)) STRICT;
+   CREATE TABLE IF NOT EXISTS shared_file_payloads(id TEXT NOT NULL,version INTEGER NOT NULL,payload_id TEXT NOT NULL,
+     PRIMARY KEY(id,version),FOREIGN KEY(id,version) REFERENCES shared_versions(id,version)) STRICT;
+   CREATE TABLE IF NOT EXISTS shared_file_chunks(payload_id TEXT NOT NULL,sequence INTEGER NOT NULL,bytes BLOB NOT NULL,
+     PRIMARY KEY(payload_id,sequence)) STRICT;
    CREATE TABLE IF NOT EXISTS shared_audit(sequence INTEGER PRIMARY KEY,operation TEXT UNIQUE,
      action TEXT NOT NULL,request_hash TEXT NOT NULL,resource_id TEXT,actor TEXT NOT NULL,scope TEXT NOT NULL,
      source TEXT NOT NULL,at TEXT NOT NULL,result TEXT NOT NULL) STRICT;
@@ -126,7 +131,57 @@ export function openSharedResources({dbPath,instanceId}){
    return {id:link.id,version:link.version}
   })
  }
- function content(args,bytes,kind,id,n,source){
+ const payloadId=(id,version)=>db.prepare('SELECT payload_id FROM shared_file_payloads WHERE id=? AND version=?').get(id,version)?.payload_id
+ const attachPayload=(id,version,payload)=>db.prepare('INSERT INTO shared_file_payloads VALUES(?,?,?)').run(id,version,payload.id)
+ function stagePayload(file,persist=true){
+  check(Number.isSafeInteger(file.size)&&file.size>=0&&typeof file.chunks==='function')
+  const id=persist?randomUUID():undefined,digest=createHash('sha256')
+  const add=persist?db.prepare('INSERT INTO shared_file_chunks VALUES(?,?,?)'):undefined
+  let size=0,sequence=0
+  for(const chunk of file.chunks()){
+   check(chunk instanceof Uint8Array&&chunk.length>0&&chunk.length<=SHARED_FILE_CHUNK_BYTES&&size+chunk.length<=file.size,'INTEGRITY')
+   size+=chunk.length;digest.update(chunk);add?.run(id,sequence++,chunk)
+  }
+  check(size===file.size,'INTEGRITY')
+  return {id,size,sha256:digest.digest('hex')}
+ }
+ function* fileChunks(entry){
+  const payload=payloadId(entry.id,entry.version)
+  if(payload){
+   const read=db.prepare('SELECT bytes FROM shared_file_chunks WHERE payload_id=? AND sequence=?')
+   for(let sequence=0;;sequence++){
+    const row=read.get(payload,sequence)
+    if(!row)break
+    yield row.bytes
+   }
+  }else{
+   // Legacy versions used a single SQLite BLOB. Read slices without pulling
+   // that whole value through the JS boundary.
+   const read=db.prepare('SELECT substr(bytes,?,?) AS bytes FROM shared_versions WHERE id=? AND version=?')
+   check(db.prepare('SELECT length(bytes) AS size FROM shared_versions WHERE id=? AND version=?').get(entry.id,entry.version)?.size===entry.size,'INTEGRITY')
+   for(let offset=0;offset<entry.size;offset+=SHARED_FILE_CHUNK_BYTES)yield read.get(offset+1,SHARED_FILE_CHUNK_BYTES,entry.id,entry.version).bytes
+  }
+ }
+ function verifyFile(entry){
+  const hash=createHash('sha256')
+  let size=0
+  for(const chunk of fileChunks(entry)){check(chunk instanceof Uint8Array&&chunk.length>0,'INTEGRITY');size+=chunk.length;hash.update(chunk)}
+  check(size===entry.size&&hash.digest('hex')===entry.sha256,'INTEGRITY')
+ }
+ function sliceFile(entry,offset,length){
+  check(Number.isSafeInteger(offset)&&offset>=0&&offset<=entry.size&&Number.isSafeInteger(length)&&length>=0)
+  const out=Buffer.alloc(Math.min(length,entry.size-offset))
+  let size=0
+  for(const chunk of fileChunks(entry)){
+   const end=size+chunk.length
+   if(end>offset&&size<offset+out.length)Buffer.from(chunk.buffer,chunk.byteOffset,chunk.byteLength)
+    .copy(out,Math.max(0,size-offset),Math.max(0,offset-size),Math.min(chunk.length,offset+out.length-size))
+   size=end
+   if(size>=offset+out.length)break
+  }
+  return out
+ }
+ function content(args,file,kind,id,n,source){
   const {name,topic,keywords=[],indexPath=[],body,links=[],fileName}=args
   check(text(name)&&!containsSecret(name))
   check(topic===undefined||text(topic)&&!containsSecret(topic))
@@ -134,13 +189,13 @@ export function openSharedResources({dbPath,instanceId}){
   check(Array.isArray(links))
   check(validIndexPath(indexPath))
   if(kind==='file'){
-   check(Buffer.isBuffer(bytes)&&bytes.length<=MAX_SHARED_FILE_BYTES&&safeFilename(fileName)&&!containsSecret(fileName))
+   check(file&&safeFilename(fileName)&&!containsSecret(fileName))
    check(body===undefined&&links.length===0)
   }else{
-   check(kind==='knowledge'&&bytes===undefined&&fileName===undefined&&typeof body==='string'&&body.trim()&&Buffer.byteLength(body)<=32768&&!containsSecret(body))
+   check(kind==='knowledge'&&file===undefined&&fileName===undefined&&typeof body==='string'&&body.trim()&&Buffer.byteLength(body)<=32768&&!containsSecret(body))
   }
   return {id,version:n,kind,name,...topic===undefined?{}:{topic},keywords,indexPath,
-   ...(kind==='file'?{fileName,size:bytes.length,sha256:hex(bytes)}:{body,links:normalizeLinks(links)}),
+   ...(kind==='file'?{fileName,size:file.size,sha256:file.sha256}:{body,links:normalizeLinks(links)}),
    provenance:{recordedAt:new Date().toISOString(),publicationRef:hex(JSON.stringify(source))}}
  }
  function audit(principal,action,record,source,operation,requestHash){
@@ -148,17 +203,32 @@ export function openSharedResources({dbPath,instanceId}){
     .run(operation??null,action,requestHash,record.id??null,principal.actorId,principal.conversationId,JSON.stringify(source),new Date().toISOString(),JSON.stringify(record))
  }
  const metadata=({body,links,...rest})=>rest
- function execute(principal,args,{source,operation,bytes,patchExisting=false}={}){
+ function* transaction(principal,args,{source,operation,bytes,file,patchExisting=false,streamFile=false}={}){
   check(identity(principal?.actorId)&&identity(principal?.conversationId),'AUTHORITY_REQUIRED')
   check(args&&actions.has(args.action)&&source&&typeof source==='object','INVALID')
   check(source&&Buffer.byteLength(JSON.stringify(source))<=8192,'INVALID')
   const {action,id}=args
   if(['publish','import','update','withdraw','forward'].includes(action))check(identity(operation),'OPERATION_REQUIRED')
-  const requestHash=hex(JSON.stringify([principal.actorId,principal.conversationId,args,bytes?hex(bytes):null,...patchExisting?[true]:[]]))
+  check(bytes===undefined||Buffer.isBuffer(bytes)&&file===undefined)
+  check(file===undefined||['publish','update','import'].includes(action))
+  if(bytes!==undefined){
+   check(['publish','update','import'].includes(action))
+   file={size:bytes.length,*chunks(){
+    for(let offset=0;offset<bytes.length;offset+=SHARED_FILE_CHUNK_BYTES)yield bytes.subarray(offset,offset+SHARED_FILE_CHUNK_BYTES)
+   }}
+  }
   db.exec('BEGIN IMMEDIATE')
   try{
    const previous=operation&&db.prepare('SELECT request_hash,result,resource_id,action FROM shared_audit WHERE operation=?').get(operation)
-   let result,returnedBytes
+   const staged=file===undefined?undefined:stagePayload(file,!previous)
+   const requestHash=hex(JSON.stringify([principal.actorId,principal.conversationId,args,staged?.sha256??null,...patchExisting?[true]:[]]))
+   let payload=staged
+   const save=(entry)=>{
+    db.prepare('INSERT INTO shared_versions VALUES(?,?,?,NULL)').run(entry.id,entry.version,JSON.stringify(entry))
+    if(payload?.id)attachPayload(entry.id,entry.version,payload)
+   }
+
+   let result,returnedBytes,returnedFile
    if(previous){
     check(previous.request_hash===requestHash&&previous.action===action,'OPERATION_CONFLICT')
     if(action==='forward')inspect(id,args.version)
@@ -207,12 +277,12 @@ export function openSharedResources({dbPath,instanceId}){
    }else if(action==='import'){
     check(onlyKeys(args,['action','name','indexPath','fileName'])&&text(args.name))
     const fileId=randomUUID(),entryId=randomUUID()
-    const file=content({name:args.name+' · 原文件',fileName:args.fileName},bytes,'file',fileId,1,source)
+    const file=content({name:args.name+' · 原文件',fileName:args.fileName},payload,'file',fileId,1,source)
     for(const [kind,name] of [['file',file.name],['knowledge',args.name]]){
      check(text(name)&&!db.prepare('SELECT 1 FROM shared_items WHERE kind=? AND name_key=? AND withdrawn=0').get(kind,key(name)),'NAME_CONFLICT')
     }
     db.prepare('INSERT INTO shared_items VALUES(?,?,?,?,0,?,?,?)').run(fileId,'file',1,key(file.name),principal.actorId,principal.conversationId,'[]')
-    db.prepare('INSERT INTO shared_versions VALUES(?,?,?,?)').run(fileId,1,JSON.stringify(file),bytes)
+    save(file)
     const entry=content({name:args.name,indexPath:args.indexPath,body:'核验范围与名单记录以引用的原文件为准。',links:[{id:fileId,version:1}]},undefined,'knowledge',entryId,1,source)
     db.prepare('INSERT INTO shared_items VALUES(?,?,?,?,0,?,?,?)').run(entryId,'knowledge',1,key(entry.name),principal.actorId,principal.conversationId,'[]')
     db.prepare('INSERT INTO shared_versions VALUES(?,?,?,NULL)').run(entryId,1,JSON.stringify(entry))
@@ -230,10 +300,13 @@ export function openSharedResources({dbPath,instanceId}){
      check(!creating)
      const {entry}=inspect(id,args.expectedVersion)
      const {name,topic,keywords,indexPath,body,links,fileName}=entry
-     const retained=kind==='file'&&bytes===undefined?Buffer.from(db.prepare('SELECT bytes FROM shared_versions WHERE id=? AND version=?').get(id,row.version).bytes??[]):undefined
-     if(retained){check(retained.length===entry.size&&hex(retained)===entry.sha256,'INTEGRITY');bytes=retained}
-     value=content({name,topic,keywords,indexPath,body,links,fileName,...args},bytes,kind,resourceId,n,source)
-    }else value=content(args,bytes,kind,resourceId,n,source)
+     if(kind==='file'&&!payload){
+      verifyFile(entry)
+      const id=payloadId(entry.id,entry.version)
+      payload=id?{id,size:entry.size,sha256:entry.sha256}:stagePayload({size:entry.size,chunks:()=>fileChunks(entry)})
+     }
+     value=content({name,topic,keywords,indexPath,body,links,fileName,...args},payload,kind,resourceId,n,source)
+    }else value=content(args,payload,kind,resourceId,n,source)
     let knowledge
     if(args.knowledge!==undefined){
      check(!creating&&kind==='file'&&onlyKeys(args.knowledge,['id','expectedVersion']))
@@ -248,7 +321,7 @@ export function openSharedResources({dbPath,instanceId}){
     check(!conflict,'NAME_CONFLICT')
     if(creating)db.prepare('INSERT INTO shared_items VALUES(?,?,?,?,0,?,?,?)').run(resourceId,kind,n,key(value.name),principal.actorId,principal.conversationId,'[]')
     else db.prepare('UPDATE shared_items SET version=?,name_key=? WHERE id=?').run(n,key(value.name),id)
-    db.prepare('INSERT INTO shared_versions VALUES(?,?,?,?)').run(resourceId,n,JSON.stringify(value),bytes??null)
+    save(value)
     if(knowledge){
      db.prepare('UPDATE shared_items SET version=? WHERE id=?').run(knowledge.version,knowledge.id)
      db.prepare('INSERT INTO shared_versions VALUES(?,?,?,NULL)').run(knowledge.id,knowledge.version,JSON.stringify(knowledge))
@@ -262,14 +335,31 @@ export function openSharedResources({dbPath,instanceId}){
     result={id,version:row.version,status:'withdrawn'}
    }
    if(['read','forward'].includes(action)&&result.kind==='file'){
-    const {bytes:raw}=db.prepare('SELECT bytes FROM shared_versions WHERE id=? AND version=?').get(result.id,result.version)
-    returnedBytes=Buffer.from(raw??[])
-    check(returnedBytes.length===result.size&&hex(returnedBytes)===result.sha256,'INTEGRITY')
+    verifyFile(result)
+    if(!streamFile&&result.size<=INLINE_RETURN_BYTES)returnedBytes=sliceFile(result,0,result.size)
+    else returnedFile={size:result.size,sha256:result.sha256,chunks:()=>fileChunks(result),slice:(offset,length)=>sliceFile(result,offset,length)}
    }
    if(!previous&&action!=='audit')audit(principal,action,metadata(result),source,operation,requestHash)
+   yield
    db.exec('COMMIT')
-   return {result,...previous?{duplicate:true}:{},...returnedBytes?{bytes:returnedBytes}:{}}
+   return {result,...previous?{duplicate:true}:{},...returnedBytes?{bytes:returnedBytes}:{},...returnedFile?{file:returnedFile}:{}}
   }catch(error){db.exec('ROLLBACK');throw error}
+ }
+ function execute(...args){
+  const effect=transaction(...args)
+  effect.next()
+  return effect.next().value
+ }
+ async function executeGuarded(principal,args,options,validate){
+  const effect=transaction(principal,args,options)
+  effect.next()
+  try{await validate()}catch(error){return effect.throw(error).value}
+  return effect.next().value
+ }
+ function fileSnapshot({id,version,size,sha256}){
+  // Called only by the host worker with a previously verified immutable version.
+  const entry={id,version,size,sha256}
+  return {chunks:()=>fileChunks(entry),slice:(offset,length)=>sliceFile(entry,offset,length)}
  }
  function resolveNaturalForward(input,selection,{operation,source}){
   check(sharedForwardRequested(input),'FORWARD_REQUEST_REQUIRED')
@@ -314,10 +404,10 @@ export function openSharedResources({dbPath,instanceId}){
  function verifyImport(result){
   const article=inspect(result.id,result.version).entry
   const file=inspect(result.file.id,result.file.version).entry
-  const {bytes}=db.prepare('SELECT bytes FROM shared_versions WHERE id=? AND version=?').get(file.id,file.version)
+  verifyFile(file)
   check(article.links.length===1&&article.links[0].id===file.id&&article.links[0].version===file.version&&
-   bytes.length===file.size&&hex(bytes)===file.sha256&&file.sha256===result.file.sha256,'INTEGRITY')
+   file.sha256===result.file.sha256,'INTEGRITY')
   return {...result,verified:true,visibility:'bot-instance',originalDisposition:'retained'}
  }
- return {execute,resolveNaturalForward,verifyForwardReceipt,metadataForUpdate,verifyImport,close:()=>db.close()}
+ return {execute,executeGuarded,fileSnapshot,resolveNaturalForward,verifyForwardReceipt,metadataForUpdate,verifyImport,close:()=>db.close()}
 }

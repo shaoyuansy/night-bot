@@ -20,7 +20,8 @@ import {fileURLToPath} from 'node:url'
 import {resolve, join, relative, isAbsolute, sep} from 'node:path'
 import {accessCredential, browserSessions, controlledDirectory, digest, fail, jsonBody, requireLocalRequest, webListenOptions} from './security.js'
 import {openWebLedger} from './ledger.js'
-import {admitWebChatAttachments, parseWebChatAttachments, saveParsedWebChatAttachments, WEB_CHAT_BODY_BYTES} from './chat-attachments.js'
+import {MAX_TASK_ATTACHMENT_BYTES} from '../../../src/tasks/material-limits.js'
+import {admitWebChatAttachments, parseWebChatAttachments, saveParsedWebChatAttachments, WEB_CHAT_BODY_BYTES,WEB_TASK_BODY_BYTES} from './chat-attachments.js'
 import {configuredChannels, conversationMessages, conversations, recentConversations, taskDialogueView, taskView, taskSummaryView} from './views.js'
 import {visibleText,taskSessionView,taskSessionMessageView,routerSessionView,routerSessionMessageView,globalRouterSessionView,globalRouterSessionMessageView} from './session-view.js'
 import {createSessionEvents} from './session-events.js'
@@ -518,13 +519,13 @@ export async function createWebConsole({channels, paths, config, getApplication,
           if(!receipt)fail('TASK_INPUT_NOT_FOUND',404)
           return send(response,200,receipt)
         }
-        const body=await jsonBody(request,['sessionId','requestId','text','attachments'],WEB_CHAT_BODY_BYTES)
+        const body=await jsonBody(request,['sessionId','requestId','text','attachments'],WEB_TASK_BODY_BYTES)
         const requestId=identifier(body.requestId),sessionId=identifier(body.sessionId)
         if(typeof body.text!=='string'||body.text.length>10000||!body.text.trim()&&!body.attachments?.length)fail('TASK_INPUT_INVALID',400)
         const target=await sessionTask(taskId)
         if(!target)fail('TASK_NOT_FOUND',404)
         if((target.session?.sessionId??target.sessionId)!==sessionId)fail('TASK_INPUT_SESSION_STALE',409)
-        const attachments=await admitWebChatAttachments(getAttachments(),body.attachments)
+        const attachments=await admitWebChatAttachments(getAttachments(),body.attachments,MAX_TASK_ATTACHMENT_BYTES)
         return send(response,202,await tasks.sendTaskInput({taskId,sessionId,requestId,text:body.text,attachments}))
       }catch(error){
         const status={TASK_SESSION_NOT_FOUND:404,TASK_SESSION_WEB_ACTOR_REQUIRED:403,TASK_INPUT_SESSION_STALE:409,TASK_INPUT_UNAVAILABLE:409,

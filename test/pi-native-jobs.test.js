@@ -98,3 +98,17 @@ test('uncapped trusted deadline jobs neither consume nor inherit ordinary regist
  assert.ok(settled.every(row=>row.status==='interrupted'))
  gate.resolve({status:'completed'});await ctx.jobs.wait(id)
 })
+
+test('the default ordinary Job cap is fifteen per execution owner',async t=>{
+ const ctx=new Context();ctx.logger={warn(){}};new NativeJobs(ctx);t.after(()=>ctx.fiber.dispose())
+ const a={id:'owner-a'},b={id:'owner-b'},sa=createScope(ctx,a),sb=createScope(ctx,b)
+ a.ctx=sa.ctx;b.ctx=sb.ctx
+ ctx.provide('agents',{get:id=>id===a.id?a:id===b.id?b:undefined})
+ sa.ctx.jobs.attachController('controller-a');sb.ctx.jobs.attachController('controller-b')
+ const done=deferred(),spec={kind:'ordinary',label:'fixture',run:()=>({done:done.promise,cancel(){done.resolve({status:'killed'})}})}
+ try{
+  for(let i=0;i<15;i++)ctx.jobs.start({...spec,owner:a.id})
+  assert.throws(()=>ctx.jobs.start({...spec,owner:a.id}),/limit reached/)
+  assert.ok(ctx.jobs.start({...spec,owner:b.id}))
+ }finally{done.resolve({status:'completed'});await sa.dispose();await sb.dispose()}
+})

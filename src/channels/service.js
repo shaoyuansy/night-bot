@@ -46,23 +46,38 @@ export default class Channels extends Service {
   routerDeliveryTargets(){
     return [...this.contexts.keys()].filter(id=>this.routerDeliveryTarget(id)).map(id=>this.routerOrigin(id))
   }
-  resolveRouterGroupDestination(name,sourceText,{allowDisconnected=false}={}){
+  resolveRouterDestination(name,{allowDisconnected=false}={}){
     const match=normalizeDeliveryDestination(name)
     if(!match)return {status:'destination-unavailable'}
     // Resolve before checking connectivity: a disabled or paused namesake must
     // not silently turn another group into an unambiguous destination.
-    const groups=[...this.contexts.keys()].map(id=>this.routerOrigin(id)).filter(item=>item.conversationType==='chat-room')
-    const scopes=groups.filter(item=>normalizeDeliveryDestination(item.conversationName)===match
-      ||(item.conversationId===name&&sourceText.includes(name)))
+    const targets=[...this.contexts.keys()].map(id=>this.routerOrigin(id))
+    const scopes=targets.filter(item=>normalizeDeliveryDestination(item.conversationName)===match
+      ||(item.conversationId===name||item.scopeId===name))
     if(scopes.length!==1)return {status:scopes.length?'ambiguous':'destination-unavailable'}
     const candidate=scopes[0]
-    const request=normalizeDeliveryDestination(sourceText)
-    const moreSpecific=groups.some(group=>group.scopeId!==candidate.scopeId&&[group.conversationName,group.conversationId].some(value=>{
-      const other=normalizeDeliveryDestination(value)
-      return other.length>match.length&&other.includes(match)&&request.includes(other)
-    }))
-    if(moreSpecific)return {status:'ambiguous'}
     return this.routerDeliveryTarget(candidate.scopeId,{allowDisconnected})?{scopeId:candidate.scopeId}:{status:'destination-unavailable'}
+  }
+  routerTargetAudience(id,{recipientActorIds=[],recipientNames=[],replyToMessageId,atAll}={}){
+    const context=this.groupContext(id)
+    if(!context||!Array.isArray(recipientActorIds)||!Array.isArray(recipientNames)
+      ||recipientActorIds.some(actor=>!Object.hasOwn(context.participants??{},actor))
+      ||context.type==='chat'&&(recipientActorIds.length||recipientNames.length||atAll)
+      ||atAll&&(recipientActorIds.length||recipientNames.length||replyToMessageId))throw failure('CHANNEL_TARGET_AUDIENCE_INVALID')
+    const namedActors=recipientNames.map(name=>{
+      const match=normalizeDeliveryDestination(name)
+      const actors=Object.entries(context.participantNames??{}).filter(([actor,display])=>
+        match&&normalizeDeliveryDestination(display)===match&&Object.hasOwn(context.participants??{},actor)).map(([actor])=>actor)
+      if(actors.length!==1)throw failure(actors.length?'CHANNEL_TARGET_RECIPIENT_AMBIGUOUS':'CHANNEL_TARGET_RECIPIENT_UNAVAILABLE')
+      return actors[0]
+    })
+    recipientActorIds=[...new Set([...recipientActorIds,...namedActors])]
+    if(recipientActorIds.length>30)throw failure('CHANNEL_TARGET_AUDIENCE_INVALID')
+    if(replyToMessageId===undefined)return {recipientActorIds,...atAll?{atAll:true}:{}}
+    const fact=Object.hasOwn(context.messageFacts??{},replyToMessageId)?context.messageFacts[replyToMessageId]:null
+    if(!this.transports.get(context.channelId)?.capabilities?.quotedReplies?.includes(context.type)
+      ||!fact||fact.retracted||!Object.hasOwn(context.participants??{},fact.actorId))throw failure('CHANNEL_TARGET_QUOTE_INVALID')
+    return {recipientActorIds,replyToMessageId,replyToActorId:fact.actorId,crossChannelQuoteVersion:fact.version}
   }
   responsibility(){return undefined}
   replySurface(id){return this.transports.get(this.contexts.get(id)?.channelId)?.capabilities?.replySurface}
@@ -243,6 +258,10 @@ export default class Channels extends Service {
       if(!d||context.channelId!==d.channelId||context.conversationId!==d.conversationId||context.type!==d.type
         ||context.type==='chat'&&this.privateScopeActor(context,payload.conversationId)!==payload.actorId)return undefined
     }
+    if(notification.kind==='cross-channel-reply'&&payload.replyToMessageId&&!['starting','unknown'].includes(notification.state)){
+      const fact=Object.hasOwn(context.messageFacts??{},payload.replyToMessageId)?context.messageFacts[payload.replyToMessageId]:null
+      if(!fact||fact.retracted||fact.actorId!==payload.replyToActorId||fact.version!==payload.crossChannelQuoteVersion)return undefined
+    }
     const audience=notificationAudience(payload),recipientActorIds=audience.recipientActorIds??[]
     const unknownRecipient=recipientActorIds.find(id=>context.participants[id]===undefined)
     if(unknownRecipient!==undefined)throw failure('CHANNEL_RECIPIENT_NOT_IN_CONVERSATION')
@@ -254,13 +273,13 @@ export default class Channels extends Service {
     if(actorId!==undefined&&senderId===undefined)throw failure('CHANNEL_ACTOR_NOT_IN_CONVERSATION')
     return {type:context.type,channelId:context.channelId,conversationId:context.conversationId,deliveryKey:notification.id,text:payload.text,replyToMessageId:audience.replyToMessageId??payload.sourceMessageId,senderId,recipientIds:context.type==='chat'?[]:recipientActorIds.map(id=>context.participants[id]),...replyToParticipantId!==undefined?{replyToParticipantId}:{},...(audience.atAll?{atAll:true}:{})}
   }
-  async readResource(method,groupId,messageId,resource,{signal}={}){
+  async readResource(method,groupId,messageId,resource,{signal,saveFile}={}){
     signal?.throwIfAborted()
     const context=this.groupContext(groupId),transport=context&&this.transports.get(context.channelId)
     if(!transport||typeof transport[method]!=='function')throw failure('CHANNEL_RESOURCE_READER_UNAVAILABLE')
     if(method==='readMentioned'&&typeof messageId==='object'){resource={occurredAt:messageId.occurredAt};messageId=messageId.messageId}
     this.assertLifecycle(context.channelId,{read:true})
-    const value=await this.trackChannelCall(context.channelId,()=>{this.assertLifecycle(context.channelId,{read:true});return transport[method]({type:context.type,channelId:context.channelId,conversationId:context.conversationId,messageId,resource,...signal?{signal}:{}})})
+    const value=await this.trackChannelCall(context.channelId,()=>{this.assertLifecycle(context.channelId,{read:true});return transport[method]({type:context.type,channelId:context.channelId,conversationId:context.conversationId,messageId,resource,...signal?{signal}:{},...method==='readResource'&&saveFile?{saveFile}:{}})})
     if(method!=='readMessage')return value
     const remoteConversation=value?.conversationId??value?.groupId
     if(value?.messageId!==messageId||remoteConversation&&remoteConversation!==context.conversationId)throw failure('CHANNEL_RESOURCE_SCOPE_MISMATCH')
@@ -273,8 +292,24 @@ export default class Channels extends Service {
   }
 
   fileDeliveryUnsupported(conversationId){const context=this.groupContext(conversationId),transport=context&&this.transports.get(context.channelId);return !!transport&&(typeof transport.sendFile!=='function'||!!transport.capabilities?.files&&!transport.capabilities.files.includes(context.type))}
-  canDeliver(notification){const context=this.groupContext(notification.payload?.conversationId);if(!context)return true;if(this.lifecycleHolds?.has(context.channelId))return false;const transport=this.transports.get(context.channelId),readback=['unknown','starting'].includes(notification.state);return !!transport&&(!transport.capabilities?.conversationTypes||transport.capabilities.conversationTypes.includes(context.type))&&(!notification.payload?.artifact||(readback?typeof transport.readbackFile==='function':!this.fileDeliveryUnsupported(notification.payload.conversationId)))&&(readback||!transport.canSend||transport.canSend(notification))}
-  async transportCall(method,notification,...args){const envelope=this.deliveryEnvelope(notification),transport=envelope&&this.transports.get(envelope.channelId);if(!transport)throw failure('CHANNEL_TRANSPORT_UNAVAILABLE');if(typeof transport[method]!=='function')throw failure('CHANNEL_CAPABILITY_UNAVAILABLE');this.assertLifecycle(envelope.channelId,{read:!['send','sendFile','correctMessage'].includes(method)});return this.trackChannelCall(envelope.channelId,()=>{this.assertLifecycle(envelope.channelId,{read:!['send','sendFile','correctMessage'].includes(method)});return transport[method](envelope,notification,...args)})}
+  attachmentSendLimit(conversationId){
+    const channelId=this.groupContext(conversationId)?.channelId
+    const max=this.transports.get(channelId)?.capabilities?.maxAttachmentSendBytes
+    return Number.isSafeInteger(max)&&max>0?max:undefined
+  }
+  canDeliver(notification){
+    const p=notification.payload,context=this.groupContext(p?.conversationId)
+    if(!context)return true
+    if(this.lifecycleHolds?.has(context.channelId))return false
+    const transport=this.transports.get(context.channelId)
+    if(!transport||transport.capabilities?.conversationTypes&&!transport.capabilities.conversationTypes.includes(context.type))return false
+    if(['unknown','starting'].includes(notification.state))return !p?.artifact||typeof transport.readbackFile==='function'
+    const max=this.attachmentSendLimit(p?.conversationId)
+    if(p?.artifact&&(this.fileDeliveryUnsupported(p.conversationId)||p.artifact.size>max))return false
+    if(notification.state==='failed'&&!notification.attachmentSizeNotice&&p?.artifactFiles?.some(file=>file.artifact.size>max))return false
+    return !transport.canSend||transport.canSend(notification)
+  }
+  async transportCall(method,notification,...args){const envelope=this.deliveryEnvelope(notification),transport=envelope&&this.transports.get(envelope.channelId);if(!transport)throw failure('CHANNEL_TRANSPORT_UNAVAILABLE');if(typeof transport[method]!=='function')throw failure('CHANNEL_CAPABILITY_UNAVAILABLE');if(method==='sendFile'&&args[0]?.size>this.attachmentSendLimit(notification.payload.conversationId))throw failure('CHANNEL_FILE_DELIVERY_TOO_LARGE');this.assertLifecycle(envelope.channelId,{read:!['send','sendFile','correctMessage'].includes(method)});return this.trackChannelCall(envelope.channelId,()=>{this.assertLifecycle(envelope.channelId,{read:!['send','sendFile','correctMessage'].includes(method)});return transport[method](envelope,notification,...args)})}
   identity(input){
     const e=envelopeSchema.parse(input)
     // A trusted adapter can anchor both authors of a direct chat to the existing peer scope.

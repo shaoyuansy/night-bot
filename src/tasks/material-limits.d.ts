@@ -1,0 +1,3 @@
+export const MAX_TASK_ATTACHMENT_BYTES: number
+export const MAX_TASK_ATTACHMENT_INLINE_BYTES: number
+export const TASK_ATTACHMENT_TIMEOUT_MS: number

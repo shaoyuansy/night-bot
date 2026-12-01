@@ -652,3 +652,50 @@ test('single oversized self-check can review ledger first then paginate committe
  assert.equal(sent.length,4)
  await worker.close()
 })
+
+test('one ordinary lookup covers all requested task IDs across bounded model pages and persists a 600 second deadline',{timeout:nativeTestTimeout(45000)},async t=>{
+ const taskIds=Array.from({length:34},(_,i)=>'progress-page-'+i),seen=[],pageSizes=[]
+ let accepted=false,completion,lookupId
+ const h=await residentRouterHost(t,body=>{
+  if(system(body).includes('NIGHT_ROUTER_TASK_LOOKUP。')){
+   const text=body.messages.findLast(row=>row.role==='user').content
+   const {tasks}=JSON.parse(text)
+   assert.ok(tasks?.length);assert.ok(Buffer.byteLength(text)<=16*1024)
+   pageSizes.push(tasks.length);seen.push(...tasks.map(task=>task.taskId))
+   return {text:JSON.stringify({summary:'This page contains '+tasks.length+' retained tasks.',limitations:[]})}
+  }
+  if(!requestTools(body).includes('resident_router_settle')||done(body))return {text:'Done.'}
+  const packet=input(body),source=packet.events.find(e=>e.source)
+  const result=packet.events.find(e=>e.kind==='router.lookup.completed')?.lookupResult
+  if(result)completion=result
+  const settle=extra=>call('resident_router_settle',{operationId:'settle:'+packet.events[0].id,eventIds:packet.events.map(e=>e.id),...extra})
+  if(source?.source.messageId!=='query-many')return settle()
+  if(!accepted){
+   accepted=true
+   return call('resident_task_lookup_async',{operationId:'lookup-many',sourceId:source.sourceId,messageVersion:source.messageVersion,taskIds})
+  }
+  lookupId=JSON.parse(body.messages.at(-1).content).lookupId
+  return settle({noTaskDispositions:[{eventId:source.id,outcome:'async-query',lookupId,sourceQuote:source.source.text,reason:'All task IDs accepted in one lookup.'}]})
+ })
+ assert.equal(h.host.ctx.get('officialAgentFactory').parallelReadLimit,10)
+ await h.receive(channelMessage('register-many'));await h.service.whenIdle()
+ const conversationId=h.host.ctx.channels.identity(channelMessage('register-many')).sessionId
+ for(const taskId of taskIds){
+  await h.store.command({id:'create:'+taskId,kind:'task.create',args:{taskId,groupId:conversationId,conversationId,ownerActorId:'alice',title:'保留任务'.repeat(49),request:'Retained fixture'}})
+  await h.store.command({id:'pause:'+taskId,kind:'task.control',args:{taskId,control:'paused',expectedControlRevision:1}})
+ }
+ await h.receive(channelMessage('query-many',{text:'Please read all 34 task states.'}))
+ await eventually(()=>completion,'all progress pages finish')
+ await h.service.whenIdle()
+ assert.equal(completion.state,'completed')
+ assert.equal(completion.lookupId,lookupId)
+ assert.deepEqual(seen,taskIds)
+ assert.ok(pageSizes.length>1)
+ assert.match(completion.limitations.join(' '),/全部 34 个任务/)
+ const {residentOperationId}=await import('../src/channels/resident-router-business.js')
+ const receipt=await h.query('router.action',{conversationId,operationId:residentOperationId(conversationId,'lookup-many')})
+ const lookup=receipt.result.lookup
+ assert.equal(Date.parse(lookup.deadlineAt)-Date.parse(lookup.createdAt),600_000)
+ assert.deepEqual(lookup.result.snapshots.map(snapshot=>snapshot.taskId),taskIds)
+ assert.equal((await h.query('execution.list')).length,0)
+})

@@ -3,6 +3,7 @@ import {createHash} from 'node:crypto'
 import {isDeepStrictEqual} from 'node:util'
 import {sessionWorkspace} from '../../packages/dingtalk-core/session-workspaces.js'
 import {pendingBusinessInputs} from '../runtime/pi-business-inputs.js'
+import {independentlyVerifiedRouterFileEffect} from '../runtime/pi-router-recovery-view.js'
 import {routerModelBatch,routerModelEvent} from './router-model-input.js'
 import {routerPacketViews,sameRouterPacket} from './router-lifecycle.js'
 import {sourceStageTiming} from './source-stage-timing.js'
@@ -148,7 +149,11 @@ export function openGlobalRouterLifecycle({ctx,store,root,models,setupBusiness,o
         },
         setup:async agentCtx=>{
           await agentCtx.get('agentPresets').mount(agentCtx,agentPreset)
-          mountScopedRouterTools(agentCtx,setupBusiness,()=>current)
+          mountScopedRouterTools(agentCtx,(scoped,binding)=>setupBusiness(scoped,{...binding,
+            independentFileEffect:(...args)=>independentlyVerifiedRouterFileEffect({
+              agents,persistence,assertOpen:check,logger:ctx.logger
+            },binding.conversationId,...args)
+          }),()=>current)
           // Context is derived from the authenticated turn, not embedded into
           // sealed packets: renaming a channel must not invalidate recovery.
           agentCtx.get('systemPrompt').section({name:'router-current-channel',order:149,officialText:()=>{

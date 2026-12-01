@@ -20,7 +20,7 @@ import { taskNotificationRecovery } from './notification-delivery.js'
 import { isNativeFilePrecondition } from './dynamic-filesystem-scope.js'
 import { taskExecutionContext } from './execution-context.js'
 import { stableTaskResourceIdentity } from './task-message-projections.js'
-import { blockUnsupportedAttachment, groupNotificationParts, notificationAudience } from './group-notification.js'
+import { attachmentSizeNotice, blockUnsupportedAttachment, groupNotificationParts, neverStartedAttachmentSend, notificationAudience, skippedOversizedAttachment } from './group-notification.js'
 import { fixedTopicIds, fixedUnitRequestId, platformScheduleOutboundId } from './fixed-topics.js'
 import { stableId } from './topic-model.js'
 import { createExecutionResourceCatalog } from './execution-resource-catalog.js'
@@ -547,6 +547,13 @@ export async function openDynamicTaskStore({ dbPath, instanceId, initialize = fa
   }
   const topicFacts = topicFactLedger({ db, get: (table, id) => get(table, id, true), put })
   const routerLedger = createRouterLedger({db,get,put,all,reduce,wake,saveTask,blockers,taskHumanWait,digest})
+  function annotateAttachmentSize(notification,max,mixed){
+    notification.attachmentOriginalPayloadDigest=notification.payloadDigest
+    notification.payload.text=attachmentSizeNotice(notification.payload.text,max,mixed)
+    const {taskId,requirementRevision,kind,payload}=notification
+    notification.payloadDigest=digest({taskId,requirementRevision,kind,payload})
+    notification.attachmentSizeNotice=max
+  }
   function assertTaskDelivery(notification,{allowArchived=true}={}) {
     const p=record(notification.payload),selection=record(p.taskDelivery),task=get('dynamic_tasks',notification.taskId)
     if(notification.kind!=='status'||selection.taskId!==task.taskId||digest(p.taskIds??[])!==digest([task.taskId]))fail('DYNAMIC_TASK_DELIVERY_INVALID')
@@ -1989,7 +1996,7 @@ export async function openDynamicTaskStore({ dbPath, instanceId, initialize = fa
         || body.payload.atAll && (body.payload.atOpenDingTalkIds?.length || body.payload.sourceMessageId)) fail('DYNAMIC_ARGUMENT_INVALID', 'notificationAudience')
       if (body.payload.artifactFiles?.length) body.payload.deliveryId = id
       const prior = get('dynamic_notifications', id, true)
-      if (prior) { if (prior.payloadDigest !== digest(body)) fail('DYNAMIC_NOTIFICATION_ID_CONFLICT'); return changed({ notification: prior }) }
+      if (prior) { if ((prior.attachmentOriginalPayloadDigest??prior.payloadDigest) !== digest(body)) fail('DYNAMIC_NOTIFICATION_ID_CONFLICT'); return changed({ notification: prior }) }
       if(a.milestoneBinding!==undefined){
         const owner=currentTask(a.milestoneBinding), m=currentTaskMilestone(owner), p=body.payload
         const source=get('dynamic_sources',p.sourceId)
@@ -2006,6 +2013,14 @@ export async function openDynamicTaskStore({ dbPath, instanceId, initialize = fa
       const notification = { id, notificationId: id, ...body, ...assessmentDelivery?{assessmentDelivery}:{}, payloadDigest: digest(body), state: 'prepared', createdAt: stamp, updatedAt: stamp }
       if(notification.payload.taskDelivery!==undefined)assertTaskDelivery(notification,{allowArchived:false})
       const notifications = groupNotificationParts(notification, a.payload.artifactFiles)
+      if(a.maxAttachmentSendBytes!==undefined){
+        const max=integer(a.maxAttachmentSendBytes,'maxAttachmentSendBytes')
+        const oversized=notifications.slice(1).filter(child=>child.payload.artifact.size>max)
+        if(oversized.length&&!a.attachmentDeliveryUnsupported){
+          annotateAttachmentSize(notification,max,oversized.length<notifications.length-1)
+          for(const child of oversized)blockUnsupportedAttachment(child,stamp,max)
+        }
+      }
       if(a.attachmentDeliveryUnsupported===true){
         if(notifications.length===1)fail('DYNAMIC_ARGUMENT_INVALID','attachmentDeliveryUnsupported')
         notification.attachmentDeliveryUnsupported=true
@@ -2024,6 +2039,26 @@ export async function openDynamicTaskStore({ dbPath, instanceId, initialize = fa
       if((p.artifact||p.artifactFiles?.length&&!notification.attachmentDeliveryUnsupported)
         &&blockUnsupportedAttachment(notification,stamp))put('dynamic_notifications',notification)
       return changed({notification})
+    }
+    if(kind==='notification.blockOversizedAttachments'){
+      const max=integer(a.maxAttachmentSendBytes,'maxAttachmentSendBytes')
+      const requested=get('dynamic_notifications',text(a.notificationId,'notificationId'))
+      const parent=requested.payload.artifact?get('dynamic_notifications',requested.payload.deliveryId,true):requested
+      const blocked=[]
+      for(const file of (parent?.archiveRestoreHold?[]:parent?.payload.artifactFiles)??[]){
+        if(file.artifact.size<=max)continue
+        const child=get('dynamic_notifications',parent.id+':file:'+file.artifact.artifactId,true)
+        if(child?.payload.deliveryId===parent.id&&!child.archiveRestoreHold&&child.payload.artifact?.size>max&&blockUnsupportedAttachment(child,stamp,max)){
+          put('dynamic_notifications',child);blocked.push(child)
+        }
+      }
+      // Leave a possibly-sent parent and all starting/unknown children intact.
+      if(blocked.length&&neverStartedAttachmentSend(parent)&&!parent.attachmentSizeNotice){
+        annotateAttachmentSize(parent,max,parent.payload.artifactFiles.some(file=>file.artifact.size<=max))
+        parent.updatedAt=stamp
+        put('dynamic_notifications',parent)
+      }
+      return changed({notification:parent??requested,notifications:[parent??requested,...blocked]})
     }
     if (kind === 'notification.rejectBeforeSend') {
       const notification = get('dynamic_notifications', a.notificationId), error = notification.deliveryError
@@ -2132,7 +2167,7 @@ export async function openDynamicTaskStore({ dbPath, instanceId, initialize = fa
           }
           return {result:{notification,notifications,...assessmentConversationId?{assessmentConversationId}:{}},dispatchEligible:false}
         }
-        if(notification.kind==='cross-channel-reply'&&!routerLedger.crossChannelSourceCurrent(notification.payload.crossChannelRequest)){
+        if(notification.kind==='cross-channel-reply'&&!routerLedger.crossChannelSourceCurrent(notification.payload.crossChannelRequest,notification.payload.crossChannelFileSelection)){
           notification.state='superseded';notification.updatedAt=stamp
           put('dynamic_notifications',notification);return changed({notification})
         }
@@ -2146,9 +2181,14 @@ export async function openDynamicTaskStore({ dbPath, instanceId, initialize = fa
           }
         }
         if(notification.payload.taskDelivery!==undefined)assertTaskDelivery(notification)
-        if (notification.payload.afterNotificationId
-          && get('dynamic_notifications', notification.payload.afterNotificationId, true)?.state !== 'delivered')
-          return { result: { notification }, dispatchEligible: false }
+        let priorId=notification.payload.afterNotificationId
+        while(priorId){
+          const previous=get('dynamic_notifications',priorId,true)
+          if(previous?.state==='delivered')break
+          if(!skippedOversizedAttachment(previous)||previous.payload.deliveryId!==notification.payload.deliveryId)
+            return {result:{notification},dispatchEligible:false}
+          priorId=previous.payload.afterNotificationId
+        }
         if (notification.kind === 'coordination') fail('INDEPENDENT_COORDINATION_RETIRED')
         if(['triage-reply','router-reply','platform-reply'].includes(notification.kind)){const p=notification.payload,source=get('dynamic_sources',p.sourceId);if(source.version!==p.sourceRef.messageVersion||all('dynamic_sources',"WHERE json_extract(body,'$.groupId')=? AND json_extract(body,'$.messageId')=?",[source.groupId,source.messageId]).some(row=>row.version>source.version))fail('DYNAMIC_TRIAGE_SOURCE_STALE')}
         if (notification.kind === 'topic-reply' && notification.payload.humanRequests?.some(ref => {

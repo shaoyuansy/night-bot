@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {independentRouterFileEffect} from '../src/runtime/pi-router-recovery-view.js'
+import {independentRouterFileEffect,independentlyVerifiedRouterFileEffect} from '../src/runtime/pi-router-recovery-view.js'
 import {recordRouterNotStarted,routerCallNotStarted,routerPreexecutionFailure,isRouterPreexecutionFailure} from '../src/runtime/router-preexecution-proof.js'
 
 function fixture(){
@@ -52,4 +52,45 @@ test('a new file request does not replace overlapping unknown effects in a retir
  current.name='resident_router_reply';current.args={sourceId:'fresh-send',messageVersion:1,taskDelivery:{taskId:'existing'}}
  call.name=current.name;call.arguments={sourceId,messageVersion:1,taskDelivery:{taskId:'existing'}};result.message.toolName=current.name
  assert.equal(inspect(),false,'a successful reply that only queued an attachment is not a delivery proof')
+})
+
+
+test('an unresolved file action fences overlapping selections, not independently named current files',()=>{
+ const f=fixture(),{entries,call}=f
+ const inspect=(name,args)=>independentRouterFileEffect({header:{id:f.owner.id},entries},{name,args})
+ call.name='resident_router_shared_import'
+ call.arguments={taskId:'existing',sourceId:'original',messageVersion:1,path:'work/Old.md',name:'Old'}
+ const fresh={taskId:'existing',sourceId:'fresh',messageVersion:1,path:'work/new.md',name:'New'}
+ assert.equal(inspect(call.name,fresh),true)
+ assert.equal(inspect(call.name,{...fresh,name:'ＯＬＤ'}),false)
+ assert.equal(inspect(call.name,{...fresh,path:'work/OLD.md'}),false)
+ assert.equal(inspect(call.name,{...fresh,sourceId:'original'}),false)
+ call.arguments.path='work/../other.md'
+ assert.equal(inspect(call.name,fresh),false)
+ call.name='resident_router_reply'
+ call.arguments={sourceId:'original',messageVersion:1,taskDelivery:{taskId:'existing',reportedFiles:[{path:'work/old.md'}]}}
+ const delivery={sourceId:'fresh',messageVersion:1,taskDelivery:{taskId:'existing',reportedFiles:[{path:'work/new.md'}]}}
+ assert.equal(inspect(call.name,delivery),true)
+ delivery.taskDelivery.reportedFiles.push({path:'work/old.md'})
+ assert.equal(inspect(call.name,delivery),false)
+ call.arguments.taskDelivery={taskId:'existing',artifactIds:['unknown-origin']}
+ assert.equal(inspect(call.name,delivery),false)
+})
+
+
+test('independent file reads require a detached committed journal for the exact retired owner',async()=>{
+ const agents=new Map(),owner='retired',conversationId='room',generation=4
+ const rotation={state:'published',conversationId,oldSessionId:owner,oldGeneration:generation}
+ const native={header:{runtimeOwner:'conversation-router',id:owner,conversationId,generation},entries:[]}
+ const name='resident_router_shared_import',args={taskId:'task',sourceId:'new',messageVersion:1}
+ let reads=0
+ const dependencies={agents,persistence:{async readNative(id,options){
+  assert.equal(id,owner);assert.equal(options.requireComplete,true);reads++;return native
+ }},assertOpen(){}}
+ const inspect=()=>independentlyVerifiedRouterFileEffect(dependencies,conversationId,rotation,name,args)
+ assert.equal(await inspect(),true)
+ agents.set(owner,{})
+ assert.equal(await inspect(),false);assert.equal(reads,1)
+ agents.delete(owner);native.header.generation++
+ assert.equal(await inspect(),false);assert.equal(reads,2)
 })

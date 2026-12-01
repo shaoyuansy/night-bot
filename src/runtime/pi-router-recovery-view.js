@@ -19,6 +19,43 @@ export function projectInterruptedRouterCalls(messages){
  })
 }
 
+const folded=value=>typeof value==='string'&&value.trim()===value&&value?value.normalize('NFKC').toUpperCase():null
+const workPath=value=>{
+ const path=folded(value)
+ return path?.startsWith('WORK/')&&!/[\\:<>"|?*~\u0000-\u001f]/u.test(path)&&path.split('/').every(part=>part&&part!=='.'&&part!=='..'&&!/[. ]$/u.test(part))?path:null
+}
+function disjointFileSelection(importing,prior,args){
+ if(importing){
+  const oldPath=workPath(prior.path),newPath=workPath(args.path),oldName=folded(prior.name),newName=folded(args.name)
+  // Path and destination name must both be distinct. Missing or ambiguous
+  // arguments on an old call cannot prove independence.
+  return !!(oldPath&&newPath&&oldName&&newName&&oldPath!==newPath&&oldName!==newName)
+ }
+ const paths=selection=>!selection?.artifactIds&&Array.isArray(selection?.reportedFiles)&&selection.reportedFiles.length
+  ?selection.reportedFiles.map(file=>workPath(file?.path)):null
+ const oldPaths=paths(prior.taskDelivery),newPaths=paths(args.taskDelivery)
+ return !!(oldPaths?.every(Boolean)&&newPaths?.every(Boolean)&&oldPaths.every(path=>!newPaths.includes(path)))
+}
+export function disjointRouterFileCall(name,prior,args){
+ const importing=name==='resident_router_shared_import'
+ const sourceBound=call=>typeof call?.sourceId==='string'&&call.sourceId.length>0&&Number.isSafeInteger(call.messageVersion)&&call.messageVersion>0
+ return (importing||name==='resident_router_reply')&&sourceBound(prior)&&sourceBound(args)
+  &&(prior.sourceId!==args.sourceId||prior.messageVersion!==args.messageVersion)
+  &&disjointFileSelection(importing,prior,args)
+}
+
+/** Read only a fully committed, detached legacy Router journal. */
+export async function independentlyVerifiedRouterFileEffect({agents,persistence,assertOpen,logger},conversationId,rotation,name,args,signal){
+ if(rotation.state!=='published'||rotation.conversationId!==conversationId||agents.get(rotation.oldSessionId))return false
+ let native
+ try{native=await persistence.readNative(rotation.oldSessionId,{requireComplete:true,signal})}
+ catch(error){signal?.throwIfAborted();logger?.warn?.(`router file recovery evidence unavailable: ${error.code??error.name}`);return false}
+ assertOpen();signal?.throwIfAborted()
+ if(agents.get(rotation.oldSessionId)||native.header.id!==rotation.oldSessionId||native.header.runtimeOwner!=='conversation-router'
+  ||native.header.conversationId!==conversationId||native.header.generation!==rotation.oldGeneration)return false
+ return independentRouterFileEffect(native,{name,args})
+}
+
 /** The rotation scope identifies candidates, not proven effects. */
 export function independentRouterFileEffect({header,entries},{name,args}){
  const importing=name==='resident_router_shared_import'
@@ -47,6 +84,7 @@ export function independentRouterFileEffect({header,entries},{name,args}){
    const prior=call.arguments??{},otherTask=importing?prior.taskId:prior.taskDelivery.taskId
    if(otherTask&&otherTask!==taskId)continue
    if(!otherTask||prior.sourceId===args.sourceId&&prior.messageVersion===args.messageVersion)return false
+   if(disjointRouterFileCall(name,prior,args))continue
    const paired=(results.get(JSON.stringify([name,call.id]))??[]).filter(e=>parent(e,p=>p.type==='message'&&p.message.role==='assistant')===assistant)
    if(paired.length!==1)return false
    const [result]=paired

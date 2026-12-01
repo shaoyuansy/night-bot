@@ -1,3 +1,4 @@
+import {MAX_TASK_ATTACHMENT_BYTES} from '../../src/tasks/material-limits.js'
 import { executionDigest, executionError } from './execution-artifacts.js'
 
 const fail = code => { throw executionError(`TASK_GROUP_FILE_${code}`) }
@@ -41,6 +42,8 @@ export function createTaskGroupFileAdapter({ files, createAdapter, profile, canD
     return createAdapter({ directory: file.directory, profile })
   }
   async function execute(prepared) {
+    validate(prepared)
+    if (prepared.artifact.size > MAX_TASK_ATTACHMENT_BYTES) fail('FILE_TOO_LARGE')
     const adapter = await admitted(prepared)
     const ack = await adapter.sendGroupFile({ groupId: prepared.groupId, fileName: prepared.artifact.fileName,
       idempotencyKey: prepared.deliveryKey })

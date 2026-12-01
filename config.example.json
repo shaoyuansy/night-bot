@@ -4,7 +4,7 @@
   "model": { "provider": "openai", "model": "gpt-4.1" },
   "providers": { "openai": { "apiKeyEnv": "OPENAI_API_KEY" } },
   "skillDirs": [],
-  "maxParallelToolCalls": 4,
+  "maxParallelToolCalls": 10,
   "skillWatch": true,
   "credentialsWatch": true,
   "channelPluginDirs": [],

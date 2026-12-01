@@ -1,10 +1,58 @@
 import { safeNotificationDetail } from './notification-delivery.js'
 import { assertGroupReply, quotedSendRejectionProof } from './group-message.js'
 import { EventEmitter } from 'node:events'
-import { readFile, unlink, realpath, stat, mkdtemp, rm } from 'node:fs/promises'
+import { watch } from 'node:fs'
+import { unlink, realpath, stat, lstat, readdir, mkdtemp, rm } from 'node:fs/promises'
 import { setTimeout as delay } from 'node:timers/promises'
 import path from 'node:path'
 import { createHash } from 'node:crypto'
+import {MAX_TASK_ATTACHMENT_BYTES,MAX_TASK_ATTACHMENT_INLINE_BYTES,TASK_ATTACHMENT_TIMEOUT_MS} from '../../src/tasks/material-limits.js'
+import {readBoundedRegularFile,streamBoundedRegularFile} from '../../src/runtime/bounded-regular-file.js'
+
+// DWS writes a partial file beside the destination before publishing it.
+// Monitor only this private download directory; cancelling the runner waits
+// for the child to exit before its caller removes the partial output.
+async function runBoundedDownload(runner, args, {signal, timeoutMs, directory, cap}) {
+  if (!Number.isFinite(cap)) return runner.run(args, {signal, timeoutMs})
+  const limit = new AbortController()
+  const combined = signal ? AbortSignal.any([signal, limit.signal]) : limit.signal
+  let closed = false, checking, watcher
+  const check = () => {
+    if (closed || checking || combined.aborted) return
+    checking = (async () => {
+      for (const name of await readdir(directory)) {
+        const info = await lstat(path.join(directory, name)).catch(error => {
+          if (error.code !== 'ENOENT') throw error // DWS may atomically rename the partial file.
+        })
+        if (info?.isFile() && info.size > cap) {
+          if (!closed) limit.abort(new Error('dws_resource_size_invalid'))
+          break
+        }
+      }
+    })().catch(error => {
+      if (!closed) limit.abort(error)
+    }).finally(() => { checking = undefined })
+  }
+  // A short poll also covers filesystems that coalesce or omit change events.
+  const poll = setInterval(check, 50)
+  poll.unref()
+  try {
+    try {
+      watcher = watch(directory, {persistent:false}, check)
+      watcher.on('error', () => watcher.close())
+    } catch {
+      // The poll remains active when filesystem notifications are unavailable.
+    }
+    const result = await runner.run(args, {signal:combined, timeoutMs})
+    limit.signal.throwIfAborted()
+    return result
+  } finally {
+    closed = true
+    clearInterval(poll)
+    watcher?.close()
+    await checking
+  }
+}
 
 function assertStableId(value, label) {
   if (typeof value !== 'string' || value.trim() === '') throw new Error(`${label}_required`)
@@ -17,8 +65,11 @@ const resourceTextExtensions = new Set(['.txt', '.md', '.sql', '.json', '.csv', 
 function downloadedFile(data, name) {
   const mediaTypes = { '.pdf': 'application/pdf', '.doc': 'application/msword',
     '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-    '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation', '.zip': 'application/zip' }
-  return { file: { data: new Uint8Array(data), name,
+    '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation', '.zip': 'application/zip',
+    '.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.gif':'image/gif','.webp':'image/webp',
+    '.txt':'text/plain','.csv':'text/csv','.json':'application/json','.html':'text/html',
+    '.xlsx':'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }
+  return { file: { data, name,
     mediaType: mediaTypes[path.extname(name).toLowerCase()] ?? 'application/octet-stream' }, complete: true }
 }
 
@@ -185,7 +236,7 @@ function completeDocumentReceipt(receipt, nodeId) {
   const target = Object.fromEntries(['canonicalId', 'name', 'product', 'resourceType', 'canonicalUrl', 'containerId']
     .filter(key => receipt.target[key] !== undefined).map(key => [key, receipt.target[key]]))
   const text = JSON.stringify({ contractVersion: receipt.contractVersion, target, content: receipt.content })
-  if (Buffer.byteLength(text, 'utf8') > 8 * 1024 * 1024) throw documentReadError({ reason: 'incomplete' })
+  if (Buffer.byteLength(text, 'utf8') > MAX_TASK_ATTACHMENT_INLINE_BYTES) throw documentReadError({ reason: 'incomplete' })
   return { text, mediaType: 'application/json', complete: true,
     metadata: Object.fromEntries(Object.entries(receipt).filter(([key]) => !['contractVersion', 'target', 'content'].includes(key))) }
 }
@@ -407,7 +458,7 @@ export function createDwsAdapter({ enabled = false, writesAuthorized = false, pr
     },
     async readMessageFile({ groupId, messageId, expected }) {
       requireEnabled()
-      if (!expected || !Number.isSafeInteger(expected.size) || expected.size < 1 || !/^[a-f0-9]{64}$/u.test(expected.sha256 ?? '')) throw new Error('dws_file_expectation_required')
+      if (!expected || !Number.isSafeInteger(expected.size) || expected.size < 1 || expected.size > MAX_TASK_ATTACHMENT_BYTES || !/^[a-f0-9]{64}$/u.test(expected.sha256 ?? '')) throw new Error('dws_file_expectation_required')
       const message = await this.readMessage(groupId, messageId)
       const refs = message.resourceRefs
       if (!Array.isArray(refs) || refs.length !== 1 || !['mediaId', 'fileId'].includes(refs[0]?.type) || typeof refs[0].resourceId !== 'string' || !refs[0].resourceId) throw new Error('dws_file_resource_identity_invalid')
@@ -430,7 +481,7 @@ export function createDwsAdapter({ enabled = false, writesAuthorized = false, pr
         if (!relative || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) throw new Error('dws_file_download_path_invalid')
         const info = await stat(localPath)
         if (!info.isFile() || info.size !== expected.size) throw new Error('dws_file_download_size_mismatch')
-        const data = await readFile(localPath)
+        const data = await readBoundedRegularFile(localPath,expected.size)
         const sha256 = createHash('sha256').update(data).digest('hex')
         if (data.length !== expected.size || sha256 !== expected.sha256) throw new Error('dws_file_download_content_mismatch')
         return { message, resourceRef, sha256, size: data.length, data: new Uint8Array(data), downloadReceipt: receipt }
@@ -552,15 +603,22 @@ export function createDwsAdapter({ enabled = false, writesAuthorized = false, pr
       if (result.exitCode !== 0) throw commandError('dws_recall_failed', result)
       return parseJson(result.stdout, 'recall')
     },
-    async readMessageResource(groupId, messageId, resource, {signal}={}) {
+    async readMessageResource(groupId, messageId, resource, {signal,inlineOnly=false,saveFile}={}) {
       signal?.throwIfAborted()
       requireEnabled()
+      const attachmentTimeoutMs=signal&&!inlineOnly?TASK_ATTACHMENT_TIMEOUT_MS:undefined
+      const cap=inlineOnly?MAX_TASK_ATTACHMENT_INLINE_BYTES:saveFile?Infinity:MAX_TASK_ATTACHMENT_BYTES
+      const save=async(localPath,size,name)=>{
+        const { file:{ mediaType } } = downloadedFile(undefined,name)
+        const savedFile=await saveFile({name,mediaType,size},streamBoundedRegularFile(localPath,size,signal))
+        return {savedFile,complete:true}
+      }
       if (resource.type === 'dingtalkDoc') {
         const nodeId = assertStableId(resource.resourceId, 'document_node_id')
         if (!/^[a-zA-Z0-9_-]+$/u.test(nodeId)) throw new Error('dws_document_node_id_invalid')
         const runRead = async args => {
           let result
-          try { result = await runner.run(withProfile([...args, '--format', 'json']),{signal}) }
+          try { result = await runner.run(withProfile([...args, '--format', 'json']),{signal,timeoutMs:attachmentTimeoutMs}) }
           catch (error) { throw documentReadError({ code: error.code, message: error.message }) }
           if (result.exitCode !== 0) {
             let failure = {}
@@ -576,9 +634,10 @@ export function createDwsAdapter({ enabled = false, writesAuthorized = false, pr
         const file = inspection.data?.file
         if (inspection.status !== 'success' || inspection.complete !== true || inspection.failures?.length
           || inspection.hasMore === true || file?.fileId !== nodeId) throw documentReadError({ reason: 'incomplete' })
+        if(file.extension==='adoc'&&saveFile)throw new Error('dws_resource_original_unavailable')
         if (file.extension === 'adoc') return completeDocumentReceipt(await runRead(['doc', '+fetch', '--node', nodeId, '--scope', 'full', '--detail', 'full']), nodeId)
         if (file.type !== 'FILE') throw new Error('coordination_resource_format_unsupported')
-        if (!Number.isSafeInteger(file.fileSize) || file.fileSize <= 0 || file.fileSize > 8 * 1024 * 1024) throw documentReadError({ reason: 'incomplete' })
+        if (!Number.isSafeInteger(file.fileSize) || file.fileSize <= 0 || file.fileSize > cap) throw documentReadError({ reason: 'incomplete' })
         const downloadRoot = await mkdtemp(path.join(runner.cwd, 'coordination-resource-'))
         try {
           const extension = /^[a-z0-9]{1,16}$/iu.test(file.extension ?? '') ? file.extension.toLowerCase() : 'bin'
@@ -592,9 +651,9 @@ export function createDwsAdapter({ enabled = false, writesAuthorized = false, pr
           if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) throw new Error('dws_resource_path_outside_workspace')
           const info = await stat(localPath)
           if (!info.isFile() || info.size !== file.fileSize) throw documentReadError({ reason: 'incomplete' })
-          const data = await readFile(localPath)
-          if (data.length !== file.fileSize) throw documentReadError({ reason: 'incomplete' })
-          if (!resourceTextExtensions.has(`.${extension}`)) return downloadedFile(data, file.name ?? path.basename(localPath))
+          if(saveFile&&!inlineOnly)return await save(localPath,file.fileSize,file.name ?? path.basename(localPath))
+          const data = await readBoundedRegularFile(localPath,file.fileSize,signal)
+          if (data.byteLength > MAX_TASK_ATTACHMENT_INLINE_BYTES || !resourceTextExtensions.has(`.${extension}`)) return downloadedFile(data, file.name ?? path.basename(localPath))
           let text
           try { text = new TextDecoder('utf-8', { fatal: true }).decode(data) }
           catch (error) {
@@ -609,7 +668,8 @@ export function createDwsAdapter({ enabled = false, writesAuthorized = false, pr
       const downloadRoot = await mkdtemp(path.join(runner.cwd, 'coordination-resource-'))
       try {
       const args = this.compileMessageResourceDownload({ groupId, messageId, resourceId: resource.resourceId, type: resource.type })
-      const result = await runner.run([...args, '--output', path.relative(runner.cwd, downloadRoot)],{signal})
+      const result = await runBoundedDownload(runner, [...args, '--output', path.relative(runner.cwd, downloadRoot)],
+        {signal,timeoutMs:attachmentTimeoutMs,directory:downloadRoot,cap})
       if (result.exitCode !== 0) throw commandError('dws_resource_read_failed', result)
       const receipt = parseJson(result.stdout, 'resource-download')
       if (receipt.complete === false || receipt.hasMore === true || receipt.failures?.length || typeof receipt.localPath !== 'string' || !receipt.localPath) throw new Error('dws_resource_read_incomplete')
@@ -619,8 +679,10 @@ export function createDwsAdapter({ enabled = false, writesAuthorized = false, pr
       if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) throw new Error('dws_resource_path_outside_workspace')
       try {
         const info = await stat(localPath)
-        if (!info.isFile() || info.size === 0 || info.size > 8 * 1024 * 1024 || receipt.sizeBytes !== undefined && receipt.sizeBytes !== info.size) throw new Error('dws_resource_size_invalid')
-        const data = new Uint8Array(await readFile(localPath))
+        if (!info.isFile() || info.size === 0 || info.size > cap || receipt.sizeBytes !== undefined && receipt.sizeBytes !== info.size) throw new Error('dws_resource_size_invalid')
+        if(saveFile&&!inlineOnly)return await save(localPath,info.size,path.basename(localPath))
+        const data = await readBoundedRegularFile(localPath,info.size,signal)
+        if (data.byteLength > MAX_TASK_ATTACHMENT_INLINE_BYTES) return downloadedFile(data,path.basename(localPath))
         const extension = path.extname(localPath).toLowerCase()
         const imageTypes = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif' }
         if (imageTypes[extension]) return { image: { data, mediaType: imageTypes[extension], name: path.basename(localPath) } }
@@ -657,7 +719,7 @@ export function createDwsAdapter({ enabled = false, writesAuthorized = false, pr
         try {
           // Reuse the owned temporary directory, real-path fence and size bound.
           // A vendor receipt must never grant cleanup rights over arbitrary files.
-          const result = await this.readMessageResource(groupId, messageId, resource)
+          const result = await this.readMessageResource(groupId, messageId, resource,{inlineOnly:true})
           if (!result.image) throw new Error('dws_image_resource_format_invalid')
           images.push(result.image)
         } catch (error) {

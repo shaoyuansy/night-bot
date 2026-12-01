@@ -1,3 +1,4 @@
+import {LOOKUP_TIMEOUT_MS} from './router-lookup-constants.js'
 import {GLOBAL_ROUTER_SCOPE,GLOBAL_ROUTER_SESSION} from './router-identity.js'
 import {ROUTER_SELF_CHECK_TIMEOUT_MS,ROUTER_SELF_CHECK_INTERVAL,ROUTER_SELF_CHECK_CLOCK,selfCheckEvent,canReviewSelfCheckGroup,unavailableSelfCheckPage,selfCheckReviewCandidate,selfCheckIdleCandidate,taskGoalDelivered,selfCheckTaskScope,STANDALONE_SELF_CHECK_SCOPE} from './router-self-check.js'
 import {collaborationKey,peerRoles,peerAvailable} from '../tasks/peer-work.js'
@@ -7,7 +8,7 @@ import {inspectionIsCurrent,taskWaitIdentity,MIN_WAIT_RECHECK_MS} from '../tasks
 import {checkArrangementRange,queryArrangementHistory} from './router-arrangement-history.js'
 import {queryTaskIndex,queryReplyHistory} from './conversation-context.js'
 import {createHash} from 'node:crypto'
-import {assessmentOperationId,reassessedReplyId,crossChannelReplyId,hasNamedDeliveryDestination,normalizeDeliveryDestination,blockedReplyId,completionReplyId,completionResultView,currentOutcomeBinding,isOutcomeChannelSource,isTaskOutcome,outcomeOriginId,suppressChannelOutcome} from './router-task-context.js'
+import {assessmentOperationId,reassessedReplyId,crossChannelReplyId,normalizeDeliveryDestination,blockedReplyId,completionReplyId,completionResultView,currentOutcomeBinding,isOutcomeChannelSource,isTaskOutcome,outcomeOriginId,suppressChannelOutcome} from './router-task-context.js'
 import {querySourceHistory,queryCurrentSource,sourceHistorySchema} from './source-history.js'
 import {normalizeRouterHandoff,recordRouterHandoff,ROUTER_HANDOFF_POLICY} from './router-handoff.js'
 import {assertConversationReply,assertNoConversationReplySecrets} from './message-safety.js'
@@ -357,6 +358,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
     const task=read('tasks',job.taskId,true)
     return currentMaterialSource(conversationId,job.sourceId,job.messageVersion)
       &&taskScope(task)===conversationId&&task?.sourceRefs.includes(job.sourceId)
+      &&(!job.saveOriginal||read('sources',job.requestSourceId,true)?.actorId===task.ownerActorId)
   }
   function inboxEvent(row){
     const source=row.sourceId?read('sources',row.sourceId):undefined,conclusion=triageConclusion(row,source)
@@ -816,7 +818,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
 
       conversationOf(a);const source=sourceOf(a)
       return operation(a,()=>{
-        if(a.taskIds!==undefined&&(!Array.isArray(a.taskIds)||!a.taskIds.length||a.taskIds.length>3||new Set(a.taskIds).size!==a.taskIds.length))fail('ROUTER_LOOKUP_ARGUMENT_INVALID')
+        if(a.taskIds!==undefined&&(!Array.isArray(a.taskIds)||!a.taskIds.length||new Set(a.taskIds).size!==a.taskIds.length))fail('ROUTER_LOOKUP_ARGUMENT_INVALID')
         const arrangement=a.arrangement===undefined?undefined:checkArrangementRange(a.arrangement)
         if(arrangement&&(a.taskIds!==undefined||a.lookupFocus!==undefined))fail('ROUTER_LOOKUP_ARGUMENT_INVALID')
         if(a.lookupFocus!==undefined&&(typeof a.lookupFocus!=='string'||!a.lookupFocus.trim()||a.lookupFocus.length>512))fail('ROUTER_LOOKUP_ARGUMENT_INVALID')
@@ -828,8 +830,8 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
         if(a.alongsideWork===true){
           if(!sourceLinks.get(a.conversationId,source.sourceId,source.version))fail('ROUTER_LOOKUP_WORK_RECEIPT_REQUIRED')
         }else markProgressOnly(source)
-        const id=`router-action:${hash([a.conversationId,a.operationId])}`
-        return changed({lookup:{id,conversationId:a.conversationId,sourceId:a.sourceId,messageVersion:a.messageVersion,taskIds:a.taskIds??[],...a.lookupFocus?{lookupFocus:a.lookupFocus.trim()}:{},...arrangement?{arrangement}:{},state:'pending',createdAt:new Date().toISOString(),deadlineAt:new Date(Date.now()+30000).toISOString()}})
+        const id=`router-action:${hash([a.conversationId,a.operationId])}`,acceptedAt=Date.now()
+        return changed({lookup:{id,conversationId:a.conversationId,sourceId:a.sourceId,messageVersion:a.messageVersion,taskIds:a.taskIds??[],...a.lookupFocus?{lookupFocus:a.lookupFocus.trim()}:{},...arrangement?{arrangement}:{},state:'pending',createdAt:new Date(acceptedAt).toISOString(),deadlineAt:new Date(acceptedAt+LOOKUP_TIMEOUT_MS).toISOString()}})
       })
     }
     if(kind==='router.materials.submit'){
@@ -838,12 +840,13 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       const source=sourceOf(a),task=read('tasks',required(a.taskId),true)
       const event=sourceMessageEvent(request)
       if(!task||taskScope(task)!==conversation.id||!task.sourceRefs.includes(source.sourceId)||!source.resources?.length
+        ||a.saveOriginal!==undefined&&typeof a.saveOriginal!=='boolean'||a.saveOriginal===true&&request.actorId!==task.ownerActorId
         ||source.retracted||source.channel==='internal'||request.retracted||request.channel==='internal'
         ||event?.state!=='pending'||event.sharedHold||event.deliveryHold||event.progressOnly)fail('ROUTER_MATERIAL_SOURCE_SCOPE')
       return operation(a,()=>changed({materials:{
         id:'router-action:'+hash([a.conversationId,a.operationId]),state:'pending',
         taskId:a.taskId,conversationId:a.conversationId,sourceId:a.sourceId,messageVersion:a.messageVersion,
-        requestSourceId:a.requestSourceId,requestMessageVersion:a.requestMessageVersion,retryUnavailable:a.retryUnavailable===true
+        requestSourceId:a.requestSourceId,requestMessageVersion:a.requestMessageVersion,retryUnavailable:a.retryUnavailable===true,...a.saveOriginal===true?{saveOriginal:true}:{}
       }}))
     }
     if(kind==='router.materials.complete'){
@@ -880,8 +883,9 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
         lookup.diagnostics=a.diagnostics.map(({stage,code})=>({stage,code}))
       }
       if(a.status==='completed'&&fresh){
-        if(typeof a.summary!=='string'||!a.summary.trim()||a.summary.length>4000||!Array.isArray(a.limitations)||a.limitations.length>4||a.limitations.some(text=>typeof text!=='string'||text.length>300)||!Array.isArray(a.snapshots)||(!lookup.selfCheckEventId&&a.snapshots.length>3)||lookup.taskIds.length>0&&a.snapshots.length!==lookup.taskIds.length||new Set(a.snapshots.map(row=>row.taskId)).size!==a.snapshots.length)fail('ROUTER_LOOKUP_RESULT_INVALID')
-        for(const snap of a.snapshots){const task=read('tasks',snap.taskId,true);if(lookup.taskIds.length>0&&!lookup.taskIds.includes(snap.taskId)||!task||(lookup.selfCheckEventId?selfScope(task):taskScope(task))!==a.conversationId)fail('ROUTER_LOOKUP_SCOPE');if(task.requirementRevision!==snap.requirementRevision||task.controlRevision!==snap.controlRevision||(task.contextRevision??0)!==snap.contextRevision||(task.runSequence??0)!==snap.runSequence||task.status!==snap.status||(task.leaseEpoch??0)!==snap.leaseEpoch)lookup.state='stale'}
+        if(typeof a.summary!=='string'||!a.summary.trim()||a.summary.length>4000||!Array.isArray(a.limitations)||a.limitations.length>4||a.limitations.some(text=>typeof text!=='string'||text.length>300)||!Array.isArray(a.snapshots)||a.snapshots.length!==lookup.taskIds.length||new Set(a.snapshots.map(row=>row.taskId)).size!==a.snapshots.length)fail('ROUTER_LOOKUP_RESULT_INVALID')
+        const acceptedIds=new Set(lookup.taskIds)
+        for(const snap of a.snapshots){const task=read('tasks',snap.taskId,true);if(!acceptedIds.has(snap.taskId)||!task||(lookup.selfCheckEventId?selfScope(task):taskScope(task))!==a.conversationId)fail('ROUTER_LOOKUP_SCOPE');if(task.requirementRevision!==snap.requirementRevision||task.controlRevision!==snap.controlRevision||(task.contextRevision??0)!==snap.contextRevision||(task.runSequence??0)!==snap.runSequence||task.status!==snap.status||(task.leaseEpoch??0)!==snap.leaseEpoch)lookup.state='stale'}
         if(lookup.mode==='evidence-page'&&a.nextCursor!==null&&(typeof a.nextCursor!=='string'||!a.nextCursor||a.nextCursor.length>300||a.nextCursor===lookup.cursor))fail('ROUTER_LOOKUP_RESULT_INVALID')
         if(lookup.state==='completed')lookup.result={summary:a.summary,limitations:a.limitations,snapshots:a.snapshots,
           ...lookup.mode==='evidence-page'?{nextCursor:a.nextCursor}:{}}
@@ -1199,7 +1203,13 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       if(a.action.request!==undefined&&!['task.revise','task.reopen'].includes(a.kind))fail('TASK_CONTEXT_CLASSIFICATION_CONFLICT')
       if(a.sameGoal===true&&(a.kind!=='task.reopen'||['objective','title','requirements'].some(key=>a.action[key]!==undefined&&digest(a.action[key])!==digest(task[key]))))fail('ROUTER_SAME_GOAL_CONFLICT')
       if(a.action.milestone!==undefined&&(!['task.revise','task.reopen'].includes(a.kind)||!a.handoff||a.inputSource===false))fail('TASK_MILESTONE_INVALID')
-      if(a.kind==='task.arrange'){const result=arrange(task,a.action,source,a.operationId,commandId);sourceOnlyTask(result.result.task,source);saveTask(result.result.task);return result}
+      if(a.kind==='task.arrange'){
+        if(a.inputSource===true){
+          sourceOf(a)
+          if(source.retracted)fail('ROUTER_SOURCE_STALE')
+        }
+        const result=arrange(task,a.action,source,a.operationId,commandId);sourceOnlyTask(result.result.task,source);saveTask(result.result.task);return result
+      }
       // Host 派生值只在未命中业务回执后计算，避免跨代重试受当前任务或 actor 变化影响。
       const action={...a.action,sourceRefs:[...new Set([...(task.sourceRefs??[]),source.sourceId])],operationId:a.operationId,sameGoal:a.sameGoal}
       const handoff=a.handoff===undefined?undefined:normalizeRouterHandoff(a.handoff)
@@ -1518,7 +1528,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
     if(q.kind==='router.assessment-input')return assessmentInput(q.conversationId,q.eventId)
     if(q.kind==='router.reply-history')return queryReplyHistory(db,q)
     if(q.kind==='router.source-history')return querySourceHistory(db,q)
-    if(q.kind==='router.cross-channel-source-current')return crossChannelSourceCurrent(q.request)
+    if(q.kind==='router.cross-channel-source-current')return crossChannelSourceCurrent(q.request,q.fileSelection)
     if(q.kind==='router.cross-channel-request')return crossChannelRequest(q.conversationId,q.eventId,q.destinationSourceId)
     if(q.kind==='router.source-latest'){const source=read('sources',q.sourceId,true);return !!source&&source.groupId===q.conversationId&&source.version===q.messageVersion&&latest(source)}
     if(q.kind==='router.source-current')return queryCurrentSource(db,q)
@@ -1726,6 +1736,9 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
     if(row?.taskEventId!==event?.id||row?.taskId!==binding.taskId||row?.conversationId!==binding.conversationId||row.sharedHold||row.deliveryHold
       ||!activeChannelSource(source,binding.conversationId)||notification.payload.crossChannelRequest&&!crossChannelSourceCurrent(notification.payload.crossChannelRequest))return
     const p=notification.payload
+    // Never silently re-send a cross-channel lead message after a late file
+    // review. A fresh request can deliver a replacement without replay.
+    if(notification.kind==='cross-channel-reply'&&notification.state==='delivered')return
     // A new inbox item keeps the old notice and its audit intact. It may replace
     // only this unsent target; other recipients must not receive it twice.
     return enqueue(binding.conversationId,'assessment-replacement:'+notification.id,{
@@ -1777,13 +1790,24 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
         requirementRevision:task.requirementRevision,controlRevision:task.controlRevision}}
     return {key:hash(evidence),evidence}
   }
-  function crossChannelSourceCurrent(request){
+  function crossChannelSourceCurrent(request,fileSelection){
     if(!request?.sourceId)return false
     const source=read('sources',request.sourceId,true)
     if(source?.version!==request.sourceVersion||!activeChannelSource(source,request.conversationId))return false
+    if(fileSelection&&!crossChannelFiles(request,source,fileSelection))return false
     if(request.destinationSourceId===undefined)return true
     const context=read('sources',request.destinationSourceId,true)
     return context?.version===request.destinationSourceVersion&&isCrossChannelDestinationContext(context,source,request.conversationId)
+  }
+  function crossChannelFiles(request,source,selection){
+    if(!selection||typeof selection.taskId!=='string'||!Array.isArray(selection.artifactIds)||!selection.artifactIds.length||selection.artifactIds.length>20
+      ||new Set(selection.artifactIds).size!==selection.artifactIds.length)return null
+    const task=read('tasks',selection.taskId,true)
+    if(!task||taskScope(task)!==request.conversationId||task.ownerActorId!==source.actorId||task.status!=='completed'
+      ||task.archivedAt||task.archiveRestoreHold||task.archiveRestore?.reviewRequired
+      ||task.requirementRevision!==selection.requirementRevision||task.completion?.requirementRevision!==task.requirementRevision)return null
+    const files=selection.artifactIds.map(id=>task.completion.result?.artifactFiles?.find(file=>file.artifact?.artifactId===id))
+    return files.every(Boolean)?files:null
   }
   function isCrossChannelDestinationContext(context,source,conversationId){
     return !!activeChannelSource(context,conversationId)&&context.actorId===source.actorId&&context.sourceId!==source.sourceId
@@ -1821,11 +1845,19 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
     if(!request||!d)fail('ROUTER_CROSS_CHANNEL_REPLY_INVALID')
     conversationOf({conversationId:request.conversationId,generation})
     const current=crossChannelRequest(request.conversationId,request.eventId,request.destinationSourceId)
-    if(!current||digest(request)!==digest(current.request)||!hasNamedDeliveryDestination(current.destinationSource??current.source,p.destinationName)
+    const group=d.type==='chat-room',recipients=p.recipientActorIds
+    const files=p.crossChannelFileSelection&&current?crossChannelFiles(request,current.source,p.crossChannelFileSelection):undefined
+    if(!current||digest(request)!==digest(current.request)||typeof p.destinationName!=='string'||!p.destinationName.trim()
       ||p.conversationId===request.conversationId||typeof p.conversationId!=='string'||typeof p.text!=='string'||!p.text.trim()
-      ||typeof d.channelId!=='string'||typeof d.conversationId!=='string'||d.type!=='chat-room'
-      ||p.actorId||p.sourceId||p.sourceRef||p.sourceMessageId||p.replyToMessageId||p.replyToActorId||p.atAll||p.artifactFiles||p.taskDelivery
-      ||p.recipientActorIds?.length||p.completionBinding||p.blockedBinding||id!==reassessedReplyId(crossChannelReplyId(request.effectId,p.conversationId),assessmentDelivery?.replacementId))
+      ||typeof d.channelId!=='string'||typeof d.conversationId!=='string'||!['chat','chat-room'].includes(d.type)
+      ||(group?p.actorId!==undefined:typeof p.actorId!=='string'||recipients?.length||p.atAll)
+      ||!Array.isArray(recipients)||recipients.some(actor=>typeof actor!=='string'||!actor)||new Set(recipients).size!==recipients.length
+      ||p.atAll!==undefined&&p.atAll!==true||p.atAll&&(recipients.length||p.replyToMessageId)
+      ||(p.replyToMessageId!==undefined?(typeof p.replyToMessageId!=='string'||typeof p.replyToActorId!=='string'||!Number.isSafeInteger(p.crossChannelQuoteVersion)||p.crossChannelQuoteVersion<1)
+        :p.replyToActorId!==undefined||p.crossChannelQuoteVersion!==undefined)
+      ||p.sourceId||p.sourceRef||p.sourceMessageId||p.taskDelivery||p.completionBinding||p.blockedBinding
+      ||(p.crossChannelFileSelection?(!files||digest(files)!==digest(p.artifactFiles??null)):p.artifactFiles!==undefined)
+      ||id!==reassessedReplyId(crossChannelReplyId(request.effectId,p.conversationId),assessmentDelivery?.replacementId))
       fail('ROUTER_CROSS_CHANNEL_REPLY_INVALID')
   }
   function assertReplySource({conversationId,generation,sourceId,messageVersion}) {

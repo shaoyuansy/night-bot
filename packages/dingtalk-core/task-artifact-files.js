@@ -3,6 +3,9 @@ import { constants } from 'node:fs'
 import { lstat, realpath, mkdir, open, link, unlink } from 'node:fs/promises'
 import { isAbsolute, resolve, join, relative, dirname, sep, extname, basename } from 'node:path'
 import { canonicalExecutionJson, executionDigest, executionError } from './artifact-json.js'
+import {hashBoundedRegularFile} from '../../src/runtime/bounded-regular-file.js'
+
+import {sharedFileInput} from '../../src/shared-resources/file-input.js'
 
 const fail = code => { throw executionError(`TASK_ARTIFACT_${code}`) }
 const hash = bytes => createHash('sha256').update(bytes).digest('hex')
@@ -42,17 +45,13 @@ async function readRegular(path, maxBytes) {
   try {
     const opened = await handle.stat()
     if (opened.dev !== before.dev || opened.ino !== before.ino || opened.size !== before.size) fail('FILE_CHANGED')
-    const chunks = []
-    let total = 0
-    for (;;) {
-      const chunk = Buffer.alloc(Math.min(65536, maxBytes - total + 1))
-      const { bytesRead } = await handle.read(chunk, 0, chunk.length, total)
-      if (!bytesRead) break
-      total += bytesRead
-      if (total > maxBytes) fail('CAPACITY_EXCEEDED')
-      chunks.push(chunk.subarray(0, bytesRead))
+    const bytes=Buffer.allocUnsafe(opened.size)
+    let total=0
+    while(total<bytes.length){
+      const {bytesRead}=await handle.read(bytes,total,Math.min(65536,bytes.length-total),total)
+      if(!bytesRead)fail('FILE_CHANGED')
+      total+=bytesRead
     }
-    const bytes = Buffer.concat(chunks, total)
     const afterOpen = await handle.stat(), after = await lstat(path)
     await checkedDirectory(dirname(path))
     if (after.isSymbolicLink() || after.dev !== opened.dev || after.ino !== opened.ino
@@ -63,10 +62,20 @@ async function readRegular(path, maxBytes) {
   } finally { await handle.close() }
 }
 
-export async function readTaskWorkFile(workspace,relativePath,maxBytes){
+function taskWorkPath(workspace,relativePath){
   if(!isAbsolute(workspace)||typeof relativePath!=='string'||!relativePath||isAbsolute(relativePath)
     ||relativePath.split(/[\\/]/u).some(part=>!safeName(part)))fail('SOURCE_INVALID')
-  const sourceRoot=join(workspace,'work'),path=join(sourceRoot,...relativePath.split(/[\\/]/u))
+  return join(workspace,'work',...relativePath.split(/[\\/]/u))
+}
+
+export async function openTaskWorkFile(workspace,relativePath,signal){
+  const path=taskWorkPath(workspace,relativePath)
+  await checkedDirectory(dirname(path))
+  return {fileName:basename(path),file:sharedFileInput(path,signal)}
+}
+
+export async function readTaskWorkFile(workspace,relativePath,maxBytes){
+  const path=taskWorkPath(workspace,relativePath)
   return {fileName:basename(path),bytes:await readRegular(path,maxBytes)}
 }
 
@@ -89,11 +98,14 @@ async function publish(path, bytes) {
 
 /** Host 提供根及授权来源；文件描述符只含元数据，原字节保存在受管目录。 */
 export function createTaskArtifactFiles({ root, maxFileBytes = 20 * 1024 * 1024,
-  maxBatchBytes = 50 * 1024 * 1024, maxFiles = 20, getTaskDirectories }) {
+  maxBatchBytes = 50 * 1024 * 1024, maxFiles = 20, maxSharedFileBytes = maxFileBytes, getTaskDirectories }) {
   if (typeof root !== 'string' || !isAbsolute(root)
     || getTaskDirectories !== undefined && typeof getTaskDirectories !== 'function'
-    || [maxFileBytes, maxBatchBytes, maxFiles].some(value => !Number.isSafeInteger(value) || value <= 0)) fail('CONFIG_INVALID')
+    || [maxFileBytes, maxBatchBytes, maxFiles, maxSharedFileBytes].some(value => !Number.isSafeInteger(value) || value <= 0)) fail('CONFIG_INVALID')
   const configuredRoot = resolve(root)
+  const isShared = input => input?.platformSource?.sourceId!==undefined && input.role==='shared-resource'
+  const budget = input => isShared(input)?maxSharedFileBytes:Math.min(maxFileBytes,maxBatchBytes)
+
   async function artifactDirectory(file) {
     if (file.platformSource) return join(configuredRoot, 'platform', executionDigest(file.platformSource), file.artifactId)
     const directories = await getTaskDirectories?.(file.taskId)
@@ -127,8 +139,7 @@ export function createTaskArtifactFiles({ root, maxFileBytes = 20 * 1024 * 1024,
     return describeIdentity({ ...input, size: bytes.length, sha256: hash(bytes) })
   }
   function describeIdentity(input) {
-    if (!Number.isSafeInteger(input.size) || input.size < 0 || input.size > maxFileBytes
-      || input.size > maxBatchBytes || !hex(input.sha256)) fail('DESCRIPTOR_INVALID')
+    if (!Number.isSafeInteger(input.size) || input.size < 0 || input.size > budget(input) || !hex(input.sha256)) fail('DESCRIPTOR_INVALID')
     const base = { ...binding(input), mediaType: mediaTypes[extname(input.fileName).toLowerCase()] ?? 'application/octet-stream',
       size: input.size, sha256: input.sha256 }
     const artifactId = executionDigest(base)
@@ -137,24 +148,65 @@ export function createTaskArtifactFiles({ root, maxFileBytes = 20 * 1024 * 1024,
   async function resolveFile(file) {
     binding(file)
     if (!hex(file.artifactId) || !hex(file.sha256) || !Number.isSafeInteger(file.size)
-      || file.size < 0 || file.size > maxFileBytes) fail('DESCRIPTOR_INVALID')
+      || file.size < 0 || file.size > budget(file)) fail('DESCRIPTOR_INVALID')
     const directory = await artifactDirectory(file)
     await checkedDirectory(directory)
     const stored = JSON.parse((await readRegular(join(directory, 'descriptor.json'), 16384)).toString('utf8'))
     if (canonicalExecutionJson(stored) !== canonicalExecutionJson(file)) fail('DESCRIPTOR_MISMATCH')
-    const path = join(directory, file.fileName), bytes = await readRegular(path, maxFileBytes)
-    if (canonicalExecutionJson(descriptor(file, bytes)) !== canonicalExecutionJson(stored)) fail('DIGEST_MISMATCH')
+    const path = join(directory, file.fileName)
+    const info=await lstat(path)
+    if(!info.isFile()||info.isSymbolicLink())fail('SCOPE_DENIED')
+    if(info.size>budget(file))fail('CAPACITY_EXCEEDED')
+    let digest
+    try {digest=await hashBoundedRegularFile(path,file.size)}
+    catch(error){
+      if(error.code==='BOUNDED_FILE_CHANGED')fail('DIGEST_MISMATCH')
+      throw error
+    }
+    await checkedDirectory(directory)
+    if(canonicalExecutionJson(describeIdentity({...file,sha256:digest}))!==canonicalExecutionJson(stored))fail('DIGEST_MISMATCH')
     return { ...stored, directory, path }
   }
   async function register(input) {
     binding(input)
     if (!Buffer.isBuffer(input.bytes) && !(input.bytes instanceof Uint8Array)) fail('BYTES_REQUIRED')
-    const bytes = Buffer.from(input.bytes)
-    if (bytes.length > maxFileBytes || bytes.length > maxBatchBytes) fail('CAPACITY_EXCEEDED')
+    if (input.bytes.byteLength > budget(input)) fail('CAPACITY_EXCEEDED')
+    const bytes = Buffer.isBuffer(input.bytes)?input.bytes:Buffer.from(input.bytes)
     const file = descriptor(input, bytes), directory = await artifactDirectory(file)
     await checkedDirectory(directory, true)
     await publish(join(directory, file.fileName), bytes)
     await publish(join(directory, 'descriptor.json'), Buffer.from(canonicalExecutionJson(file)))
+    await resolveFile(file)
+    return file
+  }
+  async function registerSharedStream(input,signal) {
+    if(!isShared(input)||typeof input.chunks!=='function')fail('INPUT_INVALID')
+    const file=describeIdentity(input),directory=await artifactDirectory(file)
+    await checkedDirectory(directory,true)
+    const path=join(directory,file.fileName),temporary=join(directory,`.pending-${randomUUID()}`)
+    let handle,created=false
+    try{
+      handle=await open(temporary,'wx',0o600);created=true
+      let size=0
+      const digest=createHash('sha256')
+      for await(const chunk of input.chunks()){
+        signal?.throwIfAborted()
+        if(!(chunk instanceof Uint8Array)||!chunk.length||size+chunk.length>file.size)fail('DIGEST_MISMATCH')
+        size+=chunk.length;digest.update(chunk);await handle.writeFile(chunk)
+      }
+      if(size!==file.size||digest.digest('hex')!==file.sha256)fail('DIGEST_MISMATCH')
+      await handle.sync();await handle.close();handle=null
+      signal?.throwIfAborted()
+      await checkedDirectory(directory)
+      try{await link(temporary,path)}catch(error){
+        if(error.code!=='EEXIST')throw error
+        if(await hashBoundedRegularFile(path,file.size,signal)!==file.sha256)fail('CONFLICT')
+      }
+    }finally{
+      await handle?.close()
+      if(created)await unlink(temporary)
+    }
+    await publish(join(directory,'descriptor.json'),Buffer.from(canonicalExecutionJson(file)))
     await resolveFile(file)
     return file
   }
@@ -168,7 +220,7 @@ export function createTaskArtifactFiles({ root, maxFileBytes = 20 * 1024 * 1024,
     const scope = relative(sourceRoot, path)
     if (!scope || scope === '..' || scope.startsWith(`..${sep}`) || isAbsolute(scope)) fail('SCOPE_DENIED')
     await checkedDirectory(sourceRoot)
-    const bytes = await readRegular(path, maxFileBytes)
+    const bytes = await readRegular(path, budget(input))
     if (verifyDigest && hash(bytes) !== input.expectedSha256) fail('SOURCE_DIGEST_MISMATCH')
     return bytes
   }
@@ -186,7 +238,7 @@ export function createTaskArtifactFiles({ root, maxFileBytes = 20 * 1024 * 1024,
       seen.add(file.artifactId)
       await resolveFile(file)
       total += file.size
-      if (total > maxBatchBytes) fail('CAPACITY_EXCEEDED')
+      if (total > (platformSource&&files.length===1&&isShared(file)?maxSharedFileBytes:maxBatchBytes)) fail('CAPACITY_EXCEEDED')
       verified.push(structuredClone(file))
     }
     return verified
@@ -194,11 +246,11 @@ export function createTaskArtifactFiles({ root, maxFileBytes = 20 * 1024 * 1024,
   async function inspect(input) {
     binding(input)
     if (!Buffer.isBuffer(input.bytes) && !(input.bytes instanceof Uint8Array)) fail('BYTES_REQUIRED')
-    const bytes = Buffer.from(input.bytes)
-    if (bytes.length > maxFileBytes || bytes.length > maxBatchBytes) fail('CAPACITY_EXCEEDED')
+    if (input.bytes.byteLength > budget(input)) fail('CAPACITY_EXCEEDED')
+    const bytes = Buffer.isBuffer(input.bytes)?input.bytes:Buffer.from(input.bytes)
     const file = descriptor(input, bytes)
     try { await resolveFile(file); return file }
     catch (error) { if (error.code === 'ENOENT') return null; throw error }
   }
-  return { register, importFile, prepareImport, describeIdentity, resolve: resolveFile, validateManifest, inspect }
+  return { register, registerSharedStream, importFile, prepareImport, describeIdentity, resolve: resolveFile, validateManifest, inspect }
 }

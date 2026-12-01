@@ -1,3 +1,4 @@
+import {attachmentSizeNotice} from './group-notification.js'
 import {TRACE_GLOBAL_LIMIT,traceEntryTime,evictTraceEntries,sourceTraceStageSchema,projectSourceTraceStage,listExecutionTrace,executionHistoryTiming} from '../../src/runtime/performance-trace.js'
 import {agentObservationSchema} from '../../src/runtime/pi-agent-observation.js'
 import { ObserverMemoryPages } from './observer-memory-pages.js'
@@ -1485,12 +1486,19 @@ export async function openResidentStore(storageDomain) {
       }))
       return { groupId, status, onlyMissing, ...(messageIds !== undefined ? { messageIds } : {}), updated, total: group.messages.length, group }
     }),
-    projectTaskNotification: ({ groupId, outbound }) => serialize(groupId, async () => {
+    projectTaskNotification: ({ groupId, outbound, oversizeNotice }) => serialize(groupId, async () => {
       const entry = findGroupEntry(groupId)
       if (!entry) throw new Error(`group_not_subscribed:${groupId}`)
       const value = outboundSchema.parse(outbound)
       const previous = entry[1].outbox.find(item => item.outboundId === value.outboundId)
-      if (previous && previous.text !== value.text) throw new Error('task_notification_projection_conflict')
+      if(previous&&previous.text!==value.text){
+        // The durable ledger can correct an attachment promise only before the
+        // first send; the projection accepts exactly that deterministic edit.
+        const limit=oversizeNotice?.limit,files=previous.artifactFiles??[]
+        if(previous.notificationState!=='prepared'||previous.status!=='pending'||previous.sendStartedAt||!Number.isSafeInteger(limit)||limit<1
+          ||!files.some(file=>file.artifact.size>limit)||attachmentSizeNotice(previous.text,limit,files.some(file=>file.artifact.size<=limit))!==value.text)
+          throw new Error('task_notification_projection_conflict')
+      }
       if (previous?.notificationState === 'delivered' && value.notificationState !== 'delivered'
         || previous?.notificationState === 'superseded' && value.notificationState !== 'superseded') return entry[1]
       const next = Object.fromEntries(Object.entries({ ...previous, ...value,

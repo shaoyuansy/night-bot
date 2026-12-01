@@ -49,19 +49,36 @@ export const groupNotificationRouting=(messages,decision,options)=>conversationN
 export const finalNotificationRouting=(messages,decision)=>groupNotificationRouting(messages,decision,{quote:false})
 
 export const attachmentCapabilityBlocked = 'CHANNEL_FILE_DELIVERY_UNSUPPORTED'
-export function withoutAttachmentPromise(text) {
+export const attachmentTooLarge = 'CHANNEL_FILE_DELIVERY_TOO_LARGE'
+export function withoutAttachmentPromise(text, reason = '文件已保留，当前会话不支持发送附件。') {
   const retained = text.split('\n').map(line => line
     .replace(/(?:具体|详细|详情|文件|草稿|报告|结果|请|详)?(?:参见|请见|查阅|查看|见)(?:下方|以下)?附件(?:中|里)?/gu, '')
     .replace(/(?:我已|已|已将|另行|随后|将会|将|会)?(?:附上|附送|附有|发送)(?:了)?(?:以下|下方)?附件/gu, '')
     .replace(/(?:please\s+)?(?:see|check|find)\s+(?:the\s+)?(?:attached\s+(?:file|document|draft|report)|attachment)|\b(?:file|document|draft|report)\s+(?:is\s+)?attached\b/giu, '')
+    .replace(/(?:已|已经|刚刚|随后|将会|将|会)(?:成功)?(?:附上|附送|发出|发送|发回)(?:了|的)?(?:文件|原件|报告|草稿|附件)/gu, '')
+    .replace(/(?:文件|原件|报告|草稿|附件)(?:已经|已|将)(?:成功)?(?:附上|发出|发送|发回)(?:了)?/gu, '')
+    .replace(/\b(?:I(?:['’]ve| have)?\s+)?attached\s+(?:the\s+)?(?:file|document|draft|report)\b/giu, '')
     .replace(/[，,；;：:\s]+(?=[。.!！?？]?$)/u, ''))
     .filter(line => line === '' || /[\p{L}\p{N}]/u.test(line)).join('\n').trim()
-  return [retained, '文件已保留，当前会话不支持发送附件。'].filter(Boolean).join('\n\n')
+  return [retained, reason].filter(Boolean).join('\n\n')
 }
-export function blockUnsupportedAttachment(notification, at) {
-  if(notification.state !== 'prepared' || notification.ack || notification.receipt || notification.sendPermit || notification.dispatchToken || notification.sendStartedAt || (notification.sendAttemptCount ?? 0) > 0) return false
+export const neverStartedAttachmentSend=notification=>notification?.state==='prepared'&&!notification.ack&&!notification.receipt
+  &&!notification.sendPermit&&!notification.dispatchToken&&!notification.sendStartedAt&&(notification.sendAttemptCount??0)===0
+
+export const skippedOversizedAttachment=notification=>notification?.state==='failed'&&!!notification.payload?.artifact
+  &&notification.deliveryError?.code===attachmentTooLarge&&notification.deliveryError.knownNotSent===true
+
+export function attachmentSizeNotice(text, limit, mixed) {
+  const volume=limit / (1024 * 1024)
+  const size=Number.isInteger(volume)?volume+' MiB':limit+' 字节'
+  const reason=mixed?'部分文件超出 '+size+'，已保留，未作为附件发送。':'文件超出 '+size+'，已保留，未作为附件发送。'
+  return withoutAttachmentPromise(text,reason)
+}
+
+export function blockUnsupportedAttachment(notification, at, limit) {
+  if(!neverStartedAttachmentSend(notification)) return false
   notification.state = 'failed'
-  notification.deliveryError = { phase:'send', origin:'host-capability', code:attachmentCapabilityBlocked, message:'当前会话不支持发送附件', knownNotSent:true, retryable:false }
+  notification.deliveryError = { phase:'send', origin:'host-capability', code:limit===undefined?attachmentCapabilityBlocked:attachmentTooLarge, message:limit===undefined?'当前会话不支持发送附件':'文件超出渠道附件大小上限', knownNotSent:true, retryable:false }
   notification.nextAttemptAt = null
   notification.updatedAt = at
   return true
@@ -105,7 +122,9 @@ export function groupNotificationParts(notification, artifactFiles = []) {
       payload: { ...Object.fromEntries(['conversationId', 'replyTopicId', 'topicRefs', 'taskIds', 'coveredEventIds', 'taskDelivery', 'privateFileRecipientActorId', 'backgroundSelfCheck'].filter(key => p[key] !== undefined).map(key => [key, p[key]])), ...audience.recipientActorIds!==undefined?{recipientActorIds:audience.recipientActorIds}:{}, ...(p.atAll?{atAll:true}:{}), replyKind: 'substantive',
         deliveryId: notification.id, afterNotificationId: parts.at(-1).id,
         text: `${file.artifact.fileName}：${file.caption}`, artifact: file.artifact, ...(p.fact !== undefined ? { fact: p.fact } : {}),
-        ...(p.sourceRef ? { sourceRef: p.sourceRef, sourceId: p.sourceId, sourceVersion: p.sourceVersion } : {}) } })
+        ...(p.sourceRef ? { sourceRef: p.sourceRef, sourceId: p.sourceId, sourceVersion: p.sourceVersion } : {}),
+        ...notification.kind==='cross-channel-reply'?{channelDestination:p.channelDestination,crossChannelRequest:p.crossChannelRequest,crossChannelFileSelection:p.crossChannelFileSelection,
+          ...p.actorId!==undefined?{actorId:p.actorId}:{},recipientActorIds:[],atAll:false}:{} } })
   }
   return parts
 }

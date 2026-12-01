@@ -1,0 +1,1 @@
+export const LOOKUP_TIMEOUT_MS=600_000

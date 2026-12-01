@@ -19,6 +19,9 @@ const result=(body,name)=>body.messages.at(-1)?.role==='tool'&&body.messages.fin
 
 test('attachment preflight never replaces a claimed send or an existing receipt',()=>{
  assert.equal(withoutAttachmentPromise(reply),'核对已完成。\n\n文件已保留，当前会话不支持发送附件。')
+ const message=withoutAttachmentPromise('任务完成，附件已发送。 [查看结果](https://example.com/report)')
+ assert.doesNotMatch(message,/附件已发送/)
+ assert.match(message,/https:\/\/example.com\/report/)
  for(const notification of [{state:'unknown'},{state:'delivered',receipt:{messageId:'actual'}},{state:'prepared',sendStartedAt:'now'},{state:'prepared',sendPermit:{attempt:1}}]){
   const before=structuredClone(notification)
   assert.equal(blockUnsupportedAttachment(notification,'later'),false)
@@ -30,14 +33,14 @@ const reportedPath='work/report.md', importName='合成资料归档'
 const cleanupHash=createHash('sha256').update(contents).digest('hex')
 const cleanupPath=reportedPath, neighborPath='work/keep.md'
 const cleanupCommand=`set -eu; digest=$(sha256sum -- '${cleanupPath}'); test "\${digest%% *}" = '${cleanupHash}'; rm -- '${cleanupPath}'; test ! -e '${cleanupPath}'`
-async function attachmentFixture(t,files=['chat-room'],holdCompletion=false){
+async function attachmentFixture(t,files=['chat-room'],holdCompletion=false,maxAttachmentSendBytes,mixed=false){
  let h,phase='open'
  const setPhase=value=>{phase=value}
  t.after(()=>{if(phase!=='verified')t.diagnostic('Last attachment test phase: '+phase)})
  const planned=new Map(),replied=new Set(),receipts=new Map(),attempts=[]
  let acceptedImport, crossChannelRead
- const capabilities={conversationTypes:['chat','chat-room'],files,standaloneMarkdown:true}
- let holdOldFile=true, failResumeId
+ const capabilities={conversationTypes:['chat','chat-room'],files,standaloneMarkdown:true,...maxAttachmentSendBytes?{maxAttachmentSendBytes}:{}}
+ let holdOldFile=true, holdOldSize=true, failResumeId
  h=await residentRouterHost(t,async body=>{
   const names=requestTools(body)
   if(names.includes('task_result')){
@@ -67,7 +70,9 @@ async function attachmentFixture(t,files=['chat-room'],holdCompletion=false){
     return call('task_result',{decision:{action:'complete',summary:'已读共享原件。',evidence:[],limitations:[]}})
    }
    if(!result(body,'write'))return call('write',{path:'work/report.md',content:contents})
-   return call('task_result',{decision:{action:'complete',summary:'核对已完成。',evidence:[],limitations:[],artifacts:['work/report.md'],deliveryFiles:requestText(body).some(text=>text.includes('仅记录原件'))?[]:[{path:'work/report.md',caption:'核对草稿'}]}})
+   if(mixed&&JSON.parse(body.messages.findLast(msg=>msg.tool_calls).tool_calls.at(-1).function.arguments).path==='work/report.md')
+    return call('write',{path:'work/small.md',content:'small'})
+   return call('task_result',{decision:{action:'complete',summary:'核对已完成。',evidence:[],limitations:[],artifacts:['work/report.md',...mixed?['work/small.md']:[]],deliveryFiles:requestText(body).some(text=>text.includes('仅记录原件'))?[]:[{path:'work/report.md',caption:'核对草稿'},...mixed?[{path:'work/small.md',caption:'简要'}]:[]]}})
   }
   if(!names.includes('resident_router_settle'))return {text:'No work'}
   if(result(body,'resident_router_settle'))return {text:'Settled'}
@@ -138,14 +143,14 @@ async function attachmentFixture(t,files=['chat-room'],holdCompletion=false){
   },
   strictModelDecisions:true,transportCapabilities:capabilities,channelIds:['resident-fixture','other-fixture'],
   privatePeer:input=>input.channelId==='resident-fixture'&&input.conversationId==='private-room'&&input.type==='chat'&&['alice','bound-account'].includes(input.senderId)?'alice':undefined,
-  canSend:row=>!(holdOldFile&&row.payload.artifact&&row.payload.sourceRef.messageId==='old'),
+  canSend:row=>!(holdOldFile&&row.payload.artifact&&row.payload.sourceRef.messageId==='old')&&!(holdOldSize&&row.payload.sourceRef?.messageId==='old-size-limit'),
   async send(envelope){
    const receipt={messageId:'text-proof-'+attempts.length,visible:true}
    attempts.push({kind:'text',envelope});receipts.set(envelope.deliveryKey,receipt);return {ack:true}
   },
   readback:envelope=>receipts.get(envelope.deliveryKey),
   async sendFile(envelope,notification,file){
-   assert.equal(await readFile(file.path,'utf8'),contents)
+   assert.equal(await readFile(file.path,'utf8'),file.fileName==='small.md'?'small':contents)
    const receipt={messageId:'file-proof-'+attempts.length,visible:true,artifactId:notification.payload.artifact.artifactId}
    attempts.push({kind:'file',envelope});receipts.set(envelope.deliveryKey,receipt);return {ack:true}
   },
@@ -164,8 +169,63 @@ async function attachmentFixture(t,files=['chat-room'],holdCompletion=false){
   return parts(message.messageId)
  }
  return {h,attempts,capabilities,parts,deliver,setPhase,recoverFromSkillChange:async oldId=>{holdCompletion=false;failResumeId=oldId;await h.restart()},releaseFile:()=>{holdOldFile=false},
-  get acceptedImport(){return acceptedImport},get crossChannelRead(){return crossChannelRead}}
+  releaseOldSize:()=>{holdOldSize=false},get acceptedImport(){return acceptedImport},get crossChannelRead(){return crossChannelRead}}
 }
+
+test('oversized attachment leaves an honest text reply in private and group conversations',{timeout:nativeTestTimeout(45000)},async t=>{
+ const {attempts,deliver,setPhase}=await attachmentFixture(t,['chat','chat-room'],false,10)
+ for(const [type,conversationId] of [['chat','private-room'],['chat-room','group']]){
+  const rows=await deliver(channelMessage('oversize-'+type,{type,conversationId}),'failed')
+  const text=rows.find(row=>!row.payload.artifact),file=rows.find(row=>row.payload.artifact)
+  assert.match(text.payload.text,/核对已完成/)
+  assert.match(text.payload.text,/文件超出 10 字节，已保留，未作为附件发送/)
+  assert.doesNotMatch(text.payload.text,/见附件/)
+  assert.equal(file.deliveryError.code,'CHANNEL_FILE_DELIVERY_TOO_LARGE')
+  assert.equal(file.sendPermit,undefined)
+  assert.equal(file.deliveryError.knownNotSent,true)
+ }
+ assert.deepEqual(attempts.map(row=>row.kind),['text','text'])
+ setPhase('verified')
+})
+
+test('a blocked oversized attachment does not block a later small file',{timeout:nativeTestTimeout(45000)},async t=>{
+ const {h,parts,attempts,setPhase}=await attachmentFixture(t,['chat','chat-room'],false,10,true)
+ await h.receive(channelMessage('mixed-attachments',{type:'chat-room',conversationId:'group'}))
+ await eventually(async()=>{
+  const rows=await parts('mixed-attachments')
+  return rows.find(row=>row.payload.artifact?.fileName==='small.md')?.state==='delivered'
+ },'small attachment reaches destination')
+ const rows=await parts('mixed-attachments')
+ const parent=rows.find(row=>!row.payload.artifact),large=rows.find(row=>row.payload.artifact?.fileName==='report.md')
+ assert.equal(large?.deliveryError.code,'CHANNEL_FILE_DELIVERY_TOO_LARGE')
+ assert.equal(large?.sendPermit,undefined)
+ assert.match(parent.payload.text,/部分文件超出 10 字节，已保留，未作为附件发送/)
+ assert.deepEqual(attempts.map(row=>row.kind),['text','file'])
+ setPhase('verified')
+})
+
+test('an unsent historical reply is rechecked before its first send without dropping its text',{timeout:nativeTestTimeout(45000)},async t=>{
+ const {h,parts,attempts,capabilities,setPhase,releaseOldSize}=await attachmentFixture(t,['chat','chat-room'],false,1000)
+ await h.receive(channelMessage('old-size-limit',{type:'chat-room',conversationId:'group'}))
+ await h.service.whenIdle()
+ let rows=await parts('old-size-limit')
+ assert.equal(rows.length,2)
+ assert.match(rows.find(row=>!row.payload.artifact).payload.text,/见附件/)
+ assert.ok(rows.every(row=>row.state==='prepared'))
+ capabilities.maxAttachmentSendBytes=10
+ releaseOldSize()
+ await h.service.recover()
+ await h.service.whenIdle()
+ rows=await parts('old-size-limit')
+ const parent=rows.find(row=>!row.payload.artifact)
+ assert.equal(parent.state,'delivered')
+ assert.match(parent.payload.text,/已保留，未作为附件发送/)
+ const child=rows.find(row=>row.payload.artifact)
+ assert.equal(child.deliveryError.code,'CHANNEL_FILE_DELIVERY_TOO_LARGE')
+ assert.equal(child.sendPermit,undefined)
+ assert.deepEqual(attempts.map(row=>row.kind),['text'])
+ setPhase('verified')
+})
 
 test('Router respects file capabilities and preserves independently proven attachment and text receipts',{timeout:nativeTestTimeout(65000)},async t=>{
  const {h,attempts,capabilities,parts,deliver,setPhase,releaseFile}=await attachmentFixture(t)

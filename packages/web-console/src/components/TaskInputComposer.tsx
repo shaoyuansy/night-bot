@@ -1,5 +1,5 @@
 import {api, ApiError, getSessionVersion, operationErrorText} from '../api';
-import {AttachmentInputError, encodeAttachments, newComposerRequestId} from '../compose-attachments';
+import {AttachmentInputError, encodeAttachments, MAX_TASK_COMPOSER_FILE_BYTES, newComposerRequestId} from '../compose-attachments';
 import type {TaskInputAttempt, TaskInputDraft, TaskInputDrafts} from '../task-input-drafts';
 import {Button, Composer} from './BoardPrimitives';
 
@@ -39,7 +39,7 @@ export function TaskInputComposer({taskId, sessionId, draft, drafts}: {
     drafts.update(taskId, previous => ({...previous, attempt: value, error: undefined, accepted: undefined}));
     const version = getSessionVersion();
     try {
-      const attachments = await encodeAttachments(value.files);
+      const attachments = await encodeAttachments(value.files,MAX_TASK_COMPOSER_FILE_BYTES);
       // Do not let an async file read turn a previous login's click into a new login's write.
       if (getSessionVersion() !== version) return;
       const receipt = await api<InputReceipt>(endpoint, {method:'POST', body:{sessionId:value.sessionId, requestId:value.requestId, text:value.text, ...(attachments.length ? {attachments} : {})}});
@@ -84,7 +84,7 @@ export function TaskInputComposer({taskId, sessionId, draft, drafts}: {
   if (!sessionId && !draft.text && !draft.files.length && !draft.attempt) return null;
   return <div className="composer-dock task-input-dock"><div>
     <Composer value={draft.text} onChange={text => edit({text})} onSend={() => send()}
-      files={draft.files} onFilesChange={files => edit({files})} disabled={!sessionId || !!draft.attempt}
+      files={draft.files} maxAttachmentBytes={MAX_TASK_COMPOSER_FILE_BYTES} onFilesChange={files => edit({files})} disabled={!sessionId || !!draft.attempt}
       busy={draft.attempt?.state === 'sending'} error={draft.error || (!sessionId && (draft.text || draft.files.length) ? '当前任务不能接收消息，草稿已保留。' : undefined)}
       placeholder="给当前任务发消息…" />
     {draft.attempt && draft.attempt.state !== 'sending' && <div className="inline-actions task-input-actions">

@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import {readFile} from 'node:fs/promises'
 import {residentRouterHost,channelMessage,requestEnvelope,requestText,requestTools,eventually} from './fixtures/resident-router-host.js'
 import {nativeTestTimeout} from './fixtures/native-lifecycle.js'
 import {taskNotificationRecovery} from '../packages/dingtalk-core/notification-delivery.js'
@@ -25,7 +26,7 @@ test('explicit immediate text goes to a connected group with no inbound source a
   },{config:{globalRouter:true},strictModelDecisions:true,channelIds:['resident-fixture','other-connector']})
   const group=await h.host.ctx.channels.registerConversation(resultMessage())
   assert.deepEqual(await h.query('source.list',{groupId:group.sessionId}),[])
-  await h.receive(channelMessage('send-now',{text:'把核查结果发到「示例&验证进度…」，不要带上原对话。'}))
+  await h.receive(channelMessage('send-now',{text:'不要再发之前提过的其他群，把核查结果发到我们刚约好的地方，不要带上原对话。'}))
   await h.service.whenIdle()
   assert.equal(first.length,2);assert.equal(first[0].id,first[1].id)
   const out=(await h.query('notification.list')).find(row=>row.id===first[0].id)
@@ -92,7 +93,8 @@ test('missing, ambiguous and quote-only destinations never send or fall back to 
     if(!event||last==='resident_router_settle')return {text:'Done'}
     const id=event.source?.messageId
     if(last==='resident_channel_send'){status.set(id,lastResult(body).status);return settle(event,'context-only')}
-    return send(event,{missing:'不存在的群',ambiguous:'同名群',quote:'示例＆验证进度…',offline:'暂停重复群',overlap:'运维群','opaque-id':'room-id'}[id])
+    if(id==='quote')return settle(event,'context-only')
+    return send(event,{missing:'不存在的群',ambiguous:'同名群',quote:'示例＆验证进度…',offline:'暂停重复群','opaque-id':'room-id'}[id])
   },{config:{globalRouter:true},strictModelDecisions:true,channelIds:['resident-fixture','other-connector']})
   for(const input of [resultMessage(),...['a','b'].map(conversationId=>({...resultMessage(),conversationName:'同名群',conversationId})),
     {...resultMessage(),conversationName:'暂停重复群',conversationId:'online-a'},
@@ -103,11 +105,11 @@ test('missing, ambiguous and quote-only destinations never send or fall back to 
     await h.host.ctx.channels.registerConversation(input)
   }
   for(const [id,extra] of [['missing',{text:'把结果发到不存在的群。'}],['ambiguous',{text:'把结果发到同名群。'}],
-    ['offline',{text:'把结果发到暂停重复群。'}],['overlap',{text:'把结果发到生产运维群。'}],['opaque-id',{text:'把结果发到 room-id。'}],
+    ['offline',{text:'把结果发到暂停重复群。'}],['opaque-id',{text:'把结果发到 room-id。'}],
     ['quote',{text:'现在什么进度？',quotedMessage:{messageId:'quoted',senderId:'someone',text:'把结果发到示例＆验证进度…'}}]]){
     await h.receive(channelMessage(id,extra));await h.service.whenIdle()
   }
-  assert.deepEqual(Object.fromEntries(status),{missing:'destination-unavailable',ambiguous:'ambiguous',offline:'ambiguous',overlap:'ambiguous','opaque-id':'destination-unavailable',quote:'destination-not-in-request'})
+  assert.deepEqual(Object.fromEntries(status),{missing:'destination-unavailable',ambiguous:'ambiguous',offline:'ambiguous','opaque-id':'destination-unavailable'})
   assert.equal(h.sent.length,0)
 })
 
@@ -254,7 +256,7 @@ test('Router resolves a follow-up destination from the same sender’s earlier m
     if(last==='resident_channel_send'){
       const result=lastResult(body)
       if(event.source.messageId==='other-author'){
-        assert.equal(result.status,'destination-not-in-request')
+        assert.equal(result.status,'request-unavailable')
         return settle(event,'context-only')
       }
       assert.ok(result.notification)
@@ -377,4 +379,73 @@ for(const variant of ['origin','renamed-group','attachments','delayed-file','sil
   await h.restart();await h.service.whenIdle()
   assert.equal(h.sent.length,silent?0:delayed?2:1)
   assert.equal(filesSent.length,files&&!delayed?1:0)
+})
+
+
+test('contextual sends keep private identity, group mentions and quotes in the selected target',{timeout:nativeTestTimeout(35000)},async t=>{
+  const h=await residentRouterHost(t,body=>{
+    const event=requestEnvelope(body,'Router 请求：')?.events[0],last=lastCall(body)
+    if(!event||last==='resident_router_settle')return {text:'Done'}
+    if(last==='resident_channel_send')return settle(event,event.source?.messageId==='bad-quote'?'context-only':'handled-inline')
+    const id=event.source?.messageId
+    if(id==='private-target')return send(event,'已接入私聊','单独核查结果。')
+    return call('resident_channel_send',{eventId:event.id,destination:'target-room',text:'群里核查结果。',
+      recipientNames:['测试组员'],replyToMessageId:id==='bad-quote'?id:'fixture-target'})
+  },{config:{globalRouter:true},strictModelDecisions:true,channelIds:['resident-fixture','other-connector'],
+    transportCapabilities:{conversationTypes:['chat','chat-room'],quotedReplies:['chat','chat-room']}})
+  await h.host.ctx.channels.registerConversation({...resultMessage(),senderName:'测试组员'})
+  await h.host.ctx.channels.registerConversation({...resultMessage(),type:'chat',conversationId:'private-fixture',conversationName:'已接入私聊',senderId:'private-peer'})
+  for(const [id,text] of [['private-target','把核查结果单独发给之前约定的人。'],['group-target','发到之前约定的群，引用对应消息并提及负责人。'],['bad-quote','发到刚刚的群，引用这条。']]){
+    await h.receive(channelMessage(id,{text}));await h.service.whenIdle()
+  }
+  assert.deepEqual(h.sent.map(x=>[x.type,x.conversationId,x.senderId,x.replyToMessageId,x.recipientIds]),[
+    ['chat','private-fixture','private-peer',undefined,[]],
+    ['chat-room','target-room',undefined,'fixture-target',['fixture-destination-member']]
+  ])
+  assert.match(JSON.stringify(h.results.at(-2)?.result),/CHANNEL_TARGET_QUOTE_INVALID/)
+})
+
+for(const oversized of [false,true])test(oversized?'oversized cross-channel file is retained and only its corrected text is sent':'cross-channel file uses the frozen task manifest and is delivered after its text only once',{timeout:nativeTestTimeout(35000)},async t=>{
+  let h,planned=false,delivered
+  const order=[]
+  h=await residentRouterHost(t,async body=>{
+    const last=lastCall(body)
+    if(requestTools(body).includes('task_result')){
+      if(last==='write')return call('task_result',{decision:{action:'complete',summary:'报告已生成。',artifacts:['work/cross.txt'],
+        deliveryFiles:[{path:'work/cross.txt',caption:'报告'}],evidence:[],limitations:[]}})
+      return call('write',{path:'work/cross.txt',content:'exact frozen cross-channel report'})
+    }
+    const event=requestEnvelope(body,'Router 请求：')?.events[0]
+    if(!event||last==='resident_router_settle')return {text:'Done'}
+    if(event.kind==='task.completed'){
+      if(last==='resident_channel_send'||delivered)return settle(event)
+      const task=await h.query('task.get',{taskId:'cross-output'})
+      delivered=true
+      return call('resident_channel_send',{eventId:event.id,destination:'target-room',text:'报告见附件。',taskDelivery:{
+        taskId:task.taskId,requirementRevision:task.requirementRevision,artifactIds:task.completion.result.artifactFiles.map(f=>f.artifact.artifactId)}})
+    }
+    if(!planned&&event.source){planned=true;return call('resident_task_plan',{operationId:'cross-file-plan',sourceId:event.sourceId,messageVersion:event.messageVersion,
+      tasks:[{taskId:'cross-output',title:'核查报告',objective:'生成报告',requirements:[],handoff:'生成并冻结工作报告。'}],dependencies:[]})}
+    return settle(event)
+  },{config:{globalRouter:true},strictModelDecisions:true,channelIds:['resident-fixture','other-connector'],
+    transportCapabilities:{files:['chat-room'],...oversized?{maxAttachmentSendBytes:10}:{}},async send(envelope){order.push([envelope.conversationId,'text']);return {messageId:'cross-text'}},
+    async sendFile(envelope,_notification,file){order.push([envelope.conversationId,await readFile(file.path,'utf8')]);return {messageId:'cross-file'}},
+    async readbackFile(envelope,notification){const a=notification.payload.artifact;return {messageId:'cross-file',
+      conversationId:envelope.conversationId,artifactId:a.artifactId,sha256:a.sha256,size:a.size}}})
+  await h.host.ctx.channels.registerConversation(resultMessage())
+  await h.receive(channelMessage('cross-task',{text:'生成报告后把原件和说明发到刚约好的地方。'}))
+  await h.service.whenIdle()
+  assert.deepEqual(order,[['target-room','text'],...oversized?[]:[['target-room','exact frozen cross-channel report']]])
+  if(oversized){
+    const rows=await h.query('notification.list')
+    const [text,file]=[rows.find(row=>row.kind==='cross-channel-reply'&&!row.payload.artifact),rows.find(row=>row.kind==='cross-channel-reply'&&row.payload.artifact)]
+    assert.match(text.payload.text,/已保留，未作为附件发送/)
+    assert.doesNotMatch(text.payload.text,/见附件/)
+    assert.equal(file.deliveryError.code,'CHANNEL_FILE_DELIVERY_TOO_LARGE')
+    assert.equal(file.sendPermit,undefined)
+    const replyTool=h.results.find(row=>row.name==='resident_channel_send')
+    assert.deepEqual(replyTool?.result.value?.notification?.attachments,{status:'oversized-not-sent',maxBytes:10,omittedCount:1})
+  }
+  await h.restart();await h.service.whenIdle()
+  assert.equal(order.length,oversized?1:2)
 })

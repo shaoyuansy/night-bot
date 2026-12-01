@@ -12,6 +12,7 @@ adapted.add('observer-pagination.js')
 adapted.add('observer-alert-pages.js')
 adapted.add('notification-delivery.js')
 adapted.add('task-input-contract.js')
+adapted.add('task-group-file-delivery.js')
 const retiredCount = retiredDrivers.size
 const adaptedCount = adapted.size - [...retiredDrivers.keys()].filter(source=>adapted.has(source)).length
 let retained = 0

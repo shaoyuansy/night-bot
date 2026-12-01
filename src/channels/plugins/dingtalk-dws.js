@@ -1,3 +1,4 @@
+import {MAX_TASK_ATTACHMENT_BYTES} from '../../tasks/material-limits.js'
 import {dwsEnvironment,dwsAccountPolicy} from './dws-environment.js'
 import {join} from 'node:path'
 import {createDwsAdapter,formatDwsGroupReplyText,formatDwsReplyText} from '../../../packages/dingtalk-core/dws-adapter.js'
@@ -70,7 +71,7 @@ export async function apply(ctx,config={},dependencies={}){
   const notifications={canDisclose:()=>readyBound&&!closed&&config.enabled&&config.writesAuthorized===true,
     send:notification=>{requireSend();if(notification.payload.audience!=='operator')assertTarget(notification.payload.conversationId);return notification.payload.audience==='operator'?adapter.sendSelfIntent({userId:notification.payload.recipientUserId,text:notification.payload.text,idempotencyKey:notification.id,taskId:notification.taskId,humanRequestId:notification.payload.humanRequestId}):sendWorkflowNotification(adapter,notification)},
     readback:notification=>notification.payload.audience==='operator'?readOperatorNotificationDelivery(adapter,notification):readTaskNotificationDelivery(adapter,notification,{senderActorId:config.assistantActorId}),
-    sendFile:(_notification,file)=>{requireSend();assertTarget(_notification.payload.conversationId);return createDwsAdapter({enabled:true,writesAuthorized:config.writesAuthorized===true,profile:config.profile,runner:runnerFor(file.directory)}).sendGroupFile({groupId:_notification.payload.conversationId,fileName:file.fileName,idempotencyKey:_notification.id})},
+    sendFile:(_notification,file)=>{if(file.size>MAX_TASK_ATTACHMENT_BYTES)throw failure('CHANNEL_FILE_DELIVERY_TOO_LARGE');requireSend();assertTarget(_notification.payload.conversationId);return createDwsAdapter({enabled:true,writesAuthorized:config.writesAuthorized===true,profile:config.profile,runner:runnerFor(file.directory)}).sendGroupFile({groupId:_notification.payload.conversationId,fileName:file.fileName,idempotencyKey:_notification.id})},
     readbackFile:notification=>readTaskFileDelivery(adapter,notification),querySendStatus:id=>adapter.querySendStatus(id),recall:notification=>recallOperatorNotification(adapter,notification)}
   // Operator notifications also participate in this channel's authority gate
   // and join barrier, even though they do not carry a conversation envelope.
@@ -85,7 +86,7 @@ export async function apply(ctx,config={},dependencies={}){
   unregister=ctx.channels.registerTransport(channelId,{canSend:()=>readyBound&&!closed&&config.enabled&&config.writesAuthorized===true,
     formatNewReplyText:config.conversationType==='chat-room'?formatDwsGroupReplyText:formatDwsReplyText,
     privatePeer:input=>inBoundScope(input)&&input.type==='chat'&&isBoundPrivateAuthor(config.binding,input.senderId)?config.binding.peerId:undefined,
-    capabilities:{account:accountPolicy,privateSubscription:{scope:'explicit-peers',peerCount:privatePeers.length+(config.conversationType==='chat'?1:0)},conversationTypes:[config.conversationType],files:[config.conversationType],quotedReplies:[config.conversationType],standaloneMarkdown:true},
+    capabilities:{account:accountPolicy,privateSubscription:{scope:'explicit-peers',peerCount:privatePeers.length+(config.conversationType==='chat'?1:0)},conversationTypes:[config.conversationType],files:[config.conversationType],maxAttachmentSendBytes:MAX_TASK_ATTACHMENT_BYTES,quotedReplies:[config.conversationType],standaloneMarkdown:true},
     send:(envelope,notification)=>{requireSend();assertTarget(envelope.conversationId,envelope.type);return envelope.type==='chat'?adapter.sendDirectIntent({openDingTalkId:config.binding.peerId,text:envelope.text,textFormat:notification.payload.textFormat,idempotencyKey:notification.id,conversationId:envelope.conversationId,replyToMessageId:envelope.replyToMessageId,replyToSenderId:envelope.replyToParticipantId??envelope.senderId??config.binding.peerId}):notifications.send(typed(notification,envelope))},
     readback:async(envelope,notification)=>{
       assertTarget(envelope.conversationId,envelope.type)
@@ -124,7 +125,7 @@ export async function apply(ctx,config={},dependencies={}){
         .sendDirectFile({openDingTalkId:config.binding.peerId,fileName:file.fileName,idempotencyKey:notification.id})
     },readbackFile:(envelope,notification)=>{assertTarget(envelope.conversationId,envelope.type);return notifications.readbackFile(typed(notification,envelope))},
     readMessage:async({conversationId,messageId})=>{assertTarget(conversationId);return normalize(await adapter.readMessage(conversationId,messageId),conversationId)},
-    readResource:({conversationId,messageId,resource,signal})=>{assertTarget(conversationId);return adapter.readMessageResource(conversationId,messageId,resource,{signal})},
+    readResource:({conversationId,messageId,resource,signal,saveFile})=>{assertTarget(conversationId);return adapter.readMessageResource(conversationId,messageId,resource,{signal,saveFile})},
     readMentioned:({conversationId,messageId,resource})=>{assertTarget(conversationId);return adapter.isMessageMentioned(conversationId,messageId,resource?.occurredAt)}})
   const channelInputFor=(message,retraction)=>({type:config.conversationType,channelId,
     ...config.conversationName?{conversationName:config.conversationName}:{},

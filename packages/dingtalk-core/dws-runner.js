@@ -26,14 +26,15 @@ export function createNodeDwsRunner({ executable = 'dws', cwd = process.cwd(), r
       const closed = new Promise(resolve => child.once('close', resolve))
       return { done, waitForExit: () => closed, terminate(signal = 'SIGTERM') { return child.kill(signal) } }
     },
-    async run(args,{signal}={}) {
+    async run(args,{signal,timeoutMs=runTimeoutMs}={}) {
       signal?.throwIfAborted()
+      if(!Number.isSafeInteger(timeoutMs)||timeoutMs<1||timeoutMs>2_147_483_647)throw new TypeError('Invalid DWS command timeout')
       const stdout = []
       const stderr = []
       const child = this.spawn(args, { onStdoutLine: (line) => stdout.push(line), onStderrLine: (line) => stderr.push(line) })
       let timer, result
-      const timeoutError = new Error(`dws_command_timeout:${runTimeoutMs}`)
-      const timeout = new Promise((_, reject) => { timer = setTimeout(() => reject(timeoutError), runTimeoutMs); timer.unref?.() })
+      const timeoutError = new Error(`dws_command_timeout:${timeoutMs}`)
+      const timeout = new Promise((_, reject) => { timer = setTimeout(() => reject(timeoutError), timeoutMs); timer.unref?.() })
       const {promise:abort,reject}=Promise.withResolvers()
       const cancel=()=>reject(signal.reason)
       signal?.addEventListener('abort',cancel,{once:true})

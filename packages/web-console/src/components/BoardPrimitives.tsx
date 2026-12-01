@@ -1,5 +1,5 @@
 import {useAssistantBrand, brandGlyph} from './AssistantBrand'
-import { MAX_COMPOSER_FILES, MAX_COMPOSER_FILE_BYTES } from '../compose-attachments'
+import { MAX_COMPOSER_FILES, MAX_COMPOSER_FILE_BYTES, attachmentLimitText } from '../compose-attachments'
 // Visual geometry adapted from BoardUI (MIT), revision ec5c5eb.
 // See ../styles/boardui.css and ../../licenses/boardui-MIT.txt.
 import { RiArrowUpLine, RiAttachment2, RiChatAiLine, RiCloseLine, RiMoonClearFill } from '@remixicon/react'
@@ -83,10 +83,11 @@ export interface ComposerProps {
   error?: string | null
   placeholder?: string
   files?: File[]
+  maxAttachmentBytes?: number
   onFilesChange?: (files: File[]) => void
 }
 
-export function Composer({ value, onChange, onSend, disabled = false, busy = false, error, placeholder, files = [], onFilesChange }: ComposerProps) {
+export function Composer({ value, onChange, onSend, disabled = false, busy = false, error, placeholder, files = [], maxAttachmentBytes = MAX_COMPOSER_FILE_BYTES, onFilesChange }: ComposerProps) {
   const brand=useAssistantBrand();
   const id = useId()
   const textarea = useRef<HTMLTextAreaElement>(null)
@@ -103,8 +104,8 @@ export function Composer({ value, onChange, onSend, disabled = false, busy = fal
   function addFiles(incoming: File[]) {
     if (locked || !onFilesChange || !incoming.length) return
     const next = [...files, ...incoming]
-    if (next.some(file => !file.size) || next.length > MAX_COMPOSER_FILES || next.reduce((sum, file) => sum + file.size, 0) > MAX_COMPOSER_FILE_BYTES) {
-      setLocalError('最多添加 8 个非空文件，合计不超过 8 MiB。')
+    if (next.some(file => !file.size) || next.length > MAX_COMPOSER_FILES || next.reduce((sum, file) => sum + file.size, 0) > maxAttachmentBytes) {
+      setLocalError(attachmentLimitText(maxAttachmentBytes))
       return
     }
     setLocalError(null)

@@ -8,7 +8,7 @@ import {runWithProcessResourceRecorder} from './process/contracts.js'
 import z from '@deepseek-ai/schemastery'
 import {scopeOf,scopeChainOf} from './native-scope.js'
 const terminal=job=>!['running','stopping'].includes(job.status)
-const defaults={maxConcurrentJobsPerOwner:10,retainBytes:262144,settledRetainBytes:16384,pumpPollMs:150}
+const defaults={maxConcurrentJobsPerOwner:15,retainBytes:262144,settledRetainBytes:16384,pumpPollMs:150}
 /** Application-owned job lifetimes. Model shell producers use startDurable;
  * trusted in-process start() producers are ephemeral and supply no cold proof.
  * Neither API restores or replays a producer from historical events. */

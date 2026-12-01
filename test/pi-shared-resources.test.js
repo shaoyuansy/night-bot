@@ -5,7 +5,7 @@ import {mkdir,mkdtemp,readFile,rm} from 'node:fs/promises'
 import {tmpdir} from 'node:os'
 import {createServer} from 'node:http'
 import {openSharedResources,sharedImportRequested,sharedForwardRequested,sharedKnowledgePublicationRequested} from '../src/shared-resources/store.js'
-import {createSharedOperatorAuth,createSharedOperatorHttp,readSharedOperatorToken,SHARED_OPERATOR_ROUTE} from '../src/shared-resources/operator.js'
+import {createSharedOperatorAuth,createSharedOperatorHttp,readSharedOperatorToken,SHARED_OPERATOR_ROUTE,SHARED_UPLOAD_METADATA} from '../src/shared-resources/operator.js'
 import {residentRouterHost,channelMessage,requestEnvelope,requestTools,requestText,eventually} from './fixtures/resident-router-host.js'
 import {nativeTestTimeout} from './fixtures/native-lifecycle.js'
 
@@ -88,11 +88,11 @@ test('Router records directly supplied knowledge only from the current explicit 
  assert.match(JSON.stringify(results[4]),/MEMORY_CURRENT_SOURCE_REQUIRED/)
  assert.equal(h.sent.length,0)
  assert.equal((await h.query('task.list')).length,0)
- const operate=(args,requestId)=>h.service.sharedOperator(args,{requestId}).result
- const matches=operate({action:'search',query:'交接提醒',kind:'knowledge'},'natural-publish-search').matches
+ const operate=async(args,requestId)=>(await h.service.sharedOperator(args,{requestId})).result
+ const matches=(await operate({action:'search',query:'交接提醒',kind:'knowledge'},'natural-publish-search')).matches
  assert.equal(matches.length,1)
- assert.equal(operate({action:'read',id:matches[0].id,version:1},'natural-publish-read').body,'交接时记录当前版本。')
- assert.equal(operate({action:'audit',id:matches[0].id},'natural-publish-audit').records.filter(row=>row.action==='publish').length,1)
+ assert.equal((await operate({action:'read',id:matches[0].id,version:1},'natural-publish-read')).body,'交接时记录当前版本。')
+ assert.equal((await operate({action:'audit',id:matches[0].id},'natural-publish-audit')).records.filter(row=>row.action==='publish').length,1)
 })
 
 test('local operator API requires its capability and returns original bytes as a download',async t=>{
@@ -118,6 +118,17 @@ test('local operator API requires its capability and returns original bytes as a
  assert.match(download.headers.get('content-disposition'),/^attachment;/)
  assert.equal(download.headers.get('x-night-resource-sha256'),entry.sha256)
  assert.equal(await download.text(),'id,name\n1,Example')
+ const upload=(body,name)=>fetch(address,{method:'POST',duplex:'half',headers:{...headers,
+  'content-type':'application/octet-stream',
+  [SHARED_UPLOAD_METADATA]:Buffer.from(JSON.stringify({action:'publish',kind:'file',name,fileName:'stream.bin'})).toString('base64url')},body})
+ const streamed=await upload((async function*(){yield Buffer.from([0,1]);yield Buffer.from([2,255])})(),'Streamed')
+ assert.equal(streamed.status,200)
+ const streamedEntry=await streamed.json(), streamedRead=await request({action:'read',id:streamedEntry.id,version:1},headers)
+ assert.deepEqual(Buffer.from(await streamedRead.arrayBuffer()),Buffer.from([0,1,2,255]))
+ const disallowed=await upload((async function*(){yield Buffer.from(token.slice(0,30));yield Buffer.from(token.slice(30))})(),'Secret')
+ assert.equal(disallowed.status,400)
+ assert.deepEqual(await disallowed.json(),{error:'SHARED_INVALID'})
+
 })
 
 test('shared files and knowledge preserve versions, provenance, instance-wide access and withdrawal across restart',async t=>{
@@ -219,7 +230,7 @@ test('real Router and execution tools publish an original task file and read its
  }})
  const pub=channelMessage('publish',{text:'原联系人名单已经核对。以后请到知识库找这份原件：`work/contacts.txt`。不要外发。'})
  const read=channelMessage('lookup',{channelId:'other-fixture',conversationId:'other-room',senderId:'bob',text:'Find the saved Contacts file.'})
- const operate=(args,requestId)=>h.service.sharedOperator(args,{requestId}).result
+ const operate=async(args,requestId)=>(await h.service.sharedOperator(args,{requestId})).result
  await h.receive(pub)
  await h.service.whenIdle()
  await eventually(()=>{
@@ -261,7 +272,7 @@ test('real Router and execution tools publish an original task file and read its
  assert.ok(receivedFiles.every(item=>item.conversationId==='other-room'))
 
  assert.equal((await h.query('task.list')).some(task=>task.taskId.startsWith('fixture-forward')),false)
- const article=operate({action:'publish',kind:'knowledge',name:'Company contacts',indexPath:['Company','Directory'],body:'Synthetic directory',links:[{id:version.id,version:1}]},'create-article')
+ const article=await operate({action:'publish',kind:'knowledge',name:'Company contacts',indexPath:['Company','Directory'],body:'Synthetic directory',links:[{id:version.id,version:1}]},'create-article')
  assert.equal(article.status,'published')
  const previous=await h.service.createTask({requestId:'background-only-fixture',objective:'Related background only.'})
  await h.service.whenIdle()
@@ -272,5 +283,5 @@ test('real Router and execution tools publish an original task file and read its
  await h.service.whenIdle()
  const knownSource=(await h.query('task.get',{taskId:fresh.taskId})).metadata.authorizationSourceId
  assert.notEqual(knownSource,oldSourceId)
- assert.ok(operate({action:'audit',id:article.id},'audit-local').records.some(record=>record.action==='read'&&record.source.sourceId===knownSource))
+ assert.ok((await operate({action:'audit',id:article.id},'audit-local')).records.some(record=>record.action==='read'&&record.source.sourceId===knownSource))
 })

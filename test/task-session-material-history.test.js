@@ -3,7 +3,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
-import { access, mkdtemp, mkdir, readFile, readdir, rename, rm, symlink, writeFile } from 'node:fs/promises'
+import { access, mkdtemp, mkdir, open, readFile, readdir, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { join, resolve, sep } from 'node:path'
 import { openTaskSessionService } from '../packages/dingtalk-core/task-session-service.js'
 import {latestInput} from './fixtures/task-session-native-host.js'
@@ -11,6 +11,8 @@ import {residentRouterHost,channelMessage,eventually,requestEnvelope,requestTool
 import {taskDirectories} from '../packages/dingtalk-core/session-workspaces.js'
 import {resolveTaskMaterialPaths} from '../src/tasks/material-paths.js'
 import { canonicalExecutionJson } from '../packages/dingtalk-core/execution-artifacts.js'
+import { createDwsAdapter } from '../packages/dingtalk-core/dws-adapter.js'
+import { MAX_TASK_ATTACHMENT_BYTES } from '../src/tasks/material-limits.js'
 import { openDynamicTaskStore } from '../packages/dingtalk-core/dynamic-task-store.js'
 
 const digest = bytes => createHash('sha256').update(bytes).digest('hex')
@@ -80,13 +82,13 @@ async function service(t, options = {}) {
       const input=requestEnvelope(body,'Router 请求：'),event=input.events.find(event=>event.source)
       if(body.messages.at(-1)?.role==='tool'&&host.results.at(-1)?.name==='resident_router_settle')return {text:'Synthetic settled'}
       for(const completed of input.events.filter(item=>item.kind==='router.materials.completed'))fetchResults.push(completed.materialsResult)
-      if(options.fetch&&event?.source.text==='Retry synthetic materials'){
+      if(options.fetch&&['Retry synthetic materials','Download and save the original synthetic attachment'].includes(event?.source.text)){
         const request=requested.get(event.id)
         if(!request){
           const {taskId,sourceId,messageVersion}=options.fetch()
           requested.set(event.id,true)
           return {tool:'resident_task_fetch_materials',args:{operationId:'fetch:'+event.id,taskId,sourceId,messageVersion,
-            requestSourceId:event.sourceId,requestMessageVersion:event.messageVersion,retryUnavailable:true}}
+            requestSourceId:event.sourceId,requestMessageVersion:event.messageVersion,retryUnavailable:true,...event.source.text.startsWith('Download')?{saveOriginal:true}:{}}}
         }
         const accepted=fetchReceipt()
         return {tool:'resident_router_settle',args:{operationId:'settle:'+event.id,eventIds:[event.id],noTaskDispositions:[
@@ -393,4 +395,45 @@ test('an independent attachment fetch still works when its task and original sou
   assert.equal(h.fetchResults.at(-1)?.resources[0].status,'read')
   assert.equal(reads,2)
   assert.equal((await h.query('task.get',{taskId:task.taskId})).runSequence,task.runSequence)
+})
+
+
+test('DWS oversize originals stay capped automatically but an authenticated explicit request streams to materials',{timeout:nativeTestTimeout(30000)},async t=>{
+  const cwd=await temporary()
+  t.after(()=>rm(cwd,{recursive:true,force:true}))
+  const size=MAX_TASK_ATTACHMENT_BYTES+1
+  let reads=0,fetch
+  const adapter=createDwsAdapter({enabled:true,runner:{cwd,async run(args){
+    reads++
+    const localPath=join(args.at(-1),'large-original.bin')
+    const output=await open(join(cwd,localPath),'w')
+    try{await output.truncate(size)}finally{await output.close()}
+    return {exitCode:0,stdout:JSON.stringify({localPath,sizeBytes:size})}
+  }}})
+  const h=await service(t,{config:{globalRouter:true},fetch:()=>fetch,
+    readResource:(groupId,messageId,resource,options)=>adapter.readMessageResource(groupId,messageId,{...resource,type:'fileId'},options)})
+  await h.receive(channelMessage('large-original',{resourceRefs:[{kind:'file',resourceId:'large'}]}))
+  await h.service.whenIdle()
+  const [task]=await h.query('task.list'),original=await h.material(task)
+  assert.equal(original.material.resources[0].status,'unavailable')
+  assert.equal(reads,1)
+  fetch={taskId:task.taskId,sourceId:original.material.sourceId,messageVersion:original.material.version}
+  await h.receive(channelMessage('large-automatic-retry',{text:'Retry synthetic materials'}))
+  await h.service.whenIdle()
+  assert.equal(h.fetchResults.at(-1)?.resources[0].status,'unavailable')
+  assert.equal(reads,2)
+  await h.receive(channelMessage('large-explicit-save',{text:'Download and save the original synthetic attachment'}))
+  await h.service.whenIdle()
+  const item=h.fetchResults.at(-1)?.resources[0]
+  assert.equal(item.status,'read')
+  assert.equal(item.bytes,size)
+  assert.equal(item.value,undefined)
+  assert.match(item.sha256,/^[a-f0-9]{64}$/u)
+  await h.reopen(task.taskId)
+  assert.equal(reads,3,'ordinary Work reuses the immutable original without a new download')
+  const material=h.inputs.at(-1).materials.flatMap(row=>row.resources??[row]).find(row=>row.path===item.path)
+  assert.equal(material.bytes,size)
+  assert.equal(material.value,undefined)
+  assert.ok(JSON.stringify(h.inputs.at(-1)).length<65536,'binary bytes never enter model input')
+  assert.ok(!(await readdir(cwd)).some(name=>name.startsWith('coordination-resource-')))
 })
