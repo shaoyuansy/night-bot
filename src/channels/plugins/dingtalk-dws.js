@@ -10,7 +10,7 @@ import {readTaskFileDelivery} from '../../../packages/dingtalk-core/task-final-d
 import {createNativeDwsObserver,nativeDwsCommands,nativeDwsObservation} from '../../../packages/dingtalk-core/native-dws-send.js'
 import {privateDirectory,atomicWrite,withLock,failure} from '../../runtime/files.js'
 import {prepareSecrets} from '../../runtime/paths.js'
-import {resolveDingtalkBinding,verifyDingtalkBinding} from './dingtalk-binding.js'
+import {resolveDingtalkBinding,verifyDingtalkBinding,searchDingtalkRecipients,resolveTarget} from './dingtalk-binding.js'
 import {dingtalkChannelPaths,openDingtalkIngress,assertDingtalkStoragePath,assertDingtalkTargetSwitch,readDingtalkBinding} from './dingtalk-storage.js'
 import {hash} from '../../memory/format.js'
 import {dingtalkIngressAdapter,dingtalkInputFingerprint,isBoundPrivateAuthor,retainedDingtalkDuplicate,readExactDingtalkMessages} from './dingtalk-ingress.js'
@@ -83,13 +83,21 @@ export async function apply(ctx,config={},dependencies={}){
     }
   }
   const inBoundScope=context=>readyBound&&context?.channelId===channelId&&context.type===config.conversationType&&context.conversationId===config.binding.conversationId
-  unregister=ctx.channels.registerTransport(channelId,{canSend:()=>readyBound&&!closed&&config.enabled&&config.writesAuthorized===true,
+  const outboundAccountKey=account=>account.corpId&&account.actorId?hash(JSON.stringify(['dingtalk-dws',account.corpId,account.actorId])):undefined
+  unregister=ctx.channels.registerTransport(channelId,{outboundAccountKey:()=>readyBound&&config.binding?outboundAccountKey(config.binding):undefined,canSend:()=>readyBound&&!closed&&config.enabled&&config.writesAuthorized===true,
+    resolveRecipient:async ({type,by,target})=>{
+      requireSend()
+      const account=config.binding
+      const selection=by==='name'?{[type==='chat'?'userName':'groupName']:target}:{[type==='chat'?'openDingTalkId':'groupId']:target}
+      return {...await resolveTarget(runner,{conversationType:type,...selection},account),accountId:account.actorId,accountKey:outboundAccountKey(account)}
+    },
+    searchRecipients:args=>{requireSend();return searchDingtalkRecipients(runner,config.binding.profile,args)},
     formatNewReplyText:config.conversationType==='chat-room'?formatDwsGroupReplyText:formatDwsReplyText,
     privatePeer:input=>inBoundScope(input)&&input.type==='chat'&&isBoundPrivateAuthor(config.binding,input.senderId)?config.binding.peerId:undefined,
     capabilities:{account:accountPolicy,privateSubscription:{scope:'explicit-peers',peerCount:privatePeers.length+(config.conversationType==='chat'?1:0)},conversationTypes:[config.conversationType],files:[config.conversationType],maxAttachmentSendBytes:MAX_TASK_ATTACHMENT_BYTES,quotedReplies:[config.conversationType],standaloneMarkdown:true},
-    send:(envelope,notification)=>{requireSend();assertTarget(envelope.conversationId,envelope.type);return envelope.type==='chat'?adapter.sendDirectIntent({openDingTalkId:config.binding.peerId,text:envelope.text,textFormat:notification.payload.textFormat,idempotencyKey:notification.id,conversationId:envelope.conversationId,replyToMessageId:envelope.replyToMessageId,replyToSenderId:envelope.replyToParticipantId??envelope.senderId??config.binding.peerId}):notifications.send(typed(notification,envelope))},
+    send:(envelope,notification)=>{requireSend();if(envelope.directRecipient){if(config.binding.actorId!==envelope.directRecipient.accountId)throw failure("DINGTALK_BOUND_ACCOUNT_CHANGED");return envelope.type==="chat"?adapter.sendDirectIntent({openDingTalkId:envelope.directRecipient.peerId,text:envelope.text,idempotencyKey:notification.id}):sendWorkflowNotification(adapter,typed(notification,envelope))}assertTarget(envelope.conversationId,envelope.type);return envelope.type==='chat'?adapter.sendDirectIntent({openDingTalkId:config.binding.peerId,text:envelope.text,textFormat:notification.payload.textFormat,idempotencyKey:notification.id,conversationId:envelope.conversationId,replyToMessageId:envelope.replyToMessageId,replyToSenderId:envelope.replyToParticipantId??envelope.senderId??config.binding.peerId}):notifications.send(typed(notification,envelope))},
     readback:async(envelope,notification)=>{
-      assertTarget(envelope.conversationId,envelope.type)
+      if(envelope.directRecipient){if(config.binding.actorId!==envelope.directRecipient.accountId)return undefined}else assertTarget(envelope.conversationId,envelope.type)
       if(envelope.type!=='chat')return notifications.readback(typed(notification,envelope))
       const receipt=notification.ack??notification.receipt,openTaskId=notificationOpenTaskId(receipt)
       if(!openTaskId){

@@ -61,7 +61,15 @@ async function conversationInfo(runner,profile,args){
   if(!object(info)||!nonempty(info.openConversationId))throw failure('DINGTALK_CONVERSATION_RESPONSE_INVALID')
   return info
 }
-async function resolveTarget(runner,config,account){
+export async function searchDingtalkRecipients(runner,profile,{type,query}){
+  if(!nonempty(query)||!['chat','chat-room'].includes(type))throw failure('DINGTALK_RECIPIENT_QUERY_INVALID')
+  if(type==='chat')return (await searchUsers(runner,profile,query)).map(row=>({id:row.openDingTalkId,name:row.name??row.orgUserName??null}))
+  const value=await dwsReadJson(runner,['chat','+chat-search','--query',query,'--page-all'],profile)
+  if(value.complete!==true||value.hasMore!==false||!Array.isArray(value.chats)||value.count!==value.chats.length||value.chats.some(row=>!object(row)||!nonempty(row.openConversationId)))throw failure('DINGTALK_GROUP_RESPONSE_INCOMPLETE')
+  return value.chats.map(row=>({id:row.openConversationId,name:row.title??row.name??null}))
+}
+
+export async function resolveTarget(runner,config,account){
   if(config.conversationType==='chat-room'){
     let groupId=config.groupId
     if(config.groupName&&!groupId){
@@ -72,6 +80,12 @@ async function resolveTarget(runner,config,account){
     const info=await conversationInfo(runner,account.profile,['--group',groupId])
     if(info.openConversationId!==groupId||info.singleChat!==false)throw failure('DINGTALK_GROUP_IDENTITY_MISMATCH')
     return {conversationId:groupId,...nonempty(info.title)?{conversationName:info.title}:{}}
+  }
+  if(config.openDingTalkId){
+    if(config.openDingTalkId===account.actorId)throw failure('DINGTALK_PEER_IDENTITY_INVALID')
+    const info=await conversationInfo(runner,account.profile,['--open-dingtalk-id',config.openDingTalkId])
+    if(info.singleChat!==true)throw failure('DINGTALK_PEER_CONVERSATION_MISMATCH')
+    return {conversationId:info.openConversationId,peerId:config.openDingTalkId}
   }
   let userId=config.userId,userName=config.userName
   if(userId){

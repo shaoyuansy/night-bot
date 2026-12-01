@@ -1919,7 +1919,47 @@ export async function openDynamicTaskStore({ dbPath, instanceId, initialize = fa
         routerLedger.assertScheduleReply(id,record(a.payload),a.routerGeneration)
       }else if(a.kind==='cross-channel-reply'){
         if(a.taskId||!Number.isSafeInteger(a.routerGeneration))fail('ROUTER_CROSS_CHANNEL_REPLY_INVALID')
-        routerLedger.assertCrossChannelReply(id,record(a.payload),a.routerGeneration,assessmentDelivery)
+        const p=record(a.payload)
+        routerLedger.assertCrossChannelReply(id,p,a.routerGeneration,assessmentDelivery)
+        if(!assessmentDelivery){
+          // A directory destination and a registered scope can name the same
+          // transport target. Reuse its first receipt inside the outbox transaction.
+          const {crossChannelRequest:request,channelDestination:destination}=p
+          const where=`WHERE id<>? AND json_extract(body,'$.kind')='cross-channel-reply'
+            AND json_extract(body,'$.assessmentDelivery') IS NULL
+            AND json_extract(body,'$.payload.artifact') IS NULL
+            AND json_extract(body,'$.payload.crossChannelRequest.conversationId')=?
+            AND json_extract(body,'$.payload.crossChannelRequest.effectId')=?
+            AND (json_extract(body,'$.payload.crossChannelTargetKey')=?
+              OR (? IS NULL AND json_extract(body,'$.payload.crossChannelTargetKey') IS NULL
+                AND (? OR json_extract(body,'$.payload.directRecipient') IS NOT NULL)
+                AND json_extract(body,'$.payload.channelDestination.channelId')=?
+                AND json_extract(body,'$.payload.channelDestination.type')=?
+                AND json_extract(body,'$.payload.channelDestination.conversationId')=?
+                AND json_extract(body,'$.payload.actorId') IS ?))
+            ORDER BY json_extract(body,'$.createdAt'),id LIMIT 1`
+          const targetKey=p.crossChannelTargetKey??null
+          const destinationKey=[id,request.conversationId,request.effectId,targetKey,targetKey,p.directRecipient?1:0,
+            destination.channelId,destination.type,destination.conversationId,p.actorId??null]
+          const [same]=all('dynamic_notifications',where,destinationKey)
+          const first=same??all('dynamic_archived_notifications',where,destinationKey)[0]
+          if(first){
+            const previous=first.payload,differences=[]
+            const sameText=previous.crossChannelTextKey&&p.crossChannelTextKey
+              ?previous.crossChannelTextKey===p.crossChannelTextKey:previous.text===p.text
+            if(!sameText)differences.push('text')
+            if(digest(previous.crossChannelFileSelection??null)!==digest(p.crossChannelFileSelection??null))differences.push('attachments')
+            const audience=value=>[value.recipientActorIds??[],value.atAll===true,value.replyToMessageId??null,
+              value.replyToActorId??null,value.crossChannelQuoteVersion??null]
+            if(digest(audience(previous))!==digest(audience(p)))differences.push('audience')
+            if(!differences.length)return changed({notification:first})
+            const previousFiles=new Set(previous.crossChannelFileSelection?.artifactIds??[])
+            throw Object.assign(new Error('ROUTER_CROSS_CHANNEL_DELIVERY_CONFLICT'),{
+              code:'ROUTER_CROSS_CHANNEL_DELIVERY_CONFLICT',deliveryConflict:{existingNotificationId:first.id,existingState:first.state,differences,
+                unqueuedArtifactIds:(p.crossChannelFileSelection?.artifactIds??[]).filter(id=>!previousFiles.has(id))},
+            })
+          }
+        }
       }else if(a.routerGeneration!==undefined){
         const p=record(a.payload)
         routerLedger.assertReplySource({conversationId:p.conversationId,generation:a.routerGeneration,sourceId:p.sourceId,messageVersion:p.sourceVersion})

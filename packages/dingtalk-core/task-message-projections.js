@@ -176,6 +176,8 @@ export function taskNotificationOutbound(notification) {
 
 export async function projectTaskNotification({ residentStore, notification }) {
   if (notification?.payload?.audience === 'operator') return undefined
+  // Directory delivery has a durable outbox entry, but no inbound subscription.
+  if (notification?.kind === 'cross-channel-reply' && notification.payload?.directRecipient) return undefined
   if (!residentStore || !notification?.payload?.conversationId) return undefined
   return residentStore.projectTaskNotification({ groupId: notification.payload.conversationId,
     outbound: taskNotificationOutbound(notification),...notification.attachmentSizeNotice?{oversizeNotice:{limit:notification.attachmentSizeNotice}}:{} })

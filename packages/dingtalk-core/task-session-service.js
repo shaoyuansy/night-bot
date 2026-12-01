@@ -1563,6 +1563,16 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
       metadata:{scheduleEventId:event.id},signal:exec.signal
     })
   }
+  async function prepareCrossChannelNotification(args,outboundId){
+    try{
+      // Different contents must reach the ledger comparison even when an
+      // earlier equivalent alias already returned the original notification.
+      return (await command('notification.prepare',args,'prepare-notification:'+outboundId+':'+hash(args.payload))).result
+    }catch(error){
+      if(error.code!=='ROUTER_CROSS_CHANNEL_DELIVERY_CONFLICT')throw error
+      return {deliveryConflict:error.deliveryConflict??{}}
+    }
+  }
   async function prepareStandaloneChannelReply({scopeId,text,kind,generation,outboundId,metadata,signal,assessmentRef,replacementScopeId,audience,artifactFiles=[]}){
     const channels=ctx.get('channels'),allowDisconnected=kind==='cross-channel-reply'&&!!assessmentRef
     const target=channels.routerDeliveryTarget(scopeId,{allowDisconnected})
@@ -1576,7 +1586,8 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
     const transport=channels.transports.get(target.scheduleDestination.channelId)
     const destination=kind==='schedule-reply'?target:{channelDestination:target.scheduleDestination,...target.actorId?{actorId:target.actorId}:{}}
     const targetAudience=audience?channels.routerTargetAudience(scopeId,audience):{recipientActorIds:[]}
-    const payload={...destination,...metadata,...targetAudience,conversationId:scopeId,text:transport?.formatNewReplyText?transport.formatNewReplyText(text):text,
+    const crossChannelTargetKey=kind==='cross-channel-reply'?channels.outboundTargetKey(target.scheduleDestination):undefined
+    const payload={...destination,...metadata,...crossChannelTargetKey?{crossChannelTargetKey}:{},...kind==='cross-channel-reply'?{crossChannelTextKey:hash(text)}:{},...targetAudience,conversationId:scopeId,text:transport?.formatNewReplyText?transport.formatNewReplyText(text):text,
       ...(transport?.capabilities?.standaloneMarkdown&&!targetAudience.replyToMessageId?{textFormat:'markdown'}:{}),replyKind:'substantive',replyPurpose:'task-update',
       ...artifactFiles.length?{artifactFiles}:{}}
     assertConversationReply(payload.text,[scopeId,outboundId]);assertNoConversationReplySecrets(text);signal.throwIfAborted()
@@ -1591,13 +1602,35 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
       if(current.scopeId!==scopeId)return {status:current.status??'destination-unavailable'}
     }
     const maxAttachmentSendBytes=artifactFiles.length?channels.attachmentSendLimit(scopeId):undefined
-    const {result}=await command('notification.prepare',{notificationId:outboundId,routerGeneration:generation,...assessmentRef?{assessmentRef}:{},
-      kind,taskId:null,requirementRevision:1,payload,...maxAttachmentSendBytes?{maxAttachmentSendBytes}:{}},'prepare-notification:'+outboundId)
+    const args={notificationId:outboundId,routerGeneration:generation,...assessmentRef?{assessmentRef}:{},
+      kind,taskId:null,requirementRevision:1,payload,...maxAttachmentSendBytes?{maxAttachmentSendBytes}:{}}
+    const result=kind==='cross-channel-reply'?await prepareCrossChannelNotification(args,outboundId)
+      :(await command('notification.prepare',args,'prepare-notification:'+outboundId)).result
+    if(result.deliveryConflict)return {status:'delivery-conflict',...result.deliveryConflict}
     void deliverNotifications();return kind==='schedule-reply'?result:{notification:channelReplyReceipt(result.notification)}
   }
-  async function sendCrossChannel(conversationId,generation,{eventId,destination,destinationSourceId,text,assessmentRef,taskDelivery,recipientActorIds,recipientNames,replyToMessageId,atAll},exec){
+  async function sendCrossChannel(conversationId,generation,{eventId,destination,destinationSourceId,destinationType,destinationBy,text,assessmentRef,taskDelivery,recipientActorIds,recipientNames,replyToMessageId,atAll},exec){
     const bound=await query('router.cross-channel-request',{conversationId,eventId,destinationSourceId})
     if(!bound)return {status:'request-unavailable'}
+    if(destinationType||destinationBy){
+      if(!destinationType||!destinationBy||assessmentRef||bound.replacementScopeId||taskDelivery||recipientActorIds?.length||recipientNames?.length||replyToMessageId||atAll)return {status:'unsupported-recipient-delivery'}
+      const channels=ctx.get('channels'),target=await channels.resolveRouterRecipient(conversationId,{type:destinationType,by:destinationBy,target:destination},exec.signal)
+      if(!target)return {status:'destination-unavailable'}
+      const scopeId='outbound-'+hash([target.channelId,target.accountId,destinationType,target.conversationId])
+      const outboundId=crossChannelReplyId(bound.request.effectId,scopeId)
+      const existing=await query('notification.get',{notificationId:outboundId})
+      if(existing)return {notification:channelReplyReceipt(existing)}
+      assertConversationReply(text,[scopeId,outboundId]);assertNoConversationReplySecrets(text)
+      const channelDestination={channelId:target.channelId,conversationId:target.conversationId,type:destinationType}
+      const crossChannelTargetKey=channels.outboundTargetKey({...channelDestination,accountKey:target.accountKey})
+      const payload={conversationId:scopeId,channelDestination,crossChannelTextKey:hash(text),...crossChannelTargetKey?{crossChannelTargetKey}:{},
+        directRecipient:{accountId:target.accountId,...target.peerId?{peerId:target.peerId}:{}},...target.peerId?{actorId:'channel-actor-'+hash(JSON.stringify([target.channelId,target.peerId]))}:{},
+        crossChannelRequest:bound.request,destinationName:destination,recipientActorIds:[],text,replyKind:'substantive',replyPurpose:'task-update'}
+      if(!channels.canDeliver({kind:'cross-channel-reply',payload,state:'prepared'}))return {status:'destination-unavailable'}
+      const result=await prepareCrossChannelNotification({notificationId:outboundId,routerGeneration:generation,kind:'cross-channel-reply',taskId:null,requirementRevision:1,payload},outboundId)
+      if(result.deliveryConflict)return {status:'delivery-conflict',...result.deliveryConflict}
+      void deliverNotifications();return {notification:channelReplyReceipt(result.notification)}
+    }
     const resolved=bound.replacementScopeId?{scopeId:bound.replacementScopeId}
       :ctx.get('channels').resolveRouterDestination(destination,{allowDisconnected:!!assessmentRef})
     if(!resolved.scopeId)return resolved

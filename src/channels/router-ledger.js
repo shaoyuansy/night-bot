@@ -1929,6 +1929,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
     if(!current||digest(request)!==digest(current.request)||typeof p.destinationName!=='string'||!p.destinationName.trim()
       ||p.conversationId===request.conversationId||typeof p.conversationId!=='string'||typeof p.text!=='string'||!p.text.trim()
       ||typeof d.channelId!=='string'||typeof d.conversationId!=='string'||!['chat','chat-room'].includes(d.type)
+      ||p.crossChannelTargetKey!==undefined&&(typeof p.crossChannelTargetKey!=='string'||!/^[a-f0-9]{64}$/.test(p.crossChannelTargetKey))
       ||(group?p.actorId!==undefined:typeof p.actorId!=='string'||recipients?.length||p.atAll)
       ||!Array.isArray(recipients)||recipients.some(actor=>typeof actor!=='string'||!actor)||new Set(recipients).size!==recipients.length
       ||p.atAll!==undefined&&p.atAll!==true||p.atAll&&(recipients.length||p.replyToMessageId)

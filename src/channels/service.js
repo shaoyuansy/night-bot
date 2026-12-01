@@ -43,6 +43,23 @@ export default class Channels extends Service {
     const {channelId,conversationId,type}=context
     return {scheduleDestination:{channelId,conversationId,type},...actorId?{actorId}:{}}
   }
+  outboundTargetKey({channelId,type,conversationId,accountKey=this.transports.get(channelId)?.outboundAccountKey?.()}){
+    if(typeof accountKey==='string'&&accountKey)return hash(JSON.stringify([accountKey,type,conversationId]))
+  }
+  async searchRouterRecipients(scopeId,args,signal){
+     const context=this.groupContext(scopeId),id=context?.channelId,transport=this.transports.get(id)
+     if(!transport?.searchRecipients)return {status:'unsupported'}
+     this.assertGroupTarget(scopeId);this.assertLifecycle(id,{read:true});signal?.throwIfAborted()
+     const candidates=await this.trackChannelCall(id,()=>transport.searchRecipients(args))
+     signal?.throwIfAborted();return {status:'ok',candidates}
+   }
+   async resolveRouterRecipient(scopeId,args,signal){
+    const id=this.groupContext(scopeId)?.channelId,transport=this.transports.get(id)
+    if(!transport?.resolveRecipient)return
+    this.assertGroupTarget(scopeId);this.assertLifecycle(id,{read:true});signal.throwIfAborted()
+    const recipient=await this.trackChannelCall(id,()=>transport.resolveRecipient(args))
+    signal.throwIfAborted();return {channelId:id,...recipient}
+  }
   routerDeliveryTargets(){
     return [...this.contexts.keys()].filter(id=>this.routerDeliveryTarget(id)).map(id=>this.routerOrigin(id))
   }
@@ -252,6 +269,10 @@ export default class Channels extends Service {
   registerTransport(channelId,transport){if(!transport||typeof transport.send!=='function'||typeof transport.readback!=='function'||this.transports.has(channelId))throw failure('CHANNEL_TRANSPORT_INVALID');this.transports.set(channelId,transport);return ()=>this.transports.delete(channelId)}
   deliveryEnvelope(notification){
     const payload=notification.payload??notification,context=this.groupContext(payload.conversationId)
+    if(notification.kind==='cross-channel-reply'&&payload.directRecipient){
+      const d=payload.channelDestination
+      return {type:d.type,channelId:d.channelId,conversationId:d.conversationId,text:payload.text,recipientIds:[],directRecipient:payload.directRecipient}
+    }
     if(!context)return undefined
     if(['schedule-reply','cross-channel-reply'].includes(notification.kind)){
       const d=payload.scheduleDestination??payload.channelDestination
@@ -299,6 +320,10 @@ export default class Channels extends Service {
   }
   canDeliver(notification){
     const p=notification.payload,context=this.groupContext(p?.conversationId)
+    if(p?.directRecipient){
+      const id=p.channelDestination.channelId,transport=this.transports.get(id)
+      return !this.lifecycleHolds?.has(id)&&!!transport?.resolveRecipient&&(['unknown','starting'].includes(notification.state)||transport.canSend(notification))
+    }
     if(!context)return true
     if(this.lifecycleHolds?.has(context.channelId))return false
     const transport=this.transports.get(context.channelId)
