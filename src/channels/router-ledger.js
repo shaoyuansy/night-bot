@@ -343,11 +343,30 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
   }
   const scheduledSource=task=>taskScope(task)===GLOBAL_ROUTER_SCOPE&&outcomeOriginId(task)
     ?read('sources',outcomeOriginId(task),true)?.requestIdentity?.routerSchedule:null
+  function currentMaterialSource(conversationId,id,version){
+    const source=read('sources',id,true)
+    return source?.groupId===conversationId&&source.version===version&&latest(source)
+      &&!source.retracted&&!source.authorizationRevoked&&!source.triageHold&&!source.archiveRestoreHold
+  }
+  function currentMaterialTask(conversationId,job){
+    const task=read('tasks',job.taskId,true)
+    return currentMaterialSource(conversationId,job.sourceId,job.messageVersion)
+      &&taskScope(task)===conversationId&&task?.sourceRefs.includes(job.sourceId)
+  }
   function inboxEvent(row){
     const source=row.sourceId?read('sources',row.sourceId):undefined,conclusion=triageConclusion(row,source)
     const schedule=row.schedule??(['task.completed','task.blocked'].includes(row.kind)?scheduledSource(read('tasks',row.taskId,true)):null)
     const assessmentActionReceipt=row.state==='pending'?assessedOperation(row):null
-    return {...row,source,...assessmentActionReceipt?{assessmentActionReceipt}:{},...schedule?{schedule}:{},triageReply:row.triageReplyId?read('notifications',row.triageReplyId):undefined,taskEvent:row.taskEventId?readEvent(row.taskEventId):undefined,...conclusion?{triageConclusion:conclusion}:{}}
+    let materialsResult=row.materialsResult,materialsRequest
+    if(materialsResult){
+      const {resources,reason,...ref}=materialsResult
+      if(!currentMaterialSource(row.conversationId,ref.requestSourceId,ref.requestMessageVersion))materialsResult={fetchId:ref.fetchId,state:'discarded'}
+      else {
+        materialsRequest=read('sources',ref.requestSourceId).text
+        if(!currentMaterialTask(row.conversationId,ref))materialsResult={...ref,state:'stale'}
+      }
+    }
+    return {...row,source,...materialsResult?{materialsResult,materialsRequest}:{},...assessmentActionReceipt?{assessmentActionReceipt}:{},...schedule?{schedule}:{},triageReply:row.triageReplyId?read('notifications',row.triageReplyId):undefined,taskEvent:row.taskEventId?readEvent(row.taskEventId):undefined,...conclusion?{triageConclusion:conclusion}:{}}
   }
   function dependencyRecheckTarget(a){
     const conversation=conversationOf(a)
@@ -807,6 +826,37 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
         const id=`router-action:${hash([a.conversationId,a.operationId])}`
         return changed({lookup:{id,conversationId:a.conversationId,sourceId:a.sourceId,messageVersion:a.messageVersion,taskIds:a.taskIds??[],...a.lookupFocus?{lookupFocus:a.lookupFocus.trim()}:{},...arrangement?{arrangement}:{},state:'pending',createdAt:new Date().toISOString(),deadlineAt:new Date(Date.now()+30000).toISOString()}})
       })
+    }
+    if(kind==='router.materials.submit'){
+      const conversation=conversationOf(a)
+      const request=sourceOf({conversationId:a.conversationId,sourceId:a.requestSourceId,messageVersion:a.requestMessageVersion})
+      const source=sourceOf(a),task=read('tasks',required(a.taskId),true)
+      const event=sourceMessageEvent(request)
+      if(!task||taskScope(task)!==conversation.id||!task.sourceRefs.includes(source.sourceId)||!source.resources?.length
+        ||source.retracted||source.channel==='internal'||request.retracted||request.channel==='internal'
+        ||event?.state!=='pending'||event.sharedHold||event.deliveryHold||event.progressOnly)fail('ROUTER_MATERIAL_SOURCE_SCOPE')
+      return operation(a,()=>changed({materials:{
+        id:'router-action:'+hash([a.conversationId,a.operationId]),state:'pending',
+        taskId:a.taskId,conversationId:a.conversationId,sourceId:a.sourceId,messageVersion:a.messageVersion,
+        requestSourceId:a.requestSourceId,requestMessageVersion:a.requestMessageVersion,retryUnavailable:a.retryUnavailable===true
+      }}))
+    }
+    if(kind==='router.materials.complete'){
+      const row=read('router_actions',required(a.id)),job=row.result?.materials
+      if(!job||job.conversationId!==a.conversationId)fail('ROUTER_MATERIAL_JOB_SCOPE')
+      if(job.state!=='pending')return changed({materials:job})
+      if(!['completed','failed','timed-out','interrupted'].includes(a.status))fail('ROUTER_MATERIAL_JOB_STATUS')
+      const requestCurrent=currentMaterialSource(a.conversationId,job.requestSourceId,job.requestMessageVersion)
+      const materialCurrent=currentMaterialTask(a.conversationId,job)
+      job.state=!requestCurrent?'discarded':!materialCurrent?'stale':a.status
+      if(job.state==='completed')job.resources=a.resources
+      if(a.reason&&job.state==='failed')job.reason=a.reason
+      write('router_actions',row)
+      const event=requestCurrent?enqueue(a.conversationId,'materials:'+job.id,{kind:'router.materials.completed',taskId:job.taskId,
+        materialsResult:{fetchId:job.id,taskId:job.taskId,sourceId:job.sourceId,messageVersion:job.messageVersion,
+          requestSourceId:job.requestSourceId,requestMessageVersion:job.requestMessageVersion,state:job.state,
+          ...job.resources?{resources:job.resources}:{},...job.reason?{reason:job.reason}:{}}}):undefined
+      return changed({materials:job,...event?{eventId:event.id}:{}})
     }
     if(kind==='router.lookup.complete'){
       const row=read('router_actions',required(a.lookupId)),lookup=row.result?.lookup
@@ -1322,10 +1372,14 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
           const matches=Array.isArray(decisions)?decisions.filter(item=>item.eventId===row.id):[]
           if(matches.length!==1)fail('ROUTER_SOURCE_DISPOSITION_REQUIRED')
           const decision=matches[0], original=read('sources',row.sourceId)
-          if(decision.sourceQuote!==original.text || !['handled-inline','clarification','not-assigned',...(row.directRouter?['context-only','async-query']:[])].includes(decision.outcome) || typeof decision.reason!=='string' || !decision.reason.trim())fail('ROUTER_SOURCE_DISPOSITION_INVALID')
+          if(decision.sourceQuote!==original.text || !['handled-inline','clarification','not-assigned',...(row.directRouter?['context-only','async-query','async-materials']:[])].includes(decision.outcome) || typeof decision.reason!=='string' || !decision.reason.trim())fail('ROUTER_SOURCE_DISPOSITION_INVALID')
           if(decision.outcome==='clarification' && (!Array.isArray(decision.missingInformation)||!decision.missingInformation.length||decision.missingInformation.some(value=>typeof value!=='string'||!value.trim())))fail('ROUTER_CLARIFICATION_INFORMATION_REQUIRED')
           if(row.directRouter&&decision.outcome==='handled-inline'&&!rows('notifications').some(notice=>(notice.kind==='router-reply'||notice.kind==='status'&&notice.payload?.taskDelivery?.reportedFiles&&!notice.payload?.artifact)&&notice.payload?.replyPurpose!=='acknowledgement'&&notice.payload?.conversationId===a.conversationId&&notice.payload.sourceId===row.sourceId&&notice.payload.sourceVersion===row.messageVersion&&notice.state!=='failed'
             ||notice.kind==='cross-channel-reply'&&notice.payload.crossChannelRequest?.eventId===row.id&&notice.state!=='failed'))fail('ROUTER_DIRECT_REPLY_REQUIRED')
+          if(decision.outcome==='async-materials'){
+            const job=typeof decision.fetchId==='string'?read('router_actions',decision.fetchId,true)?.result?.materials:null
+            if(!job||job.conversationId!==a.conversationId||job.requestSourceId!==row.sourceId||job.requestMessageVersion!==row.messageVersion)fail('ROUTER_MATERIAL_RECEIPT_REQUIRED')
+          }
           if(decision.outcome==='async-query'){
             const lookup=typeof decision.lookupId==='string'?read('router_actions',decision.lookupId,true)?.result?.lookup:null
             if(!lookup||lookup.conversationId!==a.conversationId||lookup.sourceId!==row.sourceId||lookup.messageVersion!==row.messageVersion)fail('ROUTER_LOOKUP_RECEIPT_REQUIRED')
@@ -1517,6 +1571,12 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       const proposal=dependencyRecheckProposal(q)
       return {digest:hash(proposal),count:proposal.edges.length}
     }
+    if(q.kind==='router.materials.source'){
+      const job=read('router_actions',required(q.id),true)?.result?.materials
+      return job?.state==='pending'&&job.conversationId===q.conversationId&&currentMaterialTask(q.conversationId,job)
+        &&currentMaterialSource(q.conversationId,job.requestSourceId,job.requestMessageVersion)?read('sources',job.sourceId):null
+    }
+    if(q.kind==='router.materials.pending')return rows('router_actions').map(row=>row.result?.materials).filter(row=>row?.state==='pending')
     if(q.kind==='router.lookup.pending')return rows('router_actions').map(row=>row.result?.lookup).filter(row=>row?.state==='pending')
     if(q.kind==='router.action')return read('router_actions',`router-action:${hash([required(q.conversationId),required(q.operationId)])}`,true)
     if(q.kind==='router.list')return rows('conversations')

@@ -552,14 +552,15 @@ export function createDwsAdapter({ enabled = false, writesAuthorized = false, pr
       if (result.exitCode !== 0) throw commandError('dws_recall_failed', result)
       return parseJson(result.stdout, 'recall')
     },
-    async readMessageResource(groupId, messageId, resource) {
+    async readMessageResource(groupId, messageId, resource, {signal}={}) {
+      signal?.throwIfAborted()
       requireEnabled()
       if (resource.type === 'dingtalkDoc') {
         const nodeId = assertStableId(resource.resourceId, 'document_node_id')
         if (!/^[a-zA-Z0-9_-]+$/u.test(nodeId)) throw new Error('dws_document_node_id_invalid')
         const runRead = async args => {
           let result
-          try { result = await runner.run(withProfile([...args, '--format', 'json'])) }
+          try { result = await runner.run(withProfile([...args, '--format', 'json']),{signal}) }
           catch (error) { throw documentReadError({ code: error.code, message: error.message }) }
           if (result.exitCode !== 0) {
             let failure = {}
@@ -608,7 +609,7 @@ export function createDwsAdapter({ enabled = false, writesAuthorized = false, pr
       const downloadRoot = await mkdtemp(path.join(runner.cwd, 'coordination-resource-'))
       try {
       const args = this.compileMessageResourceDownload({ groupId, messageId, resourceId: resource.resourceId, type: resource.type })
-      const result = await runner.run([...args, '--output', path.relative(runner.cwd, downloadRoot)])
+      const result = await runner.run([...args, '--output', path.relative(runner.cwd, downloadRoot)],{signal})
       if (result.exitCode !== 0) throw commandError('dws_resource_read_failed', result)
       const receipt = parseJson(result.stdout, 'resource-download')
       if (receipt.complete === false || receipt.hasMore === true || receipt.failures?.length || typeof receipt.localPath !== 'string' || !receipt.localPath) throw new Error('dws_resource_read_incomplete')

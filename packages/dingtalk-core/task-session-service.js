@@ -33,7 +33,7 @@ import { hasRestartIsolation } from './native-restart-isolation.js'
 
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, open, readFile, lstat, link, unlink } from 'node:fs/promises'
-import { dirname, extname, join, resolve } from 'node:path'
+import { basename, dirname, extname, join, resolve } from 'node:path'
 import { openDynamicTaskStore, ingressTimestamp, needsHistoricalTaskClosure, pendingTaskHumanReview, taskHumanWait } from './dynamic-task-store.js'
 import { monitorEventLoopDelay } from 'node:perf_hooks'
 import { readExecutionResourceCatalog, createExecutionResourceCatalog } from './execution-resource-catalog.js'
@@ -91,6 +91,15 @@ const drainDiagnostic = (error, depth = 0) => ({
   ...(error?.cause && depth < 4 ? { cause: drainDiagnostic(error.cause, depth + 1) } : {}),
 })
 /** All model decisions pass through this Host boundary. No workflow catalog or staged plan exists here. */
+function abortableMaterialRead(promise,signal){
+  if(!signal)return promise
+  const {promise:abort,reject}=Promise.withResolvers()
+  const cancel=()=>reject(signal.reason)
+  signal.addEventListener('abort',cancel,{once:true})
+  if(signal.aborted)cancel()
+  return Promise.race([promise,abort]).finally(()=>signal.removeEventListener('abort',cancel))
+}
+
 export async function openTaskSessionService({ ctx, config, legacy, residentStore, notifications, readMessage, readResource, readMentioned,
   taskSessions: suppliedTaskSessions, executionSessions: rejectedExecutionSessions, claudeExecutionSessions: rejectedClaudeExecutionSessions,
   store: suppliedStore, startupObserver, closeObserver } = {}) {
@@ -227,7 +236,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
     if(failure)throw failure
   }
   const workScope=task=>task?.metadata?.routerOwned?query('router.work-scope',{taskId:task.taskId}):Promise.resolve(task?.groupId)
-  const targetCommandKinds=new Set(['source.record','source.record-direct','source.acceptHistory','task.create','task.reopen','task.revise','task.supplement','task.claim','task.dialogue.add','task.peer.send','task.peer.request','router.plan','router.task-action','router.operator.enqueue','router.operator.reply','router.follow-up.enqueue','notification.prepare','notification.start'])
+  const targetCommandKinds=new Set(['source.record','source.record-direct','source.acceptHistory','task.create','task.reopen','task.revise','task.supplement','task.claim','task.dialogue.add','task.peer.send','task.peer.request','router.plan','router.task-action','router.materials.submit','router.operator.enqueue','router.operator.reply','router.follow-up.enqueue','notification.prepare','notification.start'])
   const command = async (kind,args,id) => {
     if(!targetCommandKinds.has(kind))return commitCommand(kind,args,id)
     const groupId=args.groupId??args.conversationId??args.source?.groupId??args.conversation?.conversationId??args.payload?.conversationId??(args.binding?.taskId?(await query('task.get',{taskId:args.binding.taskId}))?.groupId:undefined)??taskCache.get(args.taskId)?.groupId??(args.taskId?(await query('task.get',{taskId:args.taskId}))?.groupId:undefined)??(args.notificationId?(notificationCache.get(args.notificationId)??await query('notification.get',{notificationId:args.notificationId}))?.payload?.conversationId:undefined)
@@ -289,7 +298,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
         ...(receipt.result?.tasks?{tasks:await Promise.all(receipt.result.tasks.map(task=>query('task.get',{taskId:task.taskId})))}:{})}}
     }
     if(kind==='router.plan'&&receipt.result?.peerWake&&!receipt.replayed)dispatchPeer(receipt.result.peerWake)
-    const archiveTaskIds=new Set([...(receipt.result?.tasks??[]).map(task=>task.taskId),receipt.result?.task?.taskId??receipt.result?.operation?.taskId??receipt.result?.notification?.taskId??args.binding?.taskId??args.taskId].filter(Boolean))
+    const archiveTaskIds=new Set([...(receipt.result?.tasks??[]).map(task=>task.taskId),receipt.result?.task?.taskId??receipt.result?.operation?.taskId??receipt.result?.notification?.taskId??(kind==='router.materials.complete'?receipt.result?.materials?.taskId:undefined)??args.binding?.taskId??args.taskId].filter(Boolean))
     if(archives)for(const taskId of archiveTaskIds){
       const current=await query('task.get',{taskId})
       if(!current||!taskWorkspaceReady(current))continue
@@ -814,7 +823,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
     if(page.items.length)fail('TASK_SPLIT_EXECUTION_DATA_UNSUPPORTED')
     return {...page,items:undefined,executions:[]}
   }
-  async function materializeSource(taskId, source) {
+  async function materializeSource(taskId, source, {retryUnavailable=false, signal, validate}={}) {
     const task = await requireTask(taskId)
     assertTaskWorkspaceReady(task)
     const materialsDirectory = await checkedTaskDirectory(taskFilePath(root, taskId, 'materials'), true)
@@ -823,7 +832,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
     const text = attachmentOnly ? undefined : source.text
     const quote = attachmentOnly ? undefined : source.quote
     const target = join(materialsDirectory, `source-${hash(snapshotIdentity).slice(0, 32)}.json`)
-    const readSnapshot = async () => {
+    const readSnapshot = async (target) => {
       await checkedTaskDirectory(materialsDirectory)
       const info = await lstat(target)
       if (!info.isFile() || info.isSymbolicLink()) fail('TASK_MATERIAL_PATH_INVALID')
@@ -863,35 +872,67 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
       }
       return material
     }
-    const publish = async (path, bytes) => {
+    const publish = async (path, bytes, guard) => {
       await checkedTaskDirectory(materialsDirectory)
       const temporary = join(materialsDirectory, `.pending-${randomUUID()}`)
       const handle = await open(temporary, 'wx', 0o600)
-      try { await handle.writeFile(bytes); await handle.sync() } finally { await handle.close() }
       try {
+        try { await handle.writeFile(bytes); await handle.sync() } finally { await handle.close() }
         await checkedTaskDirectory(materialsDirectory)
+        await guard?.()
         await link(temporary, path).catch(error => { if (error.code !== 'EEXIST') throw error })
       } finally { await unlink(temporary) }
       const info = await lstat(path)
       if (!info.isFile() || info.isSymbolicLink()) fail('TASK_MATERIAL_PATH_INVALID')
       if (!(await readFile(path)).equals(bytes)) fail('TASK_MATERIAL_CONTENT_CHANGED')
     }
-    // Router preparation and a claimed execution may reach the same snapshot together.
+    // Successful retries extend the immutable snapshot chain; Work and Router
+    // share the same latest view. Failed retries do not overwrite prior evidence.
+    const nextSnapshot = path => join(materialsDirectory, `source-${hash(['retry-v1',basename(path)]).slice(0,32)}.json`)
+    async function readLatest() {
+      let current
+      for(let path=target;;path=nextSnapshot(path)){
+        try{
+          const next=await readSnapshot(path)
+          if(current&&!next.resources.some((item,index)=>item.status==='read'&&current.resources[index].status==='unavailable'))fail('TASK_MATERIAL_SNAPSHOT_INVALID')
+          if(current&&current.resources.some((item,index)=>item.status==='read'&&hash(item)!==hash(next.resources[index])))fail('TASK_MATERIAL_SNAPSHOT_INVALID')
+          current=next
+        }catch(error){if(error.code!=='ENOENT')throw error;return current}
+      }
+    }
+    const guard=async()=>{await validate?.();signal?.throwIfAborted()}
     const existing = materializationFlights.get(target)
     if (existing) {
-      await existing
-      return readSnapshot()
+      if(!retryUnavailable&&existing.retryUnavailable){
+        const cached=await readLatest()
+        if(cached)return cached
+      }
+      let current
+      try { current = await abortableMaterialRead(existing.promise,signal) }
+      catch(error){
+        // A request-specific invalidation or deadline is not a result for
+        // another caller. Recheck its own binding; keep integrity failures fatal.
+        if(!validate||!(error.code==='TASK_SESSION_SOURCE_FORBIDDEN'||existing.signal?.aborted&&error===existing.signal.reason))throw error
+        await guard()
+        return materializeSource(taskId,source,{retryUnavailable,signal,validate})
+      }
+      if(!retryUnavailable||existing.retryUnavailable||!current.resources.some(item=>item.status==='unavailable'))return current
+      return materializeSource(taskId,source,{retryUnavailable,signal,validate})
     }
-    const flight = readOrPublish()
+    signal?.throwIfAborted()
+    const flight={retryUnavailable,signal,promise:readOrPublish()}
     materializationFlights.set(target, flight)
-    try { return await flight } finally { materializationFlights.delete(target) }
+    try { return await flight.promise } finally { materializationFlights.delete(target) }
 
     async function readOrPublish() {
-      try {
-        return await readSnapshot()
-      } catch (error) { if (error.code !== 'ENOENT') throw error }
-      const resources = []
-      for (const resource of source.resources ?? []) {
+      const prior=await readLatest()
+      if(prior&&(!retryUnavailable||prior.resources.every(item=>item.status==='read')))return prior
+      const path=prior?nextSnapshot(prior.path):target,resources=[]
+      for (const [index,resource] of (source.resources ?? []).entries()) {
+        signal?.throwIfAborted()
+        const previous=prior?.resources[index]
+        if(previous?.status==='read'){resources.push(previous);continue}
+        await guard()
         const operatorFile=source.channel==='web'&&source.actorId===config.webActorId&&source.requestIdentity?.kind==='task-input'&&source.requestIdentity?.action?.taskId===taskId
         if (!operatorFile&&!readResource) { resources.push({ resource, status: 'unavailable', reason: 'resource_reader_not_configured' }); continue }
         try {
@@ -906,7 +947,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
               for await(const chunk of attachments.readFileStream(ref)){size+=chunk.byteLength;if(size>8*1024*1024)fail('RESOURCE_READ_TOO_LARGE');chunks.push(chunk)}
               value={file:{name:resource.name,mediaType:resource.mediaType,data:Buffer.concat(chunks)},complete:true}
             }
-          }else value=await readResource(source.groupId, source.messageId, resource)
+          }else value=await abortableMaterialRead(readResource(source.groupId, source.messageId, resource, {signal}),signal)
           const text = typeof value?.text === 'string'
           const image = value?.image?.data instanceof Uint8Array && value.image.data.byteLength > 0
           const file = value?.file !== undefined
@@ -918,17 +959,19 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
           const originalExtension = file ? extname(value.file.name).toLowerCase() : ''
           const extension = file ? (/^\.[a-z0-9]{1,16}$/u.test(originalExtension) ? originalExtension : '.bin') : text ? '.txt' : ({ 'image/png': '.png', 'image/jpeg': '.jpg', 'image/webp': '.webp', 'image/gif': '.gif' }[value.image.mediaType] ?? '.bin')
           const path = join(materialsDirectory, `resource-${hash([source.sourceId, resource]).slice(0, 16)}-${sha256.slice(0, 16)}${extension}`)
-          await publish(path, bytes)
+          await publish(path, bytes,guard)
           resources.push({ resource, status: 'read', complete: true, path, bytes: bytes.length, sha256,
             value: file ? { file: { name: value.file.name, mediaType: value.file.mediaType, path, bytes: bytes.length, sha256 } }
               : text ? clean(value) : { image: { mediaType: value.image.mediaType, name: value.image.name, path, bytes: bytes.length, sha256 } } })
         }
-        catch (error) { resources.push({ resource, status: 'unavailable', reason: error.code ?? 'RESOURCE_READ_FAILED' }) }
+        catch (error) { signal?.throwIfAborted();resources.push({ resource, status: 'unavailable', reason: error.code ?? 'RESOURCE_READ_FAILED' }) }
       }
       const material = clean({ taskId, sourceId: source.sourceId, version: source.version, actorId: source.actorId, messageId: source.messageId,
-        text, quote, resources, path: target })
-      await publish(target, Buffer.from(JSON.stringify(bindTaskMaterialPaths(material,materialsDirectory))))
-      return readSnapshot()
+        text, quote, resources, path })
+      await guard()
+      if(prior&&!resources.some((item,index)=>item.status==='read'&&prior.resources[index].status==='unavailable'))return {...prior,resources}
+      await publish(path, Buffer.from(JSON.stringify(bindTaskMaterialPaths(material,materialsDirectory))),guard)
+      return readSnapshot(path)
     }
   }
   async function cancelLiveTask(taskId, oldTask, oldExecutions) {
@@ -1069,6 +1112,40 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
       }finally{await writer.close()}
     }
     return requireTask(task.taskId)
+  }
+  const materialJobs=new Map(),materialShutdown=new AbortController()
+  async function activeMaterialSource(job){
+    const source=await query('router.materials.source',{conversationId:job.conversationId,id:job.id})
+    if(!source)fail('TASK_SESSION_SOURCE_FORBIDDEN')
+    return source
+  }
+  function launchMaterialJob(job){
+    if(materialJobs.has(job.id))return
+    const flight=hostScheduler(async()=>{
+      const signal=AbortSignal.any([materialShutdown.signal,AbortSignal.timeout(60000)])
+      let status='completed',resources,reason
+      try{
+        signal.throwIfAborted()
+        const source=await activeMaterialSource(job),channels=ctx.get('channels'),target=channels.groupContext(job.conversationId)
+        const fetch=()=>materializeSource(job.taskId,source,{retryUnavailable:job.retryUnavailable,signal,validate:()=>activeMaterialSource(job)})
+        const material=await (target?channels.withInputTarget(target,fetch):fetch())
+        signal.throwIfAborted()
+        resources=material.resources.map(({status,path,bytes,sha256,reason})=>({status,path,bytes,sha256,reason:typeof reason==='string'&&/^[a-z0-9_]{1,80}$/i.test(reason)?reason:reason===undefined?undefined:'RESOURCE_READ_FAILED'}))
+      }catch(error){
+        status=materialShutdown.signal.aborted?'interrupted':signal.aborted?'timed-out':'failed'
+        reason=/^[A-Z][A-Z0-9_]{1,63}$/.test(error.code??'')?error.code:undefined
+      }
+      const receipt=await command('router.materials.complete',{id:job.id,conversationId:job.conversationId,status,...resources?{resources}:{},...reason?{reason}:{}})
+      if(receipt.result.eventId)void kickGroup(job.conversationId).catch(()=>{})
+    })
+    materialJobs.set(job.id,flight)
+    void flight.finally(()=>materialJobs.delete(job.id)).catch(error=>ctx.logger?.warn?.(error.code??'ROUTER_MATERIAL_JOB_FAILED'))
+  }
+  async function submitMaterials(args){
+    if(closed)fail('TASK_SESSION_CLOSED')
+    const {result:{materials}}=await command('router.materials.submit',args)
+    if(materials.state==='pending'&&!closed)launchMaterialJob(materials)
+    return {fetchId:materials.id,status:materials.state==='pending'?'accepted':materials.state}
   }
   async function applyDirectTaskAction(args){
     if(args.kind==='materialize'){
@@ -1451,7 +1528,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
     return registerResidentRouterTools(agentCtx,binding,{
     query,command,responsibilityFor,followUpGrantActive,...binding.global?{routerSchedules,sendCrossChannel,outcomeAssessment}:{},correctMessage,startLookup:args=>readonlyLookups.submit(args),
     ...binding.global?{startSelfCheck:args=>readonlyLookups.submit({...args,operationId:'self-check-review:'+hash([args.selfCheckEventId,[...args.taskIds].sort()])}),continueStandaloneSelfCheck}:{},
-    applyTaskAction:applyDirectTaskAction,maintainShared:shared?routerMaintainShared:undefined,importShared:shared?importReportedWorkFile:undefined,publishShared:shared?routerPublishShared:undefined,forwardShared:(source,args,exec,validate)=>routerForwardShared(source,args,binding,exec,validate),prepareReply:(args,exec)=>{if([...platformPages.values()].some(page=>page.consumed<page.total))fail('platform_task_pages_unread');return prepareDirectReply(args,exec)},
+    applyTaskAction:applyDirectTaskAction,submitMaterials,maintainShared:shared?routerMaintainShared:undefined,importShared:shared?importReportedWorkFile:undefined,publishShared:shared?routerPublishShared:undefined,forwardShared:(source,args,exec,validate)=>routerForwardShared(source,args,binding,exec,validate),prepareReply:(args,exec)=>{if([...platformPages.values()].some(page=>page.consumed<page.total))fail('platform_task_pages_unread');return prepareDirectReply(args,exec)},
     platformQuery:async(groupId,args)=>{
       const key=JSON.stringify([args.state??'all',args.day??null,args.limit??50])
       let snapshot=platformPages.get(key)
@@ -2350,6 +2427,8 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
     return {...response,channelType:e.type,conversationId:e.conversationId}
     })
   }
+  for(const job of await query('router.materials.pending'))
+    await command('router.materials.complete',{id:job.id,conversationId:job.conversationId,status:'interrupted'})
   const detachIngress=ctx.get('channels').attachIngress(unifiedIngress)
   // 短准入栅栏贯穿异步权威读取与发布；原结果、回查和排空落账继续放行。
   async function withChannelTargetSwitch({channelId,nextTarget,includeAllScopes=false},work,{activate=false,publish}={}){
@@ -2610,11 +2689,11 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
       await schedulePending()
       await deliverNotifications(notificationAttempts)
       do {
-        await Promise.allSettled([scheduling, notificationScan, ...admissions.values(), ...sourceProjections, ...inflightTasks.values(), ...inflightExecutions.values(), ...inflightGroups.values(), ...inflightNotifications.values()].filter(Boolean))
+        await Promise.allSettled([scheduling, notificationScan, ...admissions.values(), ...sourceProjections, ...inflightTasks.values(), ...inflightExecutions.values(), ...inflightGroups.values(), ...inflightNotifications.values(), ...materialJobs.values()].filter(Boolean))
         await residentRouter.whenIdle()
         await schedulePending()
         await deliverNotifications(notificationAttempts)
-      } while (scheduling || notificationScan || admissions.size || sourceProjections.size || [inflightTasks,inflightExecutions,inflightGroups,inflightNotifications].some(map => map.size))
+      } while (scheduling || notificationScan || admissions.size || sourceProjections.size || [inflightTasks,inflightExecutions,inflightGroups,inflightNotifications,materialJobs].some(map => map.size))
       await archives?.idle()
     },
     close() {return closingService??=(async()=>{
@@ -2626,6 +2705,8 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
       await attempt(()=>detachIngress?.())
       await attempt(()=>Promise.allSettled([dailyReviewFlight,selfCheckFlight].filter(Boolean)))
       await attempt(()=>reflection?.whenIdle())
+      materialShutdown.abort()
+      await attempt(()=>Promise.allSettled(materialJobs.values()))
       await attempt(()=>nativeDws.close())
       await attempt(()=>readonlyLookups.close())
       await attempt(()=>outcomeAssessment?.close())

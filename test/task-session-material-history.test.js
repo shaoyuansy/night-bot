@@ -7,7 +7,7 @@ import { access, mkdtemp, mkdir, readFile, readdir, rename, rm, symlink, writeFi
 import { join, resolve, sep } from 'node:path'
 import { openTaskSessionService } from '../packages/dingtalk-core/task-session-service.js'
 import {latestInput} from './fixtures/task-session-native-host.js'
-import {residentRouterHost,channelMessage,requestEnvelope,requestTools} from './fixtures/resident-router-host.js'
+import {residentRouterHost,channelMessage,eventually,requestEnvelope,requestTools} from './fixtures/resident-router-host.js'
 import {taskDirectories} from '../packages/dingtalk-core/session-workspaces.js'
 import {resolveTaskMaterialPaths} from '../src/tasks/material-paths.js'
 import { canonicalExecutionJson } from '../packages/dingtalk-core/execution-artifacts.js'
@@ -64,7 +64,7 @@ async function historicalFixture() {
 
 // Script only model decisions; ingress, Router, task preparation and receipts are real.
 async function service(t, options = {}) {
-  const inputs = [], planned = new Map(), handled = new Set()
+  const inputs = [], planned = new Map(), handled = new Set(), requested = new Map(), fetchResults = []
   let host, reopenTaskId
   host = await residentRouterHost(t, body => {
     const tools = requestTools(body)
@@ -79,6 +79,38 @@ async function service(t, options = {}) {
     if (tools.includes('resident_router_settle')) {
       const input=requestEnvelope(body,'Router 请求：'),event=input.events.find(event=>event.source)
       if(body.messages.at(-1)?.role==='tool'&&host.results.at(-1)?.name==='resident_router_settle')return {text:'Synthetic settled'}
+      for(const completed of input.events.filter(item=>item.kind==='router.materials.completed'))fetchResults.push(completed.materialsResult)
+      if(options.fetch&&event?.source.text==='Retry synthetic materials'){
+        const request=requested.get(event.id)
+        if(!request){
+          const {taskId,sourceId,messageVersion}=options.fetch()
+          requested.set(event.id,true)
+          return {tool:'resident_task_fetch_materials',args:{operationId:'fetch:'+event.id,taskId,sourceId,messageVersion,
+            requestSourceId:event.sourceId,requestMessageVersion:event.messageVersion,retryUnavailable:true}}
+        }
+        const accepted=fetchReceipt()
+        return {tool:'resident_router_settle',args:{operationId:'settle:'+event.id,eventIds:[event.id],noTaskDispositions:[
+          {eventId:event.id,outcome:'async-materials',reason:'The explicit fetch was accepted',sourceQuote:event.source.text,fetchId:accepted?.id}
+        ]}}
+      }
+      function fetchReceipt(){
+        const tool=host.results.findLast(result=>result.name==='resident_task_fetch_materials')
+        const entry=JSON.stringify(tool?.result)
+        const id=entry?.match(/router-action:[a-f0-9]{64}/u)?.[0]
+        return id?{id}:undefined
+      }
+      if(options.fetch&&event?.source.text==='Changed material source'){
+        return {tool:'resident_router_settle',args:{operationId:'settle:'+event.id,eventIds:[event.id],noTaskDispositions:[{eventId:event.id,outcome:'context-only',reason:'This is the revised source, not a new task',sourceQuote:event.source.text}]}}
+      }
+      if(options.fetch&&event?.source.text==='Independent message'){
+        if(!handled.has(event.id)){
+          handled.add(event.id)
+          return {tool:'resident_router_reply',args:{operationId:'independent:'+event.id,sourceId:event.sourceId,messageVersion:event.messageVersion,text:'Independent message answered.'}}
+        }
+        return {tool:'resident_router_settle',args:{operationId:'settle:'+event.id,eventIds:[event.id],noTaskDispositions:[
+          {eventId:event.id,outcome:'handled-inline',reason:'Answered independently',sourceQuote:event.source.text}
+        ]}}
+      }
       if(event&&!handled.has(event.id)) {
         handled.add(event.id)
         if(reopenTaskId) {
@@ -92,7 +124,7 @@ async function service(t, options = {}) {
     }
     return {text:'No other synthetic work'}
   },{config:{retryIntervalMs:600000,...options.config},readResource:options.readResource})
-  return {...host, inputs,
+  return {...host, inputs, fetchResults, requested,
     async material(task) {
       const directory=(await taskDirectories(host.host.ctx.runtimePaths.workspaces,task.taskId,{task})).materials
       const name=(await readdir(directory)).find(name=>name.startsWith('source-')&&name.endsWith('.json'))
@@ -219,4 +251,123 @@ test('missing official factory is rejected before creating the database and perm
   await assert.rejects(access(config.dbPath),{code:'ENOENT'})
   const reopened=await openDynamicTaskStore({...config,initialize:true})
   try{assert.deepEqual(await reopened.query({kind:'task.list'}),[])}finally{await reopened.close()}
+})
+
+
+test('unified Router accepts a materials retry, handles another message while it downloads and Work reuses the recovered original', {timeout:nativeTestTimeout(30000)},async t=>{
+  const calls=[], started=Promise.withResolvers(), unblock=Promise.withResolvers()
+  t.after(()=>unblock.resolve())
+  let fetch
+  const h=await service(t,{config:{globalRouter:true},fetch:()=>fetch,readResource:async(_conversationId,_messageId,resource)=>{
+    calls.push(resource.resourceId)
+    if(resource.resourceId==='available')return {text:'Already-cached evidence',complete:true}
+    if(calls.filter(id=>id==='deferred').length===1)throw Object.assign(new Error('temporary fixture failure'),{code:'FIXTURE_NETWORK_FAILED'})
+    started.resolve()
+    await unblock.promise
+    return {text:'Recovered evidence',complete:true}
+  }})
+  await h.receive(channelMessage('mixed-materials',{resourceRefs:[{kind:'file',resourceId:'available'},{kind:'file',resourceId:'deferred'}]}))
+  await h.service.whenIdle()
+  const [task]=await h.query('task.list'),original=await h.material(task)
+  const bytesBefore=await readFile(original.path)
+  assert.deepEqual(original.material.resources.map(item=>item.status),['read','unavailable'])
+  fetch={taskId:task.taskId,sourceId:original.material.sourceId,messageVersion:original.material.version}
+
+  await h.receive(channelMessage('retry-materials',{text:'Retry synthetic materials'}))
+  await started.promise
+  await eventually(()=>h.results.some(item=>item.name==='resident_task_fetch_materials'),'Router fetch receipt')
+  const [pending]=await h.query('router.materials.pending')
+  assert.equal(pending.state,'pending')
+  await eventually(()=>h.query('router.batch-events',{conversationId:pending.conversationId,eventIds:[...h.requested.keys()]}).then(rows=>rows.find(row=>row.state==='consumed'&&row.noTaskDisposition?.fetchId===pending.id)),'origin settled while download is pending')
+  assert.equal(h.fetchResults.length,0)
+  await h.receive(channelMessage('independent',{text:'Independent message'}))
+  await eventually(()=>h.sent.some(item=>item.text==='Independent message answered.'),'next Router reply before download finishes')
+  assert.equal(h.fetchResults.length,0)
+
+  unblock.resolve()
+  await h.service.whenIdle()
+  const result=h.fetchResults.at(-1)
+  assert.equal(result.state,'completed')
+  assert.deepEqual(result.resources.map(item=>item.status),['read','read'])
+  assert.equal(Object.hasOwn(result.resources[1],'value'),false)
+  assert.equal(await readFile(result.resources[1].path,'utf8'),'Recovered evidence')
+  assert.deepEqual(await readFile(original.path),bytesBefore)
+  assert.deepEqual(calls,['available','deferred','deferred'])
+  const beforeReopen=h.inputs.length
+  await h.reopen(task.taskId)
+  assert.ok(h.inputs.length>beforeReopen,'Work ran again')
+  assert.ok(h.inputs.at(-1).materials.flatMap(item=>item.resources??[item]).some(item=>item?.path===result.resources[1].path&&item.status==='read'),JSON.stringify(h.inputs.at(-1).materials))
+  assert.deepEqual(calls,['available','deferred','deferred'])
+})
+
+
+test('an edited attachment invalidates an in-flight fetch and never publishes its late download', {timeout:nativeTestTimeout(30000)},async t=>{
+  const started=Promise.withResolvers(),unblock=Promise.withResolvers()
+  t.after(()=>unblock.resolve())
+  let fetch, reads=0
+  const h=await service(t,{config:{globalRouter:true},fetch:()=>fetch,readResource:async()=>{
+    if(++reads===1)return null
+    started.resolve()
+    await unblock.promise
+    return {text:'Old source bytes must not be published',complete:true}
+  }})
+  await h.receive(channelMessage('original-attachment',{resourceRefs:[{kind:'file',resourceId:'old'}]}))
+  await h.service.whenIdle()
+  const [task]=await h.query('task.list'),original=await h.material(task)
+  fetch={taskId:task.taskId,sourceId:original.material.sourceId,messageVersion:original.material.version}
+  await h.receive(channelMessage('retry-old-attachment',{text:'Retry synthetic materials'}))
+  await started.promise
+
+  await h.receive(channelMessage('original-attachment',{messageVersion:2,text:'Changed material source'}))
+  unblock.resolve()
+  await h.service.whenIdle()
+  assert.equal(h.fetchResults.at(-1).state,'stale')
+  assert.equal(h.fetchResults.at(-1).resources,undefined)
+  assert.deepEqual((await readdir(original.directory)).filter(name=>/^(source-|resource-)/.test(name)),[original.path.split(sep).at(-1)])
+  assert.equal(reads,2)
+})
+
+for(const editFirst of [false,true])test(`concurrent attachment retry ${editFirst?'survives the first request being edited':'shares the download when both requests remain valid'}`,{timeout:nativeTestTimeout(30000)},async t=>{
+  const started=Promise.withResolvers(),release=Promise.withResolvers()
+  t.after(()=>release.resolve())
+  let fetch,reads=0
+  const h=await service(t,{config:{globalRouter:true},fetch:()=>fetch,readResource:async()=>{
+    if(++reads===1)return null
+    started.resolve()
+    await release.promise
+    return {text:'Recovered shared attachment',complete:true}
+  }})
+  await h.receive(channelMessage('shared-attachment',{resourceRefs:[{kind:'file',resourceId:'shared-file'}]}))
+  await h.service.whenIdle()
+  const [task]=await h.query('task.list'),{material}=await h.material(task)
+  fetch={taskId:task.taskId,sourceId:material.sourceId,messageVersion:material.version}
+
+  await h.receive(channelMessage('request-a',{text:'Retry synthetic materials'}))
+  await started.promise
+  const [first]=await h.query('router.materials.pending')
+  const consumed=async count=>await eventually(async()=>{
+    const eventIds=[...h.requested.keys()]
+    if(eventIds.length!==count)return false
+    return (await h.query('router.batch-events',{conversationId:first.conversationId,eventIds})).every(event=>event.state==='consumed')
+  },'all accepted requests settled while download is pending')
+  await consumed(1)
+  await h.receive(channelMessage('request-b',{text:'Retry synthetic materials'}))
+  await consumed(2)
+  const [second]=(await h.query('router.materials.pending')).filter(job=>job.id!==first.id)
+  assert.ok(second)
+  if(editFirst)await h.receive(channelMessage('request-a',{messageVersion:2,text:'Changed material source'}))
+  release.resolve()
+  await h.service.whenIdle()
+
+  const firstResult=h.fetchResults.find(item=>item.fetchId===first.id)
+  const secondResult=h.fetchResults.find(item=>item.fetchId===second.id)
+  assert.equal(secondResult?.state,'completed',JSON.stringify(secondResult))
+  assert.equal(secondResult.resources[0].status,'read')
+  if(editFirst){
+    assert.equal(firstResult,undefined,'the edited request receives no obsolete result')
+    assert.equal(reads,3,'the valid request starts one fresh download')
+  }else{
+    assert.equal(firstResult?.resources[0].sha256,secondResult.resources[0].sha256)
+    assert.equal(reads,2,'the valid requests reuse one download')
+  }
 })

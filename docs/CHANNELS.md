@@ -285,7 +285,7 @@ Windows 默认 `dingtalk_account_mode:"system"`，使用当前 OS 用户受 DPAP
 
 插件保留带署源的历史、资源、mention、文件与 receipt/readback 适配能力，typed 入站保留真实发送人及原引用。额外 operator 私聊须显式开启 `dingtalk_operator_notifications` 并提供非空 `dingtalk_operator_peers`，且单独核对账号、对端及授权；不要因业务私聊实例已配置就启用 operator 范围。
 
-资源读取保留图片、UTF-8 文本、XLSX、在线 adoc 的既有返回形态；其它可下载附件（如 PDF、Word、未知二进制）返回完整 `file: {data: Uint8Array, name, mediaType}`，不把平台 ID 当路径或公开链接。Host 校验名称、MIME、大小与完整性，在本任务 materials 发布安全哈希名原件，计算字节数/SHA-256，并将 `{name,mediaType,path,bytes,sha256}` 传给任务。文件描述符不携带账号、签名链接、下载目录或内联二进制；临时文件在返回字节后清理。单资源上限 8 MiB，文件不可读时明确 unavailable，不以静默文本降级掩盖错误。该形态不增加格式解析器，不自动执行文件，不覆盖历史 unavailable 快照。Router 准备和执行器领取同时请求本任务的同一材料快照时，共用一次首次下载与发布；等待方读回并校验已发布快照，后续续办仍核对绑定和哈希。
+资源读取保留图片、UTF-8 文本、XLSX、在线 adoc 的既有返回形态；其它可下载附件（如 PDF、Word、未知二进制）返回完整 `file: {data: Uint8Array, name, mediaType}`，不把平台 ID 当路径或公开链接。Host 校验名称、MIME、大小与完整性，在本任务 materials 发布安全哈希名原件，计算字节数/SHA-256，并将 `{name,mediaType,path,bytes,sha256}` 传给任务。文件描述符不携带账号、签名链接、下载目录或内联二进制；临时文件在返回字节后清理。单资源上限 8 MiB，文件不可读时明确 unavailable，不以静默文本降级掩盖错误。Router 用 `resident_task_fetch_materials` 补取任务已关联的同会话附件，返回受理回执；后台核对来源、执行下载和完整性校验，不占住 Router。完成事件只含已落盘路径、大小、校验值或失败原因，不返回正文或下载链接。Router 决定是否汇报或续办。显式指定重试时只补取失败的附件，旧快照保留，任务下次加载使用更新后的快照。并发读取共用同一份材料快照。后台下载有期限；重启不自动重放，未完成的补取返回中断。
 
 钉钉群聊和已绑定的业务私聊都不会仅因发送者与当前账号相同、显示名相同或带通用 DWS 标记就把消息当作回声。业务私聊只接纳原会话内的绑定对端和登录账号，仍用原对端定位 Router 和记忆范围，分别保留实际作者和引用身份。历史只有投影 `senderId` 时，登录账号侧的候选须精确回读验证作者。Host 使用同会话下精确消息 ID 与持久 outbox / send ACK / receipt 识别自己的发送。对于 Router/任务队列的通知，关闭 `dingtalk_operator_notifications` 仍使用该 DWS 插件自身 adapter 查询发送身份，经持久渠道 context 将内部 conversation 映射为原生会话并精确核对，再在消息事实和来源持久登记之前过滤自己的消息；身份回读不改变附件交付状态，也不替代文件字节验证。
 

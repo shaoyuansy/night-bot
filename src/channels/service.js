@@ -254,12 +254,13 @@ export default class Channels extends Service {
     if(actorId!==undefined&&senderId===undefined)throw failure('CHANNEL_ACTOR_NOT_IN_CONVERSATION')
     return {type:context.type,channelId:context.channelId,conversationId:context.conversationId,deliveryKey:notification.id,text:payload.text,replyToMessageId:audience.replyToMessageId??payload.sourceMessageId,senderId,recipientIds:context.type==='chat'?[]:recipientActorIds.map(id=>context.participants[id]),...replyToParticipantId!==undefined?{replyToParticipantId}:{},...(audience.atAll?{atAll:true}:{})}
   }
-  async readResource(method,groupId,messageId,resource){
+  async readResource(method,groupId,messageId,resource,{signal}={}){
+    signal?.throwIfAborted()
     const context=this.groupContext(groupId),transport=context&&this.transports.get(context.channelId)
     if(!transport||typeof transport[method]!=='function')throw failure('CHANNEL_RESOURCE_READER_UNAVAILABLE')
     if(method==='readMentioned'&&typeof messageId==='object'){resource={occurredAt:messageId.occurredAt};messageId=messageId.messageId}
     this.assertLifecycle(context.channelId,{read:true})
-    const value=await this.trackChannelCall(context.channelId,()=>{this.assertLifecycle(context.channelId,{read:true});return transport[method]({type:context.type,channelId:context.channelId,conversationId:context.conversationId,messageId,resource})})
+    const value=await this.trackChannelCall(context.channelId,()=>{this.assertLifecycle(context.channelId,{read:true});return transport[method]({type:context.type,channelId:context.channelId,conversationId:context.conversationId,messageId,resource,...signal?{signal}:{}})})
     if(method!=='readMessage')return value
     const remoteConversation=value?.conversationId??value?.groupId
     if(value?.messageId!==messageId||remoteConversation&&remoteConversation!==context.conversationId)throw failure('CHANNEL_RESOURCE_SCOPE_MISMATCH')

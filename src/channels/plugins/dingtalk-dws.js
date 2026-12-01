@@ -124,7 +124,7 @@ export async function apply(ctx,config={},dependencies={}){
         .sendDirectFile({openDingTalkId:config.binding.peerId,fileName:file.fileName,idempotencyKey:notification.id})
     },readbackFile:(envelope,notification)=>{assertTarget(envelope.conversationId,envelope.type);return notifications.readbackFile(typed(notification,envelope))},
     readMessage:async({conversationId,messageId})=>{assertTarget(conversationId);return normalize(await adapter.readMessage(conversationId,messageId),conversationId)},
-    readResource:({conversationId,messageId,resource})=>{assertTarget(conversationId);return adapter.readMessageResource(conversationId,messageId,resource)},
+    readResource:({conversationId,messageId,resource,signal})=>{assertTarget(conversationId);return adapter.readMessageResource(conversationId,messageId,resource,{signal})},
     readMentioned:({conversationId,messageId,resource})=>{assertTarget(conversationId);return adapter.isMessageMentioned(conversationId,messageId,resource?.occurredAt)}})
   const channelInputFor=(message,retraction)=>({type:config.conversationType,channelId,
     ...config.conversationName?{conversationName:config.conversationName}:{},

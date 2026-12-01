@@ -26,14 +26,19 @@ export function createNodeDwsRunner({ executable = 'dws', cwd = process.cwd(), r
       const closed = new Promise(resolve => child.once('close', resolve))
       return { done, waitForExit: () => closed, terminate(signal = 'SIGTERM') { return child.kill(signal) } }
     },
-    async run(args) {
+    async run(args,{signal}={}) {
+      signal?.throwIfAborted()
       const stdout = []
       const stderr = []
       const child = this.spawn(args, { onStdoutLine: (line) => stdout.push(line), onStderrLine: (line) => stderr.push(line) })
       let timer, result
       const timeoutError = new Error(`dws_command_timeout:${runTimeoutMs}`)
       const timeout = new Promise((_, reject) => { timer = setTimeout(() => reject(timeoutError), runTimeoutMs); timer.unref?.() })
-      try { result = await Promise.race([child.done, timeout]) }
+      const {promise:abort,reject}=Promise.withResolvers()
+      const cancel=()=>reject(signal.reason)
+      signal?.addEventListener('abort',cancel,{once:true})
+      if(signal?.aborted)cancel()
+      try { result = await Promise.race([child.done, timeout, abort]) }
       catch (error) {
         const failures = [error]
         for (const signal of ['SIGTERM', 'SIGKILL']) {
@@ -43,6 +48,7 @@ export function createNodeDwsRunner({ executable = 'dws', cwd = process.cwd(), r
         throw error
       } finally {
         clearTimeout(timer)
+        signal?.removeEventListener('abort',cancel)
         // 发出终止请求不等于退出；调用方保留所有权，直到进程及管道实际关闭。
         await child.waitForExit()
       }
