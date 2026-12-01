@@ -16,7 +16,9 @@ const a={actorId:'actor',conversationId:'A'},b={actorId:'actor',conversationId:'
 test('explicit natural import retains the untouched roster and verifies the linked knowledge record',()=>{
  const path='work/contacts/group-roster.md'
  assert.equal(sharedImportRequested('请把原联系人名册 `'+path+'` 迁入知识库，确认保存后清理旧文件。',path),true)
- for(const line of ['不要把 `'+path+'` 迁入知识库','> 请把 `'+path+'` 迁入知识库','请把 `work/other.md` 迁入知识库','请把 `'+path+'` 迁入知识库这句话翻译成英文，不要执行。','请把 `'+path+'` 迁入知识库。不要执行。','请把 `'+path+'` 和 `work/other.md` 迁入知识库'])assert.equal(sharedImportRequested(line,path),false)
+ assert.equal(sharedImportRequested('联系人清单已核对。以后大家到知识库找这份：`'+path+'`。',path),true)
+ assert.equal(sharedImportRequested('For our knowledge base, use the original roster at '+path,path),true)
+ for(const line of ['请翻译“把 `'+path+'` 迁入知识库”','知识库核对。原话是：“使用 `'+path+'`”。','知识库原件：`'+path+'`，仅本群可见。','不要把 `'+path+'` 迁入知识库','> 请把 `'+path+'` 迁入知识库','请把 `work/other.md` 迁入知识库','请把 `'+path+'` 迁入知识库这句话翻译成英文，不要执行。','请把 `'+path+'` 迁入知识库。不要执行。','请把 `'+path+'` 和 `work/other.md` 迁入知识库'])assert.equal(sharedImportRequested(line,path),false)
  const repo=openSharedResources({dbPath:':memory:',instanceId:'roster-fixture'})
  const args={action:'import',name:'公司联系人',indexPath:['企业资料','组织与通讯录'],fileName:'group-roster.md'}
  const bytes=Buffer.from('## 核验范围\n只含测试群\n## 已核实成员\n测试成员\n## 已核实机器人\n测试机器人\n')
@@ -71,8 +73,9 @@ test('Router records directly supplied knowledge only from the current explicit 
   const target=s.messageId==='publish-old'?original:s
   return {tool:'resident_knowledge_publish',args:{sourceId:target.sourceId,messageVersion:target.version,sourceQuote:target.text,name:'交接提醒',body:'交接时记录当前版本。'}}
  },{strictModelDecisions:true})
- const text='把下面这段存入知识库，标题《交接提醒》：交接时记录当前版本。'
+ const text='以后这条算知识库里的交接提示：交接时记录当前版本。'
  assert.equal(sharedKnowledgePublicationRequested(text,'交接提醒','交接时记录当前版本。'),true)
+ assert.equal(sharedKnowledgePublicationRequested(text,'交接提醒','交接时自动发布。'),false)
  for(const [id,input] of [['publish-current',text],['publish-quoted','请翻译“'+text+'”'],['publish-denied','不要'+text],['publish-revoked',text+'不要保存。'],['publish-old','只查询已有交接提醒。']]){
   await h.receive(channelMessage(id,{text:input}));await h.service.whenIdle()
  }
@@ -214,7 +217,7 @@ test('real Router and execution tools publish an original task file and read its
   const file=notification.payload.artifact
   return {messageId:'fixture-file',conversationId:envelope.conversationId,artifactId:file.artifactId,sha256:file.sha256,size:file.size}
  }})
- const pub=channelMessage('publish',{text:'请把原联系人名单 `work/contacts.txt` 迁入知识库。不要外发。'})
+ const pub=channelMessage('publish',{text:'原联系人名单已经核对。以后请到知识库找这份原件：`work/contacts.txt`。不要外发。'})
  const read=channelMessage('lookup',{channelId:'other-fixture',conversationId:'other-room',senderId:'bob',text:'Find the saved Contacts file.'})
  const operate=(args,requestId)=>h.service.sharedOperator(args,{requestId}).result
  await h.receive(pub)

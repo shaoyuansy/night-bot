@@ -144,6 +144,7 @@ Router 的业务工具按实际职责区分：
 - `resident_dependency_evaluate`：绑定完成事件、前后置版本、安排版本和证据，提交 `satisfied`、`continue` 或 `wait`，不能以通知送达替代业务评估。
 - `resident_memory_remember` / `resident_memory_forget`：Router 在当前认证消息或完成结果中直接维护普通共享记忆，按目标和当前修订提交，不要求新人工授权。已保存偏好的原话证据及主体照旧保留。正文由 Host 渲染为 `Summary:`、`**Why:**`、`**How to apply:**`。只在 `ok:true,persisted:true` 后确认保存。
 - `resident_skill_query` / `resident_skill_mutate`：Router 直接维护 Bot 共享 learned Skill，无需空任务、先写经验或另设授权模型。查询目标及版本，按稳定 operationId 和 expectedRevision 新增、更新或删除；Host 保留完整来源、秘密拒绝、受管名称、版本、持久回执及旧操作不重放，派生文件失败如实反馈。不能改安装模板、写任意路径或执行脚本。
+- 知识库收录由 Router 或当前负责的执行会话理解自然语言，不要求把交办写成固定首句。执行会话导入原件仍须能在当前请求中唯一核对任务内的文件路径；Router 可用当前原作者的有效请求，结合已报告原件确认对象。直接发布文字时正文必须来自当条消息；原标题可直接沿用，未给标题可取描述性标题。引用、否定或仅限本会话不授权向 Bot 共享知识库写入。
 - `resident_router_reply`：冻结和可靠发送有来源的回复，可用 `taskDelivery` 显式选择当前已完成单任务的冻结文件；`resident_router_settle`：必要动作已有收据后结清本批事件，不表示任务或发送已完成。
 - `platform_task_query`：不创建空任务的状态/日期查询；`platform_schedule_submit`：依据原消息安排一次未来平台事项，时间须带明确偏移，过期不自动改排次日，收到 `scheduled` 后才可确认安排。
 - `platform_config_query({})`：只读当前会话白名单配置，包含职责、时区、provider/model/effort、`agentPreset`、`maxConcurrentTasks`，不返回路径、凭据或其它会话配置；默认不限制同时运行的执行会话数（查询返回 `null`）；显式设置 `maxConcurrentTasks` 后，超过该并发数的任务排队。Router 单次派发不限制任务数，接纳用户消息的批量上限不变。修改仍走已认证 HTTP 管理入口。已安装的 `skill`、`memory_read`、`memory_search`、`memory_status` 按当前认证 scope 提供读取，换代不扩展权限。
@@ -285,7 +286,7 @@ Windows 默认 `dingtalk_account_mode:"system"`，使用当前 OS 用户受 DPAP
 
 插件保留带署源的历史、资源、mention、文件与 receipt/readback 适配能力，typed 入站保留真实发送人及原引用。额外 operator 私聊须显式开启 `dingtalk_operator_notifications` 并提供非空 `dingtalk_operator_peers`，且单独核对账号、对端及授权；不要因业务私聊实例已配置就启用 operator 范围。
 
-资源读取保留图片、UTF-8 文本、XLSX、在线 adoc 的既有返回形态；其它可下载附件（如 PDF、Word、未知二进制）返回完整 `file: {data: Uint8Array, name, mediaType}`，不把平台 ID 当路径或公开链接。Host 校验名称、MIME、大小与完整性，在本任务 materials 发布安全哈希名原件，计算字节数/SHA-256，并将 `{name,mediaType,path,bytes,sha256}` 传给任务。文件描述符不携带账号、签名链接、下载目录或内联二进制；临时文件在返回字节后清理。单资源上限 8 MiB，文件不可读时明确 unavailable，不以静默文本降级掩盖错误。Router 用 `resident_task_fetch_materials` 补取任务已关联的同会话附件，返回受理回执；后台核对来源、执行下载和完整性校验，不占住 Router。完成事件只含已落盘路径、大小、校验值或失败原因，不返回正文或下载链接。Router 决定是否汇报或续办。显式指定重试时只补取失败的附件，旧快照保留，任务下次加载使用更新后的快照。并发读取共用同一份材料快照。后台下载有期限；重启不自动重放，未完成的补取返回中断。
+资源读取保留图片、UTF-8 文本、XLSX、在线 adoc 的既有返回形态；其它可下载附件（如 PDF、Word、未知二进制）返回完整 `file: {data: Uint8Array, name, mediaType}`，不把平台 ID 当路径或公开链接。Host 校验名称、MIME、大小与完整性，在本任务 materials 发布安全哈希名原件，计算字节数/SHA-256，并将 `{name,mediaType,path,bytes,sha256}` 传给任务。文件描述符不携带账号、签名链接、下载目录或内联二进制；临时文件在返回字节后清理。单资源上限 8 MiB，文件不可读时明确 unavailable，不以静默文本降级掩盖错误。Router 用 `resident_task_fetch_materials` 补取任务已关联的同会话附件，返回受理回执；后台核对来源、执行下载和完整性校验，不占住 Router。完成事件只含已落盘路径、大小、校验值或失败原因，不返回正文或下载链接。Router 决定是否汇报或续办。显式指定重试时只补取失败的附件，旧快照保留，任务下次加载使用更新后的快照。并发读取共用同一份材料快照。后台下载有期限；重启不自动重放，未完成的补取返回中断。历史任务或附件来源的旧效果留置不阻塞独立的新补取请求；本次请求、附件版本、任务关联和同一原动作防重放仍照常检查。
 
 钉钉群聊和已绑定的业务私聊都不会仅因发送者与当前账号相同、显示名相同或带通用 DWS 标记就把消息当作回声。业务私聊只接纳原会话内的绑定对端和登录账号，仍用原对端定位 Router 和记忆范围，分别保留实际作者和引用身份。历史只有投影 `senderId` 时，登录账号侧的候选须精确回读验证作者。Host 使用同会话下精确消息 ID 与持久 outbox / send ACK / receipt 识别自己的发送。对于 Router/任务队列的通知，关闭 `dingtalk_operator_notifications` 仍使用该 DWS 插件自身 adapter 查询发送身份，经持久渠道 context 将内部 conversation 映射为原生会话并精确核对，再在消息事实和来源持久登记之前过滤自己的消息；身份回读不改变附件交付状态，也不替代文件字节验证。
 

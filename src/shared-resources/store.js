@@ -23,18 +23,17 @@ export function parseSharedDirective(text){
   return ['publish','update','withdraw','forward'].includes(input?.action)?input:null
  }catch{return null}
 }
-// Recognize a direct import request, not file names found in quoted/history
-// text. The path still goes through the task's existing work-root guard.
+const instanceSharingDenied=source=>/(?:仅|只)(?:在|给)?本群|只在本会话|不要共享|不公开|private only|only in this chat/iu.test(source)
+// Work can import only a file named in the authenticated request. Intent
+// and condition handling belong to the model, not to a preferred clause order.
 export function sharedImportRequested(source,path){
  if(typeof source!=='string'||typeof path!=='string'||!path.startsWith('work/'))return false
  const input=source.trim()
- // Match a complete initial request clause, not a phrase inside a quotation
- // or a request to discuss/translate it. Later clauses may limit follow-up.
- const first=input.split(/[，,。！？；;\n]/u,1)[0].trim()
- const request=/^(?:请(?:帮我)?\s*)?(?:先\s*)?(?:(?:把|将)\s*([^「」“”"'<>]*?)\s*(?:迁入|迁移到|导入(?:到)?|放进|保存到)|(?:迁入|导入)\s*([^「」“”"'<>]*?)\s*(?:到|至))\s*(?:Bot\s*)?(?:共享)?知识库$/u.exec(first)
- if(!request||/(?:不要执行|不执行|先别执行|请勿执行|不做迁入|不要迁入|不要导入|不用迁入|先别迁入|仅作示例|只是示例|只做翻译|仅翻译)/u.test(input))return false
- const object=request[1]??request[2]
- const named=[...object.matchAll(/(?:^|[\s`（(])(work\/[^\s`，,；;）)]+)(?=$|[\s`，,；;）)])/gu)].map(match=>match[1])
+ if(/^\s*(?:[>「『“"《]|\x60\x60\x60|(?:请(?:帮我)?\s*)?(?:翻译|改写|复述|引用|假如|假设)|(?:please\s+)?(?:translate|quote|rewrite)\b)/iu.test(input)
+  ||/(?:仅作示例|只是示例|只做翻译|仅翻译|不执行|不做迁入|(?:不要|先别|请勿|不用)(?:把[^。！？\n]{0,900}?)?(?:执行|迁入|导入|入库)|\b(?:do not|don't|never)\s+(?:import|execute)\b)/iu.test(input))return false
+ const direct=input.replace(/^[\t ]*>.*$/gmu,' ').replace(/(?:“[^”]*”|「[^」]*」|『[^』]*』|"[^"]*")/gu,' ')
+ if(!/(?:知识库|knowledge[- ]base)/iu.test(direct)||instanceSharingDenied(direct))return false
+ const named=[...new Set([...direct.matchAll(/(?:^|[\s`（(：:])(work\/[^\s`，,。；;）)！？]+)(?=$|[\s`，,。；;）)！？])/gu)].map(match=>match[1]))]
  return named.length===1&&named[0]===path
 }
 
@@ -58,9 +57,10 @@ export function sharedKnowledgePublicationRequested(source,name,body){
  // trailing revocation still wins if a tool tried to include it in the body.
  const originalCommand=source.slice(0,bodyAt)+' '+source.slice(bodyAt+body.length)
  const command=unquotedRequest(originalCommand)
- if(!originalCommand.includes(name)||/^\s*(?:[>「『“"《]|\x60\x60\x60)/u.test(source)||quotedRequest(command)||deniedRequest(command)||/(?:^|[。；;\n])\s*(?:不要(?:入库|保存|执行|共享)|不用(?:入库|保存)|先别(?:入库|保存))\s*[。！？.!?]?\s*$/u.test(body)||/(?:仅|只)(?:在|给)?本群|只在本会话|不要共享|不公开|private only|only in this chat/iu.test(command))return false
+ if(/^\s*(?:[>「『“"《]|\x60\x60\x60)/u.test(source)||quotedRequest(command)||deniedRequest(command)||/(?:^|[。；;\n])\s*(?:不要(?:入库|保存|执行|共享)|不用(?:入库|保存)|先别(?:入库|保存))\s*[。！？.!?]?\s*$/u.test(body)||instanceSharingDenied(command))return false
+ // The literal body and named destination ground the write; the Router
+ // interprets whether the current message asks for it.
  return /(?:知识库|knowledge[- ]base)/iu.test(command)
-  &&/(?:新建|创建|添加|录入|写入|发布|保存|存入|存到|收入|收录|放进|放到|整理成|记到|记录|留档|归档)|\b(?:publish|save|store|add|archive|record)\b/iu.test(command)
 }
 function statedForwardVersion(source){
  const matches=[...source.matchAll(/(?:第\s*([1-9]\d*)\s*版|版本\s*([1-9]\d*)|\b(?:version\s+|v)([1-9]\d*)\b)/giu)]

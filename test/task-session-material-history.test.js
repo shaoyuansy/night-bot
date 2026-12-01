@@ -123,7 +123,7 @@ async function service(t, options = {}) {
       return {tool:'resident_router_settle',args:{operationId:'settle:'+input.events.map(event=>event.id).join(','),eventIds:input.events.map(event=>event.id)}}
     }
     return {text:'No other synthetic work'}
-  },{config:{retryIntervalMs:600000,...options.config},readResource:options.readResource})
+  },{config:{retryIntervalMs:600000,...options.config},readResource:options.readResource,wrapStore:options.wrapStore})
   return {...host, inputs, fetchResults, requested,
     async material(task) {
       const directory=(await taskDirectories(host.host.ctx.runtimePaths.workspaces,task.taskId,{task})).materials
@@ -370,4 +370,27 @@ for(const editFirst of [false,true])test(`concurrent attachment retry ${editFirs
     assert.equal(firstResult?.resources[0].sha256,secondResult.resources[0].sha256)
     assert.equal(reads,2,'the valid requests reuse one download')
   }
+})
+
+
+test('an independent attachment fetch still works when its task and original source have an old unknown effect',{timeout:nativeTestTimeout(30000)},async t=>{
+  let fetch,reads=0,held
+  const wrapStore=store=>({...store,query:async q=>{
+    const result=await store.query(q)
+    return q.kind==='router.rotations'&&held?[...result,{id:'fixture-old-rotation',state:'published',recovery:{
+      reason:'ROUTER_BATCH_ISOLATED',unknownSourceIds:[held.sourceId],unknownTaskIds:[held.taskId]
+    }}]:result
+  }})
+  const h=await service(t,{config:{globalRouter:true},wrapStore,fetch:()=>fetch,readResource:async()=>
+    ++reads===1?null:{text:'Recovered attachment for a fresh request',complete:true}})
+  await h.receive(channelMessage('old-origin',{resourceRefs:[{kind:'file',resourceId:'old-attachment'}]}))
+  await h.service.whenIdle()
+  const [task]=await h.query('task.list'),{material}=await h.material(task)
+  held=fetch={taskId:task.taskId,sourceId:material.sourceId,messageVersion:material.version}
+  await h.receive(channelMessage('fresh-material-request',{text:'Retry synthetic materials'}))
+  await h.service.whenIdle()
+  assert.equal(h.fetchResults.at(-1)?.state,'completed')
+  assert.equal(h.fetchResults.at(-1)?.resources[0].status,'read')
+  assert.equal(reads,2)
+  assert.equal((await h.query('task.get',{taskId:task.taskId})).runSequence,task.runSequence)
 })
