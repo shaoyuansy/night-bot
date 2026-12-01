@@ -185,9 +185,9 @@ editable work uses work/. Shared delivery-cache originals are not deleted.
 A mismatch or live writer is refused. No original DSH `.dsh` journals, execution
 teams, legacy plugin datasets or foreign workspaces are imported.
 
-在 `permissionMode: ask`（默认）与 `auto` 下，文件和受限进程保留任务档案边界：任务内仅 work/ 和 tmp/ 可写，materials/outputs/reviews/metadata 由 Host 管理，raw sessions 不向进程开放。任务外的业务路径可申请准确单次授权，批准只给本次调用的声明范围，不能因此修改 Host 私有区或扩大到其它任务。路径、符号链接、调用身份及参数在实际执行前重新核对。可写任务的 TMP/TEMP/TMPDIR 指向准确 task.tmp；只读执行仍可使用隔离 OS 临时机制，不能据此扩大业务写界。
+Router 负责安排文件编辑，执行会话通过文件工具处理。业务文件放在任务的 `work/` 下，`tmp/` 只存临时文件。需要编辑其他任务的业务文件时，交给该任务的执行会话，并提供具体的 `work/` 路径。
 
-显式 `full` 按当前运行环境的 OS 账号权限直接访问；Host API 仍维护档案所有权、审计、取消与 no-replay，但不能声称同账号直接进程仍被 OS 阻止读取或修改这些档案文件。full 不等于管理员提权，也不证明默认受限档已通过。系统依赖与 OS 临时机制仍区别于外部业务目标；可信插件不因 cwd 而成为隔离执行。权限选择见 [README](../README.md#工具权限)，各平台实际进程保护与厂商验收保留[当前目标](acceptance/resident-conversation-routing/goal.md)中的未验边界。
+原生文件工具不能改写归档原件，包括 `materials/`、`outputs/`、`sessions/`、`reviews/` 和任务元数据。要更新交付文件，先在 `work/` 生成新版本，再走产物登记和交付；不要覆盖已冻结的版本。整份归档的备份、校验和恢复使用上文的离线命令。原生文件工具的写入边界不是 OS 级隔离；直接进程仍受运行账号和部署隔离约束。
 
 Archives contain private source messages, task files, tool output and Pi history.
 They intentionally do not package `data/secrets`, credentials or shared account
