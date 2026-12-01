@@ -533,3 +533,29 @@ test('an aged outcome waiting for assessment cannot advance a newer user message
  const [parked]=await h.query('router.batch-events',{conversationId,eventIds:[id]})
  assert.equal(parked.state,'pending')
 })
+
+test('one Router starts more than four asynchronous assessments without awaiting another result',{timeout:nativeTestTimeout(35000)},async t=>{
+ const gate=Promise.withResolvers(),started=new Set(),recorded=new Set()
+ t.after(()=>gate.resolve())
+ const h=await residentRouterHost(t,async body=>{
+  const texts=requestText(body).join('\n')
+  if(texts.includes('NIGHT_ROUTER_OUTCOME_REVIEW')){
+   started.add(JSON.parse(body.messages.at(-1).content).eventId)
+   await gate.promise
+   return {text:'{"met":[],"gaps":[]}'}
+  }
+  if(texts.includes('NIGHT_ROUTER_OUTCOME_DECIDE'))return {text:'{"action":"silent"}'}
+  return {text:'No work'}
+ })
+ const worker=createRouterOutcomeAssessment({ctx:h.host.ctx,models:()=>h.config.model,schedule:()=>{},
+  query:async(_kind,{eventId})=>({key:eventId,evidence:{eventId}}),command:async(_kind,{eventId})=>{
+   recorded.add(eventId);return {result:{status:'recorded'}}
+  }})
+ t.after(()=>worker.close())
+ const events=Array.from({length:6},(_,i)=>({id:'review-'+i,trackOutcome:true}))
+ assert.ok((await Promise.all(events.map(event=>worker.ready('one-router',event)))).every(value=>value===false))
+ await eventually(()=>started.size===events.length,'all six reviews reached the model before release')
+ gate.resolve()
+ await eventually(()=>recorded.size===events.length,'all six decisions were recorded')
+ await worker.close()
+})

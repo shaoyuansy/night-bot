@@ -84,3 +84,17 @@ test('trusted NativeJobs deadline queue expires waiting jobs and drains cancelle
  assert.equal(results.length,3)
  assert.equal(runs.length,1)
 })
+
+test('uncapped trusted deadline jobs neither consume nor inherit ordinary registry slots',async t=>{
+ const ctx=await fixture(t,NativeJobs,{maxConcurrentJobsPerOwner:1})
+ const gate=deferred(),started=[],settled=[]
+ const queue=ctx.jobs.createDeadlineQueue({kind:'trusted',label:'trusted reads',concurrency:Infinity,timeoutMs:30000})
+ for(let i=0;i<12;i++)queue.enqueue(String(i),{deadlineAt:Date.now()+30000,run:()=>{started.push(i);return gate.promise},settle:result=>settled.push(result)})
+ assert.equal(started.length,12)
+ const ordinary={kind:'ordinary',label:'ordinary job',run:()=>({done:gate.promise,cancel(){}})}
+ const id=ctx.jobs.start(ordinary);assert.throws(()=>ctx.jobs.start(ordinary),/limit/)
+ await queue.close()
+ assert.equal(settled.length,12)
+ assert.ok(settled.every(row=>row.status==='interrupted'))
+ gate.resolve({status:'completed'});await ctx.jobs.wait(id)
+})

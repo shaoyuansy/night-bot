@@ -1,4 +1,4 @@
-import {routerSelfCheckTools,selfCheckEvent,selfCheckTaskScope,STANDALONE_SELF_CHECK_SCOPE} from './router-self-check.js'
+import {routerSelfCheckTools,selfCheckEvent,oversizedSelfCheck,unavailableSelfCheckPage,selfCheckTaskScope,STANDALONE_SELF_CHECK_SCOPE} from './router-self-check.js'
 import {milestoneParameters} from '../tasks/milestone-notification.js'
 import {routerPreexecutionFailure} from '../runtime/router-preexecution-proof.js'
 import {unresolvedRouterCalls} from '../runtime/pi-router-recovery-view.js'
@@ -178,10 +178,15 @@ export function registerResidentRouterTools(agentCtx,binding,{query,command,resp
     if(recheck)return '这是原依赖的内部复查，不是新交办。用 resident_task_query(detail=full) 查询指定前置结果，按当前依赖条件和证据调用 resident_dependency_evaluate，然后只结清本事件。已提交的核验结果在依赖验收后会直接交给下游；下游尚未启动时不等它接纳同行消息。条件要求汇报结果时，证据支持的无法核实结论可以交接；条件要求事实已核实时仍应等待。不得外发或改变任务。'
     const check=events.find(selfCheckEvent)
     if(check){
-      if(check.kind==='router.self-check.completed')return '这是每小时自检的只读核查回报。只有核查确认具体可行的下一步时才续跑：活动任务用 resident_task_action(resume)，已完成但未交付的任务用 resident_task_action(reopen, sameGoal=true)。已完成且有证据确认达到当前任务目标，用 resident_task_delivered 标记；仍受阻或等补充，不标记。若需另一项执行能力且没有可用同行，使用 resident_task_plan.selfCheck 为本轮列出的原目标补派一个成员，不扩大原目标或授权。不要重开已交付任务，不按闲置时间取消，不重复催相同阻塞。重新核对阻塞、依赖、回复或协作结果；条件没变就保留，不绕过原条件。已满足的依赖按证据评估；还有可独立推进的工作可继续安排。本轮只推进任务和反馈必要结果；经验复盘和资料整理由每日后台流程负责。无新依据就结清本次自检事件。'
+      if(oversizedSelfCheck(check)&&!check.selfCheck.mode)return '这组异步核查的输入超过 16 KB，尚未汇总。由 Router 把多任务组拆成更小、互不重复的组；单任务用 mode=summary 只核对目标和账本结果。调用 resident_self_check_review 时 eventId 用当前失败回报的 ID，不用原触发 ID。若返回 overlappingTaskIds，本组未接纳；去掉重复项后只提交仍需查的任务。完成提交后结清当前事件，不等结果。'
+      if(unavailableSelfCheckPage(check))return '这段执行证据暂不可读，没有翻到下一页，原位置已保留。由 Router 判断是否有理由再查；需要时用当前失败回报的 eventId 调用 resident_self_check_review(mode=evidence-page) 继续原位置，不连续重试。没有新依据就结清，保留原任务状态。'
+      const evidenceHint=check.lookupResult?.state==='completed'&&(check.selfCheck.mode==='summary'||check.lookupResult.nextCursor)
+        ?' 当前是简查或一段证据，不等于已核验全程。证据不足且确有需要时，用当前回报的 eventId 调用 resident_self_check_review(mode=evidence-page) 异步查下一段，再结清当前事件；不要原样重查。':''
+
+      if(check.kind==='router.self-check.completed')return '这是每小时自检的只读核查回报。只有核查确认具体可行的下一步时才续跑：活动任务用 resident_task_action(resume)，已完成但未交付的任务用 resident_task_action(reopen, sameGoal=true)。已完成且有证据确认达到当前任务目标，用 resident_task_delivered 标记；仍受阻或等补充，不标记。若需另一项执行能力且没有可用同行，使用 resident_task_plan.selfCheck 为本轮列出的原目标补派一个成员，不扩大原目标或授权。不要重开已交付任务，不按闲置时间取消，不重复催相同阻塞。重新核对阻塞、依赖、回复或协作结果；条件没变就保留，不绕过原条件。已满足的依赖按证据评估；还有可独立推进的工作可继续安排。本轮只推进任务和反馈必要结果；经验复盘和资料整理由每日后台流程负责。无新依据就结清本次自检事件。'+evidenceHint
       const tasks=await mapIndependentReads(check.selfCheck.taskIds,concurrency,async taskId=>{const task=await query('task.get',{taskId});return (await selfScope(task))===conversationId?routerTaskSummary(task):null})
       const activity=await query('router.self-check.activity',{conversationId,eventId:check.id})
-      return '每小时复盘 Router 在本会话的整体工作，不只找漏派、错派和漏回。结合工作原则、近期账本样本和会话中的真实反馈，判断对需求的理解、拆分与协作、推进节奏、结果核验、回复质量和上下文开销哪里可以改进；按现场情况看，不逐项打勾。不足以判断时只核对必要的原消息、任务和回执；执行证据的深查交异步复核，不在 Router 展开长线调查。样本不是新交办；无任务链接可能是正常答疑或静默，不能只凭状态下结论。找到有证据、可执行的改进就在当轮应用：例如调整现有任务分工、减少重复工作、补办有依据的漏回，或在处理后续消息时改变判断和回复方式。不重放旧消息、不重复派发、不自动修改用户配置的工作原则；可复用的经验与规则建议留给每日后台复盘。不为复盘本身发例行报告。近期 Router 记录：'+JSON.stringify(activity)+'\n每小时逐项复核本轮未结清候选。由 Router 根据摘要判断哪些正在正常推进、哪些需深入核查。未在执行（包括空闲、暂停、中断）、阻塞、等依赖或等回复也要看一次；不因没在执行跳过，不覆盖仍有效的用户暂停。需核查执行证据时，由 Router 按关联性和证据量分组，各组同轮并行提交异步只读核查，不限任务数量；不重复派活，不亲自翻日志。所需核查均获接纳后结清本轮，不等结果；已有具体证据且原目标需要而没有可用同行时，用 resident_task_plan.selfCheck 补派。已完成但未交付的也要复核，判断目标已满足、需要续跑或仍在等待；跳过已交付的任务。不重复发送已汇报的结果。不要把闲置或缺日志当成故障，不发收悉。'+(conversationId===STANDALONE_SELF_CHECK_SCOPE?'本次是无渠道的独立任务，只做内部核查和推进，没有原渠道可供外发。':'')+'任务：'+JSON.stringify(tasks.filter(Boolean))
+      return '每小时复盘 Router 在本会话的整体工作，不只找漏派、错派和漏回。结合工作原则、近期账本样本和会话中的真实反馈，判断对需求的理解、拆分与协作、推进节奏、结果核验、回复质量和上下文开销哪里可以改进；按现场情况看，不逐项打勾。不足以判断时只核对必要的原消息、任务和回执；执行证据的深查交异步复核，不在 Router 展开长线调查。样本不是新交办；无任务链接可能是正常答疑或静默，不能只凭状态下结论。找到有证据、可执行的改进就在当轮应用：例如调整现有任务分工、减少重复工作、补办有依据的漏回，或在处理后续消息时改变判断和回复方式。不重放旧消息、不重复派发、不自动修改用户配置的工作原则；可复用的经验与规则建议留给每日后台复盘。不为复盘本身发例行报告。近期 Router 记录：'+JSON.stringify(activity)+'\n每小时逐项复核本轮未结清候选。由 Router 根据摘要判断哪些正在正常推进、哪些需深入核查。未在执行（包括空闲、暂停、中断）、阻塞、等依赖或等回复也要看一次；不因没在执行跳过，不覆盖仍有效的用户暂停。需核查执行证据时，由 Router 按任务关联性和证据量分组；证据多的任务拆小，必要时单独核查。各组同轮并行提交异步只读核查，不固定组大小，不限本轮总任务数量或并发组数；回执若报分组重叠，只重提仍需查且未接纳的任务；不重复派活，不亲自翻日志。所需核查均获接纳后结清本轮，不等结果；已有具体证据且原目标需要而没有可用同行时，用 resident_task_plan.selfCheck 补派。已完成但未交付的也要复核，判断目标已满足、需要续跑或仍在等待；跳过已交付的任务。不重复发送已汇报的结果。不要把闲置或缺日志当成故障，不发收悉。'+(conversationId===STANDALONE_SELF_CHECK_SCOPE?'本次是无渠道的独立任务，只做内部核查和推进，没有原渠道可供外发。':'')+'任务：'+JSON.stringify(tasks.filter(Boolean))
     }
     if(conversationId===STANDALONE_SELF_CHECK_SCOPE){
       const incidents=events.filter(event=>event.kind==='task.inspection')

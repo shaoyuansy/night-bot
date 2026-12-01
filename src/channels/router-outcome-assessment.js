@@ -23,7 +23,7 @@ const eligible=event=>event.trackOutcome===true&&!event.suppressChannelOutcome&&
 
 export function createRouterOutcomeAssessment({ctx,query,command,models,schedule,reportFailure=()=>{},setTimer=setTimeout,clearTimer=clearTimeout}){
  const queue=ctx.get('jobs').createDeadlineQueue({kind:'router-outcome-assessment',label:'Router outcome review and decision',
-  outputLimitBytes:8192,concurrency:2,timeoutMs:90000})
+  outputLimitBytes:8192,concurrency:Infinity,timeoutMs:90000})
  const principles=()=>readRouterPrinciples(ctx.get('runtimePaths'))
  const load=(conversationId,eventId)=>query('router.assessment-input',{conversationId,eventId})
  const lookup=async (conversationId,eventId)=>{
@@ -51,7 +51,7 @@ export function createRouterOutcomeAssessment({ctx,query,command,models,schedule
   return schema.parse(JSON.parse(text))
  }
  let closed=false
- const attempts=new Map(),scheduledRetries=new Map(),inFlight=new Map()
+ const attempts=new Map(),scheduledRetries=new Map()
  const wake=id=>{if(!closed)void Promise.resolve().then(()=>schedule(id)).catch(error=>reportFailure(id,error))}
  function retry(conversationId,eventId,delay,reset=false){
   const tick=()=>{
@@ -67,7 +67,6 @@ export function createRouterOutcomeAssessment({ctx,query,command,models,schedule
   if(closed)return
   const count=(attempts.get(event.id)??0)+1
   attempts.set(event.id,count)
-  inFlight.set(conversationId,(inFlight.get(conversationId)??0)+1)
   queue.enqueue(event.id,{deadlineAt:Date.now()+120000,run:async signal=>{
    const snapshot=await lookup(conversationId,event.id)
    if(!snapshot)return {stale:true}
@@ -97,9 +96,6 @@ export function createRouterOutcomeAssessment({ctx,query,command,models,schedule
    if(final.version!==snapshot.principle.version)return {stale:true}
    return {key:snapshot.input.key,principlesVersion:snapshot.principle.version,review,decision}
   },settle:async({status,value})=>{
-   const remaining=inFlight.get(conversationId)-1
-   if(remaining>0)inFlight.set(conversationId,remaining)
-   else inFlight.delete(conversationId)
    if(closed||status==='interrupted')return
    if(status==='completed'){
     try{
@@ -131,7 +127,7 @@ export function createRouterOutcomeAssessment({ctx,query,command,models,schedule
    if(event.outcomeAssessment.failureCode)reportFailure(conversationId,fail(event.outcomeAssessment.failureCode))
    return !['wait','unavailable'].includes(event.outcomeAssessment.decision.action)
   }
-  if((inFlight.get(conversationId)??0)<4&&!queue.has(event.id)&&!scheduledRetries.has(event.id)&&(attempts.get(event.id)??0)<2)submit(conversationId,event)
+  if(!queue.has(event.id)&&!scheduledRetries.has(event.id)&&(attempts.get(event.id)??0)<2)submit(conversationId,event)
   return false
  },close(){closed=true;for(const timer of scheduledRetries.values())clearTimer(timer);return queue.close()}}
 }

@@ -1,4 +1,4 @@
-import {createJobDeadlineQueue} from './runtime/job-deadline-queue.js'
+import {createJobDeadlineQueue,UNCAPPED_DEADLINE_JOB} from './runtime/job-deadline-queue.js'
 import {renderJobOutput} from './runtime/job-output.js'
 import {boundText} from './runtime/output-window.js'
 import {randomUUID} from 'node:crypto'
@@ -56,7 +56,8 @@ export default class NativeJobs extends Service {
   if(![...this.controllers].some(c=>this.visible(c.scope,owner)))throw new Error('background jobs unavailable: no job controller serves this agent')
   if(typeof spec.kind!=='string'||!spec.kind||typeof spec.label!=='string'||!spec.label)throw new Error('job kind and label must be non-empty strings')
   if(spec.outputLimitBytes!==undefined&&(!Number.isSafeInteger(spec.outputLimitBytes)||spec.outputLimitBytes<1))throw new Error('invalid outputLimitBytes')
-  if([...this.records.values()].filter(j=>j.owner===owner&&!terminal(j)).length+[...this.pending].filter(r=>r.owner===owner).length>=this.config.maxConcurrentJobsPerOwner)throw new Error('background job limit reached for this owner')
+  // Unowned, trusted deadline jobs use their own capacity policy.
+  if(!(owner===undefined&&spec[UNCAPPED_DEADLINE_JOB]===true)&&[...this.records.values()].filter(j=>j.owner===owner&&!terminal(j)&&!j.uncappedDeadlineJob).length+[...this.pending].filter(r=>r.owner===owner).length>=this.config.maxConcurrentJobsPerOwner)throw new Error('background job limit reached for this owner')
   if(typeof spec.run!=='function')throw new TypeError('job producer must be a function')
   return owner
  }
@@ -149,7 +150,7 @@ function startJob(registry,spec,durable){
  const owner=registry.admit(spec),n=(registry.counts.get(spec.kind)??0)+1;registry.counts.set(spec.kind,n)
  let release,earlyCancel=false,earlyReason
  const job={id:durable?.id??`${spec.kind}-${n}`,kind:spec.kind,label:spec.label,owner,outputLimitBytes:spec.outputLimitBytes,
-  status:'running',published:false,chunks:[],total:0,bytes:0,cursor:0,spills:new Set(),waiters:new Set(),
+  uncappedDeadlineJob:owner===undefined&&spec[UNCAPPED_DEADLINE_JOB]===true,status:'running',published:false,chunks:[],total:0,bytes:0,cursor:0,spills:new Set(),waiters:new Set(),
   startedAt:durable?.startedAt??Date.now(),journal:durable?.journal,settled:new Promise(resolve=>{release=resolve}),release:()=>release(),
   cancel:reason=>{earlyCancel=true;earlyReason=reason}}
  // Bind cleanup before invoking an effect-producing callback. Publish only after

@@ -610,8 +610,10 @@ test('a standalone task completes without requiring or inventing a reply channel
 })
 
 test('hourly self-check persists cadence and delegates an asynchronous read-only audit',{timeout:nativeTestTimeout(45000)},async t=>{
- let planned=false,review=false,unrelated=false
- const targets=['audit-task','audit-task-2','audit-task-3','audit-task-4','audit-task-5']
+ let planned=false,review=false,unrelated=false,oversized,split=false,largeEvidence=false
+ const targets=['audit-task','audit-task-2','audit-task-3','audit-task-4','audit-task-5','audit-task-6']
+ const originalGroup=targets.slice(0,5),replacementGroups=[targets.slice(0,2),targets.slice(2,4),targets.slice(4,5)],initialSmall=targets.slice(5)
+ const expected=[...replacementGroups,initialSmall].sort((a,b)=>a[0].localeCompare(b[0]))
  const seen=[],reported=[],release=Promise.withResolvers()
  t.after(()=>release.resolve())
  const h=await residentRouterHost(t,async body=>{
@@ -626,18 +628,32 @@ test('hourly self-check persists cadence and delegates an asynchronous read-only
      const event=input.events[0]
      if(event.source&&!planned){planned=true;return call('resident_task_plan',{operationId:'audit-plan',sourceId:event.sourceId,messageVersion:1,dependencies:[],tasks:targets.map(taskId=>({taskId,title:'Fixture '+taskId,objective:'test',requirements:[],handoff:'Read the fixture and record the result.'}))})}
      if(!last&&event.source?.messageId==='audit-unrelated')unrelated=true
-     if(!last&&event.kind==='router.self-check.completed')reported.push(event.lookupResult.snapshots.map(row=>row.taskId))
+     if(event.kind==='router.self-check.completed'&&event.lookupResult.state==='failed'&&!split){
+      oversized=event
+      assert.equal(event.lookupResult.selfCheckDiagnostics.code,'ROUTER_SELF_CHECK_INPUT_TOO_LARGE')
+      assert.match(text,/eventId 用当前失败回报的 ID/)
+      split=true
+      return {toolBatch:replacementGroups.map(taskIds=>call('resident_self_check_review',{eventId:event.id,taskIds}))}
+     }
+     if(!last&&event.kind==='router.self-check.completed'&&event.lookupResult.state==='completed'){
+      assert.deepEqual(Object.keys(event.lookupResult.selfCheckDiagnostics.timings).sort(),['collect','queue','summary'])
+      reported.push(event.lookupResult.snapshots.map(row=>row.taskId))
+     }
      if(event.kind==='router.self-check'&&!review){
-      assert.match(text,/由 Router 按关联性和证据量分组/)
+      assert.match(text,/按任务关联性和证据量分组/)
       review=true
-      return {toolBatch:[targets.slice(0,4),targets.slice(4)].map(taskIds=>call('resident_self_check_review',{eventId:event.id,taskIds}))}
+      return {toolBatch:[originalGroup,initialSmall].map(taskIds=>call('resident_self_check_review',{eventId:event.id,taskIds}))}
      }
      return event.source?call('resident_router_settle',{operationId:'settle-audit-input',eventIds:input.events.map(event=>event.id)}):settle(input)
    }
    if(taskInput(body))return call('task_result',{decision:{action:'blocked',summary:'Audit fixture is idle.',evidence:[],limitations:[]}})
    return {text:'Idle'}
  },{config:{globalRouter:true},wrapStore(store){
-  return Object.create(store,{command:{value(action){
+  return Object.create(store,{query:{value:async action=>{
+   const value=await store.query(action)
+   if(!largeEvidence||action.kind!=='task.get'||!originalGroup.includes(action.taskId))return value
+   return {...value,objective:'目'.repeat(512),lastDecision:{...value.lastDecision,summary:'判'.repeat(512)},completion:{summary:'结'.repeat(512)}}
+  }},command:{value(action){
    if(action.kind==='task.complete'&&targets.includes(action.args.binding.taskId)){
     const {binding,result}=action.args
     return store.command({id:'audit-idle-result',kind:'task.wait',args:{binding,...result,resultSource:'pi-task-result'}})
@@ -653,16 +669,18 @@ test('hourly self-check persists cadence and delegates an asynchronous read-only
  const before=await h.query('router.self-check.clock')
  await h.service.routerSelfCheck(before.nextAt-1)
  assert.equal(seen.length,0)
+ largeEvidence=true
  await h.service.routerSelfCheck(before.nextAt)
- await eventually(()=>seen.length===2,'both Router-selected reviews start before either finishes')
- assert.deepEqual(seen.toSorted((a,b)=>b.length-a.length),[targets.slice(0,4),targets.slice(4)])
+ await eventually(()=>seen.length===4,'the original small group and three retries start before any finishes')
+ assert.deepEqual(seen.toSorted((a,b)=>a[0].localeCompare(b[0])),expected)
  await h.receive(channelMessage('audit-unrelated',{conversationId:'unrelated-room'}))
  await eventually(()=>unrelated,'Router handles a new message while both self-check models wait')
  release.resolve()
- await eventually(()=>reported.length===2,'both independent results return to Router')
+ await eventually(()=>reported.length===4,'all independent results return to Router')
  await h.service.whenIdle()
- assert.deepEqual(reported.toSorted((a,b)=>b.length-a.length),[targets.slice(0,4),targets.slice(4)])
- assert.equal(h.results.filter(row=>row.name==='resident_self_check_review'&&!row.result.isError).length,2)
+ assert.deepEqual(reported.toSorted((a,b)=>a[0].localeCompare(b[0])),expected)
+ assert.equal(h.results.filter(row=>row.name==='resident_self_check_review'&&!row.result.isError).length,5)
+ assert.deepEqual(oversized.selfCheck.taskIds,originalGroup)
  const scope=h.host.ctx.channels.identity(channelMessage('audit-source')).sessionId
  const records=await routerSessionView({conversationId:scope,executionActivity:true,readRouter:()=>h.query('router.get',{conversationId:scope}),persistence:h.host.ctx.sessionPersistence})
  assert.ok(records.items.some(row=>row.kind==='router-trigger'&&row.text==='定时自检'))
@@ -672,7 +690,7 @@ test('hourly self-check persists cadence and delegates an asynchronous read-only
  await h.restart()
  await h.service.routerSelfCheck(after.nextAt-1)
  assert.equal((await h.query('router.self-check.clock')).nextAt,after.nextAt)
- assert.equal(seen.length,2)
+ assert.equal(seen.length,4)
 })
 
 test('an unavailable peer wakes Router to add a session to the original work group',{timeout:nativeTestTimeout(50000)},async t=>{

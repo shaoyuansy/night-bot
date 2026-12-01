@@ -1,5 +1,5 @@
 import {GLOBAL_ROUTER_SCOPE,GLOBAL_ROUTER_SESSION} from './router-identity.js'
-import {ROUTER_SELF_CHECK_INTERVAL,ROUTER_SELF_CHECK_CLOCK,selfCheckEvent,selfCheckReviewCandidate,selfCheckIdleCandidate,taskGoalDelivered,selfCheckTaskScope,STANDALONE_SELF_CHECK_SCOPE} from './router-self-check.js'
+import {ROUTER_SELF_CHECK_TIMEOUT_MS,ROUTER_SELF_CHECK_INTERVAL,ROUTER_SELF_CHECK_CLOCK,selfCheckEvent,canReviewSelfCheckGroup,unavailableSelfCheckPage,selfCheckReviewCandidate,selfCheckIdleCandidate,taskGoalDelivered,selfCheckTaskScope,STANDALONE_SELF_CHECK_SCOPE} from './router-self-check.js'
 import {collaborationKey,peerRoles,peerAvailable} from '../tasks/peer-work.js'
 import {bindTaskMilestone,taskMilestonePending} from '../tasks/milestone-notification.js'
 import {triageHandoff,routerTriageConclusion} from './triage-conclusion.js'
@@ -47,6 +47,8 @@ CREATE INDEX IF NOT EXISTS dynamic_router_self_check_recent
  ON dynamic_router_inbox(${selfCheckCreatedAt},id) WHERE ${selfCheckRecentCandidate};
 CREATE INDEX IF NOT EXISTS dynamic_router_self_check_scope_recent
  ON dynamic_router_inbox(json_extract(body,'$.conversationId'),${selfCheckCreatedAt} DESC,id) WHERE ${selfCheckRecentCandidate};
+CREATE INDEX IF NOT EXISTS dynamic_router_self_check_accepted
+ ON dynamic_router_actions(json_extract(body,'$.result.lookup.selfCheckEventId'));
 CREATE INDEX IF NOT EXISTS dynamic_task_self_check_candidate
  ON dynamic_tasks(id) WHERE ${selfCheckWorkCandidate};
 CREATE INDEX IF NOT EXISTS dynamic_router_cross_channel_effect
@@ -765,12 +767,23 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
         conversationOf(a)
         return operation(a,()=>{
           const event=read('router_inbox',a.selfCheckEventId,true)
-          if(event?.kind!=='router.self-check'||event.conversationId!==a.conversationId||event.state!=='pending'||event.sharedHold
-            ||!Array.isArray(a.taskIds)||!a.taskIds.length||new Set(a.taskIds).size!==a.taskIds.length
+          if(!Array.isArray(a.taskIds)||!a.taskIds.length||new Set(a.taskIds).size!==a.taskIds.length
+            ||!canReviewSelfCheckGroup(event,a.taskIds,a.mode)||event.conversationId!==a.conversationId||event.state!=='pending'||event.sharedHold
             ||a.taskIds.some(id=>!event.selfCheck.taskIds.includes(id)||selfScope(read('tasks',id,true))!==a.conversationId))fail('ROUTER_SELF_CHECK_SCOPE')
+          const overlappingTaskIds=db.prepare(`SELECT DISTINCT task.value AS taskId FROM dynamic_router_actions action
+            JOIN json_each(action.body,'$.result.lookup.taskIds') task
+            WHERE json_extract(action.body,'$.result.lookup.selfCheckEventId')=?
+              AND task.value IN (SELECT value FROM json_each(?)) ORDER BY taskId`)
+            .all(event.id,JSON.stringify(a.taskIds)).map(row=>row.taskId)
+          // Report receipt overlap atomically; Router chooses whether and how to resubmit the remainder.
+          if(overlappingTaskIds.length)return changed({status:'overlapping',acceptedTaskIds:[],overlappingTaskIds})
           const id='router-action:'+hash([a.conversationId,a.operationId])
+          const cursor=a.mode==='evidence-page'
+            ?(unavailableSelfCheckPage(event)?event.lookupResult.retryCursor:event.lookupResult.nextCursor)
+            :undefined
           return changed({lookup:{id,conversationId:a.conversationId,taskIds:a.taskIds,selfCheckEventId:event.id,state:'pending',
-            createdAt:new Date().toISOString(),deadlineAt:new Date(Date.now()+30000).toISOString()}})
+            ...a.mode?{mode:a.mode}:{},...cursor?{cursor}:{},
+            createdAt:new Date().toISOString(),deadlineAt:new Date(Date.now()+ROUTER_SELF_CHECK_TIMEOUT_MS).toISOString()}})
         })
       }
 
@@ -800,6 +813,10 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       const source=lookup.selfCheckEventId?null:read('sources',lookup.sourceId,true)
       const fresh=lookup.selfCheckEventId?true:source&&source.groupId===a.conversationId&&source.version===lookup.messageVersion&&latest(source)&&!source.retracted&&!source.authorizationRevoked&&!source.triageHold&&!source.archiveRestoreHold
       lookup.state=fresh?a.status:'discarded';lookup.completedAt=new Date().toISOString()
+      if(lookup.selfCheckEventId){
+        if(a.selfCheckDiagnostics)lookup.selfCheckDiagnostics=a.selfCheckDiagnostics
+        else if(a.status==='interrupted')lookup.selfCheckDiagnostics={timings:{},code:'ROUTER_SELF_CHECK_INTERRUPTED'}
+      }
       if(fresh&&a.diagnostics){
         if(!Array.isArray(a.diagnostics)||a.diagnostics.length>2||a.diagnostics.some(d=>!d||!['history','summary'].includes(d.stage)||typeof d.code!=='string'||!(/^[A-Z][A-Z0-9_]{1,63}$/).test(d.code)))fail('ROUTER_LOOKUP_RESULT_INVALID')
         lookup.diagnostics=a.diagnostics.map(({stage,code})=>({stage,code}))
@@ -807,11 +824,14 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       if(a.status==='completed'&&fresh){
         if(typeof a.summary!=='string'||!a.summary.trim()||a.summary.length>4000||!Array.isArray(a.limitations)||a.limitations.length>4||a.limitations.some(text=>typeof text!=='string'||text.length>300)||!Array.isArray(a.snapshots)||(!lookup.selfCheckEventId&&a.snapshots.length>3)||lookup.taskIds.length>0&&a.snapshots.length!==lookup.taskIds.length||new Set(a.snapshots.map(row=>row.taskId)).size!==a.snapshots.length)fail('ROUTER_LOOKUP_RESULT_INVALID')
         for(const snap of a.snapshots){const task=read('tasks',snap.taskId,true);if(lookup.taskIds.length>0&&!lookup.taskIds.includes(snap.taskId)||!task||(lookup.selfCheckEventId?selfScope(task):taskScope(task))!==a.conversationId)fail('ROUTER_LOOKUP_SCOPE');if(task.requirementRevision!==snap.requirementRevision||task.controlRevision!==snap.controlRevision||(task.contextRevision??0)!==snap.contextRevision||(task.runSequence??0)!==snap.runSequence||task.status!==snap.status||(task.leaseEpoch??0)!==snap.leaseEpoch)lookup.state='stale'}
-        if(lookup.state==='completed')lookup.result={summary:a.summary,limitations:a.limitations,snapshots:a.snapshots}
+        if(lookup.mode==='evidence-page'&&a.nextCursor!==null&&(typeof a.nextCursor!=='string'||!a.nextCursor||a.nextCursor.length>300||a.nextCursor===lookup.cursor))fail('ROUTER_LOOKUP_RESULT_INVALID')
+        if(lookup.state==='completed')lookup.result={summary:a.summary,limitations:a.limitations,snapshots:a.snapshots,
+          ...lookup.mode==='evidence-page'?{nextCursor:a.nextCursor}:{}}
       }
       write('router_actions',row)
-      const selfCheck=lookup.selfCheckEventId?{taskIds:lookup.taskIds,requestEventId:lookup.selfCheckEventId}:undefined
-      const event=fresh?enqueue(a.conversationId,'lookup:'+lookup.id,{kind:selfCheck?'router.self-check.completed':'router.lookup.completed',...selfCheck?{selfCheck}:{},lookupResult:{lookupId:lookup.id,...selfCheck?{}:{sourceId:lookup.sourceId,messageVersion:lookup.messageVersion},state:lookup.state,completedAt:lookup.completedAt,...lookup.result??{}}}):undefined
+      const selfCheck=lookup.selfCheckEventId?{taskIds:lookup.taskIds,requestEventId:lookup.selfCheckEventId,...lookup.mode?{mode:lookup.mode}:{}}:undefined
+      const pageUnavailable=lookup.mode==='evidence-page'&&lookup.state==='failed'&&lookup.selfCheckDiagnostics?.code==='ROUTER_SELF_CHECK_EVIDENCE_UNAVAILABLE'
+      const event=fresh?enqueue(a.conversationId,'lookup:'+lookup.id,{kind:selfCheck?'router.self-check.completed':'router.lookup.completed',...selfCheck?{selfCheck}:{},lookupResult:{lookupId:lookup.id,...selfCheck?{}:{sourceId:lookup.sourceId,messageVersion:lookup.messageVersion},state:lookup.state,completedAt:lookup.completedAt,...lookup.selfCheckDiagnostics?{selfCheckDiagnostics:lookup.selfCheckDiagnostics}:{},...pageUnavailable?{retryCursor:lookup.cursor??null}:{},...lookup.result??{}}}):undefined
       return changed({lookup,...event?{event}:{}})
     }
     if(kind==='router.schedule.enqueue'){

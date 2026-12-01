@@ -1,3 +1,4 @@
+export const ROUTER_SELF_CHECK_TIMEOUT_MS=60*60*1000
 export const ROUTER_SELF_CHECK_INTERVAL=60*60*1000
 export const ROUTER_SELF_CHECK_CLOCK='router-self-check-clock-v1'
 // A Host-only routing bucket, not a channel or a task's reply destination.
@@ -6,6 +7,19 @@ export const selfCheckTaskScope=task=>!task?undefined:task.groupId&&task.convers
   task.groupId==null&&task.conversationId==null?STANDALONE_SELF_CHECK_SCOPE:undefined
 const fail=code=>Object.assign(new Error(code),{code})
 export const selfCheckEvent=event=>event?.kind==='router.self-check'||event?.kind==='router.self-check.completed'
+export const oversizedSelfCheck=event=>event?.kind==='router.self-check.completed'&&event.lookupResult?.state==='failed'
+  &&event.lookupResult.selfCheckDiagnostics?.code==='ROUTER_SELF_CHECK_INPUT_TOO_LARGE'
+export const unavailableSelfCheckPage=event=>event?.kind==='router.self-check.completed'&&event.selfCheck?.mode==='evidence-page'
+  &&event.lookupResult?.state==='failed'&&event.lookupResult.selfCheckDiagnostics?.code==='ROUTER_SELF_CHECK_EVIDENCE_UNAVAILABLE'
+export function canReviewSelfCheckGroup(event,taskIds,mode){
+  const count=event?.selfCheck?.taskIds?.length
+  if(mode==='summary')return oversizedSelfCheck(event)&&!event.selfCheck.mode&&count===1&&taskIds.length===1
+  if(mode==='evidence-page')return count===1&&taskIds.length===1&&(unavailableSelfCheckPage(event)
+    ||event?.kind==='router.self-check.completed'&&event.lookupResult?.state==='completed'&&(event.selfCheck.mode==='summary'
+      ||event.selfCheck.mode==='evidence-page'&&typeof event.lookupResult.nextCursor==='string'))
+  return mode===undefined&&(event?.kind==='router.self-check'
+    ||oversizedSelfCheck(event)&&!event.selfCheck.mode&&taskIds.length<count)
+}
 export const taskGoalDelivered=task=>task?.status==='completed'&&!!task.completion?.goalDeliveredAt
 // Review is read-only; pending dependencies, replies and blocked results must be
 // visible to Router. The narrower predicate below still guards automatic wakes.
@@ -30,12 +44,12 @@ export function routerSelfCheckTools({binding,currentEvents,startLookup}){
     return event
   }
   return [
-    {name:'resident_self_check_review',isConcurrencySafe:()=>true,description:'仅在每小时自检事件使用。派一个异步只读核查会话检查本次自检事件绑定的执行会话（包括无渠道任务）。由 Router 按任务关联性和所需证据量决定分组，不设任务数量上限。独立分组同轮并行提交，同一任务不要重复提交。全部所需核查获接纳后结清触发事件，不等结果；每组结果分别回 Router。',
-      parameters:{type:'object',additionalProperties:false,required:['eventId','taskIds'],properties:{eventId:text(300),taskIds:{type:'array',minItems:1,uniqueItems:true,items:text(300)}}},
-      async execute({eventId,taskIds},exec){
+    {name:'resident_self_check_review',isConcurrencySafe:()=>true,description:'仅在每小时自检事件使用。派一个异步只读核查会话检查本次自检事件绑定的执行会话（包括无渠道任务）。由 Router 按任务关联性和证据量分组，不固定组大小，不限并发组数。独立分组并行提交，回执的 acceptedTaskIds 是本次接纳范围；若返回 overlappingTaskIds，本组未接纳，去掉这些已接纳的任务后自行决定是否重提。多任务超限时用失败回报的 eventId 拆成更小组；单任务超限可用同一回报提交 mode=summary，仅看目标、状态和账本结果。简查后证据不足时，根据成功回报的 eventId 提交 mode=evidence-page，一次查一段；还有 nextCursor 才能继续用最新回报翻页。证据页暂不可读时会保留位置；如需再查，用这次暂不可读回报的 eventId 重试，不连续空转。提交获接纳后结清当前事件，不等结果；每组结果分别回 Router。',
+      parameters:{type:'object',additionalProperties:false,required:['eventId','taskIds'],properties:{eventId:text(300),mode:{enum:['summary','evidence-page']},taskIds:{type:'array',minItems:1,uniqueItems:true,items:text(300)}}},
+      async execute({eventId,taskIds,mode},exec){
         const event=await scope(exec,eventId,taskIds)
-        if(event.kind!=='router.self-check')throw fail('ROUTER_SELF_CHECK_RECURSION')
-        return startLookup({conversationId:binding.conversationId,generation:binding.generation,selfCheckEventId:eventId,taskIds})
+        if(!canReviewSelfCheckGroup(event,taskIds,mode))throw fail('ROUTER_SELF_CHECK_RECURSION')
+        return startLookup({conversationId:binding.conversationId,generation:binding.generation,selfCheckEventId:eventId,taskIds,...mode?{mode}:{}})
       }},
   ]
 }

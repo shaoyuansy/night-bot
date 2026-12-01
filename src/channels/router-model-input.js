@@ -28,7 +28,7 @@ export function routerModelEvent(event,{compactCompletion=false}={}){
   }
   if(event.outcomeAssessment)view.outcomeAssessment={review:event.outcomeAssessment.review,decision:event.outcomeAssessment.decision}
   if(event.kind==='router.dependency-recheck')view.dependencyRecheck=event.dependencyRecheck
-  if(event.kind==='router.lookup.completed'||event.kind==='router.self-check.completed')view.lookupResult=pick(event.lookupResult,['lookupId','sourceId','messageVersion','state','completedAt','summary','limitations'])
+  if(event.kind==='router.lookup.completed'||event.kind==='router.self-check.completed')view.lookupResult=pick(event.lookupResult,['lookupId','sourceId','messageVersion','state','completedAt','summary','limitations','selfCheckDiagnostics','nextCursor','retryCursor'])
   if(event.kind==='router.self-check.completed'&&event.lookupResult?.snapshots)view.lookupResult.snapshots=event.lookupResult.snapshots
   if(event.kind==='operator.message')view.operator=pick(event.operator,['requestId','actorId','text','destination'])
   if(event.source){

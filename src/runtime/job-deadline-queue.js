@@ -1,7 +1,9 @@
+export const UNCAPPED_DEADLINE_JOB=Symbol('uncapped trusted deadline job')
+
 /** In-process queue for trusted read-only producers, never jobs with side effects.
  * The caller owns business persistence and delivery. Producers are not replayed. */
 export function createJobDeadlineQueue(jobs,{kind,label,outputLimitBytes,concurrency,timeoutMs,now=Date.now,setTimer=setTimeout,clearTimer=clearTimeout}){
- if(!Number.isSafeInteger(concurrency)||concurrency<1||!Number.isFinite(timeoutMs)||timeoutMs<=0)throw new TypeError('Invalid deadline queue limits')
+ if((concurrency!==Infinity&&(!Number.isSafeInteger(concurrency)||concurrency<1))||!Number.isFinite(timeoutMs)||timeoutMs<=0)throw new TypeError('Invalid deadline queue limits')
  const waiting=new Map(),running=new Map(),settling=new Map()
  const stopController=jobs.attachController(kind)
  let closed=false,closing
@@ -45,7 +47,7 @@ export function createJobDeadlineQueue(jobs,{kind,label,outputLimitBytes,concurr
   }
   running.set(entry.id,{cancel,detach:detach.resolve,finished:finished.promise})
   void finished.promise.catch(report)
-  try{jobId=jobs.start({kind,label,outputLimitBytes,run:()=>{work=produce();return {done:work,cancel:()=>cancel('cancelled')}}})}
+  try{jobId=jobs.start({kind,label,outputLimitBytes,...concurrency===Infinity?{[UNCAPPED_DEADLINE_JOB]:true}:{},run:()=>{work=produce();return {done:work,cancel:()=>cancel('cancelled')}}})}
   catch(error){report(error);cancel();work??=complete(entry,'failed')}
   void work.finally(async()=>{
    try{if(jobId){await jobs.wait(jobId);jobs.remove(jobId)}}finally{running.delete(entry.id);pump()}

@@ -157,9 +157,9 @@ test('lookup timeout cancels its isolated provider, returns a durable result and
  assert.equal(h.sent.length,0)
 })
 
-test('two lookups from one Router run together; overflow is durable and skips expired work',{timeout:nativeTestTimeout(55000)},async t=>{
+test('all independent Router lookups start without waiting for a concurrency slot',{timeout:nativeTestTimeout(55000)},async t=>{
  const {createRouterReadonlyLookups}=await import('../src/channels/router-readonly-lookup.js')
- const started=[],released=Array.from({length:3},()=>Promise.withResolvers())
+ const started=[],released=Array.from({length:4},()=>Promise.withResolvers())
  let active=0,peak=0
  t.after(()=>{for(const gate of released)gate.resolve()})
  const h=await residentRouterHost(t,async body=>{
@@ -180,29 +180,26 @@ test('two lookups from one Router run together; overflow is durable and skips ex
  await h.store.command({id:'queue-paused',kind:'task.control',args:{taskId:'queue-existing',control:'paused',expectedControlRevision:1}})
  const task=await h.query('task.get',{taskId:'queue-existing'}),notifications=[]
  const query=(kind,args={})=>h.query(kind,args),command=(kind,args,id)=>h.store.command({kind,args,id})
- let clockOffset=0
- const worker=createRouterReadonlyLookups({ctx:h.host.ctx,query,command,models:()=>h.config.model,schedule:cid=>notifications.push(cid),now:()=>Date.now()+clockOffset})
+ const worker=createRouterReadonlyLookups({ctx:h.host.ctx,query,command,models:()=>h.config.model,schedule:cid=>notifications.push(cid)})
  t.after(()=>worker.close())
  const args=sources.map((source,i)=>({conversationId,generation:router.generation,sourceId:source.sourceId,messageVersion:source.version,operationId:'queue-operation-'+i,taskIds:['queue-existing']}))
  const receipts=[];for(const arg of args)receipts.push(await worker.submit(arg))
  assert.equal(receipts.length,4);assert.equal(new Set(receipts.map(r=>r.lookupId)).size,4);assert.ok(receipts.every(r=>r.readOnly&&r.status==='pending'))
- await eventually(()=>started.length===2,'two queries reached the provider')
- await worker.recover();assert.equal((await query('router.lookup.pending')).length,4);assert.equal(started.length,2)
+ await eventually(()=>started.length===4,'four reads reached the provider before any completed')
+ await worker.recover();assert.equal((await query('router.lookup.pending')).length,4);assert.equal(started.length,4)
  assert.deepEqual(await worker.submit(args[2]),receipts[2])
- released[0].resolve();await eventually(()=>started.length===3,'third query started when its slot freed')
- assert.equal(peak,2);clockOffset=31000;released[1].resolve();released[2].resolve()
+ assert.equal(peak,4);for(const gate of released)gate.resolve()
  await eventually(()=>notifications.length===4,'all completion events durably enqueued')
- assert.equal(started.length,3);assert.ok(notifications.every(cid=>cid===conversationId));assert.deepEqual(await query('router.lookup.pending'),[])
+ assert.equal(started.length,4);assert.ok(notifications.every(cid=>cid===conversationId));assert.deepEqual(await query('router.lookup.pending'),[])
  for(const [index,arg] of args.entries()){
   const row=await query('router.action',{conversationId,operationId:arg.operationId})
   assert.equal(row.result.lookup.id,receipts[index].lookupId);assert.equal(row.result.lookup.sourceId,arg.sourceId)
-  if(index===3){assert.equal(row.result.lookup.state,'timed-out');assert.equal(row.result.lookup.result,undefined)}
-  else{assert.equal(row.result.lookup.state,'completed');assert.equal(row.result.lookup.result.snapshots[0].taskId,'queue-existing')}
+  assert.equal(row.result.lookup.state,'completed');assert.equal(row.result.lookup.result.snapshots[0].taskId,'queue-existing')
  }
  await worker.close();assert.deepEqual(await query('task.get',{taskId:'queue-existing'}),task);assert.equal(h.sent.length,0)
 })
 
-test('queued lookups time out independently and an unresponsive read does not hang shutdown',{timeout:nativeTestTimeout(55000)},async t=>{
+test('parallel lookups time out independently and an unresponsive read does not hang shutdown',{timeout:nativeTestTimeout(55000)},async t=>{
  const {createRouterReadonlyLookups}=await import('../src/channels/router-readonly-lookup.js')
  const h=await residentRouterHost(t,async body=>{
   if(!requestTools(body).includes('resident_router_settle'))return {text:'No work'}
@@ -231,13 +228,13 @@ test('queued lookups time out independently and an unresponsive read does not ha
  t.after(()=>worker.close())
  const args=sources.map((s,i)=>({conversationId,generation:router.generation,sourceId:s.sourceId,messageVersion:s.version,operationId:'deadline-operation-'+i}))
  for(const a of args.slice(0,4))assert.equal((await worker.submit(a)).status,'pending')
- assert.deepEqual(started,args.slice(0,2).map(a=>a.sourceId))
+ assert.deepEqual(started,args.slice(0,4).map(a=>a.sourceId))
  assert.equal(timers.length,4)
  timers[0].fire();timers[2].fire()
- await eventually(()=>notifications.length===2,'the first lookup and waiting lookup both publish timeouts')
+ await eventually(()=>notifications.length===2,'two lookups publish independent timeouts')
  const status=a=>h.query('router.action',{conversationId,operationId:a.operationId}).then(row=>row.result.lookup.state)
  assert.deepEqual(await Promise.all(args.slice(0,4).map(status)),['timed-out','pending','timed-out','pending'])
- assert.deepEqual(started,args.slice(0,2).map(a=>a.sourceId),'timed-out work retains its execution slots until exit')
+ assert.equal(started.length,4,'timeouts do not replay already-started jobs')
  const late=worker.submit(args[4]);await admissionReading.promise
  const closing=worker.close();lateAdmission.resolve()
  assert.equal((await late).status,'pending')
@@ -568,4 +565,75 @@ test('date-based arrangement question without a task reference uses the durable 
  assert.match(results[4].summary,/查到1条.*客户巡检安排/)
  assert.match(results[4].limitations.join(' '),/含敏感信息/)
  assert.deepEqual([results[0],results[1],results[3]].map(result=>result.limitations),[[],[],[]])
+})
+
+test('single oversized self-check can review ledger first then paginate committed evidence',{timeout:nativeTestTimeout(30000)},async t=>{
+ const {createRouterReadonlyLookups}=await import('../src/channels/router-readonly-lookup.js')
+ const sent=[],results=new Map(),lookupRows=new Map()
+ const taskId='one-rich-task',sessionId='rich-journal'
+ const binding={taskId,sessionId,requirementRevision:1,controlRevision:1,leaseEpoch:1}
+ const task={...binding,conversationId:'room',groupId:'room',title:'核查输出',status:'completed',
+  objective:'核'.repeat(512),lastDecision:{summary:'查'.repeat(512)},completion:{summary:'结'.repeat(512)}}
+ const source={id:'start',type:'custom_message',customType:'night.business-input',details:{source:{kind:'task-input',taskSession:binding}}}
+ const tail=Array.from({length:2},(_,i)=>({id:'output-'+i,type:'message',message:{role:'toolResult',content:[{type:'text',text:i===1?'1'+String.fromCharCode(0).repeat(1198)+'🙂验收未通过':'0'+String.fromCharCode(0).repeat(1199)}]}}))
+ let historyReads=0,unavailableReason
+ const persistence={stat:async()=>unavailableReason!=='missing-journal',readNative:async()=>{
+  historyReads++
+  if(unavailableReason==='uncommitted-tail')throw Object.assign(Error('fixture journal is still committing'),{code:'PI_SESSION_UNCOMMITTED_TAIL'})
+  return {audit:[{domain:'task',kind:'identity',payload:{taskId,sessionId}}],entries:unavailableReason==='missing-current-run'?tail:[source,...tail],context:{projection:{entries:tail.map(sourceEntry=>({sourceEntry,messages:[sourceEntry.message]}))}}}
+ }}
+ const h=await residentRouterHost(t,body=>{
+  if(!system(body).includes('NIGHT_ROUTER_SELF_CHECK_REVIEW'))return {text:'No work'}
+  const input=JSON.parse(body.messages.findLast(row=>row.role==='user').content)
+  sent.push({mode:input.evidenceMode,progress:input.tasks[0].progress})
+  return {text:'{"summary":"Reviewed the bounded fixture input.","limitations":[]}'}
+ })
+ const base=h.host.ctx
+ const worker=createRouterReadonlyLookups({ctx:{nativePiProvider:base.nativePiProvider,logger:base.logger,get:name=>name==='sessionPersistence'?persistence:base.get(name)},
+  models:()=>h.config.model,schedule:()=>{},
+  query:async(kind,args)=>kind==='task.get'?task:{result:lookupRows.get(args.operationId)},
+  command:async(kind,args)=>{
+   if(kind==='router.lookup.complete')results.set(args.lookupId,args)
+   return {result:{}}
+  }})
+ t.after(()=>worker.close())
+ async function submit(id,extra){
+  lookupRows.set(id,{lookup:{id,conversationId:'room',state:'pending',selfCheckEventId:'fixture-'+id,taskIds:[taskId],
+   createdAt:new Date().toISOString(),deadlineAt:new Date(Date.now()+3600000).toISOString(),...extra}})
+  const receipt=await worker.submit({operationId:id,conversationId:'room'})
+  assert.deepEqual(receipt.acceptedTaskIds,[taskId])
+  return eventually(()=>results.get(id),'self-check result '+id)
+ }
+ const oversized=await submit('full')
+ assert.equal(oversized.selfCheckDiagnostics.code,'ROUTER_SELF_CHECK_INPUT_TOO_LARGE')
+ assert.equal(sent.length,0)
+ const summary=await submit('summary',{mode:'summary'})
+ assert.equal(summary.status,'completed')
+ assert.equal(historyReads,1,'the summary does not read execution history')
+ assert.deepEqual(sent[0],{mode:'summary',progress:{coverage:'ledger-only',activities:[]}})
+ const page=await submit('page-1',{mode:'evidence-page'})
+ assert.deepEqual(JSON.parse(page.nextCursor),['output-1',1199])
+ for(const reason of ['uncommitted-tail','missing-journal','missing-current-run']){
+  unavailableReason=reason
+  const unavailable=await submit('page-'+reason,{mode:'evidence-page',cursor:page.nextCursor})
+  assert.equal(unavailable.status,'failed',reason)
+  assert.equal(unavailable.selfCheckDiagnostics.code,'ROUTER_SELF_CHECK_EVIDENCE_UNAVAILABLE',reason)
+  assert.equal(Object.hasOwn(unavailable,'nextCursor'),false,reason)
+ }
+ assert.equal(sent.length,2,'unavailable evidence cannot reach the model as an empty page')
+ unavailableReason=undefined
+ const resumed=await submit('page-retry',{mode:'evidence-page',cursor:page.nextCursor})
+ assert.equal(resumed.nextCursor,'output-1')
+ assert.equal(sent[2].progress.activities[0].textPreview,'🙂验收未通过')
+ assert.equal(sent[2].progress.activities[0].textOffset,1199)
+ assert.equal(sent[2].progress.activities[0].entryId,'output-1')
+ const last=await submit('page-2',{mode:'evidence-page',cursor:resumed.nextCursor})
+ assert.equal(last.nextCursor,null)
+ assert.deepEqual(sent.slice(1).map(row=>[row.mode,row.progress.activities.length,row.progress.activities[0].entryId]),
+  [['evidence-page',1,'output-1'],['evidence-page',1,'output-1'],['evidence-page',1,'output-0']])
+ lookupRows.set('overlap',{status:'overlapping',acceptedTaskIds:[],overlappingTaskIds:[taskId]})
+ assert.deepEqual(await worker.submit({operationId:'overlap',conversationId:'room'}),
+  {status:'overlapping',acceptedTaskIds:[],overlappingTaskIds:[taskId],readOnly:true})
+ assert.equal(sent.length,4)
+ await worker.close()
 })
