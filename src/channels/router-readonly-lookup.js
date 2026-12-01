@@ -58,7 +58,12 @@ export function createRouterReadonlyLookups({ctx,query,command,models,schedule,t
   const namedIds=new Set(named.map(({taskId})=>taskId))
   // A quote provides a candidate, not authority to override the current question.
   if(!lookupFocus&&linked.length===1&&!named.some(({taskId})=>taskId!==linked[0]))return linked
-  const candidates=index.tasks.filter(({taskId})=>linked.includes(taskId)||contextIds.has(taskId)||namedIds.has(taskId))
+  const focus=lookupFocus??question
+  const references=focus.match(/#\d+/g)??[]
+  const keywords=[...new Set(references.length?references:[...new Intl.Segmenter('zh',{granularity:'word'}).segment(focus)].filter(s=>s.isWordLike&&s.segment.length>=2).map(s=>s.segment))].slice(0,12)
+  const hits=(lookupFocus||references.length)&&keywords.length?await query('router.task-index',{conversationId,includeRecentTerminal:true,keywords,limit:12}):{tasks:[]}
+  signal.throwIfAborted()
+  const candidates=[...new Map([...index.tasks.filter(({taskId})=>linked.includes(taskId)||contextIds.has(taskId)||namedIds.has(taskId)),...hits.tasks].map(task=>[task.taskId,task])).values()]
    .map(({taskId,title,status,control})=>({taskId,title,status,control,linked:linked.includes(taskId)}))
   if(!candidates.length)return []
   const body=JSON.stringify({question,lookupFocus,candidates,recentLinkedSources:prior})
