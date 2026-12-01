@@ -80,3 +80,26 @@ for(const change of ['lease','completion'])test('task '+change+' within the same
  const value=await f.command('router.lookup.complete',{conversationId:'room',lookupId:lookup.id,status:'completed',summary:'Old task snapshot',limitations:[],snapshots:[snap]})
  assert.equal(value.result.lookup.state,'stale');assert.equal(value.result.event.lookupResult.summary,undefined)
 })
+
+test('successful lookup history is paginated, current-source only, and conversation scoped',async t=>{
+ const f=await fixture(t)
+ const complete=async args=>{
+  const {lookup}=(await f.command('router.lookup.submit',args)).result
+  const task=await f.query('task.get',{taskId:args.taskIds[0]})
+  const {taskId,status,requirementRevision,controlRevision,contextRevision=0,runSequence=0,leaseEpoch=0}=task
+  return f.command('router.lookup.complete',{conversationId:args.conversationId,lookupId:lookup.id,status:'completed',
+   summary:'Current snapshot',limitations:[],snapshots:[{taskId,status,requirementRevision,controlRevision,contextRevision,runSequence,leaseEpoch}]})
+ }
+ await complete(f.args)
+ await f.command('source.record-direct',{source:{sourceId:'follow-up',groupId:'room',messageId:'follow-up',actorId:'alice',version:1,text:'And now?'},conversation:{conversationId:'room'}})
+ await complete({...f.args,sourceId:'follow-up',operationId:'follow-up'})
+ const history=opts=>f.query('router.lookup.history',{conversationId:'room',limit:1,...opts})
+ const first=await history({}),second=await history({offset:first.nextOffset})
+ assert.equal(first.hasMore,true);assert.equal(second.hasMore,false)
+ assert.deepEqual(new Set([first.receipts[0].sourceId,second.receipts[0].sourceId]),new Set(['source','follow-up']))
+ assert.deepEqual(first.receipts[0].tasks.map(row=>row.taskId),['task'])
+ assert.deepEqual((await history({conversationId:'other',sourceId:'source'})).receipts,[])
+ await f.command('source.record-direct',{source:{sourceId:'source-v2',groupId:'room',messageId:'message',actorId:'alice',version:2,text:'Changed query'},conversation:{conversationId:'room'}})
+ assert.deepEqual((await history({sourceId:'source'})).receipts,[])
+ assert.deepEqual((await history({})).receipts.map(row=>row.sourceId),['follow-up'])
+})

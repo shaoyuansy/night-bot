@@ -10,10 +10,7 @@ test('live channel status check delegates to an isolated lookup and cannot suppl
  let h,executionCalls=0,progressPrompt,lookupId,lookupCalls=0
  h=await residentRouterHost(t,async body=>{
   const tools=requestTools(body),texts=requestText(body)
-  if(texts.some(text=>text.includes('NIGHT_ROUTER_TASK_LOOKUP_SELECT'))){
-   assert.deepEqual(tools,[]);assert.match(texts.join(' '),/Original fixture work/)
-   return {text:JSON.stringify({taskIds:[taskId]})}
-  }
+  assert.ok(texts.every(text=>!text.includes('NIGHT_ROUTER_TASK_LOOKUP_SELECT')), 'Host does not select the task')
   if(texts.some(text=>text.includes('NIGHT_ROUTER_TASK_LOOKUP。'))){
    lookupCalls++;assert.deepEqual(tools,[])
    return {text:JSON.stringify({summary:answer,limitations:[]})}
@@ -41,16 +38,21 @@ test('live channel status check delegates to an isolated lookup and cannot suppl
    const source={sourceId:event.sourceId,messageVersion:event.messageVersion}
    if(step===0){
     progressPrompt=JSON.stringify(body.messages.filter(row=>row.role==='system'))
-    return {tool:'resident_task_lookup_async',args:{...source,operationId:'lookup-status'}}
+    return {tool:'resident_task_lookup_context',args:{kind:'search',keywords:['Original fixture work']}}
    }
    if(step===1){
+    const context=JSON.parse(body.messages.at(-1).content)
+    assert.deepEqual(context.tasks.map(task=>task.taskId),[taskId])
+    return {tool:'resident_task_lookup_async',args:{...source,operationId:'lookup-status',taskIds:[taskId]}}
+   }
+   if(step===2){
     lookupId=JSON.parse(body.messages.at(-1).content).lookupId
     // Deliberately simulate the former routing error after the query was admitted
     // read-only, to verify rejection below at the real tool/Host boundary.
     const task=await h.query('task.get',{taskId})
     return {tool:'resident_task_action',args:{...source,operationId:'incorrect-supplement',kind:'supplement',taskId,expectedRequirementRevision:task.requirementRevision,expectedControlRevision:task.controlRevision,handoff:'Report the status back to the channel.'}}
    }
-   if(step===2)return settle([{eventId:event.id,outcome:'async-query',lookupId,sourceQuote:event.source.text,reason:'Delegated read-only status query'}])
+   if(step===3)return settle([{eventId:event.id,outcome:'async-query',lookupId,sourceQuote:event.source.text,reason:'Delegated read-only status query'}])
    return {text:'Status question settled.'}
   }
   if(step<2)return settle()
@@ -65,7 +67,9 @@ test('live channel status check delegates to an isolated lookup and cannot suppl
   assert.equal(before.drained,false)
   await h.receive(channelMessage('ask',{text:'How is this going?'}))
   await eventually(()=>h.sent.some(row=>row.text===answer),'Router channels the read-only answer',t.signal)
-  assert.match(progressPrompt,/不亲自查询或查目录/u)
+  assert.match(progressPrompt,/resident_task_lookup_context 读本会话成功回执或分页搜索/u)
+  assert.match(progressPrompt,/带准确 taskIds 调用 resident_task_lookup_async/u)
+  assert.doesNotMatch(progressPrompt,/只调用resident_task_lookup_async|不亲自查询或查目录/u)
   assert.equal(lookupCalls,1)
   assert.match(progressPrompt,/明确要求执行、requiresFullRead=false/u)
   assert.equal(h.results.some(row=>row.name==='resident_task_query'),false)

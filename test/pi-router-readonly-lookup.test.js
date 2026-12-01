@@ -352,85 +352,100 @@ for(const legacy of [false,true])test(legacy
  assert.equal(entries.filter(e=>e.customType==='night.router-resume-claim'&&e.details?.failedEntryId===failedEntryId).length,1)
 })
 
-test('a pasted answer about work in another conversation does not select a merely similar local task',{timeout:nativeTestTimeout(30000)},async t=>{
- const foreignTask='foreign-roster-audit',localTask='local-gateway-audit',quotedAnswer='值班表核对因超时中断。还缺每个仓库的值班人。'
- let question,result,lookupId,selected=0,summarized=0
- const h=await residentRouterHost(t,body=>{
-  if(system(body).includes('NIGHT_ROUTER_TASK_LOOKUP_SELECT')){selected++;return {text:JSON.stringify({taskIds:[localTask]})}}
-  if(system(body).includes('NIGHT_ROUTER_TASK_LOOKUP。')){summarized++;return {text:JSON.stringify({summary:'网关日志检查仍在等待。',limitations:[]})}}
+test('Router does not substitute a similar local task for a pasted answer from another conversation',{timeout:nativeTestTimeout(30000)},async t=>{
+ const external='值班表核对因超时中断。还缺每个仓库的值班人。'
+ let h,searched=false,asked=false
+ h=await residentRouterHost(t,body=>{
+  assert.doesNotMatch(system(body),/NIGHT_ROUTER_TASK_LOOKUP(?:_SELECT|。)/)
   if(!requestTools(body).includes('resident_router_settle')||done(body))return {text:'Done'}
   const packet=input(body),event=packet.events[0]
-  if(event.lookupResult){
-   if(!result){result=event.lookupResult;return call('resident_router_reply',{sourceId:result.sourceId,messageVersion:result.messageVersion,operationId:'answer-pasted-quote',text:result.summary,replyPurpose:'task-update'})}
-  }else if(event.source?.messageId==='copied-answer'){
-   if(!question){question=event;return call('resident_task_lookup_async',{operationId:'lookup-pasted-quote',sourceId:event.sourceId,messageVersion:event.messageVersion})}
-   lookupId=JSON.parse(body.messages.at(-1).content).lookupId
-   return call('resident_router_settle',{operationId:'settle-pasted-quote',eventIds:[event.id],noTaskDispositions:[{eventId:event.id,outcome:'async-query',lookupId,sourceQuote:event.source.text,reason:'Resolve the referenced task'}]})
+  if(event.source?.messageId==='copied-answer'){
+   if(!searched){searched=true;return call('resident_task_lookup_context',{kind:'search',keywords:['值班表']})}
+   if(!asked){
+    assert.deepEqual(h.results.findLast(row=>row.name==='resident_task_lookup_context').result.value.tasks,[])
+    asked=true
+    return call('resident_router_reply',{sourceId:event.sourceId,messageVersion:event.messageVersion,operationId:'ask-target',text:'能发一下原任务链接吗？'})
+   }
+   return call('resident_router_settle',{eventIds:[event.id],operationId:'settle-clarified',noTaskDispositions:[{eventId:event.id,outcome:'handled-inline',sourceQuote:event.source.text,reason:'Requested the missing reference'}]})
   }
   return call('resident_router_settle',{operationId:'settle:'+event.id,eventIds:packet.events.map(e=>e.id)})
  })
- const foreign=channelMessage('foreign-notice',{conversationId:'other-room',text:quotedAnswer}),local=channelMessage('register-local')
- const foreignId=h.host.ctx.channels.identity(foreign).sessionId,conversationId=h.host.ctx.channels.identity(local).sessionId
- for(const [taskId,groupId,title] of [[foreignTask,foreignId,'值班表核对'],[localTask,conversationId,'排查网关请求超时']]){
+ const foreign=channelMessage('foreign-notice',{conversationId:'other-room',text:external}),local=channelMessage('register-local')
+ const foreignId=h.host.ctx.channels.identity(foreign).sessionId,localId=h.host.ctx.channels.identity(local).sessionId
+ for(const [taskId,groupId,title] of [['foreign-roster',foreignId,'值班表核对'],['local-gateway',localId,'排查网关请求超时']]){
   await h.store.command({id:'seed:'+taskId,kind:'task.create',args:{taskId,groupId,conversationId:groupId,ownerActorId:'alice',title,request:title}})
   await h.store.command({id:'pause:'+taskId,kind:'task.control',args:{taskId,control:'paused',expectedControlRevision:1}})
  }
  await h.receive(foreign);await h.receive(local);await h.service.whenIdle()
- assert.equal(h.sent.length,0)
- await h.receive(channelMessage('copied-answer',{text:`“${quotedAnswer}”这条消息对应的超时也是模型超时吗？`}))
- await eventually(()=>h.sent.length===1,'the copied question receives a source-bound reply')
+ await h.receive(channelMessage('copied-answer',{text:`“${external}”这条消息对应的超时也是模型超时吗？`}))
+ await eventually(()=>h.sent.length===1,'Router asks for the original task')
  await h.service.whenIdle()
- const lookup=await h.query('router.action',{conversationId,operationId:(await import('../src/channels/resident-router-business.js')).residentOperationId(conversationId,'lookup-pasted-quote')})
- assert.equal(result.state,'completed');assert.equal(result.lookupId,lookupId)
- assert.deepEqual(lookup.result.lookup.result.snapshots,[])
- assert.match(h.sent[0].text,/任务名或链接/)
- assert.equal(selected,0);assert.equal(summarized,0)
+ assert.match(h.sent[0].text,/原任务链接/)
+ assert.equal(h.results.some(row=>row.name==='resident_task_lookup_async'),false)
 })
 
-for(const contextual of [false,true]) test(contextual?'Router hands off a short follow-up without losing its target':'an explicit task name in the question can override the quoted task',{timeout:nativeTestTimeout(30000)},async t=>{
- const quotedTask='quoted-task-a',namedTask='named-task-b',origin=channelMessage('plan-quoted',{text:'创建甲任务'})
- let h,lookupId,result,selection,submitted=false
+test('Router reuses a verified A03 receipt and can page a search for a different explicit target',{timeout:nativeTestTimeout(45000)},async t=>{
+ const a='old-a03',b='named-b07',seed=channelMessage('register-a03'),seen=[],received=[],steps=new Map()
+ let h
  h=await residentRouterHost(t,body=>{
-  if(system(body).includes('NIGHT_ROUTER_TASK_LOOKUP_SELECT')){
-   selection=JSON.parse(body.messages.at(-1).content)
-   return {text:JSON.stringify({taskIds:[namedTask]})}
+  const sys=system(body)
+  assert.doesNotMatch(sys,/NIGHT_ROUTER_TASK_LOOKUP_SELECT/)
+  if(sys.includes('NIGHT_ROUTER_TASK_LOOKUP。')){
+   const taskIds=JSON.parse(body.messages.at(-1).content).tasks.map(task=>task.taskId)
+   seen.push(...taskIds)
+   return {text:'{"summary":"Read the selected fixture task.","limitations":[]}'}
   }
-  if(system(body).includes('NIGHT_ROUTER_TASK_LOOKUP。'))return {text:JSON.stringify({summary:'Task snapshot.',limitations:[]})}
-  if(requestTools(body).includes('task_result'))return call('task_result',{decision:{action:'complete',summary:'A completed.',evidence:['fixture'],limitations:[]}})
   if(!requestTools(body).includes('resident_router_settle')||done(body))return {text:'Done'}
-  const packet=input(body),e=packet.events.find(event=>event.source?.messageId==='ask-about-b')??packet.events[0]
-  result??=packet.events.find(event=>event.lookupResult)?.lookupResult
-  if(e.source?.messageId==='plan-quoted'&&body.messages.at(-1)?.role!=='tool'){
-   return call('resident_task_plan',{operationId:'plan-quoted-task',sourceId:e.sourceId,messageVersion:e.messageVersion,
-    tasks:[{taskId:quotedTask,title:'甲发布',objective:'Run fixture A',handoff:'Run fixture A.',requirements:[]}],dependencies:[]})
+  const packet=input(body),e=packet.events.find(e=>['lookup-a03-first','lookup-a03-follow-up','lookup-b07'].includes(e.source?.messageId))??packet.events[0],id=e.source?.messageId
+  if(e.lookupResult)received.push(e.lookupResult)
+  const settle=(extra={})=>call('resident_router_settle',{eventIds:packet.events.map(x=>x.id),operationId:'settle:'+e.id,...extra})
+  if(!['lookup-a03-first','lookup-a03-follow-up','lookup-b07'].includes(id))return settle()
+  const step=steps.get(id)??0;steps.set(id,step+1)
+  const lookup=taskId=>call('resident_task_lookup_async',{operationId:'lookup:'+id,sourceId:e.sourceId,messageVersion:e.messageVersion,taskIds:[taskId]})
+  if(id==='lookup-a03-first'&&step===0)return lookup(a)
+  if(id==='lookup-a03-follow-up'&&step===0)return call('resident_task_lookup_context',{kind:'history'})
+  if(id==='lookup-a03-follow-up'&&step===1){
+   const history=h.results.findLast(row=>row.name==='resident_task_lookup_context').result.value
+   assert.deepEqual(history.receipts[0].tasks,[{taskId:a,title:'工作区 Excel 清单 A03 PRD'}])
+   return lookup(a)
   }
-  if(e.source?.messageId==='ask-about-b'){
-   if(!submitted){submitted=true;return call('resident_task_lookup_async',{operationId:'lookup-named',sourceId:e.sourceId,messageVersion:e.messageVersion,...contextual?{lookupFocus:'查询 #535 的实现进度'}:{}})}
-   const receipt=h.results.findLast(row=>row.name==='resident_task_lookup_async')
-   assert.equal(receipt?.result.isError,false,JSON.stringify(receipt))
-   lookupId=receipt.result.value.lookupId
-   return call('resident_router_settle',{operationId:'settle-named',eventIds:packet.events.map(event=>event.id),noTaskDispositions:[{eventId:e.id,outcome:'async-query',lookupId,sourceQuote:e.source.text,reason:'Query task named in the question'}]})
+  if(id==='lookup-b07'&&step===0)return call('resident_task_lookup_context',{kind:'history'})
+  if(id==='lookup-b07'&&step===1){
+   assert.equal(h.results.findLast(row=>row.name==='resident_task_lookup_context').result.value.receipts[0].tasks[0].taskId,a)
+   return call('resident_task_lookup_context',{kind:'search',keywords:['B07'],limit:10})
   }
-  return call('resident_router_settle',{operationId:'settle:'+e.id,eventIds:packet.events.map(event=>event.id)})
+  if(id==='lookup-b07'&&step===2){
+   const result=h.results.findLast(row=>row.name==='resident_task_lookup_context').result.value
+   assert.equal(result.hasMore,true);assert.ok(result.tasks.every(task=>task.taskId!==b))
+   return call('resident_task_lookup_context',{kind:'search',keywords:['B07'],limit:20,offset:result.nextOffset})
+  }
+  if(id==='lookup-b07'&&step===3){
+   const result=h.results.findLast(row=>row.name==='resident_task_lookup_context').result.value
+   assert.ok(result.tasks.some(task=>task.taskId===b))
+   return lookup(b)
+  }
+  const receipt=h.results.findLast(row=>row.name==='resident_task_lookup_async')
+  assert.equal(receipt.result.isError,false)
+  return settle({noTaskDispositions:[{eventId:e.id,outcome:'async-query',lookupId:receipt.result.value.lookupId,sourceQuote:e.source.text,reason:'Read the task identified by Router'}]})
  })
- const conversationId=h.host.ctx.channels.identity(origin).sessionId
- await h.receive(origin);await h.service.whenIdle()
- const original=(await h.query('source.list')).find(s=>s.messageId===origin.messageId)
- assert.deepEqual((await h.query('router.source-current',{conversationId,sourceId:original.sourceId,includeTaskIds:true})).taskIds,[quotedTask])
- await h.store.command({id:'seed-named-task',kind:'task.create',args:{taskId:namedTask,groupId:conversationId,conversationId,ownerActorId:'alice',title:contextual?'乙迁移工单 #535': '乙迁移',request:'乙迁移'}})
- await h.store.command({id:'pause-named-task',kind:'task.control',args:{taskId:namedTask,control:'paused',expectedControlRevision:1}})
- await eventually(async()=>(await h.query('task.get',{taskId:quotedTask})).status==='completed','quoted task completes')
+ const room=h.host.ctx.channels.identity(seed).sessionId
+ await h.receive(seed);await h.service.whenIdle()
+ const add=async(taskId,title)=>{
+  await h.store.command({id:'seed:'+taskId,kind:'task.create',args:{taskId,groupId:room,conversationId:room,ownerActorId:'alice',title,request:title}})
+  await h.store.command({id:'pause:'+taskId,kind:'task.control',args:{taskId,control:'paused',expectedControlRevision:1}})
+ }
+ await add(a,'工作区 Excel 清单 A03 PRD')
+ await add(b,'明确的新事项 B07')
+ for(let i=0;i<20;i++)await add('recent-'+i,'近期核对 A03 和 B07 的其他任务 '+i)
  await h.service.recover();await h.service.whenIdle()
- await h.receive(channelMessage('ask-about-b',{text:contextual?'那另一项呢？':'不是引用的那个，我问乙迁移做到哪了？',
-  quotedMessage:{messageId:origin.messageId,senderId:origin.senderId,text:origin.text}}))
- await eventually(()=>result,'named task lookup result reaches Router')
- await h.service.whenIdle()
- assert.equal(result.lookupId,lookupId)
- const {residentOperationId}=await import('../src/channels/resident-router-business.js')
- const record=await h.query('router.action',{conversationId,operationId:residentOperationId(conversationId,'lookup-named')})
- assert.deepEqual(record.result.lookup.result.snapshots.map(({taskId})=>taskId),[namedTask])
- if(contextual){assert.equal(selection.lookupFocus,'查询 #535 的实现进度');assert.equal(selection.question,'那另一项呢？');assert.equal(record.result.lookup.lookupFocus,'查询 #535 的实现进度')}
- assert.deepEqual(new Set(selection.candidates.map(({taskId})=>taskId)),new Set([quotedTask,namedTask]))
+ for(const [id,text] of [['lookup-a03-first','A03 工作区 Excel 清单的进度？'],['lookup-a03-follow-up','A03 PRD 附件拿到了吗？'],['lookup-b07','改问 B07 明确的新事项，做到哪了？']]){
+  const before=received.length
+  await h.receive(channelMessage(id,{text}))
+  try{await eventually(()=>received.length>before,'lookup result '+id)}catch(error){t.diagnostic(JSON.stringify({seen,received,steps:[...steps],tools:h.results.slice(-12),events:(await h.query('router.inbox',{conversationId:room})).map(e=>[e.kind,e.state,e.lookupResult?.state,e.sharedHold?.reason])}));throw error}
+  await h.service.whenIdle()
+ }
+ assert.deepEqual(seen,[a,a,b])
+ assert.ok(received.every(row=>row.state==='completed'))
 })
 
 test('closing lookup service ignores a rejected submit but reports a late accepted result write failure',async t=>{

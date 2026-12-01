@@ -47,6 +47,9 @@ CREATE INDEX IF NOT EXISTS dynamic_router_self_check_recent
  ON dynamic_router_inbox(${selfCheckCreatedAt},id) WHERE ${selfCheckRecentCandidate};
 CREATE INDEX IF NOT EXISTS dynamic_router_self_check_scope_recent
  ON dynamic_router_inbox(json_extract(body,'$.conversationId'),${selfCheckCreatedAt} DESC,id) WHERE ${selfCheckRecentCandidate};
+CREATE INDEX IF NOT EXISTS dynamic_router_lookup_history
+ ON dynamic_router_actions(json_extract(body,'$.conversationId'),json_extract(body,'$.result.lookup.completedAt') DESC,id)
+ WHERE json_extract(body,'$.result.lookup.state')='completed' AND json_type(body,'$.result.lookup.sourceId')='text';
 CREATE INDEX IF NOT EXISTS dynamic_router_self_check_accepted
  ON dynamic_router_actions(json_extract(body,'$.result.lookup.selfCheckEventId'));
 CREATE INDEX IF NOT EXISTS dynamic_task_self_check_candidate
@@ -1415,6 +1418,36 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
     }
     if(q.kind==='router.arrangement-history')return queryArrangementHistory(db,q)
     if(q.kind==='router.task-index')return queryTaskIndex(db,q,{dependenciesReady})
+    if(q.kind==='router.lookup.history'){
+      const conversationId=required(q.conversationId),limit=bounded(q.limit,20),offset=q.offset??0
+      if(!Number.isSafeInteger(offset)||offset<0)fail('ROUTER_CONTEXT_PAGE_INVALID')
+      const args=[conversationId]
+      const exact=q.sourceId===undefined?'':"AND s.id=?"
+      if(exact)args.push(required(q.sourceId))
+      const rows=db.prepare(`SELECT action.body FROM dynamic_router_actions action
+        JOIN dynamic_sources s ON s.id=json_extract(action.body,'$.result.lookup.sourceId')
+        WHERE json_extract(action.body,'$.conversationId')=?
+          AND json_extract(action.body,'$.result.lookup.state')='completed' AND json_type(action.body,'$.result.lookup.sourceId')='text'
+          AND json_extract(s.body,'$.groupId')=json_extract(action.body,'$.conversationId')
+          AND json_extract(s.body,'$.version')=json_extract(action.body,'$.result.lookup.messageVersion')
+          AND coalesce(json_extract(s.body,'$.channel'),'')!='internal'
+          AND coalesce(json_extract(s.body,'$.retracted'),0)=0 AND coalesce(json_extract(s.body,'$.authorizationRevoked'),0)=0
+          AND coalesce(json_extract(s.body,'$.triageHold'),0)=0 AND coalesce(json_extract(s.body,'$.archiveRestoreHold'),0)=0
+          AND NOT EXISTS(SELECT 1 FROM dynamic_sources newer WHERE json_extract(newer.body,'$.groupId')=json_extract(s.body,'$.groupId')
+            AND json_extract(newer.body,'$.messageId')=json_extract(s.body,'$.messageId') AND json_extract(newer.body,'$.version')>json_extract(s.body,'$.version'))
+          AND json_array_length(action.body,'$.result.lookup.result.snapshots')>0 ${exact}
+        ORDER BY json_extract(action.body,'$.result.lookup.completedAt') DESC,action.id LIMIT ? OFFSET ?`).all(...args,limit+1,offset)
+      const receipts=rows.slice(0,limit).flatMap(({body})=>{
+        const {result:{lookup}}=JSON.parse(body)
+        const source=read('sources',lookup.sourceId,true)
+        const tasks=lookup.result.snapshots.flatMap(({taskId})=>{
+          const task=read('tasks',taskId,true)
+          return task&&taskScope(task)===conversationId?[{taskId,title:task.title?.slice(0,160)}]:[]
+        })
+        return tasks.length?[{sourceId:lookup.sourceId,messageVersion:lookup.messageVersion,question:source.text?.slice(0,400),completedAt:lookup.completedAt,tasks}]:[]
+      })
+      return {receipts,hasMore:rows.length>limit,nextOffset:offset+Math.min(rows.length,limit)}
+    }
     if(q.kind==='router.assessment-input')return assessmentInput(q.conversationId,q.eventId)
     if(q.kind==='router.reply-history')return queryReplyHistory(db,q)
     if(q.kind==='router.source-history')return querySourceHistory(db,q)
