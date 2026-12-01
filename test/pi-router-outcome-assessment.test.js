@@ -79,8 +79,9 @@ test('Router stays responsive through both stages, discards a stale decision and
  assert.deepEqual(h.sent.map(x=>x.text),[finalAnswer])
 })
 
-test('missing requirement makes Router continue the same goal and cannot send a premature reply', {timeout:nativeTestTimeout(45000)},async t=>{
- let source,rounds=0,firstTried=false,sentFinal=false
+for(const noNewPath of [false,true])test(noNewPath?'Router reports a remaining gap without reopening when no new evidence path exists':'missing requirement makes Router continue the same goal and cannot send a premature reply', {timeout:nativeTestTimeout(45000)},async t=>{
+ const finalText=noNewPath?'格式 A 已通过，格式 B 缺少样本，无法确认。':'两种格式都通过了。'
+ let source,rounds=0,firstTried=false,sentFinal=false,closeoutRetried=false
  const reviewed=new Set(),decided=new Set()
  const h=await residentRouterHost(t,body=>{
   const texts=requestText(body).join('\n'),last=latestTool(body),tools=requestTools(body)
@@ -88,18 +89,25 @@ test('missing requirement makes Router continue the same goal and cannot send a 
    const input=JSON.parse(body.messages.at(-1).content)
    reviewed.add(input.eventId)
    assert.match(texts,/两种格式/)
-   return {text:JSON.stringify(input.result.summary==='只验了格式 A。'?{met:['格式 A 已验'],gaps:[{item:'格式 B 还没有验收',nextStep:'运行格式 B 的验收'}]}:{met:['两种格式都已通过'],gaps:[]})}
+   assert.match(texts,/换个说法重查同一来源不算新路径/)
+   if(reviewed.size===2)assert.match(input.workHandoff,/运行格式 B 的验收/)
+   return {text:JSON.stringify(input.result.summary==='只验了格式 A。'?{met:['格式 A 已验'],gaps:[{item:'格式 B 还没有验收',nextStep:'运行格式 B 的验收'}]}:noNewPath?{met:['格式 A 已验'],gaps:[{item:'格式 B 缺少样本',nextStep:''}]}:{met:['两种格式都已通过'],gaps:[]})}
   }
   if(texts.includes('NIGHT_ROUTER_OUTCOME_DECIDE')){
    const input=JSON.parse(body.messages.at(-1).content)
    decided.add(input.eventId)
-   return {text:JSON.stringify(input.review.gaps.length?{action:'continue',taskId:'two-formats',handoff:'运行格式 B 的验收。'}:{action:'reply',text:'两种格式都通过了。'})}
+   if(input.review.gaps.some(gap=>gap.nextStep))return {text:JSON.stringify({action:'continue',taskId:'two-formats',handoff:'运行格式 B 的验收。'})}
+   assert.match(texts,/审查没有找到可执行的补查步骤/)
+   if(noNewPath&&!texts.includes('上次动作与审查矛盾'))
+    return {text:JSON.stringify({action:'continue',taskId:'two-formats',handoff:'运行格式 B 的验收。'})}
+   if(noNewPath)closeoutRetried=true
+   return {text:JSON.stringify({action:noNewPath?'blocked':'reply',text:finalText})}
   }
   if(tools.includes('task_result')){
    if(last==='task_result')return {text:'Work finished'}
    rounds++
    if(rounds>1)assert.match(texts,/运行格式 B 的验收/)
-   return call('task_result',{decision:{action:'complete',summary:rounds===1?'只验了格式 A。':'两种格式都通过验收。',evidence:[],limitations:[]}})
+   return call('task_result',{decision:{action:'complete',summary:rounds===1?'只验了格式 A。':noNewPath?finalText:'两种格式都通过验收。',evidence:[],limitations:[]}})
   }
   const events=requestEnvelope(body,'Router 请求：')?.events
   if(!events||last==='resident_router_settle')return {text:'Done'}
@@ -129,8 +137,9 @@ test('missing requirement makes Router continue the same goal and cannot send a 
  await eventually(()=>sentFinal,'Router resumes original Work and sends only final result')
  await h.service.whenIdle()
  assert.equal(rounds,2)
+ assert.equal(closeoutRetried,noNewPath)
  assert.equal(reviewed.size,2);assert.deepEqual(decided,reviewed)
- assert.deepEqual(h.sent.map(x=>x.text),['两种格式都通过了。'])
+ assert.deepEqual(h.sent.map(x=>x.text),[finalText])
 })
 
 

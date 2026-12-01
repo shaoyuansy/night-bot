@@ -1626,16 +1626,20 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
     if(!outcomeBinding(task,event,conversationId)||scheduledSource(task))return null
     const original=read('sources',outcomeOriginId(task),true)
     if(!activeChannelSource(original,conversationId))return null
-    const handoffs=(task.metadata?.routerHandoffs??[]).filter(ref=>ref.requirementRevision===task.requirementRevision
-      &&ref.contextRevision<=(task.contextRevision??0)&&ref.sourceId!==original.sourceId&&task.sourceRefs.includes(ref.sourceId))
-    const updates=[...new Map(handoffs.map(ref=>[ref.sourceId,ref])).values()].flatMap(ref=>{
+    const contextRevision=event.contextRevision??task.contextRevision??0
+    const handoffs=(task.metadata?.routerHandoffs??[]).flatMap(ref=>{
+      if(ref.requirementRevision!==event.requirementRevision||ref.contextRevision>contextRevision
+        ||!task.sourceRefs.includes(ref.sourceId))return []
       const source=read('sources',ref.sourceId,true)
-      return activeChannelSource(source,conversationId)&&source.version===ref.messageVersion?[{sourceId:source.sourceId,version:source.version,text:source.text}]:[]
+      return activeChannelSource(source,conversationId)&&source.version===ref.messageVersion?[{ref,source}]:[]
     })
+    const updates=[...new Map(handoffs.filter(({source})=>source.sourceId!==original.sourceId)
+      .map(({source})=>[source.sourceId,{sourceId:source.sourceId,version:source.version,text:source.text}])).values()]
     const team=teamOutcome(task,event)
     const allowedTaskIds=[task.taskId,...(team?.members??[]).map(member=>member.taskId).filter(id=>id!==task.taskId)]
     const revisions=assessmentTaskRevisions(task)
-    const evidence={eventId:event.id,kind:event.kind,taskId:task.taskId,title:task.title,objective:task.objective,
+    const previousHandoff=handoffs.at(-1)?.ref
+    const evidence={...previousHandoff?.text?{workHandoff:previousHandoff.text}:{},eventId:event.id,kind:event.kind,taskId:task.taskId,title:task.title,objective:task.objective,
       requirements:task.requirements??[],original:{sourceId:original.sourceId,version:original.version,text:original.text},updates,
       result:completionResultView(event.result??task.completion?.result??task.lastDecision),technicalFailure:event.brief?.technicalFailure??null,
       team,...row.assessmentReplacement?{unsentReply:{destinationName:row.assessmentReplacement.destinationName??null,

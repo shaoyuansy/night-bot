@@ -678,6 +678,26 @@ test('Router persists faithful handoffs against verified sources and task revisi
  assert.deepEqual(await f.query('source.get',{sourceId}),original)
 })
 
+for(const retracted of [false,true])test('outcome review excludes '+(retracted?'retracted':'superseded')+' handoffs',async t=>{
+ const f=await fixture(t,{channel:'im'}),{conversationId,generation}=f
+ await f.plan({tasks:[{taskId:'a',handoff:'Verify A using the available evidence.'}],dependencies:[]})
+ const source=(sourceId,version,text,extra={})=>({sourceId,groupId:conversationId,messageId:'extra-material',actorId:'alice',version,channel:'im',text,...extra})
+ await f.command('source.record-direct',{routeDirect:true,source:source('extra-v1',1,'Check a provisional sample.')})
+ await f.command('router.task-action',{conversationId,generation,sourceId:'extra-v1',messageVersion:1,
+  operationId:'supplement-for-review',kind:'task.supplement',handoff:'Verify the provisional sample as well.',
+  action:{taskId:'a',messageId:'supplement-for-review',expectedRequirementRevision:1,expectedControlRevision:1}})
+ const {event}=await f.complete()
+ const routed=(await f.query('router.inbox',{conversationId})).find(row=>row.taskEventId===event.id)
+ const snapshot=()=>f.query('router.assessment-input',{conversationId,eventId:routed.id})
+ const current=await snapshot()
+ assert.equal(current.evidence.workHandoff,'Verify the provisional sample as well.')
+ await f.command('source.record-direct',{routeDirect:true,source:source('extra-v2',2,retracted?'[消息已撤回]':'The sample is no longer in scope.',retracted?{retracted:true}:{})})
+ const next=await snapshot()
+ assert.equal(next.evidence.workHandoff,'Verify A using the available evidence.')
+ assert.deepEqual(next.evidence.updates,[])
+ assert.notEqual(next.key,current.key)
+})
+
 test('legacy Router task handoff binds original sources and strips subjective supplemental text at the Host sink',async t=>{
  const f=await fixture(t);await f.plan({dependencies:[],tasks:[{taskId:'a',title:'ROUTER_GUESS',request:'ROUTER_GUESS',requirements:['ROUTER_GUESS']}]})
  let task=await f.query('task.get',{taskId:'a'});assert.equal(task.metadata.routerInputPolicy,'source-only-v1')
