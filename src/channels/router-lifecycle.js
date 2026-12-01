@@ -36,7 +36,7 @@ function buildRouterPacketViews(row,batch,legacyProgressIdentity=false){
     const body={conversationId:row.id,generation:row.generation,events:batch.map(event=>{
       // The lookup receipt can make a source read-only after admission. Business
       // tools enforce that flag from the live ledger; it is not input identity.
-      const original=operatorInput(event)
+      const {selfCheckScanOffset,...original}=operatorInput(event)
       const {progressOnly,...input}=original
       return {...legacyProgressIdentity?original:input,...event.source?{source:withoutTiming(event.source)}:{}}
     })}
@@ -46,7 +46,9 @@ function buildRouterPacketViews(row,batch,legacyProgressIdentity=false){
     const identityBody={...body,events:body.events.map(event=>({...event,...event.triageReply?{triageReply:triageReplyIdentity(event.triageReply)}:{}}))}
     const compact={...packet,source:{...packet.source,modelViewVersion:1,ledgerIdentity:hash(identityBody)},content:[{type:'text',text:'Router 请求：'+JSON.stringify(routerModelBody(row,batch))}]}
     const current=batch.some(event=>event.taskEvent?.kind==='task.completed')?{...compact,source:{...compact.source,modelViewVersion:2},content:[{type:'text',text:'Router 请求：'+JSON.stringify(routerModelBody(row,batch,{compactCompletion:true}))}]}:undefined
-    return [...current?[current]:[],compact,packet,{...packet,content:[{type:'text',text:'Router 请求：'+JSON.stringify(body)}]}]
+    const legacySelfCheck=batch.some(event=>event.kind==='router.self-check'&&event.selfCheck.taskIds.length>200)
+      ?[{...compact,content:[{type:'text',text:'Router 请求：'+JSON.stringify(routerModelBody(row,batch,{fullSelfCheckIds:true}))}]}]:[]
+    return [...current?[current]:[],compact,...legacySelfCheck,packet,{...packet,content:[{type:'text',text:'Router 请求：'+JSON.stringify(body)}]}]
   }
 
 export function routerPacketViews(row,batch){

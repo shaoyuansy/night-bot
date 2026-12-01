@@ -42,7 +42,7 @@ export async function residentRouterHost(t, decide, options = {}) {
   }}), sent = [], readbacks = [], results = []
   const config = {...f.config.model, workspaceDir:f.host.ctx.runtimePaths.workspaces,
     dbPath:join(f.host.ctx.runtimePaths.state, 'tasks.sqlite'),instanceId:'resident-router-fixture',
-    initialize:true,asyncOutcomeAssessment:false,ownerActorId:'owner',webActorId:'owner',agentPreset:'night-bot',reasoningMode:'inherit',
+    initialize:true,asyncOutcomeAssessment:false,selfCheckBatchMs:0,ownerActorId:'owner',webActorId:'owner',agentPreset:'night-bot',reasoningMode:'inherit',
     ...options.config}
   async function open() {
     const ctx = f.host.ctx, residentStore = await openResidentStore(ctx.storageDomain)

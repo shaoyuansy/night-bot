@@ -1,4 +1,4 @@
-const readOnly=new Set(['resident_task_query','resident_source_query','resident_source_get','resident_reply_query','platform_task_query','platform_config_query','platform_schedule_list','communication_guidance_read'])
+const readOnly=new Set(['resident_task_query','resident_source_query','resident_source_get','resident_reply_query','platform_task_query','platform_config_query','platform_schedule_list','communication_guidance_read','resident_self_check_tasks'])
 function committedRouterTurn(native,{conversationId,generation,eventId,packetId}){
   const entries=native.entries
   const inputs=entries.filter(entry=>entry.type==='custom_message'&&entry.customType==='night.business-input'
@@ -31,7 +31,7 @@ export function noEffectRouterPacket(native,scope){
 // accept a separately durable background review. A successful receipt is
 // not evidence that the background review, task or send itself is complete.
 const selfCheckActionReceipts=new Set(['resident_self_check_review','resident_task_action',
-  'resident_task_plan','resident_task_delivered','resident_dependency_evaluate','resident_router_reply'])
+  'resident_task_plan','resident_task_delivered','resident_dependency_evaluate','resident_router_reply','resident_router_settle'])
 export function settledSelfCheckPacket(native,scope){
   const turn=committedRouterTurn(native,scope)
   if(!turn)return
@@ -58,5 +58,7 @@ export function settledSelfCheckPacket(native,scope){
       if(selfCheckActionReceipts.has(name))effect=true
     }else if(message.role==='user')return
   }
+  // Complete native tool receipts prove the turn may yield. They don't say
+  // which receipt is handled: only Router may settle those events.
   if(effect&&calls.size===0)return turn.id
 }

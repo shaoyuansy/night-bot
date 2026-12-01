@@ -24,13 +24,25 @@ const ledgerSummary=tasks=>tasks.map(task=>{
 }).join('\n')
 const version=task=>({taskId:task.taskId,requirementRevision:task.requirementRevision,controlRevision:task.controlRevision,contextRevision:task.contextRevision??0,runSequence:task.runSequence??0,status:task.status,leaseEpoch:task.leaseEpoch??0})
 /** Trusted NativeJobs producer; durable request/result and inbox live in the existing Router ledger. */
-export function createRouterReadonlyLookups({ctx,query,command,models,schedule,timezone=()=>Intl.DateTimeFormat().resolvedOptions().timeZone,timeoutMs=LOOKUP_TIMEOUT_MS,now=Date.now,setTimer=setTimeout,clearTimer=clearTimeout}){
+export function createRouterReadonlyLookups({ctx,query,command,models,schedule,timezone=()=>Intl.DateTimeFormat().resolvedOptions().timeZone,timeoutMs=LOOKUP_TIMEOUT_MS,now=Date.now,setTimer=setTimeout,clearTimer=clearTimeout,selfCheckBatchMs}){
  const submitting=new Set(),lateDrainErrors=[];let closed=false,closing
  const jobs=ctx.get('jobs'),queueOptions={outputLimitBytes:8192,now,setTimer,clearTimer}
  const ordinary=jobs.createDeadlineQueue({...queueOptions,kind:'router-readonly-lookup',label:'Existing task status lookup',concurrency:Infinity,timeoutMs})
  const selfChecks=jobs.createDeadlineQueue({...queueOptions,kind:'router-self-check-review',label:'Router self-check review',concurrency:Infinity,timeoutMs:ROUTER_SELF_CHECK_TIMEOUT_MS})
  const queueFor=lookup=>lookup.selfCheckEventId?selfChecks:ordinary
  const wake=conversationId=>{void Promise.resolve().then(()=>schedule(conversationId)).catch(()=>ctx.logger.warn('ROUTER_LOOKUP_WAKE_FAILED'))}
+ const delayedSelfChecks=new Map()
+ function wakeSelfCheck(conversationId,readyAt){
+  if(!readyAt||readyAt<=now()){wake(conversationId);return}
+  const key=JSON.stringify([conversationId,readyAt])
+  if(delayedSelfChecks.has(key)||closed)return
+  const timer=setTimer(()=>{
+   delayedSelfChecks.delete(key)
+   if(!closed)wake(conversationId)
+  },Math.max(0,readyAt-now()))
+  timer?.unref?.()
+  delayedSelfChecks.set(key,timer)
+ }
  async function collect(lookup,taskIds,signal){
   const tasks=[],diagnostics=[]
   const summaryOnly=lookup.mode==='summary',evidencePage=lookup.mode==='evidence-page'
@@ -87,8 +99,11 @@ export function createRouterReadonlyLookups({ctx,query,command,models,schedule,t
   return validated.data
  }
  const finish=async(lookup,result,notify=true)=>{
-  const saved=await command('router.lookup.complete',{conversationId:lookup.conversationId,lookupId:lookup.id,...result},'router-lookup-complete:'+lookup.id)
-  if(saved.result.event&&notify&&!closed)wake(lookup.conversationId)
+  const saved=await command('router.lookup.complete',{conversationId:lookup.conversationId,lookupId:lookup.id,...result,...lookup.selfCheckEventId&&selfCheckBatchMs!==undefined?{selfCheckBatchMs}:{}},'router-lookup-complete:'+lookup.id)
+  if(saved.result.event&&notify&&!closed){
+   if(lookup.selfCheckEventId)wakeSelfCheck(lookup.conversationId,saved.result.event.selfCheck?.readyAt)
+   else wake(lookup.conversationId)
+  }
  }
  async function findArrangements(lookup,signal){
   const {conversationId,sourceId,messageVersion,arrangement}=lookup
@@ -240,9 +255,12 @@ export function createRouterReadonlyLookups({ctx,query,command,models,schedule,t
    const pending=await query('router.lookup.pending')
    await Promise.allSettled([...submitting])
    for(const lookup of pending)if(!queueFor(lookup).has(lookup.id))await finish(lookup,{status:'interrupted'},false)
+   for(const row of await query('router.self-check.wakes',{after:now()}))wakeSelfCheck(row.conversationId,row.readyAt)
   },
   close(){return closing??=(async()=>{
    closed=true
+   for(const timer of delayedSelfChecks.values())clearTimer(timer)
+   delayedSelfChecks.clear()
    // Wait for submissions, but only report failures settling already accepted work.
    const drains=await Promise.allSettled([ordinary.close(),selfChecks.close(),Promise.allSettled([...submitting])])
    const errors=[...drains.flatMap(result=>result.status==='rejected'?[result.reason]:[]),...lateDrainErrors]

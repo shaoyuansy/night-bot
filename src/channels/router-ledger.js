@@ -1,6 +1,6 @@
 import {LOOKUP_TIMEOUT_MS} from './router-lookup-constants.js'
 import {GLOBAL_ROUTER_SCOPE,GLOBAL_ROUTER_SESSION} from './router-identity.js'
-import {ROUTER_SELF_CHECK_TIMEOUT_MS,ROUTER_SELF_CHECK_INTERVAL,ROUTER_SELF_CHECK_CLOCK,selfCheckEvent,canReviewSelfCheckGroup,unavailableSelfCheckPage,selfCheckReviewCandidate,selfCheckIdleCandidate,taskGoalDelivered,selfCheckTaskScope,STANDALONE_SELF_CHECK_SCOPE} from './router-self-check.js'
+import {ROUTER_SELF_CHECK_TIMEOUT_MS,ROUTER_SELF_CHECK_INTERVAL,ROUTER_SELF_CHECK_BATCH_MS,ROUTER_SELF_CHECK_PAGE_SIZE,ROUTER_SELF_CHECK_CLOCK,selfCheckEvent,canReviewSelfCheckGroup,unavailableSelfCheckPage,selfCheckReviewCandidate,selfCheckIdleCandidate,taskGoalDelivered,selfCheckTaskScope,STANDALONE_SELF_CHECK_SCOPE} from './router-self-check.js'
 import {collaborationKey,peerRoles,peerAvailable} from '../tasks/peer-work.js'
 import {bindTaskMilestone,taskMilestonePending} from '../tasks/milestone-notification.js'
 import {triageHandoff,routerTriageConclusion} from './triage-conclusion.js'
@@ -35,11 +35,15 @@ export const routerPendingQueueIndex = `CREATE INDEX IF NOT EXISTS dynamic_route
 CREATE INDEX IF NOT EXISTS dynamic_router_foreground_queue
  ON dynamic_router_inbox(json_extract(body,'$.conversationId')) WHERE ${deliverableQueueRow} AND NOT ${selfCheckQueueRow};
 CREATE INDEX IF NOT EXISTS dynamic_router_background_self_check_queue
- ON dynamic_router_inbox(json_extract(body,'$.conversationId')) WHERE ${deliverableQueueRow} AND ${selfCheckQueueRow};`
+ ON dynamic_router_inbox(json_extract(body,'$.conversationId')) WHERE ${deliverableQueueRow} AND ${selfCheckQueueRow};
+CREATE INDEX IF NOT EXISTS dynamic_router_self_check_window
+ ON dynamic_router_inbox(json_extract(body,'$.conversationId'),json_extract(body,'$.selfCheck.round'),json_extract(body,'$.selfCheck.readyAt'))
+ WHERE json_extract(body,'$.kind')='router.self-check.completed';`
 // 以派生索引筛出还需要核对的行，不为巡检解码整份 Router 历史。
 const outcomeCandidates = `json_extract(body,'$.trackOutcome')=1 AND json_extract(body,'$.suppressChannelOutcome') IS NOT 1
  AND (json_extract(body,'$.state')='pending' OR json_extract(body,'$.state')='consumed' AND (json_extract(body,'$.outcomeDisposition.kind')='not-reported' OR json_extract(body,'$.reuseDecisionPending')=1))`
-const selfCheckPageSize=200
+const selfCheckPageSize=ROUTER_SELF_CHECK_PAGE_SIZE
+const readySelfCheck=`coalesce(json_extract(body,'$.selfCheck.readyAt'),0)<=?`
 const selfCheckCreatedAt="json_extract(body,'$.createdAt')"
 const selfCheckRecentCandidate=`json_extract(body,'$.state') IN ('pending','consumed')
   AND json_extract(body,'$.kind') IN ('source.message','task.completed','task.blocked')`
@@ -110,6 +114,22 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
     const row = read('conversations', required(a.conversationId))
     if (a.generation !== undefined && row.generation !== a.generation || business && row.phase !== 'active') fail('ROUTER_GENERATION_STALE')
     return row
+  }
+  function selfCheckAcceptedTasks(eventId,taskIds){
+    return db.prepare(`SELECT DISTINCT task.value AS taskId FROM dynamic_router_actions action
+        JOIN json_each(action.body,'$.result.lookup.taskIds') task
+        WHERE json_extract(action.body,'$.result.lookup.selfCheckEventId')=? AND task.value IN (SELECT value FROM json_each(?))
+        ORDER BY taskId`).all(eventId,JSON.stringify(taskIds)).map(row=>row.taskId)
+  }
+  function selfCheckDeliveryWindow(lookup,now,windowMs){
+    const parent=read('router_inbox',lookup.selfCheckEventId,true)
+    const round=parent?.selfCheck?.round??parent?.id??lookup.selfCheckEventId
+    if(windowMs===0)return {round}
+    const previous=db.prepare(`SELECT json_extract(body,'$.selfCheck.readyAt') AS readyAt
+      FROM dynamic_router_inbox WHERE json_extract(body,'$.kind')='router.self-check.completed'
+      AND json_extract(body,'$.conversationId')=? AND json_extract(body,'$.selfCheck.round')=?
+      AND json_extract(body,'$.selfCheck.readyAt')>? ORDER BY readyAt LIMIT 1`).get(lookup.conversationId,round,now)
+    return {round,readyAt:previous?.readyAt??now+windowMs}
   }
   function enqueue(conversationId, eventId, payload) {
     const id = `router-event:${hash([conversationId,eventId])}`
@@ -280,7 +300,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
     const value={decisionId:row.id,conversationId:row.conversationId,sourceId:row.sourceId,messageVersion:row.messageVersion,...triageHandoff(decision.handoff)}
     return routerTriageConclusion({...event,source,triageConclusion:value})
   }
-  const pendingInbox = (conversationId, deliverable) => rows('router_inbox').filter(row=>row.conversationId===conversationId&&row.state==='pending'&&(!deliverable||!row.deliveryHold&&!row.sharedHold))
+  const pendingInbox = (conversationId, deliverable) => rows('router_inbox').filter(row=>row.conversationId===conversationId&&row.state==='pending'&&(!deliverable||!row.deliveryHold&&!row.sharedHold&&(row.selfCheck?.readyAt??0)<=Date.now()))
   const sourceLinks=db.prepare("SELECT body FROM dynamic_source_links WHERE json_extract(body,'$.conversationId')=? AND json_extract(body,'$.sourceId')=? AND json_extract(body,'$.messageVersion')=?")
   const heldReplies=db.prepare(`SELECT body FROM (SELECT body FROM dynamic_notifications UNION ALL SELECT body FROM dynamic_archived_notifications)
     WHERE json_extract(body,'$.payload.conversationId')=? AND json_extract(body,'$.payload.sourceId')=?
@@ -625,11 +645,18 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
     return result
   }
   function* selfCheckWorkPages(){
-    const page=db.prepare(`SELECT id,body FROM dynamic_tasks WHERE ${selfCheckWorkCandidate}
-      AND id>? ORDER BY id LIMIT ?`)
+    const page=db.prepare(`SELECT id,
+      coalesce(CASE WHEN json_extract(body,'$.metadata.routerOwned')=1
+       THEN (SELECT json_extract(route.body,'$.conversationId') FROM dynamic_router_work_routes route WHERE route.id=dynamic_tasks.id)
+       ELSE coalesce(json_extract(body,'$.conversationId'),json_extract(body,'$.groupId')) END,
+       CASE WHEN json_extract(body,'$.groupId') IS NULL AND json_extract(body,'$.conversationId') IS NULL THEN ?
+            WHEN json_extract(body,'$.groupId') IS NOT NULL AND json_extract(body,'$.conversationId') IS NOT NULL THEN json_extract(body,'$.groupId') END)
+       AS scope FROM dynamic_tasks WHERE ${selfCheckWorkCandidate}
+       AND json_extract(body,'$.archiveRestoreHold') IS NOT 1 AND json_extract(body,'$.archiveRestore.reviewRequired') IS NOT 1
+       AND id>? ORDER BY id LIMIT ?`)
     let afterId=''
     for(;;){
-      const rows=page.all(afterId,selfCheckPageSize)
+      const rows=page.all(STANDALONE_SELF_CHECK_SCOPE,afterId,selfCheckPageSize)
       yield rows
       if(rows.length<selfCheckPageSize)return
       afterId=rows.at(-1).id
@@ -670,14 +697,11 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       if(!prior)return changed({nextAt,conversations:[]})
       const scoped=new Map()
       for(const page of selfCheckWorkPages())for(const row of page){
-        const task=JSON.parse(row.body)
-        if(!selfCheckReviewCandidate(task))continue
-        const scope=selfScope(task)
-        if(!scope)continue
-        if(!scoped.has(scope))scoped.set(scope,[])
-        scoped.get(scope).push(task.taskId)
+        if(!row.scope)continue
+        if(!scoped.has(row.scope))scoped.set(row.scope,[])
+        scoped.get(row.scope).push(row.id)
       }
-      const since=new Date(a.now-ROUTER_SELF_CHECK_INTERVAL).toISOString()
+      const since=new Date(prior.lastOccurrenceAt??a.now-ROUTER_SELF_CHECK_INTERVAL).toISOString()
       const until=new Date(a.now).toISOString()
       // Recent ingress/outcome activity also gets reviewed when no Work is open.
       for(const page of selfCheckRecentPages(since,until))for(const {conversationId} of page){
@@ -891,7 +915,8 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
           ...lookup.mode==='evidence-page'?{nextCursor:a.nextCursor}:{}}
       }
       write('router_actions',row)
-      const selfCheck=lookup.selfCheckEventId?{taskIds:lookup.taskIds,requestEventId:lookup.selfCheckEventId,...lookup.mode?{mode:lookup.mode}:{}}:undefined
+      const selfCheck=lookup.selfCheckEventId?{taskIds:lookup.taskIds,requestEventId:lookup.selfCheckEventId,
+        ...selfCheckDeliveryWindow(lookup,Date.now(),Number.isSafeInteger(a.selfCheckBatchMs)&&a.selfCheckBatchMs>=0&&a.selfCheckBatchMs<=ROUTER_SELF_CHECK_BATCH_MS?a.selfCheckBatchMs:ROUTER_SELF_CHECK_BATCH_MS),...lookup.mode?{mode:lookup.mode}:{}}:undefined
       const pageUnavailable=lookup.mode==='evidence-page'&&lookup.state==='failed'&&lookup.selfCheckDiagnostics?.code==='ROUTER_SELF_CHECK_EVIDENCE_UNAVAILABLE'
       const event=fresh?enqueue(a.conversationId,'lookup:'+lookup.id,{kind:selfCheck?'router.self-check.completed':'router.lookup.completed',...selfCheck?{selfCheck}:{},lookupResult:{lookupId:lookup.id,...selfCheck?{}:{sourceId:lookup.sourceId,messageVersion:lookup.messageVersion},state:lookup.state,completedAt:lookup.completedAt,...lookup.selfCheckDiagnostics?{selfCheckDiagnostics:lookup.selfCheckDiagnostics}:{},...pageUnavailable?{retryCursor:lookup.cursor??null}:{},...lookup.result??{}}}):undefined
       return changed({lookup,...event?{event}:{}})
@@ -1046,6 +1071,15 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       row.reviewedPacketIds=[...new Set([...(row.reviewedPacketIds??[]),required(a.packetId)])]
       delete row.outcomeAssessment
       write('router_inbox',row);return changed({released:true})
+    }
+    if(kind==='router.self-check.page'){
+      const conversation=conversationOf(a),event=read('router_inbox',required(a.eventId),true)
+      if(event?.kind!=='router.self-check'||event.state!=='pending'||event.conversationId!==conversation.id||event.sharedHold||event.deliveryHold)fail('ROUTER_SELF_CHECK_SCOPE')
+      const previous=event.selfCheckScanOffset??0,requested=a.offset??0
+      if(!Number.isSafeInteger(requested)||requested<0||requested>previous&&(requested!==previous+selfCheckPageSize||requested>=event.selfCheck.taskIds.length))fail('ROUTER_SELF_CHECK_PAGE_STALE')
+      const offset=Math.max(previous,requested)
+      if(offset!==previous){event.selfCheckScanOffset=offset;write('router_inbox',event)}
+      return changed({offset})
     }
     if(kind==='router.self-check.defer'){
       const conversation=conversationOf(a),event=read('router_inbox',required(a.eventId),true)
@@ -1536,6 +1570,40 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
     if(q.kind==='router.upgrade-held')return {sources:rows('sources').filter(row=>row.triageHold&&(!q.conversationId||row.groupId===q.conversationId)),audit:rows('router_upgrade_audit').filter(row=>!q.conversationId||row.conversationId===q.conversationId)}
     if(q.kind==='router.source-status')return {triage:read('triage',`triage:${q.sourceId}`,true),event:rows('router_inbox').find(row=>row.sourceId===q.sourceId)??null}
     if(q.kind==='router.self-check.clock')return selfCheckClock()
+    if(q.kind==='router.self-check.wakes'){
+      return db.prepare(`SELECT json_extract(body,'$.conversationId') AS conversationId,
+        json_extract(body,'$.selfCheck.readyAt') AS readyAt FROM dynamic_router_inbox
+        WHERE ${deliverableQueueRow} AND ${selfCheckQueueRow} AND json_extract(body,'$.selfCheck.readyAt')>?
+        GROUP BY 1,2 ORDER BY readyAt`).all(q.after??0)
+    }
+    if(q.kind==='router.self-check.accepted'){
+      if(!Array.isArray(q.eventIds)||q.eventIds.length>30)fail('ROUTER_SELF_CHECK_SCOPE')
+      const result=[]
+      for(const id of new Set(q.eventIds)){
+        const check=read('router_inbox',required(id),true)
+        if(check?.kind!=='router.self-check.completed'||check.conversationId!==q.conversationId||check.state!=='pending'||check.sharedHold||check.deliveryHold)fail('ROUTER_SELF_CHECK_SCOPE')
+        const acceptedTaskIds=selfCheckAcceptedTasks(id,check.selfCheck.taskIds)
+        if(acceptedTaskIds.length)result.push({eventId:id,acceptedTaskIds})
+      }
+      return result
+    }
+    if(q.kind==='router.self-check.tasks'){
+      const check=read('router_inbox',required(q.eventId),true),offset=q.offset??check?.selfCheckScanOffset??0
+      if(check?.kind!=='router.self-check'||check.conversationId!==q.conversationId||check.state!=='pending'||!Number.isSafeInteger(offset)||offset<0)fail('ROUTER_SELF_CHECK_SCOPE')
+      const ids=check.selfCheck.taskIds,nextOffset=offset+selfCheckPageSize
+      const tasks=ids.slice(offset,nextOffset).flatMap(id=>{
+        const task=read('tasks',id,true)
+        if(!selfCheckReviewCandidate(task)||selfScope(task)!==q.conversationId)return []
+        return [{taskId:id,title:task.title?.slice(0,160),status:task.status,control:task.control,running:task.drained===false,
+          recovering:task.recovering===true,updatedAt:task.updatedAt,changedSinceLastRound:!task.updatedAt||task.updatedAt>=check.selfCheck.activitySince,
+          requirementRevision:task.requirementRevision,controlRevision:task.controlRevision,contextRevision:task.contextRevision??0,
+          dependenciesReady:task.dependenciesReady,waitingReply:task.humanRequests?.some(row=>row.status==='waiting-reply')===true,
+          milestoneDeliveryPending:task.milestoneDeliveryPending===true,nextCheckAt:task.inspection?.nextCheckAt??task.lastDecision?.decision?.until??null,
+          inspectionPending:task.inspection?.pending===true,lastAction:task.completion?.result?.action??task.lastDecision?.action??null}]
+      })
+      const acceptedTaskIds=selfCheckAcceptedTasks(check.id,ids.slice(offset,nextOffset))
+      return {tasks,offset,acceptedTaskIds,nextOffset:nextOffset<ids.length?nextOffset:null,total:ids.length}
+    }
     if(q.kind==='router.self-check.activity'){
       const check=read('router_inbox',required(q.eventId),true)
       if(check?.kind!=='router.self-check'||check.conversationId!==q.conversationId||check.state!=='pending'
@@ -1604,7 +1672,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
     if(q.kind==='router.action')return read('router_actions',`router-action:${hash([required(q.conversationId),required(q.operationId)])}`,true)
     if(q.kind==='router.list')return rows('conversations')
     if(q.kind==='router.operator.request'){const event=rows('router_inbox').find(row=>row.conversationId===q.conversationId&&row.kind==='operator.message'&&row.operator?.requestId===q.requestId&&row.operator.actorId===q.actorId);return event?{requestId:q.requestId,eventId:event.id,status:'accepted',webOnly:true}:null}
-    if(q.kind==='router.pending-conversations')return [...new Set([...rows('router_inbox').filter(row=>row.state==='pending'&&(!row.sharedHold&&!row.deliveryHold||heldSource(row)&&!row.heldReviews?.some(review=>review.handoffId===reviewHoldId(row)))).map(row=>row.conversationId),...rows('conversations').filter(row=>row.phase!=='active').map(row=>row.id)])]
+    if(q.kind==='router.pending-conversations')return [...new Set([...rows('router_inbox').filter(row=>row.state==='pending'&&(row.selfCheck?.readyAt??0)<=Date.now()&&(!row.sharedHold&&!row.deliveryHold||heldSource(row)&&!row.heldReviews?.some(review=>review.handoffId===reviewHoldId(row)))).map(row=>row.conversationId),...rows('conversations').filter(row=>row.phase!=='active').map(row=>row.id)])]
     if(q.kind==='router.batch-events'){
       required(q.conversationId)
       if(!Array.isArray(q.eventIds)||!q.eventIds.length||q.eventIds.length>30||new Set(q.eventIds).size!==q.eventIds.length)fail('ROUTER_ARGUMENT_INVALID')
@@ -1616,10 +1684,10 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
           json_extract(body,'$.kind') IN ('source.message','operator.message') AS userMessage,
           ${selfCheckQueueRow} AS selfCheck
         FROM dynamic_router_inbox
-        WHERE ${deliverableQueueRow} AND json_extract(body,'$.conversationId') IN (SELECT value FROM json_each(?))
+        WHERE ${deliverableQueueRow} AND ${readySelfCheck} AND json_extract(body,'$.conversationId') IN (SELECT value FROM json_each(?))
       ) SELECT id, min(CASE WHEN userMessage THEN at END) AS userAt,
         min(CASE WHEN NOT userMessage AND NOT selfCheck THEN at END) AS internalAt,
-          min(CASE WHEN selfCheck THEN at END) AS selfCheckAt FROM eligible GROUP BY id`).all(JSON.stringify(q.conversationIds))
+          min(CASE WHEN selfCheck THEN at END) AS selfCheckAt FROM eligible GROUP BY id`).all(Date.now(),JSON.stringify(q.conversationIds))
     }
     if(q.kind==='router.inbox-page'){
       const lane=q.lane==='foreground'?` AND NOT ${selfCheckQueueRow}`:q.lane==='self-check'?` AND ${selfCheckQueueRow}`:''
@@ -1628,9 +1696,9 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
           CASE WHEN json_extract(body,'$.kind') IN ('source.message','operator.message') THEN 1
             WHEN json_extract(body,'$.createdAt')<=? THEN 0 ELSE 2 END AS priority
         FROM dynamic_router_inbox
-        WHERE ${deliverableQueueRow}${lane} AND json_extract(body,'$.conversationId')=?
+        WHERE ${deliverableQueueRow}${lane} AND ${readySelfCheck} AND json_extract(body,'$.conversationId')=?
       ) SELECT cursor,body,priority FROM eligible WHERE (priority,cursor)>(?,?) ORDER BY priority,cursor LIMIT 30`)
-        .all(q.priorityBefore??null,q.conversationId,q.afterPriority??-1,q.after??0)
+        .all(q.priorityBefore??null,Date.now(),q.conversationId,q.afterPriority??-1,q.after??0)
       const last=page.at(-1)
       return {events:page.map(item=>inboxEvent(JSON.parse(item.body))),next:page.length===30?{afterPriority:last.priority,after:last.cursor}:null}
     }

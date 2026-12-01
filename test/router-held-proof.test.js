@@ -25,3 +25,14 @@ test('self-check yield proof distinguishes read-only, fully receipted and ambigu
    assert.equal(settledSelfCheckPacket(native(...records),scope),undefined)
  }
 })
+
+test('a confirmed action may yield without assigning it to one receipt in the coalesced batch',()=>{
+ const resume={...tool('resume','resident_task_action'),arguments:{taskId:'shared',kind:'resume',operationId:'resume-shared'}}
+ const evaluation={...tool('evaluate','resident_dependency_evaluate'),arguments:{dependencyId:'edge',completionEventId:'task-completion',operationId:'evaluate-edge'}}
+ const aborted=entry({role:'assistant',stopReason:'aborted',content:[]})
+ const journal=native(ask(resume,evaluation),result(resume.id,resume.name),result(evaluation.id,evaluation.name),aborted)
+ journal.entries[0].details.source.eventIds=['event','other']
+ for(const eventId of ['event','other'])assert.equal(settledSelfCheckPacket(journal,{...scope,eventId}),'packet')
+ journal.entries.splice(3,1)
+ assert.equal(settledSelfCheckPacket(journal,scope),undefined)
+})

@@ -16,10 +16,10 @@ export function followUpSettlementArgs(packetSource,args){
  * Keep user text, quotes and attachments exact. Delivery receipts, retry tokens,
  * duplicate identifiers and source-processing bookkeeping stay with the Host.
  */
-export function routerModelEvent(event,{compactCompletion=false}={}){
+export function routerModelEvent(event,{compactCompletion=false,fullSelfCheckIds=false}={}){
   const view=pick(event,['id','kind','sourceId','messageVersion','taskId','taskEventId','directRouter','suppressChannelOutcome'])
   if(event.kind==='router.follow-up')view.followUp=pick(event.wake,['occurrenceAt','sourceId','sourceVersion','actorId','instruction'])
-  if(event.selfCheck)view.selfCheck=event.selfCheck
+  if(event.selfCheck)view.selfCheck=!fullSelfCheckIds&&event.kind==='router.self-check'&&event.selfCheck.taskIds.length>200?{...event.selfCheck,taskIds:event.selfCheck.taskIds.slice(0,200),totalTasks:event.selfCheck.taskIds.length}:event.selfCheck
   if(event.schedule)view.schedule=event.schedule
   if(event.assessmentReplacement){
     const {destinationName,textAlreadyDelivered}=event.assessmentReplacement
@@ -60,7 +60,9 @@ export function routerModelBatch(row,inbox){
   const batch=[]
   let users=0
   for(const event of inbox){
-    if(batch.length&&[event.kind,batch[0].kind].some(kind=>['router.follow-up','router.self-check','router.self-check.completed','router.dependency-recheck','router.reuse.result','router.schedule'].includes(kind)))break
+    if(batch.length&&[event.kind,batch[0].kind].some(kind=>['router.follow-up','router.self-check','router.dependency-recheck','router.reuse.result','router.schedule'].includes(kind)))break
+    if(batch.length&&(event.kind==='router.self-check.completed'||batch[0].kind==='router.self-check.completed')
+      &&(event.kind!==batch[0].kind||!event.selfCheck?.readyAt||event.selfCheck.readyAt!==batch[0].selfCheck?.readyAt||event.selfCheck.round!==batch[0].selfCheck?.round))break
     if(batch.length&&(event.outcomeAssessment||batch[0].outcomeAssessment))break
     if(batch.length&&(event.kind==='operator.message')!==(batch[0].kind==='operator.message'))break
     if(batch.length&&(event.suppressChannelOutcome===true)!==(batch[0].suppressChannelOutcome===true))break

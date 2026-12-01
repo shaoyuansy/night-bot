@@ -71,6 +71,20 @@ test('A completion is not dependency acceptance; evidence and the current Router
   assert.equal(claim.task.taskId,'b');assert.ok(claim.wakeIds.length>0)
 })
 
+test('a dependency evaluation remains retrievable by operation after restart',async t=>{
+ const f=await fixture(t)
+ await f.plan();await f.complete()
+ const args=await f.evaluation()
+ await f.command('router.evaluate',args)
+ await f.reopen()
+ const action=await f.query('router.action',{conversationId:f.conversationId,operationId:args.operationId})
+ assert.equal(action.result.evaluation.dependencyId,args.dependencyId)
+ assert.equal(action.result.evaluation.completionEventId,args.completionEventId)
+ assert.equal(action.result.evaluation.taskId,'b')
+ await f.command('router.evaluate',args)
+ assert.equal((await f.query('wake.list',{taskId:'b'})).filter(row=>row.kind==='dependency.satisfied').length,1)
+})
+
 test('insufficient evidence and explicit wait or continue never release B',async t=>{
   const f=await fixture(t);await f.plan();await f.complete()
   await assert.rejects(f.command('router.evaluate',await f.evaluation({evidence:[]})),/EVIDENCE|DEPENDENC|ARGUMENT/)

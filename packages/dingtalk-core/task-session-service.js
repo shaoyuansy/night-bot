@@ -1475,7 +1475,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
     readTasks:readPlatformTasks,appendOutbox:prepareDirectPlatformReply,
     notify:undefined})
   const lookupTimezone=groupId=>residentStore.getGroup(groupId)?.timezone??legacy.getAgentConfig().timezone??Intl.DateTimeFormat().resolvedOptions().timeZone
-  readonlyLookups=createRouterReadonlyLookups({ctx,query,command,timezone:lookupTimezone,models:()=>roleModels('router'),schedule:groupId=>kickGroup(groupId)})
+  readonlyLookups=createRouterReadonlyLookups({ctx,query,command,timezone:lookupTimezone,models:()=>roleModels('router'),selfCheckBatchMs:config.selfCheckBatchMs,schedule:groupId=>kickGroup(groupId)})
   function curateDailyReview({day,timezone,cutoff,after,firstReviewDay,pendingTasks=[],maintain=true,signal}){
     if(closed||config.globalRouter!==true||!reflection||reflection.config?.enabled===false)return pendingTasks
     return dailyReviewFlight??=(async()=>{
