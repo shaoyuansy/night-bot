@@ -215,7 +215,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
   const archives=new TaskArchives({paths:ctx.get('runtimePaths'),store,routes:ctx.get('taskSessionRoutes'),onSuccess:taskId=>failures.delete('task-archive:'+taskId),onFailure:(taskId,error)=>{failures.set('task-archive:'+taskId,{id:taskId,code:error.code??'TASK_ARCHIVE_CAPTURE_FAILED'});ctx.logger?.warn?.('task archive '+taskId+': '+(error.code??'TASK_ARCHIVE_CAPTURE_FAILED'))}})
   const responsibilityFor=()=>''
   const reflection=ctx.get?.('reflection')
-  let dailyReviewFlight
+  let dailyMaintenanceFlight,dailyTasksReviewFlight
   let nextSelfCheckAt=0,selfCheckFlight
   const stopReflection=config.globalRouter===true?undefined:reflection?.attachStore(store,{ownerActorId:config.ownerActorId,responsibilityFor,onReview:archives?(taskId,report)=>archives.recordReview(taskId,report):undefined,model:{provider:config.provider,model:config.model,...config.reasoningEffort?{reasoningEffort:config.reasoningEffort}:{}}})
 
@@ -1476,46 +1476,52 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
     notify:undefined})
   const lookupTimezone=groupId=>residentStore.getGroup(groupId)?.timezone??legacy.getAgentConfig().timezone??Intl.DateTimeFormat().resolvedOptions().timeZone
   readonlyLookups=createRouterReadonlyLookups({ctx,query,command,timezone:lookupTimezone,models:()=>roleModels('router'),selfCheckBatchMs:config.selfCheckBatchMs,schedule:groupId=>kickGroup(groupId)})
-  function curateDailyReview({day,timezone,cutoff,after,firstReviewDay,pendingTasks=[],maintain=true,signal}){
-    if(closed||config.globalRouter!==true||!reflection||reflection.config?.enabled===false)return pendingTasks
-    return dailyReviewFlight??=(async()=>{
-      day??=localStamp(cutoff,timezone)?.day
-      const pending=[],candidates=new Map(pendingTasks.map(row=>[row.commandId,row]))
-      if(maintain&&day&&(!firstReviewDay||day>=firstReviewDay)){
-        for await(const event of taskDayEvents(store,{day,timezone,cutoff})){
-          if(closed||signal?.aborted)return pendingTasks
-          if(event.kind!=='task.completed'||!event.commandId||Date.parse(event.recordedAt)<=after)continue
-          if(!candidates.has(event.commandId))candidates.set(event.commandId,{taskId:event.taskId,commandId:event.commandId,day,timezone,cutoff})
-        }
+  const dailyReviewEnabled=()=>!closed&&config.globalRouter===true&&reflection&&reflection.config?.enabled!==false
+  async function listDailyCompletions({day,timezone,cutoff,after,firstReviewDay,signal}){
+    if(!dailyReviewEnabled()||firstReviewDay&&day<firstReviewDay)return []
+    const candidates=new Map()
+    for await(const event of taskDayEvents(store,{day,timezone,cutoff})){
+      signal?.throwIfAborted()
+      if(closed)break
+      if(event.kind==='task.completed'&&event.commandId&&!(Date.parse(event.recordedAt)<=after)){
+        candidates.set(event.commandId,{taskId:event.taskId,commandId:event.commandId,day,timezone,cutoff})
       }
-      for(const candidate of candidates.values()){
+    }
+    return [...candidates.values()]
+  }
+  function reviewDailyTasks(pendingTasks,{signal}={}){
+    if(!dailyReviewEnabled())return pendingTasks
+    return dailyTasksReviewFlight??=(async()=>{
+      const pending=[]
+      for(const candidate of pendingTasks){
         if(closed||signal?.aborted)return pendingTasks
-        const {taskId,commandId}=candidate
-        const reviewDay=candidate.day??day,reviewTimezone=candidate.timezone??timezone,reviewCutoff=candidate.cutoff??cutoff
-        const acceptTimestamp=value=>inDay(value,reviewDay,reviewTimezone,reviewCutoff)
-        const identity={taskId,commandId,day:reviewDay,timezone:reviewTimezone,cutoff:reviewCutoff}
+        const {taskId,commandId,day,timezone,cutoff}=candidate
+        const acceptTimestamp=value=>inDay(value,day,timezone,cutoff)
         try{
           const completion=()=>query('router.daily-review.completion',{taskId,commandId})
           const record=await completion()
           if(!record||!acceptTimestamp(record.event.recordedAt))continue
-          if(!record.drained){pending.push(identity);continue}
+          if(!record.drained){pending.push(candidate);continue}
           const evidenceAt=value=>acceptTimestamp(value)&&(typeof value==='number'?value:Date.parse(value))<=Date.parse(record.event.recordedAt)
           if(!await reflection.review({store,taskSnapshot:record.task,selfCheck:true,ownerActorId:config.ownerActorId,model:roleModels('router'),signal,acceptTimestamp:evidenceAt,
             readProgress:task=>routerTaskProgress(task,{persistence:ctx.get('sessionPersistence'),limit:40,acceptTimestamp:evidenceAt}).catch(()=>({coverage:'unavailable',activities:[]})),
             validate:async()=>!closed&&!signal?.aborted&&(await completion())?.drained===true,
-            onReview:archives?(id,report)=>archives.recordReview(id,report):undefined},record.event))pending.push(identity)
+            onReview:archives?(id,report)=>archives.recordReview(id,report):undefined},record.event))pending.push(candidate)
         }catch(error){
-          pending.push(identity)
-          ctx.logger?.warn?.(error.code??'DAILY_TASK_REVIEW_FAILED')
+          pending.push(candidate)
+          if(!signal?.aborted)ctx.logger?.warn?.(error.code??'DAILY_TASK_REVIEW_FAILED')
         }
       }
-      if(closed||signal?.aborted)return pendingTasks
-      if(maintain){
-        const routerFacts=day?await collectRouterDay({persistence:ctx.get('sessionPersistence'),day,timezone,cutoff}):[]
-        await reflection.maintenance?.scheduleDailyReview(cutoff,cutoff+86400000,signal,{day,routerFacts})
-      }
       return pending
-    })().finally(()=>{dailyReviewFlight=undefined})
+    })().finally(()=>{dailyTasksReviewFlight=undefined})
+  }
+  function curateDailyReview({day,timezone,cutoff,signal}){
+    if(!dailyReviewEnabled())return
+    return dailyMaintenanceFlight??=(async()=>{
+      day??=localStamp(cutoff,timezone)?.day
+      const routerFacts=day?await collectRouterDay({persistence:ctx.get('sessionPersistence'),day,timezone,cutoff}):[]
+      await reflection.maintenance?.scheduleDailyReview(cutoff,cutoff+86400000,signal,{day,routerFacts})
+    })().finally(()=>{dailyMaintenanceFlight=undefined})
   }
   function continueStandaloneSelfCheck(args){
     return admitTask(args.taskId,async()=>{
@@ -2848,7 +2854,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
       await cancelLiveTask(task.taskId,inflightTasks.get(task.taskId),inflightExecutions);return taskDTO(await requireTask(task.taskId))
     },
     hasPendingTopicFacts: groupId => query('topic.fact.unsettled', { groupId }),
-    routerSelfCheck,curateDailyReview,
+    routerSelfCheck,curateDailyReview,listDailyCompletions,reviewDailyTasks,
     async whenIdle() {
       const notificationAttempts = new Set()
       await schedulePending()
@@ -2868,7 +2874,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
       await attempt(()=>stopReflection?.())
       await attempt(()=>detachRouterSchedule?.())
       await attempt(()=>detachIngress?.())
-      await attempt(()=>Promise.allSettled([dailyReviewFlight,selfCheckFlight].filter(Boolean)))
+      await attempt(()=>Promise.allSettled([dailyMaintenanceFlight,dailyTasksReviewFlight,selfCheckFlight].filter(Boolean)))
       await attempt(()=>reflection?.whenIdle())
       materialShutdown.abort()
       await attempt(()=>Promise.allSettled(materialJobs.values()))

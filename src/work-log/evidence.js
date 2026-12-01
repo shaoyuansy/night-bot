@@ -12,7 +12,7 @@ export async function collectWorkLogEvidence({store,persistence,schedule,day,tim
  const scheduleWrites=new Map(),result={messages:[],progress:[],plans:[],blockers:[],notes:[]},today=localStamp(observedAt,timezone).day
  const titleAtDay=task=>task&&inDay(task.updatedAt??task.createdAt,day,timezone,cutoff)?task.title:task?.taskId??'事项'
  const sources=await store.query({kind:'source.list'}),allTasks=await store.query({kind:'task.list',archived:'all'}),held=new Set(allTasks.filter(task=>task.archiveRestore?.reviewRequired).map(task=>task.taskId)),tasks=allTasks.filter(task=>!held.has(task.taskId))
- for(const source of sources)if(source.channel!=='internal'&&inDay(source.receivedAt??source.timestamp,day,timezone,cutoff))result.messages.push({at:source.receivedAt??source.timestamp,id:source.sourceId,text:source.text})
+ for(const source of sources)if(source.channel!=='internal'&&inDay(source.receivedAt??source.timestamp,day,timezone,cutoff))result.messages.push({at:source.receivedAt??source.timestamp,id:source.sourceId,sourceType:'channel',text:source.text})
  for(const task of tasks){
   if(inDay(task.createdAt,day,timezone,cutoff))result.progress.push({at:task.createdAt,id:task.taskId,title:titleAtDay(task),text:'已创建事项',kind:'created'})
   let before,page
@@ -20,7 +20,7 @@ export async function collectWorkLogEvidence({store,persistence,schedule,day,tim
    page=await store.query({kind:'task.decisions',taskId:task.taskId,...before?{before}:{},limit:100})
    for(const receipt of page.decisions)if(inDay(receipt.recordedAt,day,timezone,cutoff)){
     const decision=receipt.decision??{}
-    result.progress.push({at:receipt.recordedAt,id:receipt.id,title:titleAtDay(task),text:summary(decision.summary??decision.result),kind:decision.action??'recorded'})
+    result.progress.push({at:receipt.recordedAt,id:receipt.id,title:titleAtDay(task),text:summary(decision.summary??decision.result),sourceType:'decision',kind:decision.action??'recorded'})
     if(['wait','blocked','failed'].includes(decision.action)||decision.question||decision.limitations?.length)result.blockers.push({at:receipt.recordedAt,id:receipt.id,title:titleAtDay(task),text:[summary(decision.question),...(Array.isArray(decision.limitations)?decision.limitations.filter(item=>typeof item==='string'):[])].filter(Boolean).join('；')||summary(decision.summary),historical:day!==today})
    }
    before=page.nextBefore
@@ -30,7 +30,7 @@ export async function collectWorkLogEvidence({store,persistence,schedule,day,tim
  }
  // Typed task events are immutable and survive archival; arranging or changing
  // a task never implies completion.
- for await(const event of taskDayEvents(store,{day,timezone,cutoff}))if(!held.has(event.taskId))result.progress.push({at:event.recordedAt,id:event.id,title:titleAtDay(tasks.find(task=>task.taskId===event.taskId)),text:summary(event.result),kind:event.kind==='task.completed'?'completed':event.kind==='task.arranged'?'arranged':'changed'})
+ for await(const event of taskDayEvents(store,{day,timezone,cutoff}))if(!held.has(event.taskId))result.progress.push({at:event.recordedAt,id:event.id,sourceType:'task-event',title:titleAtDay(tasks.find(task=>task.taskId===event.taskId)),text:summary(event.result),kind:event.kind==='task.completed'?'completed':event.kind==='task.arranged'?'arranged':'changed'})
  // Ordinary user sessions are not represented by channel source rows. Count
  // only official committed user input/assistant text, excluding tools/thinking,
  // task/Router/triage/retrospective sessions and their repeated prompt snapshots.
@@ -41,8 +41,8 @@ export async function collectWorkLogEvidence({store,persistence,schedule,day,tim
   for(const entry of saved.entries??[]){
    if(!inDay(entry.timestamp,day,timezone,cutoff))continue
    recordScheduleWrite(entry,scheduleWrites)
-   if(entry.type==='message'&&entry.message?.role==='user')result.messages.push({at:entry.timestamp,id:entry.id,text:textBlocks(entry.message.content)})
-   else if(entry.type==='custom_message'&&entry.customType==='night.business-input'&&entry.details?.source?.kind==='user')result.messages.push({at:entry.timestamp,id:entry.id,text:textBlocks(entry.content)})
+   if(entry.type==='message'&&entry.message?.role==='user')result.messages.push({at:entry.timestamp,id:entry.id,sourceType:'session',text:textBlocks(entry.message.content)})
+   else if(entry.type==='custom_message'&&entry.customType==='night.business-input'&&entry.details?.source?.kind==='user')result.messages.push({at:entry.timestamp,id:entry.id,sourceType:'session',text:textBlocks(entry.content)})
    else if(entry.type==='message'&&entry.message?.role==='assistant')result.progress.push({at:entry.timestamp,id:entry.id,title:textBlocks(entry.message.content)?'对话回复':'会话执行',text:textBlocks(entry.message.content)||'已记录模型执行响应；不据此判定工作完成',kind:textBlocks(entry.message.content)?'reply':'activity'})
   }
  }
@@ -67,7 +67,10 @@ export function renderWorkLog({day,timezone,cutoff,evidence,secrets=[]}){
  const stamp=localStamp(cutoff,timezone),clean=value=>workLogText(value,secrets),lines=[`# ${day} 工作日志`,'',`时区：${clean(timezone)}。汇总截至当地时间 ${stamp.day} ${stamp.time}（UTC：${new Date(cutoff).toISOString()}）。`,'','## 当天工作进展','',`收到 ${evidence.messages.length} 条消息，记录 ${evidence.progress.length} 条工作进展。`,'']
  if(evidence.summary){
   const summary=evidence.summary,position=lines.indexOf('## 当天工作进展'),section=['## 工作复盘总结','']
-  if(summary.status==='fallback')section.push(clean(summary.reason),'')
+  if(summary.status==='fallback'){
+   const completions=evidence.progress.filter(row=>row.sourceType==='task-event'&&row.kind==='completed').length
+   section.push(clean(summary.reason),'',`账本记录 ${completions} 次任务完成（不代表送达）、${evidence.plans.length} 条已登记次日排期、${evidence.blockers.length} 条当日问题或待确认记录（不代表当前仍受阻）。`,'')
+  }
   else{
    section.push('以下为模型基于所列证据的归纳，引用有效不等于语义已被程序验证；推断单独标识。','')
    for(const [key,title]of [['progress','当天进展'],['plans','次日安排'],['blockers','问题与阻塞']]){

@@ -43,9 +43,18 @@ async function publish(path,text,isClosed=()=>false){
   return true
  }finally{await file?.close();await unlink(temporary).catch(error=>{if(error.code!=='ENOENT')throw error})}
 }
+const validCutoff=value=>Number.isSafeInteger(value)&&value>=0
+const completeReviewIdentity=item=>validDay(item.day)&&typeof item.timezone==='string'&&validCutoff(item.cutoff)
+const validPending=items=>Array.isArray(items)&&items.every(item=>typeof item?.taskId==='string'&&item.taskId&&typeof item.commandId==='string'&&item.commandId)
+const validWindow=window=>window&&completeReviewIdentity(window)
+ &&(window.firstReviewDay===undefined||validDay(window.firstReviewDay))
+ &&(window.resumeAfter===undefined||validCutoff(window.resumeAfter))
+const CURATION_STATE_INVALID='WORK_LOG_CURATION_CHECKPOINT_INVALID'
+const TASK_REVIEW_BATCH=16
+
 export class DailyWorkLog {
- constructor({paths,config,collect,curate,secrets=async()=>[],clock=Date.now,onError=()=>{},intervalMs=30000}){
-  Object.assign(this,{paths,config,collect,curate,secrets,clock,onError,intervalMs});this.closed=false;this.timer=undefined;this.running=undefined;this.curating=undefined;this.lastError=null;this.lastCurationError=null
+ constructor({paths,config,collect,curate,listCompletions,reviewTasks,secrets=async()=>[],clock=Date.now,onError=()=>{},intervalMs=30000}){
+  Object.assign(this,{paths,config,collect,curate,listCompletions,reviewTasks,secrets,clock,onError,intervalMs});this.closed=false;this.timer=undefined;this.running=undefined;this.curating=undefined;this.registering=undefined;this.reviewing=undefined;this.lastError=null;this.lastCurationError=null;this.lastRegistrationError=null;this.lastTaskReviewError=null
   this.output=paths.workLogs??join(paths.data??paths.state,'work-logs');this.stateRoot=join(paths.state,'work-log')
  }
  async start(){
@@ -56,7 +65,8 @@ export class DailyWorkLog {
    })
    this.running=disable('scheduler.json','.lock','WORK_LOG_CHECKPOINT_INVALID')
     .catch(error=>this.reportError('lastError',error)).finally(()=>{this.running=undefined})
-   if(this.curate)this.curating=disable('curation.json','.curation-lock','WORK_LOG_CURATION_CHECKPOINT_INVALID',{preserve:true})
+   if(this.curate||this.listCompletions)this.curating=withLock(join(this.stateRoot,'.curation-lock'),()=>
+    withLock(join(this.stateRoot,'.task-registration-lock'),()=>disable('curation.json','.curation-state-lock',CURATION_STATE_INVALID,{preserve:true})))
     .catch(error=>this.reportError('lastCurationError',error)).finally(()=>{this.curating=undefined})
    await Promise.all([this.running,this.curating]);return
   }
@@ -68,12 +78,14 @@ export class DailyWorkLog {
   this.timer.unref?.()
  }
  reportError(field,error){
+  if(this.closed)return
   this[field]=error.code??(field==='lastError'?'WORK_LOG_FAILED':'WORK_LOG_CURATION_FAILED')
   try{this.onError(this[field])}catch{}
  }
  tick(){
   if(this.closed||!this.config.enabled)return Promise.resolve([])
   void this.tickCuration()
+  void this.tickTaskRegistration()
   if(this.running)return this.running
   this.running=this.drive().then(result=>{this.lastError=null;return result},error=>{this.reportError('lastError',error);return []}).finally(()=>{this.running=undefined})
   return this.running
@@ -117,52 +129,109 @@ export class DailyWorkLog {
  tickCuration(){
   if(this.closed||!this.config.enabled||!this.curate)return
   if(this.curating)return this.curating
-  this.curating=this.driveCuration().then(()=>{this.lastCurationError=null},
+  this.curating=this.driveCurationLane(false).then(()=>{this.lastCurationError=null},
    error=>this.reportError('lastCurationError',error)).finally(()=>{this.curating=undefined})
   return this.curating
  }
- async driveCuration(){
-  await this.checkpoint('curation.json','.curation-lock','WORK_LOG_CURATION_CHECKPOINT_INVALID',async(prior,save)=>{
-   const now=this.clock(),timezone=this.config.timezone,due=lastDueDay(now,this.config)
-   const today=localStamp(now,timezone).day
-   let state=prior
-   if(!state||state.disabled){
-    const {disabled:_,...retained}=state??{}
-    // Pause does not forget exact pending completions or an unfinished
-    // window. New windows start on the day automation is enabled again.
-    state={...retained,version:1,nextDay:today,firstReviewDay:today,...prior?.disabled?{resumeAfter:now}:{},
-     ...retained.occurrence?{occurrence:{...retained.occurrence,firstReviewDay:retained.occurrence.firstReviewDay??retained.firstReviewDay}}:{}}
-    await save(state)
-   }
-   const validCutoff=value=>Number.isSafeInteger(value)&&value>=0
-   const validPending=items=>Array.isArray(items)&&items.every(item=>typeof item?.taskId==='string'&&item.taskId&&typeof item.commandId==='string'&&item.commandId
-    &&(item.day===undefined||validDay(item.day)&&typeof item.timezone==='string'&&validCutoff(item.cutoff)))
-   if(!validDay(state.firstReviewDay)||state.resumeAfter!==undefined&&!validCutoff(state.resumeAfter)
+ tickTaskRegistration(){
+  if(this.closed||!this.config.enabled)return
+  this.tickTaskReviews()
+  if(!this.listCompletions||this.registering)return this.registering
+  this.registering=this.driveCurationLane(true).then(()=>{this.lastRegistrationError=null},
+   error=>this.reportError('lastRegistrationError',error)).finally(()=>{this.registering=undefined})
+  return this.registering
+ }
+ curationState(run){
+  return this.checkpoint('curation.json','.curation-state-lock',CURATION_STATE_INVALID,async(state,save)=>{
+   if(state){
+    if((!state.disabled||state.firstReviewDay!==undefined)&&!validDay(state.firstReviewDay)||state.resumeAfter!==undefined&&!validCutoff(state.resumeAfter)
      ||state.cutoff!==undefined&&(!validCutoff(state.cutoff)||!validDay(state.lastDay))
-     ||state.pendingTasks!==undefined&&(!validPending(state.pendingTasks)||state.pendingTasks.length&&!validCutoff(state.cutoff))
-     ||state.occurrence!==undefined&&(!validDay(state.occurrence?.day)||!validCutoff(state.occurrence?.cutoff)||typeof state.occurrence?.timezone!=='string'
-       ||state.occurrence.firstReviewDay!==undefined&&!validDay(state.occurrence.firstReviewDay)
-       ||state.occurrence.resumeAfter!==undefined&&!validCutoff(state.occurrence.resumeAfter)))
-    throw failure('WORK_LOG_CURATION_CHECKPOINT_INVALID')
-   let occurrence=state.occurrence
-   if(!occurrence&&state.nextDay<=due){
-    occurrence={day:state.nextDay,cutoff:dayCutoff(now,state.nextDay,timezone),timezone,firstReviewDay:state.firstReviewDay,resumeAfter:state.resumeAfter}
-    state={...state,occurrence};await save(state)
+     ||state.pendingTasks!==undefined&&(!validPending(state.pendingTasks)||state.pendingTasks.some(item=>item.day===undefined?!validCutoff(state.cutoff):!completeReviewIdentity(item)))
+     ||state.occurrence!==undefined&&(!validWindow(state.occurrence)||state.occurrence.enqueued!==undefined&&state.occurrence.enqueued!==true)
+     ||state.registrationNextDay!==undefined&&!validDay(state.registrationNextDay)
+     ||state.registrationWindow!==undefined&&!validWindow(state.registrationWindow))throw failure(CURATION_STATE_INVALID)
    }
-   if(this.closed||!occurrence&&!state.pendingTasks?.length)return
-   // The diary has its own lock and checkpoint. A failed review can neither
-   // delay a later diary nor advance this window.
-   const after=occurrence?occurrence.resumeAfter:state.cutoff
-   const pendingTasks=await this.curate({day:occurrence?.day??state.lastDay,timezone:occurrence?.timezone??timezone,
-    cutoff:occurrence?.cutoff??state.cutoff,after,firstReviewDay:occurrence?.firstReviewDay??state.firstReviewDay,
-    pendingTasks:state.pendingTasks??[],maintain:!!occurrence})
-   if(this.closed)return
-   if(pendingTasks!==undefined&&!validPending(pendingTasks))throw failure('WORK_LOG_CURATION_RESULT_INVALID')
-   const {occurrence:_,...committed}=state
-   const nextDay=occurrence&&shiftDay(occurrence.day)
-   await save({...committed,...occurrence?{nextDay:nextDay>state.nextDay?nextDay:state.nextDay,lastDay:occurrence.day,cutoff:occurrence.cutoff}:{},
-    pendingTasks:pendingTasks??[]})
+   return run(state,save)
   })
  }
- async close(){this.closed=true;clearTimeout(this.timer);this.timer=undefined;await Promise.all([this.running,this.curating])}
+ async driveCurationLane(register){
+  const cursor=register?'registrationNextDay':'nextDay',slot=register?'registrationWindow':'occurrence'
+  await directory(this.stateRoot)
+  await withLock(join(this.stateRoot,register?'.task-registration-lock':'.curation-lock'),async()=>{
+   const now=this.clock(),timezone=this.config.timezone,due=lastDueDay(now,this.config)
+   const window=await this.curationState(async(prior,save)=>{
+    let state=prior
+    const today=localStamp(now,timezone).day
+    if(!state)state={version:1,nextDay:today,firstReviewDay:today}
+    // Older checkpoints coupled registration to curation. Skip a window only
+    // if its task identities were already saved; otherwise preserve its scope.
+    if(!state.registrationNextDay){
+     const legacy=state.occurrence
+     const next=legacy?.enqueued?shiftDay(legacy.day):state.nextDay
+     state={...state,registrationNextDay:next>state.nextDay?next:state.nextDay,
+      ...legacy&&!legacy.enqueued?{registrationWindow:{...legacy,firstReviewDay:legacy.firstReviewDay??state.firstReviewDay}}:{}}
+    }
+    if(state.disabled){
+     const {disabled:_,...retained}=state
+     state={...retained,nextDay:today,registrationNextDay:today,firstReviewDay:today,resumeAfter:now,
+      ...retained.occurrence?{occurrence:{...retained.occurrence,firstReviewDay:retained.occurrence.firstReviewDay??retained.firstReviewDay}}:{}}
+    }
+    if(!state[slot]&&state[cursor]<=due){
+     const day=state[cursor]
+     state={...state,[slot]:{day,cutoff:dayCutoff(now,day,timezone),timezone,firstReviewDay:state.firstReviewDay,resumeAfter:state.resumeAfter}}
+    }
+    if(state!==prior)await save(state)
+    return state[slot]
+   })
+   if(this.closed||!window)return
+   const {day,cutoff,timezone:reviewTimezone,firstReviewDay,resumeAfter:after}=window
+   const options={day,cutoff,timezone:reviewTimezone,firstReviewDay,after}
+   const tasks=register?await this.listCompletions(options):undefined
+   if(!register)await this.curate(options)
+   if(this.closed)return
+   if(register&&(!validPending(tasks)||tasks.some(item=>!completeReviewIdentity(item))))throw failure('WORK_LOG_CURATION_RESULT_INVALID')
+   await this.curationState(async(state,save)=>{
+    const {[slot]:_,...remaining}=state,next=shiftDay(day)
+    const pending=this.pendingReviews(state)
+    if(register){
+     const merged=new Map(pending.map(item=>[item.commandId,item]))
+     for(const item of tasks)if(!merged.has(item.commandId))merged.set(item.commandId,item)
+     // Advance the registration cursor only with the durable task identities.
+     await save({...remaining,[cursor]:next>state[cursor]?next:state[cursor],pendingTasks:[...merged.values()]})
+    }else await save({...remaining,[cursor]:next>state[cursor]?next:state[cursor],lastDay:day,cutoff,timezone:reviewTimezone,pendingTasks:pending})
+   })
+   if(tasks?.length){
+    if(this.reviewing)void this.reviewing.then(()=>this.tickTaskReviews())
+    else this.tickTaskReviews()
+   }
+  })
+ }
+ pendingReviews(state){
+  return (state?.pendingTasks??[]).map(item=>item.day!==undefined?item:{...item,day:state.lastDay,timezone:state.timezone??this.config.timezone,cutoff:state.cutoff})
+ }
+ tickTaskReviews(){
+  if(this.closed||!this.config.enabled||!this.reviewTasks)return
+  if(this.reviewing)return this.reviewing
+  this.reviewing=this.driveTaskReviews().then(()=>{this.lastTaskReviewError=null},
+   error=>this.reportError('lastTaskReviewError',error)).finally(()=>{this.reviewing=undefined})
+  return this.reviewing
+ }
+ async driveTaskReviews(){
+  await directory(this.stateRoot)
+  await withLock(join(this.stateRoot,'.task-review-lock'),async()=>{
+   const pending=await this.curationState(state=>state?.disabled?[]:this.pendingReviews(state))
+   for(let index=0;index<pending?.length&&!this.closed;index+=TASK_REVIEW_BATCH){
+    const batch=pending.slice(index,index+TASK_REVIEW_BATCH)
+    const remaining=await this.reviewTasks(batch)
+    if(this.closed)return
+    if(!validPending(remaining))throw failure('WORK_LOG_CURATION_RESULT_INVALID')
+    const unsettled=new Set(remaining.map(item=>item.commandId)),settled=new Set(batch.filter(item=>!unsettled.has(item.commandId)).map(item=>item.commandId))
+    if(settled.size)await this.curationState((state,save)=>{
+     // Date registration may have added new entries while inference ran.
+     if(state&&!state.disabled)return save({...state,pendingTasks:this.pendingReviews(state).filter(item=>!settled.has(item.commandId))})
+    })
+   }
+  })
+ }
+ async close(){this.closed=true;clearTimeout(this.timer);this.timer=undefined;await Promise.all([this.running,this.curating,this.registering,this.reviewing])}
 }

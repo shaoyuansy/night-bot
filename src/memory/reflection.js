@@ -144,7 +144,7 @@ export default class Reflection extends Service {
           const prior=initial.skills[lesson.key]
           if(prior?.origin==='router'||prior?.source)throw failure('REFLECTION_ADMISSION_TARGET_FORBIDDEN')
           // 候选与原始证据交给实际 creator；慢生成不占用共享发布锁。
-          lesson.generated=await this.generateSkill({key:lesson.key,candidate:lesson.skill,reuse:lesson.admission?.skill,evidence:input,source:{eventId:event.id,taskId:task.taskId},previous:prior?{body:prior.body,steps:prior.steps,applicability:prior.applicability,revision:prior.revision}:null},{model:source.model,credentials:source.credentials,signal:this.abort.signal})
+          lesson.generated=await this.generateSkill({key:lesson.key,candidate:lesson.skill,reuse:lesson.admission?.skill,evidence:input,source:{eventId:event.id,taskId:task.taskId},previous:prior?{body:prior.body,steps:prior.steps,applicability:prior.applicability,revision:prior.revision}:null},{model:source.model,credentials:source.credentials,signal})
           lesson.generated.expectedRevision=prior?.revision??initial.skillRevisions?.[lesson.key]??0
         }
       }catch(error){preparationError=error}

@@ -22,17 +22,22 @@ export default class WorkLog extends Service {
   this.runner=new DailyWorkLog({paths:this.host.runtimePaths,config:this.config,
    collect:async options=>{
     const evidence=await collectWorkLogEvidence({...options,store:application.tasks.store,persistence:this.host.sessionPersistence,schedule:this.host.schedule})
-    if(evidence.active){
+    if(evidence.active&&!this.closed){
      const secrets=await workLogSecrets(this.fullConfig,this.host.credentials,this.host.get('launchEnvironment'))
-     evidence.summary=await summarizeWorkLog({...options,evidence,secrets,signal:AbortSignal.any([this.abort.signal,AbortSignal.timeout(30000)]),resolve:signal=>{
+     evidence.summary=await summarizeWorkLog({...options,evidence,secrets,signal:this.abort.signal,resolve:signal=>{
       const official=this.host.get('nativePiProvider')?.official
-      if(!official?.resolve)throw new Error('WORK_LOG_MODEL_UNAVAILABLE')
-      return official.resolve({...this.fullConfig.model,signal})
+      return official?.resolve({...this.fullConfig.model,signal})
      }})
+     if(evidence.summary.status==='fallback'){
+      const {stage,code}=evidence.summary
+      this.host.logger.warn(`daily work log: ${options.day} ${stage} ${code}`)
+     }
     }
     return evidence
    },
    curate:application.tasks.curateDailyReview?options=>application.tasks.curateDailyReview({...options,signal:this.abort.signal}):undefined,
+   listCompletions:application.tasks.listDailyCompletions?options=>application.tasks.listDailyCompletions({...options,signal:this.abort.signal}):undefined,
+   reviewTasks:application.tasks.reviewDailyTasks?batch=>application.tasks.reviewDailyTasks(batch,{signal:this.abort.signal}):undefined,
    secrets:()=>workLogSecrets(this.fullConfig,this.host.credentials,this.host.get('launchEnvironment')),
    onError:code=>this.host.logger.warn('daily work log: '+code)})
   await this.runner.start()

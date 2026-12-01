@@ -1212,12 +1212,10 @@ test('only delivered standalone work bypasses later self-check; daily curation s
  assert.ok(!events.at(-1).selfCheck.taskIds.includes(taskId))
  const reflection=h.host.ctx.reflection
  reflection.review=async(source,event)=>{assert.equal(await source.validate(),true);reviewed.push(event);return true}
- reflection.maintenance.scheduleDailyReview=async()=>{}
- const opt={timezone:'UTC',cutoff:Date.now(),after:end-1,firstReviewDay:'2026-01-01'}
- await h.service.curateDailyReview({...opt,after:end})
- await h.service.curateDailyReview({...opt,day:'2099-01-01'})
- assert.equal(reviewed.length,0)
- await h.service.curateDailyReview(opt)
+ const cutoff=Date.now(),opt={day:new Date(cutoff).toISOString().slice(0,10),timezone:'UTC',cutoff,after:end-1,firstReviewDay:'2026-01-01'}
+ assert.deepEqual(await h.service.listDailyCompletions({...opt,after:end}),[])
+ assert.deepEqual(await h.service.listDailyCompletions({...opt,day:'2099-01-01'}),[])
+ await h.service.reviewDailyTasks(await h.service.listDailyCompletions(opt))
  assert.deepEqual(reviewed.map(row=>row.commandId),[task.completion.commandId])
  assert.equal((await h.query('task.get',{taskId})).groupId??null,null)
  assert.deepEqual(h.sent,[])
@@ -1828,16 +1826,18 @@ test('daily review retains a completed task across the cutoff until its session 
  let maintained=0
  reflection.review=async(_source,event)=>{reviewed.push(event);return true}
  reflection.maintenance.scheduleDailyReview=async()=>{maintained++}
- const cutoff=Date.now(),opt={timezone:'UTC',cutoff,firstReviewDay:'2026-01-01'}
+ const cutoff=Date.now(),opt={day:new Date(cutoff).toISOString().slice(0,10),timezone:'UTC',cutoff,firstReviewDay:'2026-01-01'}
  try{
   assert.equal(task.status,'completed')
   assert.equal(task.drained,false)
-  const pendingTasks=await h.service.curateDailyReview(opt)
-  assert.deepEqual(pendingTasks,[{taskId,commandId:task.completion.commandId,day:new Date(cutoff).toISOString().slice(0,10),timezone:'UTC',cutoff}])
+  const pendingTasks=await h.service.listDailyCompletions(opt)
+  assert.deepEqual(pendingTasks,[{taskId,commandId:task.completion.commandId,day:opt.day,timezone:'UTC',cutoff}])
+  assert.deepEqual(await h.service.reviewDailyTasks(pendingTasks),pendingTasks)
+  await h.service.curateDailyReview(opt)
   assert.equal(reviewed.length,0)
   assert.equal(maintained,1,'an unfinished review does not block normal maintenance')
   release.resolve();await h.service.whenIdle()
-  assert.deepEqual(await h.service.curateDailyReview({...opt,after:cutoff,pendingTasks,maintain:false,firstReviewDay:'2099-01-01'}),[])
+  assert.deepEqual(await h.service.reviewDailyTasks(pendingTasks),[])
   assert.deepEqual(reviewed.map(event=>event.commandId),[task.completion.commandId])
   assert.equal(maintained,1,'pending-only retry does not run maintenance again')
  }finally{release.resolve()}
@@ -1877,8 +1877,8 @@ test('daily review uses a recorded completion even when the task was reopened be
   seen.push({id:event.commandId,run:source.taskSnapshot.runSequence})
   return true
  }
- reflection.maintenance.scheduleDailyReview=async()=>{}
  const cutoff=Date.parse(old.completion.at),day=old.completion.at.slice(0,10)
- assert.deepEqual(await h.service.curateDailyReview({day,timezone:'UTC',cutoff,firstReviewDay:day}),[])
+ const entries=await h.service.listDailyCompletions({day,timezone:'UTC',cutoff,firstReviewDay:day})
+ assert.deepEqual(await h.service.reviewDailyTasks(entries),[])
  assert.deepEqual(seen,[{id:old.completion.commandId,run:old.runSequence}])
 })
