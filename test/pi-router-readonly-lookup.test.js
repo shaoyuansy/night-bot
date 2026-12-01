@@ -390,7 +390,7 @@ test('a pasted answer about work in another conversation does not select a merel
  assert.equal(selected,0);assert.equal(summarized,0)
 })
 
-test('an explicit task name in the question can override the quoted task',{timeout:nativeTestTimeout(30000)},async t=>{
+for(const contextual of [false,true]) test(contextual?'Router hands off a short follow-up without losing its target':'an explicit task name in the question can override the quoted task',{timeout:nativeTestTimeout(30000)},async t=>{
  const quotedTask='quoted-task-a',namedTask='named-task-b',origin=channelMessage('plan-quoted',{text:'创建甲任务'})
  let h,lookupId,result,selection,submitted=false
  h=await residentRouterHost(t,body=>{
@@ -408,7 +408,7 @@ test('an explicit task name in the question can override the quoted task',{timeo
     tasks:[{taskId:quotedTask,title:'甲发布',objective:'Run fixture A',handoff:'Run fixture A.',requirements:[]}],dependencies:[]})
   }
   if(e.source?.messageId==='ask-about-b'){
-   if(!submitted){submitted=true;return call('resident_task_lookup_async',{operationId:'lookup-named',sourceId:e.sourceId,messageVersion:e.messageVersion})}
+   if(!submitted){submitted=true;return call('resident_task_lookup_async',{operationId:'lookup-named',sourceId:e.sourceId,messageVersion:e.messageVersion,...contextual?{lookupFocus:'乙迁移'}:{}})}
    const receipt=h.results.findLast(row=>row.name==='resident_task_lookup_async')
    assert.equal(receipt?.result.isError,false,JSON.stringify(receipt))
    lookupId=receipt.result.value.lookupId
@@ -424,7 +424,7 @@ test('an explicit task name in the question can override the quoted task',{timeo
  await h.store.command({id:'pause-named-task',kind:'task.control',args:{taskId:namedTask,control:'paused',expectedControlRevision:1}})
  await eventually(async()=>(await h.query('task.get',{taskId:quotedTask})).status==='completed','quoted task completes')
  await h.service.recover();await h.service.whenIdle()
- await h.receive(channelMessage('ask-about-b',{text:'不是引用的那个，我问乙迁移做到哪了？',
+ await h.receive(channelMessage('ask-about-b',{text:contextual?'那另一项呢？':'不是引用的那个，我问乙迁移做到哪了？',
   quotedMessage:{messageId:origin.messageId,senderId:origin.senderId,text:origin.text}}))
  await eventually(()=>result,'named task lookup result reaches Router')
  await h.service.whenIdle()
@@ -432,6 +432,7 @@ test('an explicit task name in the question can override the quoted task',{timeo
  const {residentOperationId}=await import('../src/channels/resident-router-business.js')
  const record=await h.query('router.action',{conversationId,operationId:residentOperationId(conversationId,'lookup-named')})
  assert.deepEqual(record.result.lookup.result.snapshots.map(({taskId})=>taskId),[namedTask])
+ if(contextual){assert.equal(selection.lookupFocus,'乙迁移');assert.equal(selection.question,'那另一项呢？');assert.equal(record.result.lookup.lookupFocus,'乙迁移')}
  assert.deepEqual(new Set(selection.candidates.map(({taskId})=>taskId)),new Set([quotedTask,namedTask]))
 })
 

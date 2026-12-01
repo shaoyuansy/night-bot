@@ -698,7 +698,8 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       return operation(a,()=>{
         if(a.taskIds!==undefined&&(!Array.isArray(a.taskIds)||!a.taskIds.length||a.taskIds.length>3||new Set(a.taskIds).size!==a.taskIds.length))fail('ROUTER_LOOKUP_ARGUMENT_INVALID')
         const arrangement=a.arrangement===undefined?undefined:checkArrangementRange(a.arrangement)
-        if(arrangement&&a.taskIds!==undefined)fail('ROUTER_LOOKUP_ARGUMENT_INVALID')
+        if(arrangement&&(a.taskIds!==undefined||a.lookupFocus!==undefined))fail('ROUTER_LOOKUP_ARGUMENT_INVALID')
+        if(a.lookupFocus!==undefined&&(typeof a.lookupFocus!=='string'||!a.lookupFocus.trim()||a.lookupFocus.length>512))fail('ROUTER_LOOKUP_ARGUMENT_INVALID')
         for(const taskId of a.taskIds??[]){const task=read('tasks',required(taskId),true);if(!task||taskScope(task)!==a.conversationId)fail('ROUTER_LOOKUP_TASK_SCOPE')}
         const duplicate=db.prepare(`SELECT 1 FROM dynamic_router_actions WHERE json_extract(body,'$.conversationId')=?
           AND json_extract(body,'$.result.lookup.sourceId')=? AND json_extract(body,'$.result.lookup.messageVersion')=? LIMIT 1`)
@@ -708,7 +709,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
           if(!sourceLinks.get(a.conversationId,source.sourceId,source.version))fail('ROUTER_LOOKUP_WORK_RECEIPT_REQUIRED')
         }else markProgressOnly(source)
         const id=`router-action:${hash([a.conversationId,a.operationId])}`
-        return changed({lookup:{id,conversationId:a.conversationId,sourceId:a.sourceId,messageVersion:a.messageVersion,taskIds:a.taskIds??[],...arrangement?{arrangement}:{},state:'pending',createdAt:new Date().toISOString(),deadlineAt:new Date(Date.now()+30000).toISOString()}})
+        return changed({lookup:{id,conversationId:a.conversationId,sourceId:a.sourceId,messageVersion:a.messageVersion,taskIds:a.taskIds??[],...a.lookupFocus?{lookupFocus:a.lookupFocus.trim()}:{},...arrangement?{arrangement}:{},state:'pending',createdAt:new Date().toISOString(),deadlineAt:new Date(Date.now()+30000).toISOString()}})
       })
     }
     if(kind==='router.lookup.complete'){
