@@ -71,6 +71,7 @@ CREATE INDEX IF NOT EXISTS dynamic_router_self_check_accepted
  ON dynamic_router_actions(json_extract(body,'$.result.lookup.selfCheckEventId'));
 CREATE INDEX IF NOT EXISTS dynamic_task_self_check_candidate
  ON dynamic_tasks(id) WHERE ${selfCheckWorkCandidate};
+CREATE INDEX IF NOT EXISTS dynamic_task_work_group ON dynamic_tasks(json_extract(body,'$.metadata.work.id'));
 CREATE INDEX IF NOT EXISTS dynamic_router_cross_channel_effect
  ON dynamic_notifications(json_extract(body,'$.payload.crossChannelRequest.effectId')) WHERE json_extract(body,'$.kind')='cross-channel-reply';
 CREATE TABLE IF NOT EXISTS dynamic_reuse_audiences(id TEXT PRIMARY KEY,body TEXT NOT NULL CHECK(json_valid(body)));

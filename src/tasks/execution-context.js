@@ -25,7 +25,7 @@ export function executionTaskBrief(task){
   for(const key of ['groupId','conversationId','ownerActorId','sourceRefs'])delete brief[key]
   if(brief.dependencies)brief.dependencies=brief.dependencies.map(({conversationId,authorization,authorizationSourceId,authorizationSourceVersion,...facts})=>facts)
  }
- if(task.metadata?.work)brief.work={role:task.metadata.work.role,reportsFinal:task.metadata.work.reportsFinal}
+ if(task.metadata?.work)brief.work=project(task.metadata.work,['id','role','reportsFinal'])
  return brief
 }
 export function executionContext(input,audit=[]){
@@ -71,6 +71,7 @@ export function executionContext(input,audit=[]){
    return source?[{id:row.id,text:row.text,sourceId:origin.sourceId,messageVersion:origin.messageVersion}]:[]
  }):[]
  if(directSource&&updates.some(row=>row.id===directInput.id)&&!directUpdates.some(row=>row.id===directInput.id))directUpdates.push(project(directInput,['id','sourceId','messageVersion','text']))
+ const peers=input.peers===undefined?{}:{peers:input.peers}
  const materials=input.materials?.filter(item=>ids.has(item.sourceId)).map(item=>usesHandoff
    ? {...project(item,['taskId','sourceId','messageId','version','actorId']),
      resources:item.resources?.map(({value,...resource})=>({...resource,...value?.file?{file:value.file}:{}}))}
@@ -80,10 +81,10 @@ export function executionContext(input,audit=[]){
    ({resource,...item})=>({...project(item,['status','reason','path','bytes','sha256','file']),...resource?project(resource,['type','name','fileName','mediaType']):{}})),
    updates:directUpdates.map(({sourceId,messageVersion,...value})=>value),
    handoffs:handoffs.map(({sourceId,messageVersion,...value})=>value),
-   peerMessages:peerMessages(input),blockers:input.blockers,jobReconciliations:jobReconciliations(audit)}
+   ...peers,peerMessages:peerMessages(input),blockers:input.blockers,jobReconciliations:jobReconciliations(audit)}
  }
  return {task:executionTaskBrief(input.task),sources:selected,materials,updates:usesHandoff?directUpdates:sourceOnlyTaskInput(input.task)?[]:updates,
-  ...(usesHandoff?{handoffs}:{}),...(input.task.metadata?.work?{peerMessages:peerMessages(input)}:{}),dialogue:input.dialogue,humanReview:input.humanReview,blockers:input.blockers,
+  ...(usesHandoff?{handoffs}:{}),...peers,...(input.task.metadata?.work?{peerMessages:peerMessages(input)}:{}),dialogue:input.dialogue,humanReview:input.humanReview,blockers:input.blockers,
   jobReconciliations:jobReconciliations(audit)}
 }
 

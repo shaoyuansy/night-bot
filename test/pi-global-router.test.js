@@ -227,8 +227,15 @@ test('real Pi Work peers fix and verify directly; only final outcome reaches the
   if(!work)return {text:'Idle'}
   const id=work.task.taskId, messages=work.peerMessages??[]
   if(!last&&!messages.length){
+    const system=JSON.stringify(body.messages.filter(message=>message.role==='system'||message.role==='developer'))
+    assert.match(system,/Use a suitable peer from the peers snapshot in your task input first/)
+    assert.match(system,/Call task_peer_list only when the snapshot is missing/)
+    assert.doesNotMatch(system,/Find a relevant existing peer first with task_peer_list/)
     assert.equal(work.task.requirements,undefined)
     assert.doesNotMatch(JSON.stringify(work),/Internal-only plan note/)
+    const expected=id==='work-dev'?['work-verify','verification',true]:['work-dev','development',false]
+    assert.deepEqual(work.peers.map(({taskId,role,reportsFinal})=>[taskId,role,reportsFinal]),[expected])
+    assert.match(work.task.work.id,/^work:[a-f0-9]{64}$/)
     assert.ok(work.handoffs.some(({text})=>text===(
       id==='work-dev'?'Implement the sample change and send the candidate to work-verify.':
       'Wait for the candidate from work-dev, then verify and report the combined result.')))
@@ -240,11 +247,7 @@ test('real Pi Work peers fix and verify directly; only final outcome reaches the
   }
   if(id==='work-dev'){
     if(messages.some(row=>row.messageId==='fix-first')){seen.push('developer reads verification feedback');return peerSend('work-verify','ready-v2','fixed candidate v2')}
-    if(last==='task_peer_list'){
-      assert.ok(receipt(body)?.peers?.some(row=>row.taskId==='work-verify'&&row.role==='verification'))
-      return peerSend('work-verify','ready-v1','candidate v1')
-    }
-    return call('task_peer_list',{role:'verification'})
+    return peerSend(work.peers.find(row=>row.role==='verification').taskId,'ready-v1','candidate v1')
   }
   if(messages.some(row=>row.messageId==='ready-v2')){seen.push('verifier reads repaired candidate');return decision('Verified candidate v2')}
   if(messages.some(row=>row.messageId==='ready-v1')){seen.push('verifier reads original candidate');return peerSend('work-dev','fix-first','failed first check; correct fixture')}
@@ -259,6 +262,13 @@ test('real Pi Work peers fix and verify directly; only final outcome reaches the
  const verify=await h.query('task.get',{taskId:'work-verify'}),dev=await h.query('task.get',{taskId:'work-dev'})
  assert.ok(dev&&verify,JSON.stringify(h.results))
  assert.notEqual(dev.sessionId,verify.sessionId)
+ assert.equal(dev.metadata.work.id,verify.metadata.work.id)
+ const db=new DatabaseSync(join(h.host.ctx.runtimePaths.state,'tasks.sqlite'),{readOnly:true})
+ try{
+   const plan=db.prepare("EXPLAIN QUERY PLAN SELECT body FROM dynamic_tasks WHERE json_extract(body,'$.metadata.work.id')=? ORDER BY rowid").all(dev.metadata.work.id)
+   assert.ok(plan.some(row=>/SEARCH dynamic_tasks USING INDEX dynamic_task_work_group/.test(row.detail)),JSON.stringify(plan))
+ }finally{db.close()}
+ assert.ok(!h.results.some(row=>row.name==='task_peer_list'))
  assert.equal(verify.completion?.summary,'Verified candidate v2',JSON.stringify({seen,results:h.results.slice(-18)}))
  assert.ok(seen.includes('verifier reads original candidate')&&seen.includes('developer reads verification feedback')&&seen.includes('verifier reads repaired candidate'))
  assert.deepEqual(h.sent.map(row=>[row.channelId,row.text,row.replyToMessageId,row.replyToParticipantId]),[['resident-fixture','验证通过。',msg.messageId,msg.senderId]])
@@ -889,12 +899,16 @@ test('an unavailable peer wakes Router to add a session to the original work gro
    const inputTask=taskInput(body)
    if(!inputTask)return {text:'No work'}
    if(last==='task_peer_request'||last==='task_peer_send')return call('task_peer_wait',{receiptId:receipt(body).receiptId})
-   if(inputTask.task.taskId==='added-review')return peerSend('solo-dev','verification-passed','Verified the fixture.')
+   if(inputTask.task.taskId==='added-review'){
+     assert.deepEqual(inputTask.peers.map(({taskId,role})=>[taskId,role]),[['solo-dev','development']])
+     return peerSend(inputTask.peers[0].taskId,'verification-passed','Verified the fixture.')
+   }
    if(inputTask.peerMessages?.some(m=>m.senderTaskId==='added-review')){
      receivedAssignment=true
      if(inputTask.peerMessages.some(m=>m.messageId==='verification-passed'))return decision('Independent verification received')
      return peerSend('added-review','ready-new-review','Fixture is ready for the check.')
    }
+   if(!last)assert.ok(!inputTask.peers?.some(row=>row.role==='verification'))
    if(last==='task_peer_list'){
      assert.deepEqual(receipt(body)?.peers,[]);asked=true
      return call('task_peer_request',{role:'verification',requestId:'need-reviewer',text:'Need independent verification for this fixture.'})
