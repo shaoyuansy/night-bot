@@ -222,6 +222,13 @@ export function openGlobalRouterLifecycle({ctx,store,root,models,setupBusiness,o
     void schedule(row.id).catch(cause=>errors.set(row.id,cause))
   }
 
+  async function settleFinishedDependency(row,event){
+    if(event?.dependencyReviewState!=='stale'||event.sharedHold||event.deliveryHold)return false
+    await command('router.settle',{conversationId:row.id,generation:row.generation,
+      eventIds:[event.id],recheckEventId:event.id,operationId:'settle:'+event.id})
+    return true
+  }
+
   async function resumeInterrupted(owner,epoch){
     const branch=owner.session.sessionManager.getBranch()
     const input=branch.findLast(entry=>entry.customType==='night.business-input')
@@ -246,7 +253,8 @@ export function openGlobalRouterLifecycle({ctx,store,root,models,setupBusiness,o
       }
     }
     if(!batch.length||batch.some(event=>!event||event.reviewedPacketIds?.includes(packet.id)))return false
-    if(batch.length===1&&await reconcileAssessedOutcome(row,batch[0]))return true
+    if(batch.length===1&&(await settleFinishedDependency(row,batch[0])||await reconcileAssessedOutcome(row,batch[0])))return true
+    if(batch.some(event=>event.dependencyReviewState==='waiting'))return false
     if(!matchesRouterPacket(owner,routerPacketViews(row,batch),packet))return false
     const background=backgroundBatch(batch)
     if(background&&await foregroundQueued(epoch)){
@@ -409,8 +417,13 @@ export function openGlobalRouterLifecycle({ctx,store,root,models,setupBusiness,o
     }
     let handledAdmitted=false
     async function excludeAdmitted(events){
-      const admitted=events.filter(event=>packetOf.has(event.id)&&!event.reviewedPacketIds?.includes(packetOf.get(event.id)))
-      if(!admitted.length)return events
+      const eligible=[]
+      for(const event of events){
+        if(await settleFinishedDependency(row,event)){handledAdmitted=true;continue}
+        if(event.dependencyReviewState!=='waiting')eligible.push(event)
+      }
+      const admitted=eligible.filter(event=>packetOf.has(event.id)&&!event.reviewedPacketIds?.includes(packetOf.get(event.id)))
+      if(!admitted.length)return eligible
       handledAdmitted=true
       const holds=[]
       for(const event of admitted){
@@ -420,14 +433,14 @@ export function openGlobalRouterLifecycle({ctx,store,root,models,setupBusiness,o
       for(const packetId of new Set(holds.map(id=>packetOf.get(id))))await command('router.shared.hold',{conversationId,sessionId:GLOBAL_ROUTER_SESSION,packetId,eventIds:holds.filter(id=>packetOf.get(id)===packetId)})
       if(holds.length)errors.set(conversationId,fail('ROUTER_ADMITTED_BATCH_REVIEW_REQUIRED'))
       const ids=new Set(admitted.map(event=>event.id))
-      return events.filter(event=>!ids.has(event.id))
+      return eligible.filter(event=>!ids.has(event.id))
     }
     inbox=await excludeAdmitted(inbox)
-    if(outcomeAssessment&&!pending){
+    if(!pending){
       const ready=[]
       for(;;){
         for(const event of inbox){
-          if(await outcomeAssessment.ready(conversationId,event))ready.push(event)
+          if(!outcomeAssessment||await outcomeAssessment.ready(conversationId,event))ready.push(event)
           if(ready.length===30)break
         }
         if(!page?.next||ready.length>=30)break
@@ -484,7 +497,7 @@ export function openGlobalRouterLifecycle({ctx,store,root,models,setupBusiness,o
       }
       const ids=[]
       for(const event of unreconciled){
-        if(await recoverAssessedOutcome(row,event,packet.id))continue
+        if(await settleFinishedDependency(row,event)||await recoverAssessedOutcome(row,event,packet.id))continue
         ids.push(event.id)
       }
       if(!ids.length)return true

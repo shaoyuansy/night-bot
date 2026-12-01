@@ -523,6 +523,7 @@ export function registerResidentRouterTools(agentCtx,binding,{query,command,resp
       if(event.state!=='pending')fail('ROUTER_DEPENDENCY_RECHECK_SETTLED')
       if(tool.name==='resident_task_query'){
         if(args.detail==='index'||![event.taskId,edge.prerequisiteTaskId].includes(args.taskId))fail('ROUTER_DEPENDENCY_RECHECK_SCOPE')
+        if(event.initialAssessment)return query('router.dependency-recheck.task',{conversationId,eventId:event.id,taskId:args.taskId})
       }else if(tool.name==='resident_dependency_evaluate'){
         if(args.dependencyId!==edge.dependencyId||args.completionEventId!==edge.completionEventId)fail('ROUTER_DEPENDENCY_RECHECK_SCOPE')
         args={...args,recheckEventId:event.id,operationId:'evaluate:'+event.id}

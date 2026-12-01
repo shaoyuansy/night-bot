@@ -71,6 +71,136 @@ test('A completion is not dependency acceptance; evidence and the current Router
   assert.equal(claim.task.taskId,'b');assert.ok(claim.wakeIds.length>0)
 })
 
+test('a late dependency receives the original silent completion exactly once',async t=>{
+  const f=await fixture(t,{channel:'chat-room'}),scope={conversationId:f.conversationId,generation:f.generation,sourceId:f.sourceId,messageVersion:1,taskId:'b'}
+  const work=(taskId,reportsFinal)=>({taskId,request:`Check ${taskId}`,workRole:'general',reportsFinal})
+  await f.plan({tasks:[work('a',false),work('reporter',true)],dependencies:[]})
+  const {event}=await f.complete()
+  const inbox=()=>f.query('router.inbox',{conversationId:f.conversationId})
+  assert.ok(!(await inbox()).some(row=>row.taskEventId===event.id))
+  const plan={operationId:'later',tasks:[{taskId:'b',request:'Use the checked evidence'}],dependencies:[{taskId:'b',prerequisiteTaskId:'a',condition:'Use the recorded proof'}]}
+  await f.plan(plan)
+  const [review]= (await inbox()).filter(row=>row.kind==='router.dependency-recheck')
+  assert.ok(review,'a completion suppressed before the dependency existed still needs an evaluation')
+  assert.equal(review.dependencyRecheck.completionEventId,event.id)
+  assert.equal(review.dependencyRecheck.condition,'Use the recorded proof')
+  assert.equal((await f.query('router.evaluations',{taskId:'b'})).length,0)
+  await assert.rejects(f.command('task.claim',{taskId:'b'}),/DEPENDENC/)
+  await f.reopen();await f.plan(plan)
+  assert.deepEqual((await inbox()).filter(row=>row.kind==='router.dependency-recheck').map(row=>row.id),[review.id])
+  const settle={...scope,operationId:'settle:'+review.id,recheckEventId:review.id,eventIds:[review.id]}
+  await assert.rejects(f.command('router.settle',settle),/DECISION_REQUIRED/)
+  await f.command('router.evaluate',await f.evaluation({recheckEventId:review.id,decision:'wait',evidence:[]}))
+  await f.command('router.settle',settle)
+  assert.equal((await f.query('router.evaluations',{taskId:'b'}))[0].decision,'wait')
+  await assert.rejects(f.command('task.claim',{taskId:'b'}),/DEPENDENC/)
+  assert.equal((await f.query('notification.list')).length,0)
+})
+
+test('late dependency pairs two independently authorized owners without widening Router scope',async t=>{
+  const f=await fixture(t,{channel:'chat-room'})
+  const work=(taskId,reportsFinal)=>({taskId,request:'Work '+taskId,workRole:'general',reportsFinal})
+  await f.plan({tasks:[work('a',false),work('reporter',true)],dependencies:[]})
+  const {event}=await f.complete()
+  const sourceId='source-b'
+  await f.command('source.record-direct',{routeDirect:true,source:{sourceId,groupId:f.conversationId,messageId:'new-order',actorId:'bob',version:1,
+    channel:'chat-room',text:'Use A when ready'},conversation:{conversationId:f.conversationId}})
+  const scope={conversationId:f.conversationId,generation:f.generation,sourceId,messageVersion:1}
+  const inbox=()=>f.query('router.inbox',{conversationId:f.conversationId})
+  const dependencies=[{taskId:'b',prerequisiteTaskId:'a',condition:'Use specific evidence'}]
+  await f.plan({sourceId,operationId:'late-bob',tasks:[{taskId:'b',request:'Use the verified result'}],dependencies})
+  const [review]= (await inbox()).filter(row=>row.kind==='router.dependency-recheck')
+  assert.equal(review.dependencyReviewState,'ready')
+  assert.equal(review.dependencyRecheck.sourceId,sourceId)
+  assert.equal(review.dependencyRecheck.completionEventId,event.id)
+  assert.equal((await f.query('task.get',{taskId:'a'})).ownerActorId,'alice')
+  assert.equal((await f.query('task.get',{taskId:'b'})).ownerActorId,'bob')
+  const read=taskId=>f.query('router.dependency-recheck.task',{...scope,eventId:review.id,taskId})
+  assert.deepEqual((await read('a')).task.completion.result.evidence,['proof:a'])
+  await assert.rejects(read('reporter'),/ROUTER_DEPENDENCY_RECHECK_SCOPE/)
+  await assert.rejects(f.query('router.dependency-recheck.task',{conversationId:'other-room',eventId:review.id,taskId:'a'}),/ROUTER_DEPENDENCY_RECHECK_SCOPE/)
+  const evaluation=await f.evaluation({recheckEventId:review.id})
+  await assert.rejects(f.command('router.evaluate',{...evaluation,operationId:'forged-proof',evidence:['proof:unrelated']}),/ROUTER_EVIDENCE_REFERENCE_INVALID/)
+  await f.command('router.evaluate',evaluation)
+  await f.command('router.settle',{...scope,operationId:'settle:'+review.id,recheckEventId:review.id,eventIds:[review.id]})
+  assert.equal((await f.command('task.claim',{taskId:'b'})).result.task.taskId,'b')
+  assert.equal((await f.query('notification.list')).length,0)
+
+  // Reuse the same prerequisite for another downstream under Bob, then revoke Alice’s original authority.
+  await f.plan({sourceId,operationId:'late-second',tasks:[{taskId:'c',request:'Recheck the original proof'}],dependencies:[{...dependencies[0],taskId:'c'}]})
+  const [second]= (await inbox()).filter(row=>row.kind==='router.dependency-recheck')
+  assert.equal(second.dependencyReviewState,'ready')
+  await f.command('source.record-direct',{source:{sourceId:'alice-retracted',groupId:f.conversationId,messageId:'user-order',actorId:'alice',version:2,
+    channel:'chat-room',text:'[Withdrawn]',retracted:true}})
+  assert.equal((await inbox()).find(row=>row.id===second.id).dependencyReviewState,'stale')
+  await assert.rejects(f.query('router.dependency-recheck.task',{...scope,eventId:second.id,taskId:'a'}),/ROUTER_DEPENDENCY_RECHECK_STALE/)
+  await assert.rejects(f.command('task.claim',{taskId:'c'}),/DEPENDENC/)
+})
+
+test('late dependency settlement lookup uses its completion index after reopening existing storage',async t=>{
+  const f=await fixture(t)
+  const legacy=new DatabaseSync(f.dbPath)
+  try{legacy.exec('DROP INDEX dynamic_dependency_late_completion')}finally{legacy.close()}
+  await f.reopen()
+  const db=new DatabaseSync(f.dbPath,{readOnly:true})
+  try{
+    const [plan]=db.prepare("EXPLAIN QUERY PLAN SELECT body FROM dynamic_dependencies WHERE json_extract(body,'$.lateCompletionEventId')=?").all('completion-event')
+    assert.match(plan.detail,/SEARCH dynamic_dependencies USING INDEX dynamic_dependency_late_completion/)
+  }finally{db.close()}
+})
+
+test('an in-flight ordinary completion owns the first evaluation until it settles',async t=>{
+  const f=await fixture(t),scope={conversationId:f.conversationId,generation:f.generation,sourceId:f.sourceId,messageVersion:1}
+  const inbox=()=>f.query('router.inbox',{conversationId:f.conversationId})
+  await f.plan({tasks:[{taskId:'a',request:'Verify A'}],dependencies:[]})
+  const {event}=await f.complete()
+  const ordinary=(await inbox()).find(row=>row.taskEventId===event.id)
+  assert.ok(ordinary)
+  await f.plan({operationId:'late-plan',tasks:[{taskId:'b',request:'Use A'},{taskId:'c',request:'Use A independently'}],
+    dependencies:['b','c'].map(taskId=>({taskId,prerequisiteTaskId:'a',condition:'Use proof'}))})
+  assert.ok(!(await inbox()).some(row=>row.kind==='router.dependency-recheck'))
+  await f.command('router.evaluate',await f.evaluation({decision:'wait',evidence:[]}))
+  await f.command('router.settle',{...scope,operationId:'ordinary-settle',eventIds:[ordinary.id]})
+  const reviews=(await inbox()).filter(row=>row.kind==='router.dependency-recheck')
+  assert.deepEqual(reviews.map(row=>row.taskId),['c'],'only the late edge still missing a decision is queued')
+  await f.command('router.task-action',{...scope,operationId:'arrange-c',kind:'task.arrange',action:{taskId:'c',expectedRequirementRevision:1,
+    expectedControlRevision:1,expectedArrangementRevision:1,dependencies:[{prerequisiteTaskId:'a',condition:'Use the updated requirement'}]}})
+  const current=(await inbox()).filter(row=>row.kind==='router.dependency-recheck')
+  assert.deepEqual(current.map(row=>row.dependencyReviewState),['stale','ready'])
+  assert.equal(current[0].dependencyRecheck.dependencyId,current[1].dependencyRecheck.dependencyId)
+  const settle={...scope,operationId:'settle-stale',recheckEventId:reviews[0].id,eventIds:[reviews[0].id]}
+  await assert.rejects(f.query('router.dependency-recheck.task',{...scope,eventId:reviews[0].id,taskId:'a'}),/STALE/)
+  await f.command('router.settle',settle)
+  assert.deepEqual((await inbox()).filter(row=>row.kind==='router.dependency-recheck').map(row=>row.id),[current[1].id])
+  assert.equal((await f.query('router.evaluations',{taskId:'c'})).length,0)
+  await assert.rejects(f.command('task.claim',{taskId:'c'}),/DEPENDENC/)
+})
+
+test('operator preview recovers a formerly missed evaluation without replaying a completion',async t=>{
+  const f=await fixture(t,{channel:'chat-room'}),scope={conversationId:f.conversationId,generation:f.generation,sourceId:f.sourceId,messageVersion:1,taskId:'b'}
+  const state=await f.query('router.get',scope)
+  await f.command('router.shared.adopt',{conversationId:f.conversationId,sessionId:'router-global-v1',expectedId:state.activeSessionId,expectedGeneration:f.generation,eventIds:[]})
+  const work=(taskId,reportsFinal)=>({taskId,request:`Check ${taskId}`,workRole:'general',reportsFinal})
+  await f.plan({tasks:[work('a',false),work('reporter',true)],dependencies:[]})
+  const {event}=await f.complete()
+  await f.plan({operationId:'late-plan',tasks:[{taskId:'b',request:'Use A'}],dependencies:[{taskId:'b',prerequisiteTaskId:'a',condition:'Use proof'}]})
+  const inbox=()=>f.query('router.inbox',{conversationId:f.conversationId})
+  const initial=await inbox(),arrival=initial.find(row=>row.sourceId===f.sourceId),review=initial.find(row=>row.kind==='router.dependency-recheck')
+  await f.command('router.settle',{...scope,operationId:'arrival-settle',eventIds:[arrival.id]})
+  // Emulate the pre-fix installation: the edge and original completed Work are durable, but the review was never created.
+  const db=new DatabaseSync(f.dbPath)
+  try{db.prepare('DELETE FROM dynamic_router_inbox WHERE id=?').run(review.id)}finally{db.close()}
+  await f.reopen()
+  const before=await inbox(),preview=await f.query('router.dependency-recheck.inspect',scope)
+  assert.equal(preview.count,1)
+  assert.deepEqual(await inbox(),before)
+  await assert.rejects(f.command('router.dependency-recheck.enqueue',{...scope,digest:'0'.repeat(64)}),/STALE/)
+  const queued=await f.command('router.dependency-recheck.enqueue',{...scope,digest:preview.digest})
+  assert.deepEqual(queued.result.eventIds,[review.id])
+  await assert.rejects(f.command('router.dependency-recheck.enqueue',{...scope,digest:preview.digest}),/EMPTY/)
+  assert.ok(!(await inbox()).some(row=>row.taskEventId===event.id))
+})
+
 test('a dependency evaluation remains retrievable by operation after restart',async t=>{
  const f=await fixture(t)
  await f.plan();await f.complete()

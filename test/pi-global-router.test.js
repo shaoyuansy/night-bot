@@ -358,6 +358,82 @@ test('a queued peer handoff survives a cold start and runs once after both depen
  assert.equal(starts,1);assert.equal(h.sent.length,1)
 })
 
+test('Router assesses previously silent results when a later source adds dependencies', {timeout:nativeTestTimeout(60000)},async t=>{
+ const first=channelMessage('late-first',{text:'Inspect the exhibits independently.'})
+ const second=channelMessage('late-summary',{text:'Summarize the survey using both completed inspections.'})
+ const evidence={'inspection-one':'Proof from the first inspection.','inspection-two':'Proof from the second inspection.'}
+ const member=(taskId,reportsFinal)=>({taskId,title:taskId,objective:'Inspect the exhibit',requirements:[],handoff:`Inspect ${taskId}.`,workRole:'verification',reportsFinal})
+ const reviews=new Set()
+ let starts=0,answerSource,originalSession
+ const h=await residentRouterHost(t,async body=>{
+  const input=requestEnvelope(body,'Router 请求：'),last=lastCall(body)
+  if(input){
+   if(last==='resident_router_settle')return {text:'Settled'}
+   const review=input.events.find(row=>row.kind==='router.dependency-recheck')
+   if(review){
+    assert.equal(input.events.length,1)
+    const {sourceId,messageVersion,prerequisiteTaskId,condition,...edge}=review.dependencyRecheck
+    assert.equal(sourceId,answerSource.sourceId);assert.equal(condition,'Provide the recorded inspection proof.')
+    if(last==='resident_router_reply'){
+     assert.match(String(body.messages.at(-1)?.content),/ROUTER_DEPENDENCY_RECHECK_READ_ONLY/)
+     return call('resident_task_query',{taskId:prerequisiteTaskId,detail:'full'})
+    }
+    if(last==='resident_task_query'){
+     const result=receipt(body)?.task?.completion?.result
+     assert.equal(result?.evidence[0],evidence[prerequisiteTaskId])
+     return call('resident_dependency_evaluate',{operationId:'use-proof',...edge,decision:'satisfied',evidence:result.evidence})
+    }
+    if(last==='resident_dependency_evaluate'){
+     assert.equal(receipt(body)?.result?.dependency?.state,'satisfied')
+     return settle(input)
+    }
+    assert.ok(!reviews.has(review.id));reviews.add(review.id)
+    return call('resident_router_reply',{operationId:'forbidden',sourceId,messageVersion,text:'Must not send'})
+   }
+   const arrival=input.events.find(event=>[first.messageId,second.messageId].includes(event.source?.messageId))
+   if(arrival&&last!=='resident_task_plan'){
+    const initial=arrival.source.messageId===first.messageId
+    if(!initial)answerSource=arrival.source
+    return call('resident_task_plan',{operationId:arrival.source.messageId,sourceId:arrival.sourceId,messageVersion:arrival.messageVersion,
+     tasks:initial?[member('inspection-one',false),member('inspection-two',false),member('original-reporter',true)]:[{taskId:'late-report',title:'Report',objective:'Summarize the evidence',requirements:[],handoff:'Summarize both inspections.'}],
+     dependencies:initial?[]:Object.keys(evidence).map(prerequisiteTaskId=>({taskId:'late-report',prerequisiteTaskId,condition:'Provide the recorded inspection proof.'}))})
+   }
+   const done=input.events.find(event=>event.kind==='task.completed'&&event.taskId==='late-report')
+   if(done&&last!=='resident_router_reply')return call('resident_router_reply',{operationId:'late-result',sourceId:answerSource.sourceId,
+     messageVersion:answerSource.version,text:'Both inspections checked.',outcomeEventId:done.taskEventId,replyPurpose:'task-update'})
+   return settle(input)
+  }
+  const work=taskInput(body)
+  if(!work)return {text:'Done'}
+  if(work.task.taskId==='late-report'){
+   starts++
+   assert.equal(work.task.dependencies.length,2)
+   for(const edge of work.task.dependencies)assert.equal(edge.prerequisite.completion.result.evidence[0],evidence[edge.prerequisiteTaskId])
+   return decision('Both inspections checked.',Object.values(evidence))
+  }
+  const proof=evidence[work.task.taskId]
+  if(proof)return call('task_result',{decision:{action:'blocked',summary:proof,evidence:[proof],limitations:['Synthetic source unavailable']}})
+  return decision('Original survey recorded.',[])
+ },{config:{globalRouter:true},transportCapabilities:{quotedReplies:['chat-room']}})
+ const conversationId=h.host.ctx.channels.identity(first).sessionId
+ await h.receive(first);await h.service.whenIdle()
+ for(const taskId of Object.keys(evidence)){
+  const task=await h.query('task.get',{taskId})
+  assert.equal(task.status,'completed');assert.equal(task.drained,true)
+  const eventId='router-event:'+ (await import('node:crypto')).createHash('sha256').update(JSON.stringify([conversationId,'task-completed:'+task.completion.commandId])).digest('hex')
+  await assert.rejects(h.query('router.batch-events',{conversationId,eventIds:[eventId]}),{code:'ROUTER_EVENT_SCOPE'})
+ }
+ await h.receive(second);await h.service.whenIdle()
+ const report=await h.query('task.get',{taskId:'late-report'})
+ assert.equal(report.status,'completed');assert.equal(report.drained,true);assert.equal(report.leaseEpoch,1)
+ originalSession=report.sessionId
+ assert.equal(reviews.size,2);assert.equal(starts,1)
+ assert.deepEqual(h.sent.map(row=>row.text),['Both inspections checked.'])
+ await h.restart();await h.service.whenIdle()
+ assert.equal((await h.query('task.get',{taskId:'late-report'})).sessionId,originalSession)
+ assert.equal(reviews.size,2);assert.equal(starts,1);assert.equal(h.sent.length,1)
+})
+
 test('recorded prerequisite results can be reviewed after their original completion events are settled', {timeout:nativeTestTimeout(60000)},async t=>{
  const target='exhibit-summary',main='inspect-main',alternate='inspect-alternate'
  const msg=channelMessage('exhibit-review',{text:'Report whether the main hall can be used without its required certificate, and whether the alternate seats 32 with 6 remaining. Report once.'})

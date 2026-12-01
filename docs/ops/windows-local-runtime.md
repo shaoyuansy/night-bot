@@ -175,7 +175,7 @@ node bin/night-bot-router.js data/config/config.json resume --proposal data/temp
 
 ### 原依赖结果的精确复查
 
-用于原前置结果已提交并排空、完成事件已消费、当前依赖却仍留有 `wait` 的情况。核对原会话、原来源版本和后置任务 ID；CLI 连接运行中的本机 Host，自行读取安装的操作者凭据。
+用于已排空的前置结果仍有效，但旧依赖从未评估且原完成未进入 Router，或原完成事件已消费、当前评估仍为 `wait` 的情况。核对原会话、依赖绑定的来源版本和后置任务 ID；CLI 连接运行中的本机 Host，自行读取安装的操作者凭据。升级不会批量改旧依赖；新建迟到依赖会自动安排评估。
 
 ```powershell
 node bin/night-bot-router.js data/config/config.json dependency-recheck CONVERSATION_ID --source SOURCE_ID --version VERSION --task TASK_ID --check

@@ -18,6 +18,8 @@ export const routerTables = ['conversations','router_inbox','triage','source_lin
 export const routerWorkSchema = `
 CREATE TABLE IF NOT EXISTS dynamic_router_work_routes(id TEXT PRIMARY KEY,body TEXT NOT NULL CHECK(json_valid(body)));
 CREATE INDEX IF NOT EXISTS dynamic_router_work_conversation ON dynamic_router_work_routes(json_extract(body,'$.conversationId'));
+CREATE INDEX IF NOT EXISTS dynamic_dependency_late_completion ON dynamic_dependencies(json_extract(body,'$.lateCompletionEventId'))
+ WHERE json_extract(body,'$.lateCompletionEventId') IS NOT NULL;
 `
 export const routerSchema = routerTables.map(name => `CREATE TABLE IF NOT EXISTS dynamic_${name}(id TEXT PRIMARY KEY,body TEXT NOT NULL CHECK(json_valid(body)));`).join('\n') + `
 ${sourceHistorySchema}
@@ -401,7 +403,8 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
         if(!currentMaterialTask(row.conversationId,ref))materialsResult={...ref,state:'stale'}
       }
     }
-    return {...row,source,...materialsResult?{materialsResult,materialsRequest}:{},...assessmentActionReceipt?{assessmentActionReceipt}:{},...schedule?{schedule}:{},triageReply:row.triageReplyId?read('notifications',row.triageReplyId):undefined,taskEvent:row.taskEventId?readEvent(row.taskEventId):undefined,...conclusion?{triageConclusion:conclusion}:{}}
+    const dependencyReviewState=row.initialAssessment&&row.state==='pending'?initialReview(row).state:undefined
+    return {...row,source,...dependencyReviewState?{dependencyReviewState}:{},...materialsResult?{materialsResult,materialsRequest}:{},...assessmentActionReceipt?{assessmentActionReceipt}:{},...schedule?{schedule}:{},triageReply:row.triageReplyId?read('notifications',row.triageReplyId):undefined,taskEvent:row.taskEventId?readEvent(row.taskEventId):undefined,...conclusion?{triageConclusion:conclusion}:{}}
   }
   function dependencyRecheckTarget(a){
     const conversation=conversationOf(a)
@@ -436,15 +439,65 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       prerequisiteRequirementRevision:edge.prerequisiteRequirementRevision,requirementRevision:edge.requirementRevision,
       controlRevision:edge.controlRevision,arrangementRevision:edge.arrangementRevision}
   }
+  const recheckKey=(source,edge)=>`dependency-recheck:${hash([source.sourceId,source.version,edge])}`
+  const inboxByEvent=(conversationId,eventId)=>read('router_inbox',`router-event:${hash([conversationId,eventId])}`,true)
+  function initialDependencyEdge(edge){
+    if(!edge||edge.state!=='pending'||edge.evaluationId)return
+    const {taskId,prerequisiteTaskId,conversationId,authorizationSourceId,authorizationSourceVersion}=edge
+    const task=read('tasks',taskId,true),prior=read('tasks',prerequisiteTaskId,true),source=read('sources',authorizationSourceId,true)
+    if(!task||!prior||taskScope(task)!==conversationId||taskScope(prior)!==conversationId||task.status!=='active'
+      ||task.archivedAt||prior.archivedAt
+      ||edge.requirementRevision!==task.requirementRevision||edge.controlRevision!==task.controlRevision
+      ||edge.arrangementRevision!==(task.arrangementRevision??1)||edge.prerequisiteRequirementRevision!==prior.requirementRevision)return
+    // A same-conversation dependency can join work requested by different people.
+    // Each side must still have its own current origin and owner binding.
+    const validOrigin=(owner,origin)=>origin&&origin.channel!=='internal'&&origin.groupId===conversationId&&origin.actorId===owner.ownerActorId
+      &&owner.sourceRefs?.includes(origin.sourceId)&&!origin.retracted&&!origin.authorizationRevoked&&latest(origin)
+    if(source?.version!==authorizationSourceVersion||!validOrigin(task,source))return
+    const originId=outcomeOriginId(prior),origin=originId&&read('sources',originId,true)
+    if(!validOrigin(prior,origin))return
+    const event=prior.completion?.commandId&&readEvent('task-completed:'+prior.completion.commandId)
+    // Archive-review holds are transient; verify the current event binding without treating a hold as supersession.
+    if(event?.kind!=='task.completed'||!outcomeBinding({...prior,archiveRestoreHold:false,archiveRestore:undefined},event,conversationId)
+      ||digest(event.result)!==digest(prior.completion.result))return
+    const proof={dependencyId:edge.id,prerequisiteTaskId,completionEventId:event.id,condition:edge.condition,
+      prerequisiteRequirementRevision:edge.prerequisiteRequirementRevision,requirementRevision:edge.requirementRevision,
+      controlRevision:edge.controlRevision,arrangementRevision:edge.arrangementRevision}
+    return {task,prior,source,origin,proof,original:inboxByEvent(conversationId,event.id)}
+  }
+  function initialDependencyReady({task,prior,source,origin}){
+    return !source.triageHold&&!source.archiveRestoreHold&&!origin.triageHold&&!origin.archiveRestoreHold
+      &&reviewableTask(task,source)&&reviewableTask(prior,origin)
+  }
+  function enqueueDependencyReview(conversationId,source,taskId,proof,initialAssessment){
+    return enqueue(conversationId,recheckKey(source,proof),{kind:'router.dependency-recheck',taskId,
+      dependencyRecheck:{sourceId:source.sourceId,messageVersion:source.version,...proof},...initialAssessment?{initialAssessment:true}:{}})
+  }
+  function enqueueInitialDependency(edge,settledEvent){
+    const found=initialDependencyEdge(edge)
+    if(!found||found.original&&(found.original.state!=='consumed'||found.original.deliveryHold||found.original.sharedHold
+      ||settledEvent&&found.original.id!==settledEvent))return
+    enqueueDependencyReview(edge.conversationId,found.source,edge.taskId,found.proof,true)
+  }
+  function initialReview(row){
+    const {sourceId,messageVersion,...expected}=row.dependencyRecheck
+    const edge=read('dependencies',expected.dependencyId,true),found=initialDependencyEdge(edge)
+    if(!found||edge.taskId!==row.taskId||edge.conversationId!==row.conversationId||found.source.sourceId!==sourceId
+      ||found.source.version!==messageVersion||digest(found.proof)!==digest(expected))return {state:'stale'}
+    return {state:!edge.archiveRestoreHold&&initialDependencyReady(found)?'ready':'waiting',found}
+  }
   function dependencyRecheckProposal(a){
     const scope=dependencyRecheckTarget(a),{conversation,source,task}=scope
     const edges=heldDependencies.all(task.taskId).flatMap(({body})=>{
       const edge=JSON.parse(body)
-      const found=dependencyRecheckEdge(edge,scope)
+      const first=initialDependencyEdge(edge)
+      const initialAssessment=!!first&&!first.original&&!edge.archiveRestoreHold&&first.source.sourceId===source.sourceId
+        &&first.source.version===source.version&&initialDependencyReady(first)
+      const found=initialAssessment?first.proof:dependencyRecheckEdge(edge,scope)
       if(!found)return []
-      // A second wait on the same result does not produce another event on retry.
-      const key=`dependency-recheck:${hash([source.sourceId,source.version,found])}`
-      return read('router_inbox',`router-event:${hash([conversation.id,key])}`,true)?[]:[{key,...found}]
+      // An existing receipt, including wait, rules out re-enqueue on the same proof.
+      const key=recheckKey(source,found)
+      return inboxByEvent(conversation.id,key)?[]:[{key,...found,...initialAssessment?{initialAssessment:true}:{}}]
     }).sort((left,right)=>left.key.localeCompare(right.key))
     if(!edges.length)fail('ROUTER_DEPENDENCY_RECHECK_EMPTY')
     return {conversationId:conversation.id,generation:conversation.generation,sourceId:source.sourceId,
@@ -479,7 +532,9 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
     visit(prior.taskId)
     const id=`dependency:${hash([task.taskId,prior.taskId])}`
     if(graph.some(row=>row.taskId===task.taskId&&row.prerequisiteTaskId===prior.taskId))fail('ROUTER_DEPENDENCY_EXISTS')
-    return {id,dependencyId:id,taskId:task.taskId,conversationId:source.groupId,prerequisiteTaskId:prior.taskId,prerequisiteRequirementRevision:prior.requirementRevision,requirementRevision:task.requirementRevision,controlRevision:task.controlRevision,arrangementRevision:task.arrangementRevision??1,authorizationSourceId:source.sourceId,authorizationSourceVersion:source.version,condition:input.condition,state:'pending'}
+    const row={id,dependencyId:id,taskId:task.taskId,conversationId:source.groupId,prerequisiteTaskId:prior.taskId,prerequisiteRequirementRevision:prior.requirementRevision,requirementRevision:task.requirementRevision,controlRevision:task.controlRevision,arrangementRevision:task.arrangementRevision??1,authorizationSourceId:source.sourceId,authorizationSourceVersion:source.version,condition:input.condition,state:'pending'}
+    if(prior.status==='completed'&&prior.completion?.commandId)row.lateCompletionEventId='task-completed:'+prior.completion.commandId
+    return row
   }
   function arrange(task,action,source,operationId,commandId) {
     if(action.expectedArrangementRevision!==(task.arrangementRevision??1))fail('ROUTER_ARRANGEMENT_STALE')
@@ -497,6 +552,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
     task.sourceRefs=[...new Set([...(task.sourceRefs??[]),source.sourceId])]
     task.appliedOperations=[...new Set([...(task.appliedOperations??[]),operationId])]
     saveTask(task);link(task,source,'task.arrange',action.quote)
+    for(const row of dependencies)if(row.lateCompletionEventId)enqueueInitialDependency(row)
     taskEvent({id:`task-arranged:${commandId}`,kind:'task.arranged',taskId:task.taskId,operationId,sourceId:source.sourceId,messageVersion:source.version,previousArrangementRevision,arrangementRevision:task.arrangementRevision,previousDependencies,previousEvaluations,dependencies})
     wake(task.taskId,'task.arrange',{arrangementRevision:task.arrangementRevision},`wake:${commandId}`)
     return changed({task,dependencies})
@@ -1234,6 +1290,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
         if(!created.some(task=>task.taskId===input.taskId))fail('ROUTER_PLAN_EXISTING_TARGET')
         const row=dependency(read('tasks',input.taskId),input,source,rows('dependencies'))
         write('dependencies',row);dependencies.push(row)
+        if(row.lateCompletionEventId)enqueueInitialDependency(row)
       }
       return changed({tasks:created,dependencies,...related?{relatedWork:related.relatedWork}:{},...peerWake?{peerWake}:{}})
     })
@@ -1304,9 +1361,8 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
     if(kind==='router.dependency-recheck.enqueue'){
       const proposal=dependencyRecheckProposal(a)
       if(a.digest!==hash(proposal))fail('ROUTER_DEPENDENCY_RECHECK_STALE')
-      const {conversationId,sourceId,messageVersion,taskId,edges}=proposal
-      const events=edges.map(({key,...edge})=>enqueue(conversationId,key,{kind:'router.dependency-recheck',taskId,
-        dependencyRecheck:{sourceId,messageVersion,...edge}}))
+      const {conversationId,taskId,edges}=proposal,source=read('sources',proposal.sourceId)
+      const events=edges.map(({key,initialAssessment,...edge})=>enqueueDependencyReview(conversationId,source,taskId,edge,initialAssessment))
       return changed({eventIds:events.map(event=>event.id)})
     }
     if (kind === 'router.evaluate') return operation(a,()=>{
@@ -1317,9 +1373,16 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
         const review=read('router_inbox',a.recheckEventId,true),scope=review?.dependencyRecheck
         if(review?.kind!=='router.dependency-recheck'||review.state!=='pending'||review.sharedHold||review.deliveryHold||review.taskId!==task.taskId
           ||review.conversationId!==a.conversationId||scope?.dependencyId!==row.id||scope?.completionEventId!==event?.id)fail('ROUTER_DEPENDENCY_RECHECK_SCOPE')
-        const {sourceId,messageVersion,...expected}=scope
-        const current=dependencyRecheckEdge(row,dependencyRecheckTarget({conversationId:a.conversationId,taskId:review.taskId,sourceId,messageVersion}))
-        if(!current||digest(current)!==digest(expected))fail('ROUTER_DEPENDENCY_RECHECK_STALE')
+        if(review.initialAssessment){
+          if(initialReview(review).state!=='ready')fail('ROUTER_DEPENDENCY_RECHECK_STALE')
+        }else{
+          const {sourceId,messageVersion,...expected}=scope
+          const current=dependencyRecheckEdge(row,dependencyRecheckTarget({conversationId:a.conversationId,taskId:review.taskId,sourceId,messageVersion}))
+          if(!current||digest(current)!==digest(expected))fail('ROUTER_DEPENDENCY_RECHECK_STALE')
+        }
+      }else if(row.lateCompletionEventId===event?.id&&!row.evaluationId){
+        const first=initialDependencyEdge(row)
+        if(first&&inboxByEvent(a.conversationId,recheckKey(first.source,first.proof))?.state==='pending')fail('ROUTER_DEPENDENCY_RECHECK_SCOPE')
       }
       if(row.conversationId!==a.conversationId || !event || event.taskId!==prior.taskId || event.kind!=='task.completed' || event.requirementRevision!==prior.requirementRevision || prior.requirementRevision!==a.prerequisiteRequirementRevision || row.prerequisiteRequirementRevision!==prior.requirementRevision
         || task.requirementRevision!==a.requirementRevision || row.requirementRevision!==task.requirementRevision || task.controlRevision!==a.controlRevision || row.controlRevision!==task.controlRevision || row.arrangementRevision!==a.arrangementRevision || (task.arrangementRevision ?? 1)!==a.arrangementRevision)fail('ROUTER_EVALUATION_STALE')
@@ -1393,8 +1456,12 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
         const row=rows('router_inbox').find(item=>item.conversationId===a.conversationId&&(item.id===eventId||item.eventId===eventId))
         if(!row)fail('ROUTER_EVENT_SCOPE')
         if((row.kind==='router.dependency-recheck'||a.recheckEventId!==undefined)&&!(row.kind==='router.dependency-recheck'&&a.recheckEventId===row.id))fail('ROUTER_DEPENDENCY_RECHECK_SCOPE')
-        if(row.kind==='router.dependency-recheck'&&row.state==='pending'&&!row.evaluations?.length
-          &&read('dependencies',row.dependencyRecheck.dependencyId,true)?.state==='pending')fail('ROUTER_DEPENDENCY_RECHECK_DECISION_REQUIRED')
+        if(row.kind==='router.dependency-recheck'&&row.state==='pending'&&!row.evaluations?.length){
+          if(row.initialAssessment){
+            if(initialReview(row).state!=='stale')fail('ROUTER_DEPENDENCY_RECHECK_DECISION_REQUIRED')
+            row.dependencyDisposition='superseded'
+          }else if(read('dependencies',row.dependencyRecheck.dependencyId,true)?.state==='pending')fail('ROUTER_DEPENDENCY_RECHECK_DECISION_REQUIRED')
+        }
         if(row.kind==='operator.message'){if(a.webOnly!==true||row.operator?.destination!=='web'||!row.operatorReply)fail('ROUTER_OPERATOR_REPLY_REQUIRED')}else if(a.webOnly===true)fail('ROUTER_OPERATOR_BATCH_MIXED')
         if(row.state==='consumed')continue
         if(row.deliveryHold||row.sharedHold)fail('ROUTER_EVENT_DELIVERY_HELD')
@@ -1467,6 +1534,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
           row.noTaskDisposition=decision
         }
         row.state='consumed';row.operationId=a.operationId;row.processedGeneration=conversation.generation;row.processedCursor=++conversation.cursor;write('router_inbox',row)
+        if(event?.kind==='task.completed')for(const edge of all('dynamic_dependencies',"WHERE json_extract(body,'$.lateCompletionEventId')=?",[event.id]))enqueueInitialDependency(edge,row.id)
       }
       if(conversation.timeoutContinuation?.eventIds.every(id=>read('router_inbox',id,true)?.state==='consumed'))delete conversation.timeoutContinuation
       write('conversations',conversation);return changed({conversation,...reuseConversations.size?{reuseConversations:[...reuseConversations]}:{}})
@@ -1677,6 +1745,18 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       return [...all('dynamic_tasks',scope,values),...all('dynamic_archived_tasks',scope,values)]
     }
     if(q.kind==='router.get')return read('conversations',q.conversationId,true)
+    if(q.kind==='router.dependency-recheck.task'){
+      const review=read('router_inbox',required(q.eventId),true)
+      if(!review?.initialAssessment||review.conversationId!==q.conversationId||review.state!=='pending'||review.sharedHold||review.deliveryHold)fail('ROUTER_DEPENDENCY_RECHECK_SCOPE')
+      const {state,found}=initialReview(review)
+      if(state!=='ready')fail('ROUTER_DEPENDENCY_RECHECK_STALE')
+      if(q.taskId===found.prior.taskId){
+        const {taskId,requirementRevision,controlRevision,completion}=found.prior
+        return {task:{taskId,requirementRevision,controlRevision,completion:{result:completion.result,summary:completion.summary}}}
+      }
+      if(q.taskId===found.task.taskId)return {task:{taskId:found.task.taskId,title:found.task.title,objective:found.task.objective},dependency:found.proof}
+      fail('ROUTER_DEPENDENCY_RECHECK_SCOPE')
+    }
     if(q.kind==='router.dependency-recheck.inspect'){
       const proposal=dependencyRecheckProposal(q)
       return {digest:hash(proposal),count:proposal.edges.length}
