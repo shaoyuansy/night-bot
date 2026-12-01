@@ -28,8 +28,13 @@ CREATE UNIQUE INDEX IF NOT EXISTS dynamic_dependency_pair ON dynamic_dependencie
 `
 const deliverableQueueRow = `json_extract(body,'$.state')='pending'
   AND json_extract(body,'$.deliveryHold') IS NULL AND json_extract(body,'$.sharedHold') IS NULL`
+const selfCheckQueueRow = `json_extract(body,'$.kind') IN ('router.self-check','router.self-check.completed')`
 export const routerPendingQueueIndex = `CREATE INDEX IF NOT EXISTS dynamic_router_pending_queue
- ON dynamic_router_inbox(json_extract(body,'$.conversationId')) WHERE ${deliverableQueueRow};`
+ ON dynamic_router_inbox(json_extract(body,'$.conversationId')) WHERE ${deliverableQueueRow};
+CREATE INDEX IF NOT EXISTS dynamic_router_foreground_queue
+ ON dynamic_router_inbox(json_extract(body,'$.conversationId')) WHERE ${deliverableQueueRow} AND NOT ${selfCheckQueueRow};
+CREATE INDEX IF NOT EXISTS dynamic_router_background_self_check_queue
+ ON dynamic_router_inbox(json_extract(body,'$.conversationId')) WHERE ${deliverableQueueRow} AND ${selfCheckQueueRow};`
 // 以派生索引筛出还需要核对的行，不为巡检解码整份 Router 历史。
 const outcomeCandidates = `json_extract(body,'$.trackOutcome')=1 AND json_extract(body,'$.suppressChannelOutcome') IS NOT 1
  AND (json_extract(body,'$.state')='pending' OR json_extract(body,'$.state')='consumed' AND (json_extract(body,'$.outcomeDisposition.kind')='not-reported' OR json_extract(body,'$.reuseDecisionPending')=1))`
@@ -1038,6 +1043,14 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       delete row.outcomeAssessment
       write('router_inbox',row);return changed({released:true})
     }
+    if(kind==='router.self-check.defer'){
+      const conversation=conversationOf(a),event=read('router_inbox',required(a.eventId),true)
+      if(conversation.sharedSessionId!==a.sessionId||event?.conversationId!==conversation.id||event.state!=='pending'
+        ||event.deliveryHold||event.sharedHold||!['router.self-check','router.self-check.completed'].includes(event.kind))fail('ROUTER_SELF_CHECK_DEFER_STALE')
+      event.reviewedPacketIds=[...new Set([...(event.reviewedPacketIds??[]),required(a.packetId)])]
+      write('router_inbox',event)
+      return changed({deferred:true})
+    }
     if(kind==='router.shared.release'){
       const row=conversationOf(a)
       if(row.sharedSessionId!==a.sessionId||!Array.isArray(a.eventIds)||!a.eventIds.length)fail('ROUTER_GENERATION_STALE')
@@ -1590,19 +1603,22 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
     if(q.kind==='router.queue-heads'){
       return db.prepare(`WITH eligible AS (
         SELECT json_extract(body,'$.conversationId') AS id, json_extract(body,'$.createdAt') AS at,
-          json_extract(body,'$.kind') IN ('source.message','operator.message') AS userMessage
+          json_extract(body,'$.kind') IN ('source.message','operator.message') AS userMessage,
+          ${selfCheckQueueRow} AS selfCheck
         FROM dynamic_router_inbox
         WHERE ${deliverableQueueRow} AND json_extract(body,'$.conversationId') IN (SELECT value FROM json_each(?))
       ) SELECT id, min(CASE WHEN userMessage THEN at END) AS userAt,
-        min(CASE WHEN NOT userMessage THEN at END) AS internalAt FROM eligible GROUP BY id`).all(JSON.stringify(q.conversationIds))
+        min(CASE WHEN NOT userMessage AND NOT selfCheck THEN at END) AS internalAt,
+          min(CASE WHEN selfCheck THEN at END) AS selfCheckAt FROM eligible GROUP BY id`).all(JSON.stringify(q.conversationIds))
     }
     if(q.kind==='router.inbox-page'){
+      const lane=q.lane==='foreground'?` AND NOT ${selfCheckQueueRow}`:q.lane==='self-check'?` AND ${selfCheckQueueRow}`:''
       const page=db.prepare(`WITH eligible AS (
         SELECT rowid AS cursor,body,
           CASE WHEN json_extract(body,'$.kind') IN ('source.message','operator.message') THEN 1
             WHEN json_extract(body,'$.createdAt')<=? THEN 0 ELSE 2 END AS priority
         FROM dynamic_router_inbox
-        WHERE ${deliverableQueueRow} AND json_extract(body,'$.conversationId')=?
+        WHERE ${deliverableQueueRow}${lane} AND json_extract(body,'$.conversationId')=?
       ) SELECT cursor,body,priority FROM eligible WHERE (priority,cursor)>(?,?) ORDER BY priority,cursor LIMIT 30`)
         .all(q.priorityBefore??null,q.conversationId,q.afterPriority??-1,q.after??0)
       const last=page.at(-1)

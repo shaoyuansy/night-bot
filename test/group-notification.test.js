@@ -1,3 +1,4 @@
+import {foregroundNotificationOrder} from '../packages/dingtalk-core/group-notification.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtemp, writeFile, readFile, rm } from 'node:fs/promises'
@@ -95,4 +96,12 @@ test('platform source admission uses shared files, freezes selected members and 
   await assert.rejects(files.validateManifest([artifact], { platformSource: { ...artifact.platformSource, groupId: 'foreign' } }), /MANIFEST_SCOPE_DENIED/)
   await assert.rejects(files.validateManifest([artifact], { taskId: 'fake-task', requirementRevision: 1 }), /MANIFEST_SCOPE_DENIED/)
   await assert.rejects(notify({ ...input, outboundId: 'other-notice', decision: { text: '文件结果', recipientActorIds: [], files: [{ path: '../outside.png', caption: '结果' }] } }), /OUTSIDE_SESSION/)
+})
+
+
+test('normal delivery precedes only unsent self-check messages; unknown receipts keep their order',()=>{
+ const notice=(id,state,backgroundSelfCheck=false,deliveryError)=>({id,state,payload:{backgroundSelfCheck},deliveryError})
+ const rows=[notice('check-a','prepared',true),notice('started','starting',true),notice('normal-a','prepared'),
+  notice('check-b','failed',true,{knownNotSent:true,retryable:true}),notice('unknown','unknown',true),notice('normal-b','prepared')]
+ assert.deepEqual(foregroundNotificationOrder(rows).map(row=>row.id),['started','normal-a','unknown','normal-b','check-a','check-b'])
 })

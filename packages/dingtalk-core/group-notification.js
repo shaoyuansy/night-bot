@@ -86,6 +86,14 @@ export function prepareGroupNotification({groupId,...input}) {
 }
 
 /** Parts use the existing durable queue, ordered after the explanatory message. */
+// Keep receipt reconciliation and each lane's existing order intact. Only
+// self-check notices whose send has not started yield to normal replies.
+export function foregroundNotificationOrder(rows){
+  const deferred=row=>row.payload?.backgroundSelfCheck===true&&
+    (row.state==='prepared'||row.state==='failed'&&row.deliveryError?.knownNotSent===true&&row.deliveryError?.retryable===true)
+  return [...rows.filter(row=>!deferred(row)),...rows.filter(deferred)]
+}
+
 export function groupNotificationParts(notification, artifactFiles = []) {
   const parts = [notification]
   if (artifactFiles.length) notification.payload.deliveryId = notification.id
@@ -94,7 +102,7 @@ export function groupNotificationParts(notification, artifactFiles = []) {
     parts.push({ id, notificationId: id, kind: notification.kind, taskId: file.artifact.taskId ?? null,
       requirementRevision: file.artifact.requirementRevision ?? notification.requirementRevision,
       state: 'prepared', createdAt: notification.createdAt, updatedAt: notification.updatedAt,
-      payload: { ...Object.fromEntries(['conversationId', 'replyTopicId', 'topicRefs', 'taskIds', 'coveredEventIds', 'taskDelivery', 'privateFileRecipientActorId'].filter(key => p[key] !== undefined).map(key => [key, p[key]])), ...audience.recipientActorIds!==undefined?{recipientActorIds:audience.recipientActorIds}:{}, ...(p.atAll?{atAll:true}:{}), replyKind: 'substantive',
+      payload: { ...Object.fromEntries(['conversationId', 'replyTopicId', 'topicRefs', 'taskIds', 'coveredEventIds', 'taskDelivery', 'privateFileRecipientActorId', 'backgroundSelfCheck'].filter(key => p[key] !== undefined).map(key => [key, p[key]])), ...audience.recipientActorIds!==undefined?{recipientActorIds:audience.recipientActorIds}:{}, ...(p.atAll?{atAll:true}:{}), replyKind: 'substantive',
         deliveryId: notification.id, afterNotificationId: parts.at(-1).id,
         text: `${file.artifact.fileName}：${file.caption}`, artifact: file.artifact, ...(p.fact !== undefined ? { fact: p.fact } : {}),
         ...(p.sourceRef ? { sourceRef: p.sourceRef, sourceId: p.sourceId, sourceVersion: p.sourceVersion } : {}) } })

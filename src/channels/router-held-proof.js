@@ -1,5 +1,5 @@
-const readOnly=new Set(['resident_task_query','resident_source_query','resident_source_get','resident_reply_query','platform_task_query','platform_config_query','platform_schedule_list'])
-export function noEffectRouterPacket(native,{conversationId,generation,eventId,packetId}){
+const readOnly=new Set(['resident_task_query','resident_source_query','resident_source_get','resident_reply_query','platform_task_query','platform_config_query','platform_schedule_list','communication_guidance_read'])
+function committedRouterTurn(native,{conversationId,generation,eventId,packetId}){
   const entries=native.entries
   const inputs=entries.filter(entry=>entry.type==='custom_message'&&entry.customType==='night.business-input'
     &&entry.details?.source?.kind==='conversation-router'&&entry.details.source.conversationId===conversationId
@@ -9,14 +9,54 @@ export function noEffectRouterPacket(native,{conversationId,generation,eventId,p
   const input=inputs[0],id=input.details.packetId
   const receipts=native.audit.filter(item=>item.domain==='admission'&&item.kind==='admitted'&&item.payload?.id===id)
   if(receipts.length!==1||receipts[0].payload.entryId!==input.id)return
-  // Bound the check to the original turn. Later channels may have advanced
-  // this shared journal and their work says nothing about the held event.
-  for(const entry of entries.slice(entries.indexOf(input)+1)){
-    if(entry.type==='custom_message'&&entry.customType==='night.business-input')break
+  // Later channels can advance the shared journal; their calls cannot
+  // establish anything about this exact admitted turn.
+  const suffix=entries.slice(entries.indexOf(input)+1)
+  const end=suffix.findIndex(entry=>entry.type==='custom_message'&&entry.customType==='night.business-input')
+  return {id,entries:end<0?suffix:suffix.slice(0,end)}
+}
+export function noEffectRouterPacket(native,scope){
+  const turn=committedRouterTurn(native,scope)
+  if(!turn)return
+  for(const entry of turn.entries){
     if(entry.type==='message'&&entry.message.role==='assistant'
       &&entry.message.content.some(block=>block.type==='toolCall'&&!readOnly.has(block.name)))return
     if(entry.type==='message'&&entry.message.role==='toolResult'&&!readOnly.has(entry.message.toolName))return
     if(entry.type==='custom'&&entry.customType==='night.audit'&&['task','job'].includes(entry.data?.domain))return
   }
-  return id
+  return turn.id
+}
+
+// These tools synchronously return the durable action/outbox receipt or
+// accept a separately durable background review. A successful receipt is
+// not evidence that the background review, task or send itself is complete.
+const selfCheckActionReceipts=new Set(['resident_self_check_review','resident_task_action',
+  'resident_task_plan','resident_task_delivered','resident_dependency_evaluate','resident_router_reply'])
+export function settledSelfCheckPacket(native,scope){
+  const turn=committedRouterTurn(native,scope)
+  if(!turn)return
+  const calls=new Map()
+  const seen=new Set()
+  const lastMessage=turn.entries.findLast(entry=>entry.type==='message')
+  let effect=false
+  for(const entry of turn.entries){
+    if(entry.type==='custom'&&entry.customType==='night.audit'&&['task','job'].includes(entry.data?.domain))return
+    if(entry.type!=='message')continue
+    const message=entry.message
+    if(message.role==='assistant'){
+      // Pi never dispatches calls from terminal aborted generation.
+      if(entry===lastMessage&&message.stopReason==='aborted')continue
+      for(const call of message.content.filter(block=>block.type==='toolCall')){
+        if(seen.has(call.id)||!readOnly.has(call.name)&&!selfCheckActionReceipts.has(call.name))return
+        seen.add(call.id)
+        calls.set(call.id,call.name)
+      }
+    }else if(message.role==='toolResult'){
+      const name=calls.get(message.toolCallId)
+      if(!name||name!==message.toolName||message.isError&&!readOnly.has(name))return
+      calls.delete(message.toolCallId)
+      if(selfCheckActionReceipts.has(name))effect=true
+    }else if(message.role==='user')return
+  }
+  if(effect&&calls.size===0)return turn.id
 }

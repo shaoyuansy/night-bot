@@ -26,6 +26,14 @@ test('shared Router queue gives older users priority and alternates aged interna
   assert.equal(selectRouterConversation([heads[2]],now,true),'background')
 })
 
+test('a self-check queue head never outranks normal work, even when much older',()=>{
+ const stamp=ms=>new Date(ms).toISOString(),now=120000
+ const oldCheck={id:'check',selfCheckAt:stamp(1000)}
+ assert.equal(selectRouterConversation([oldCheck,{id:'user',userAt:stamp(119999)}],now),'user')
+ assert.equal(selectRouterConversation([oldCheck,{id:'outcome',internalAt:stamp(119999)}],now),'outcome')
+ assert.equal(selectRouterConversation([oldCheck],now),'check')
+})
+
 test('shared Router releases a settled dispatch without a final model call and promotes other users', {timeout:nativeTestTimeout(45000)},async t=>{
   const backgroundStarted=Promise.withResolvers(),finishBackground=Promise.withResolvers(),frontStarted=Promise.withResolvers(),finishFront=Promise.withResolvers()
   t.after(()=>{finishBackground.resolve();finishFront.resolve()})
@@ -1013,6 +1021,149 @@ test('the hourly background clock wakes Router even when there are no tasks',{ti
  assert.deepEqual(h.sent,[])
 })
 
+for(const queryFirst of [false,true])test('new channel traffic preempts self-check inference '+(queryFirst?'after a read-only tool':'before tools')+' and the check resumes',{timeout:nativeTestTimeout(40000)},async t=>{
+ const entered=Promise.withResolvers(),release=Promise.withResolvers()
+ t.after(()=>release.resolve())
+ let checks=0,originalCheck,notified=false
+ const h=await residentRouterHost(t,async body=>{
+   const input=requestEnvelope(body,'Router 请求：'),last=lastCall(body)
+   if(!input||last==='resident_router_settle')return {text:'Done'}
+   const check=input.events.find(event=>event.kind==='router.self-check')
+   if(check){
+     if(queryFirst&&last!=='communication_guidance_read')return call('communication_guidance_read',{})
+     if(++checks===1){originalCheck=check.id;entered.resolve();await release.promise}
+     return settle(input)
+   }
+   const event=input.events.find(event=>event.source?.text==='Reply immediately')
+   if(!event)return settle(input)
+   if(last==='resident_router_reply'){notified=true;return settle(input)}
+   return call('resident_router_reply',{operationId:'foreground-reply',sourceId:event.sourceId,messageVersion:event.messageVersion,text:'Foreground reply.'})
+ },{config:{globalRouter:true,asyncOutcomeAssessment:true}})
+ await h.service.routerSelfCheck(Date.now())
+ await h.service.routerSelfCheck((await h.query('router.self-check.clock')).nextAt)
+ await entered.promise
+ if(queryFirst)assert.ok(h.results.some(row=>row.name==='communication_guidance_read'&&!row.result.isError))
+ await h.receive(channelMessage('foreground-preempts',{text:'Reply immediately'}))
+ await eventually(()=>h.sent.some(row=>row.text==='Foreground reply.'),'foreground reply while the original check is still stalled')
+ release.resolve()
+ await h.service.whenIdle()
+ assert.equal(notified,true)
+ assert.equal(checks,2)
+ const native=await h.host.ctx.sessionPersistence.readNative(GLOBAL_ROUTER_SESSION,{requireComplete:true})
+ const checksInJournal=native.entries.filter(entry=>entry.customType==='night.business-input'&&entry.details?.source?.eventIds?.includes(originalCheck))
+ assert.equal(checksInJournal.length,2)
+ assert.notEqual(checksInJournal[0].details.packetId,checksInJournal[1].details.packetId)
+ assert.equal(h.sent.length,1)
+})
+
+test('foreground replies preempt self-check inference resumed after a restart',{timeout:nativeTestTimeout(40000)},async t=>{
+ const started=Promise.withResolvers(),ended=Promise.withResolvers(),resumed=Promise.withResolvers(),release=Promise.withResolvers()
+ t.after(()=>{ended.resolve();release.resolve()})
+ let restarting=false,seenFirstResume=false
+ const h=await residentRouterHost(t,async body=>{
+   const input=requestEnvelope(body,'Router 请求：'),last=lastCall(body)
+   if(!input||last==='resident_router_settle')return {text:'Done'}
+   if(input.events.some(row=>row.kind==='router.self-check')){
+     if(!restarting){started.resolve();await ended.promise;return {text:'closed'}}
+     if(!seenFirstResume&&requestText(body).join(' ').includes('继续处理未完成的事项')){
+       seenFirstResume=true;resumed.resolve();await release.promise
+     }
+     return settle(input)
+   }
+   const event=input.events.find(row=>row.source?.text==='Cold foreground')
+   if(event&&last!=='resident_router_reply')return call('resident_router_reply',{operationId:'cold-foreground-reply',sourceId:event.sourceId,messageVersion:event.messageVersion,text:'Cold foreground replied.'})
+   return settle(input)
+ },{config:{globalRouter:true,asyncOutcomeAssessment:true}})
+ await h.service.routerSelfCheck(Date.now())
+ await h.service.routerSelfCheck((await h.query('router.self-check.clock')).nextAt)
+ await started.promise
+ const agent=h.host.ctx.agents.get(GLOBAL_ROUTER_SESSION),down=h.close()
+ try{await eventually(()=>agent.lifecycle.signal.aborted,'shutdown interrupts the admitted self-check')}
+ finally{restarting=true;ended.resolve();await down}
+ const boot=h.restart()
+ try{
+   await resumed.promise
+   await h.receive(channelMessage('cold-front',{text:'Cold foreground'}))
+   await eventually(()=>h.sent.some(row=>row.text==='Cold foreground replied.'),'foreground replies before resumed inference returns')
+ }finally{release.resolve();await boot}
+ await h.service.whenIdle()
+ assert.deepEqual(h.sent.map(row=>row.text),['Cold foreground replied.'])
+})
+
+for(const rateLimited of [false,true])test(rateLimited?'a self-check transport rate limit does not pause another channel':'one retryable self-check reply does not pause normal replies on the same channel',{timeout:nativeTestTimeout(30000)},async t=>{
+ const background='Fixture self-check reply.', foreground='Foreground reply.'
+ const h=await residentRouterHost(t,body=>{
+   const input=requestEnvelope(body,'Router 请求：'),last=lastCall(body)
+   if(!input||last==='resident_router_settle')return {text:'Done'}
+   if(last==='resident_router_reply')return settle(input)
+   const event=input.events.find(row=>row.source)
+   if(!event)return settle(input)
+   return call('resident_router_reply',{operationId:event.id,sourceId:event.sourceId,messageVersion:event.messageVersion,
+     text:event.source.text==='Seed background notification'?background:foreground})
+ },{config:{globalRouter:true},channelIds:['resident-fixture','other-fixture'],wrapStore:store=>({...store,command(request){
+   // Seed just the Host priority bit on an otherwise authentic frozen reply.
+   if(request.kind==='notification.prepare'&&request.args.payload?.text===background)request.args.payload.backgroundSelfCheck=true
+   return store.command(request)
+ }}),send(envelope){
+   if(envelope.text!==background)return {messageId:'foreground-receipt'}
+   if(rateLimited)throw Object.assign(new Error('Channel is rate limited'),{code:'RATE_LIMIT_ERROR'})
+   throw Object.assign(new Error('Quote check blocked before send'),{knownNotSent:true,retryable:true,exitCode:1,stderr:JSON.stringify({error:{
+     category:'api',code:1,origin:'mcp_gateway',operation:'chat/get_conversation_info',reason:'topic_quote_guard_unavailable',
+     retryable:true,message:'无法确认引用回复目标是否属于话题圈，已阻止发送'}})})
+ },readback(envelope){return envelope.text===foreground?{messageId:'foreground-receipt',visible:true}:undefined}})
+ await h.receive(channelMessage('background-retry',{text:'Seed background notification'}))
+ const notice=await eventually(async()=> (await h.query('notification.list')).find(row=>row.payload.text===background&&row.state===(rateLimited?'unknown':'failed')),'self-check failure with durable retry time')
+ assert.ok(Date.parse(notice.nextAttemptAt)>Date.now())
+ await h.receive(channelMessage('foreground-after-background-error',{conversationId:'other-room',channelId:rateLimited?'other-fixture':'resident-fixture',text:'Reply normally'}))
+ await eventually(()=>h.sent.some(row=>row.text===foreground),'foreground sends despite the other notification backoff')
+ await h.service.whenIdle()
+ assert.equal(h.sent.filter(row=>row.text===background).length,1)
+})
+
+for(const phase of ['send','readback'])test('a self-check '+phase+' only occupies its own transport lane',{timeout:nativeTestTimeout(30000)},async t=>{
+ const background='Blocked self-check reply.',other='Other channel reply.',same='Same channel reply.'
+ const entered=Promise.withResolvers(),release=Promise.withResolvers()
+ const replies=new Map(),calls=[]
+ t.after(()=>release.resolve())
+ const h=await residentRouterHost(t,body=>{
+   const input=requestEnvelope(body,'Router 请求：'),last=lastCall(body)
+   if(!input||last==='resident_router_settle')return {text:'Done'}
+   if(last==='resident_router_reply')return settle(input)
+   const event=input.events.find(row=>row.source)
+   if(!event)return settle(input)
+   return call('resident_router_reply',{operationId:event.id,sourceId:event.sourceId,messageVersion:event.messageVersion,text:event.source.text})
+ },{config:{globalRouter:true},channelIds:['resident-fixture','other-fixture'],wrapStore:store=>({...store,command(request){
+   if(request.kind==='notification.prepare'){
+     const payload=request.args.payload
+     if(payload?.text===background)payload.backgroundSelfCheck=true
+     replies.set(payload.text,request.args.notificationId)
+   }
+   return store.command(request)
+ }}),async send(envelope){
+   calls.push(['send',envelope.text])
+   if(phase==='send'&&envelope.text===background){entered.resolve();await release.promise}
+   return {messageId:envelope.deliveryKey}
+ },async readback(envelope){
+   calls.push(['readback',envelope.text])
+   if(phase==='readback'&&envelope.text===background){entered.resolve();await release.promise}
+   return {messageId:envelope.deliveryKey,visible:true}
+ }})
+ const notice=(text)=>replies.has(text)&&h.query('notification.get',{notificationId:replies.get(text)})
+ await h.receive(channelMessage('background-'+phase,{text:background}))
+ await entered.promise
+ try{
+   await h.receive(channelMessage('same-'+phase,{text:same,conversationId:'same-transport-different-conversation'}))
+   await h.receive(channelMessage('other-'+phase,{text:other,conversationId:'other-room',channelId:'other-fixture'}))
+   await eventually(async()=> (await notice(other))?.state==='delivered','other channel sends and confirms before releasing self-check')
+   await eventually(async()=>['prepared','starting'].includes((await notice(same))?.state),'same channel is waiting for its lane')
+   assert.equal(calls.filter(([method,text])=>method===phase&&text===same).length,0)
+ }finally{release.resolve()}
+ await h.service.whenIdle()
+ assert.equal((await notice(same)).state,'delivered')
+ assert.equal((await notice(background)).state,'delivered')
+ for(const text of [background,other,same])assert.equal(calls.filter(([method,body])=>method===phase&&body===text).length,1)
+})
+
 test('slow Work attachment preparation does not keep the shared Router from later input',{timeout:nativeTestTimeout(40000)},async t=>{
  const readEntered=Promise.withResolvers(),releaseRead=Promise.withResolvers()
  let accepted=false,laterHandled=false,ran=false
@@ -1224,6 +1375,74 @@ for(const standalone of [true,false])test('hourly self-check can dispatch one ne
  assert.equal(helper.completion?.summary,'Fixture independently checked')
  assert.equal(workTurns,1)
  assert.deepEqual(h.sent,[])
+})
+
+test('foreground yield closes a dispatched self-check without replaying its accepted review', {timeout:nativeTestTimeout(45000)}, async t=>{
+ let taskId,workTurns=0,resumeAsked=false,checkId
+ const submitted=Promise.withResolvers(),release=Promise.withResolvers()
+ t.after(()=>release.resolve())
+ const sessions=new Set()
+ const h=await residentRouterHost(t, async body=>{
+  if(requestText(body).join('\n').includes('NIGHT_ROUTER_SELF_CHECK_REVIEW'))
+   return {text:'{"summary":"The alternative fixture is now available; verify it in the same task.","limitations":[]}'}
+  const router=requestEnvelope(body,'Router 请求：'),last=lastCall(body)
+  if(router){
+   if(last==='resident_router_settle')return {text:'Settled'}
+   const row=router.events[0]
+   if(row.source?.text==='Yield test foreground'&&last!=='resident_router_reply')return call('resident_router_reply',{operationId:'fresh-foreground',sourceId:row.sourceId,messageVersion:row.messageVersion,text:'Foreground replied.'})
+   if(row.kind==='router.self-check'&&last==='resident_self_check_review'){
+     checkId=row.id;submitted.resolve();await release.promise
+     return settle(router)
+   }
+   if(row.kind==='router.self-check'&&!last&&row.selfCheck.taskIds.includes(taskId))
+    return call('resident_self_check_review',{eventId:row.id,taskIds:[taskId]})
+   if(row.kind==='router.self-check.completed'&&!last&&!resumeAsked){
+    resumeAsked=true
+    const [snap]=row.lookupResult.snapshots
+    return call('resident_task_action',{operationId:'single-audit-wake',kind:'resume',taskId,
+      expectedRequirementRevision:snap.requirementRevision,expectedControlRevision:snap.controlRevision})
+   }
+   return settle(router)
+  }
+  const input=taskInput(body)
+  if(!input||last==='task_result')return {text:'Idle'}
+  sessions.add(input.task.sessionId)
+  return ++workTurns===1?call('task_result',{decision:{action:'blocked',summary:'Primary fixture unavailable.',evidence:[],limitations:[]}})
+   :decision('Verified alternative fixture.')
+ },{config:{globalRouter:true},wrapStore(store){
+  return Object.create(store,{command:{value(action){
+   // Keep the first result in the historical idle representation. Current
+   // ordinary Work rounds already close automatically, even when blocked.
+   if(action.kind==='task.complete'&&workTurns===1){
+    const {binding,result}=action.args
+    return store.command({id:'first-idle-result',kind:'task.wait',args:{binding,...result,resultSource:'pi-task-result'}})
+   }
+   return store.command(action)
+  }}})
+ }})
+ const created=await h.service.createTask({requestId:'idle-goal-review',objective:'Verify a fixture'})
+ taskId=created.taskId
+ await h.service.whenIdle()
+ const initial=await h.query('task.get',{taskId})
+ assert.equal(initial.status,'active')
+ assert.equal(workTurns,1)
+ await h.service.routerSelfCheck(Date.now())
+ const clock=await h.query('router.self-check.clock')
+ await h.service.routerSelfCheck(clock.nextAt)
+ await submitted.promise
+ try{
+   await h.receive(channelMessage('self-check-correct-yield',{text:'Yield test foreground'}))
+   await eventually(()=>h.sent.some(row=>row.text==='Foreground replied.'),'foreground reply arrives while self-check inference is stalled')
+   const settled=await eventually(async()=>{
+     const [row]=await h.query('router.batch-events',{conversationId:STANDALONE_SELF_CHECK_SCOPE,eventIds:[checkId]})
+     return row?.state==='consumed'&&row
+   },'the original trigger has a durable normal-yield settlement')
+   assert.match(settled.operationId,/^self-check-yield:/)
+   assert.equal(settled.sharedHold,undefined)
+ }finally{release.resolve()}
+ await h.service.whenIdle()
+ assert.equal(h.results.filter(row=>row.name==='resident_self_check_review'&&!row.result.isError).length,1)
+ assert.equal(workTurns,2,'accepted review result is still independently handled')
 })
 
 test('three-session source review checks the team before the real Router reply is frozen',{timeout:nativeTestTimeout(55000)},async t=>{

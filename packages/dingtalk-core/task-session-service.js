@@ -56,7 +56,7 @@ import { buildReplyReviewCandidates } from './decision.js'
 import { resolveTopicMessages, topicSourceEntries, stableId, fingerprint, replyTopicForMessage, canonicalReplyTopic, topicDecisionCoversEntry } from './topic-model.js'
 import { ingestTaskResidentMessage, projectTaskNotification, stableTaskResourceIdentity, mergeTaskResources, taskBoardState, messageProcessingSources } from './task-message-projections.js'
 import { taskWorkspace, taskDirectories, taskFilePath, checkedTaskDirectory, taskWorkspaceReady, assertTaskWorkspaceReady, initializeTaskDirectories } from './session-workspaces.js'
-import {conversationNotificationRouting,finalConversationNotificationRouting,prepareConversationNotification,notificationAudience,conversationMessageActorId,withoutAttachmentPromise} from './group-notification.js'
+import {conversationNotificationRouting,finalConversationNotificationRouting,prepareConversationNotification,notificationAudience,conversationMessageActorId,withoutAttachmentPromise,foregroundNotificationOrder} from './group-notification.js'
 import {assertConversationReply,assertNoConversationReplySecrets,replyInternalTaskId,conversationQuote} from '../../src/channels/message-safety.js'
 import { taskExecutionContext } from './execution-context.js'
 import { assertTaskContextSemantics } from './task-input-contract.js'
@@ -197,7 +197,8 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
     return (failures.get(id)?.retryAfter ?? 0) <= Date.now()
   }
   let closed = false, closingService, recovering, scheduling, scheduleRequested = false, timingBackfilled = false
-  let notificationScan, notificationScanRequested = false, notificationTransportRetryAt = 0
+  let notificationScan, notificationScanRequested = false
+  const notificationTransportRetryAt = new Map()
   let sourceProcessingRevision = 0
   let observerGroupPage
   const sourceHeldNotifications = new Map()
@@ -311,7 +312,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
     observerGroupPage?.sourceChanged(receipt.result?.source ?? args.source)
     for(const row of receipt.result?.dispositions??[]){const source=await query('source.get',{sourceId:row.sourceId});observerGroupPage?.sourceChanged(source)}
     for(const event of settledEvents)if(event.source)observerGroupPage?.sourceChanged(event.source)
-    if(receipt.result?.assessmentConversationId)void kickGroup(receipt.result.assessmentConversationId).catch(error=>recordRouterFailure(receipt.result.assessmentConversationId,error))
+    if(receipt.result?.assessmentConversationId)void kickGroup(receipt.result.assessmentConversationId,{foreground:true}).catch(error=>recordRouterFailure(receipt.result.assessmentConversationId,error))
     for(const id of receipt.result?.reuseConversations??[])void kickGroup(id).catch(error=>recordRouterFailure(id,error))
     // 幂等收据保存的是当时快照；通知当前态须独立回读，不能用旧 prepared 覆盖已送达缓存。
     if (receipt.replayed && receipt.result?.notification)
@@ -339,7 +340,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
     // 已存在的巡检交给恢复路径按账本退避，不用空操作重新调度。
     if(kind!=='task.historical-close'&&(kind!=='task.inspect'||receipt.result?.inspected&&!receipt.replayed)&&residentRouter&&receipt.result?.task){
       const scope=await workScope(receipt.result.task)
-      if(scope)void hostScheduler(()=>residentRouter.schedule(scope)).catch(error=>recordRouterFailure(scope,error))
+      if(scope)void hostScheduler(()=>residentRouter.schedule(scope,{foreground:!receipt.replayed&&(kind==='task.complete'||kind==='task.wait'&&args.action==='blocked'||kind==='task.inspect'&&receipt.result.inspected)})).catch(error=>recordRouterFailure(scope,error))
     }
     for (const fact of receipt.topicFacts ?? receipt.result?.topicFacts ?? []) {
       if (fact.state === 'unbound') failures.set(`topic-fact:${fact.id}`, { id: fact.taskId, code: 'TOPIC_FACT_REPLY_BINDING_MISSING' })
@@ -1306,7 +1307,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
       exec?.signal.throwIfAborted()
     }
     const receipt=await measure('router-reply-register',()=>command('notification.prepare',{notificationId,...args.assessmentRef?{assessmentRef:args.assessmentRef}:{},...args.teamReview!==undefined?{teamReview:args.teamReview}:{},...attachmentDeliveryUnsupported?{attachmentDeliveryUnsupported:true}:{},...args.milestoneBinding?{milestoneBinding:args.milestoneBinding}:{},...exec?{routerGeneration:args.generation}:{},taskId:selection?.taskId??null,requirementRevision:selection?.requirementRevision??1,kind,
-      payload:{text,...standaloneMarkdown?{textFormat:'markdown'}:{},...bindings,...privateRecipient===undefined?{}:{privateFileRecipientActorId:privateRecipient},conversationId:source.groupId,sourceId:source.sourceId,sourceVersion:source.version,sourceMessageId:replyToMessageId,actorId:replyToActorId,
+      payload:{text,...args.backgroundSelfCheck?{backgroundSelfCheck:true}:{},...standaloneMarkdown?{textFormat:'markdown'}:{},...bindings,...privateRecipient===undefined?{}:{privateFileRecipientActorId:privateRecipient},conversationId:source.groupId,sourceId:source.sourceId,sourceVersion:source.version,sourceMessageId:replyToMessageId,actorId:replyToActorId,
         sourceRef:{messageId:source.messageId,messageVersion:source.version,actorId:source.actorId},replyToMessageId,replyToActorId,
         recipientActorIds:recipients,...(args.atAll?{atAll:true}:{}),replyKind:'substantive',taskIds:selection?[selection.taskId]:[],topicRefs:[],replyRequest:request,...(args.replyPurpose?{replyPurpose:args.replyPurpose}:{}),
         ...(selection?{taskDelivery:selection}:{}),...(artifactFiles.length?{artifactFiles,deliveryId:notificationId}:{})}},'prepare-notification:'+notificationId))
@@ -1520,7 +1521,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
       outboundId:reassessedReplyId(crossChannelReplyId(bound.request.effectId,resolved.scopeId),assessmentRef?.replacementId),metadata:{crossChannelRequest:bound.request,destinationName:destination},signal:exec.signal,sourceText:destinationSource.text,assessmentRef,replacementScopeId:bound.replacementScopeId})
   }
   const outcomeAssessment=config.globalRouter===true&&config.asyncOutcomeAssessment!==false?createRouterOutcomeAssessment({
-    ctx,query,command,models:()=>roleModels('router'),schedule:kickGroup,reportFailure:recordRouterFailure
+    ctx,query,command,models:()=>roleModels('router'),schedule:scope=>kickGroup(scope,{foreground:true}),reportFailure:recordRouterFailure
   }):undefined
   const correctMessage=createMessageCorrection({channels:ctx.get('channels'),query,prepareReply:prepareDirectReply,stateDirectory:ctx.get('runtimePaths').state})
   residentRouter=await (config.globalRouter===true?openGlobalRouterLifecycle:openRouterLifecycle)({ctx,store,root,outcomeAssessment,settle:(args,id)=>command('router.settle',args,id),recordStage:recordResidentStage,models:()=>roleModels('router'),agentPreset:legacy.getAgentConfig().agentPreset,setupBusiness:(agentCtx,binding)=>{
@@ -1550,10 +1551,10 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
       await command('router.schedule.enqueue',{scheduleId,occurrenceAt,instruction,actorId:config.ownerActorId??config.webActorId},'router-schedule:'+hash([scheduleId,occurrenceAt]))
     void kickGroup(GLOBAL_ROUTER_SCOPE).catch(()=>{})
   }):undefined
-  function kickGroup(groupId){
+  function kickGroup(groupId,options){
     if(closed)return Promise.resolve()
     try{ctx.get('channels').assertGroupTarget(groupId)}catch(error){return Promise.reject(error)}
-    const work=hostScheduler(()=>residentRouter.schedule(groupId))
+    const work=hostScheduler(()=>residentRouter.schedule(groupId,options))
     void work.catch(error=>recordRouterFailure(groupId,error))
     return work
   }
@@ -1622,7 +1623,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
         ctx.logger?.warn?.(`message timing: ${error.code ?? error.message}`)
       }
     }
-    void kickGroup(message.groupId,stored.result.source??previous)
+    void kickGroup(message.groupId,{foreground:!stored.replayed&&stored.result.routerEvents?.length>0})
     return { accepted: true, sourceId: currentSourceId, processing: (stored.result.source??previous)?.routed ? 'routed' : 'pending' }
     } finally { loopDelay.disable() }
   }
@@ -1953,7 +1954,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
     return !blocked
   }
   async function scanNotifications(attempted) {
-    for (let notification of await query('notification.list')) {
+    for (let notification of foregroundNotificationOrder(await query('notification.list'))) {
       if (closed) return
       if(notification.state==='prepared'&&!notification.archiveRestoreHold&&!inflightNotifications.has(notification.id)
         &&(notification.payload.artifact||notification.payload.artifactFiles?.length&&!notification.attachmentDeliveryUnsupported)
@@ -1989,10 +1990,13 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
       if (notification.state === 'delivered' || notification.state === 'failed' && !(notification.deliveryError?.knownNotSent && notification.deliveryError?.retryable)) continue
       const readbackOnly = ['unknown', 'starting'].includes(notification.state)
       if(!ctx.get('channels').canDeliver(notification)){failures.set(notification.id,{id:notification.id,code:'CHANNEL_TRANSPORT_UNAVAILABLE'});continue}
-      if ((readbackOnly ? notificationReadbacks.size > 0 : notificationSends.size > 0 || Date.now() < notificationTransportRetryAt) || !retryReady(notification.id) || Date.parse(notification.nextAttemptAt ?? '') > Date.now() || inflightNotifications.has(notification.id) || attempted?.has(notification.id)) continue
+      const transport=ctx.get('channels').groupContext(notification.payload?.conversationId)?.channelId??null
+      const lane=readbackOnly?notificationReadbacks:notificationSends
+      if(lane.has(transport)||!readbackOnly&&Date.now()<(notificationTransportRetryAt.get(transport)??0)
+        ||!retryReady(notification.id)||Date.parse(notification.nextAttemptAt??'')>Date.now()
+        ||inflightNotifications.has(notification.id)||attempted?.has(notification.id))continue
       attempted?.add(notification.id)
-      if (readbackOnly) notificationReadbacks.add(notification.id)
-      else notificationSends.add(notification.id)
+      lane.add(transport)
       continueNotificationDelivery(track(inflightNotifications, notification.id, async () => {
         const processingRevision = sourceProcessingRevision
         try {
@@ -2003,9 +2007,12 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
           else sourceHeldNotifications.delete(notification.id)
         }
         catch (error) {
-          if (error.notificationPhase === 'send' && (error.serverErrorCode === 'RATE_LIMIT_ERROR' || error.code === 'RATE_LIMIT_ERROR' || error.knownNotSent === true && error.retryable !== false)) notificationTransportRetryAt = Math.max(notificationTransportRetryAt, Date.parse(error.notificationRetryAt) || Date.now() + 60000)
+          if (error.notificationPhase === 'send' && (error.serverErrorCode === 'RATE_LIMIT_ERROR' || error.code === 'RATE_LIMIT_ERROR')) {
+            const retryAt=Date.parse(error.notificationRetryAt)||Date.now()+60000
+            notificationTransportRetryAt.set(transport,Math.max(notificationTransportRetryAt.get(transport)??0,retryAt))
+          }
           throw error
-        } finally { notificationSends.delete(notification.id); notificationReadbacks.delete(notification.id) }
+        } finally { lane.delete(transport) }
       }), attempted)
     }
   }
@@ -2481,7 +2488,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
       ctx.get('channels').assertGroupTarget(conversationId)
       if(!residentStore.getGroup(conversationId))fail('ROUTER_OPERATOR_CONVERSATION_NOT_FOUND')
       const receipt=await command('router.operator.enqueue',{conversationId,actorId:config.webActorId,requestId,text})
-      void hostScheduler(()=>residentRouter.schedule(conversationId)).catch(error=>recordRouterFailure(conversationId,error))
+      void hostScheduler(()=>residentRouter.schedule(conversationId,{foreground:true})).catch(error=>recordRouterFailure(conversationId,error))
       return receipt.result
     },
     async routerOperatorRequest({conversationId,requestId}){

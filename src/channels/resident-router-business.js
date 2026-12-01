@@ -27,7 +27,10 @@ const neutralScheduleModes='定时任务只在到点后唤醒统一 Router，不
 const scheduleModes='主动跟进和只读回报二选一：自己醒来推进用 router_follow_up（本渠道 local，明确要求各渠道时 authorized），不传 stopWhen 或 report_every_occurrence；只读回报省略 router_follow_up，只有要求持续核查指定任务直到完成时才用 stopWhen:{taskIds:[...]}，明确要每轮回报才设 report_every_occurrence=true。主动跟进不支持按任务完成自动停止；如果用户同时要求主动推进和自动停止，说明这个限制，不伪称已安排自动停止，也不把主动推进替换成只读回报。只在用户要后台核查、不指定或明确不要回报时，使用 delivery_mode=silent，内部结清而不发送；需要回原会话时使用 origin（默认）。'
 export function registerResidentRouterTools(agentCtx,binding,{query,command,responsibilityFor,applyTaskAction,submitMaterials,prepareReply:freezeReply,correctMessage,forwardShared,importShared,publishShared,maintainShared,platformQuery,routerSchedules,sendCrossChannel,outcomeAssessment,platformSchedule,platformScheduleList,platformScheduleUpdate,platformScheduleDelete,platformConfig,startLookup,startSelfCheck,continueStandaloneSelfCheck,followUpGrantActive=()=>false}){
   const {conversationId,generation}=binding
-  const prepareReply=(args,exec)=>freezeReply({...args,outboundId:reassessedReplyId(args.outboundId,args.assessmentRef?.replacementId)},exec)
+  const prepareReply=async(args,exec)=>{
+    const backgroundSelfCheck=binding.global&&(await currentEvents(exec.agent)).some(selfCheckEvent)
+    return freezeReply({...args,outboundId:reassessedReplyId(args.outboundId,args.assessmentRef?.replacementId),...backgroundSelfCheck?{backgroundSelfCheck:true}:{}},exec)
+  }
   const current=async exec=>{
     const state=await query('router.get',{conversationId})
     if(exec.agent.id!==binding.sessionId||state?.generation!==generation||state.phase!=='active')fail('ROUTER_GENERATION_STALE')

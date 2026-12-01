@@ -306,6 +306,62 @@ test('assessment retries itself after both a short delay and a cooldown', async 
  assert.equal(timers.size,0)
 })
 
+test('a Work result can start review and send its reply while self-check inference is waiting',{timeout:nativeTestTimeout(45000)},async t=>{
+ const workEntered=Promise.withResolvers(),finishWork=Promise.withResolvers(),checkEntered=Promise.withResolvers(),finishCheck=Promise.withResolvers()
+ t.after(()=>{finishWork.resolve();finishCheck.resolve()})
+ let source,reviewed=0,decided=0,checkAttempts=0,finishedCheck=false
+ const sentText='正常任务已完成。'
+ const h=await residentRouterHost(t,async body=>{
+  const text=requestText(body).join('\n'),tools=requestTools(body),last=latestTool(body)
+  if(text.includes('NIGHT_ROUTER_OUTCOME_REVIEW')){
+   reviewed++;return {text:JSON.stringify({met:['核实已完成'],gaps:[]})}
+  }
+  if(text.includes('NIGHT_ROUTER_OUTCOME_DECIDE')){
+   decided++;return {text:JSON.stringify({action:'reply',text:sentText})}
+  }
+  if(tools.includes('task_result')){
+   if(last==='task_result')return {text:'Done'}
+   workEntered.resolve();await finishWork.promise
+   return call('task_result',{decision:{action:'complete',summary:'已完成检查。',evidence:[],limitations:[]}})
+  }
+  const events=requestEnvelope(body,'Router 请求：')?.events
+  if(!events||last==='resident_router_settle')return {text:'Done'}
+  if(events.some(row=>row.kind==='router.self-check')){
+   checkAttempts++;checkEntered.resolve();await finishCheck.promise;finishedCheck=true
+   return settle(events)
+  }
+  const outcome=events.find(row=>row.outcomeAssessment)
+  if(outcome){
+   if(last==='resident_router_reply')return settle(events)
+   return call('resident_router_reply',{operationId:outcome.taskEventId,sourceId:source.sourceId,messageVersion:source.messageVersion,
+    outcomeEventId:outcome.taskEventId,text:outcome.outcomeAssessment.decision.text})
+  }
+  source=events.find(row=>row.source)??source
+  if(last==='resident_task_plan'||!source)return settle(events)
+  return call('resident_task_plan',{operationId:'foreground-work',sourceId:source.sourceId,messageVersion:source.messageVersion,tasks:[
+   {taskId:'foreground-work',title:'核对结果',objective:'核对结果',requirements:[],handoff:'核对完成后回报。'}],dependencies:[]})
+ },{config:{globalRouter:true,asyncOutcomeAssessment:true},strictModelDecisions:true})
+ await h.receive(channelMessage('foreground-work',{text:'核对完成之后回复我。'}))
+ await workEntered.promise
+ await h.service.routerSelfCheck(Date.now())
+ await h.service.routerSelfCheck((await h.query('router.self-check.clock')).nextAt)
+ await checkEntered.promise
+ finishWork.resolve()
+ try{await eventually(()=>h.sent.some(row=>row.text===sentText),'checked Work result delivered before self-check')}
+ catch(error){
+   const task=await h.query('task.get',{taskId:'foreground-work'})
+   const queue=await h.query('router.inbox',{conversationId:source.source.conversationId})
+   t.diagnostic(JSON.stringify({checkAttempts,reviewed,decided,sent:h.sent,task:task?.status,queue:queue.map(({kind,sharedHold,outcomeAssessment})=>({kind,sharedHold,outcomeAssessment})),alerts:h.service.listAlerts(),tools:h.results.map(row=>({name:row.name,error:row.result.isError,content:row.result.isError?row.result.content:undefined}))}))
+   throw error
+ }
+ assert.equal(finishedCheck,false)
+ assert.equal(reviewed,1);assert.equal(decided,1)
+ finishCheck.resolve()
+ await h.service.whenIdle()
+ assert.ok(checkAttempts>=2)
+ assert.equal(h.sent.filter(row=>row.text===sentText).length,1)
+})
+
 test('ready outcome behind 30 parked outcomes is reviewed, and a stale notification freeze is retried', {timeout:nativeTestTimeout(45000)},async t=>{
  let source,seeded=false,blockedFreeze=false,inserted=0,reran=false,sawStale=false
  const message=channelMessage('work',{text:'核对样品，完成后回复。'})
