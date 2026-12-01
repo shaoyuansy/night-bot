@@ -5,6 +5,18 @@ import {createPiRequestContext} from '../src/runtime/pi-request-context.js'
 const profile={maxRequestImageBytes:10000,requestImagePixelBudget:100,requestImageMaxBytes:1000},model={api:'openai-responses',input:['text','image']},ctx={get:()=>undefined}
 const usage={input:0,output:0,totalTokens:0,cacheRead:0,cacheWrite:0,cost:{input:0,output:0,total:0,cacheRead:0,cacheWrite:0}}
 const assistant=()=>({role:'assistant',provider:'fixture',model:'m',api:'openai-responses',responseId:'native-response',timestamp:1,stopReason:'stop',usage,content:[{type:'text',text:'native output',textSignature:'native-signature'}]})
+test('Pi retains measured usage when overflow recovery omits only a later reply',async()=>{
+ const {estimateProjectedContextTokens}=await import(new URL('./core/compaction/compaction.js',import.meta.resolve('@earendil-works/pi-coding-agent')))
+ const session=SessionManager.inMemory()
+ const user=session.appendMessage({role:'user',content:'input',timestamp:1})
+ session.appendMessage({...assistant(),usage:{...usage,input:4000,output:1,totalTokens:4001}})
+ const failed=session.appendMessage({...assistant(),stopReason:'error'})
+ session.appendContextEdit(failed,null)
+ const estimate=()=>estimateProjectedContextTokens(session.buildSessionProjection(),session.getBranch())
+ assert.equal(estimate().usageTokens,4001)
+ session.appendContextEdit(user,null)
+ assert.equal(estimate().usageTokens,0)
+})
 function request(manager,extra={}){return {...createPiRequestContext({context(){const projection=manager.buildSessionProjection();return {projection,piMessages:projection.messages}}},'official-test'),...extra}}
 test('memory revocation and channel metadata use official entries and durable admission provenance only',async t=>{
  const {memoryHost}=await import('./fixtures/memory-host.js'),f=await memoryHost(t),memory=f.host.ctx.memory

@@ -83,3 +83,24 @@ index 45c3ce8c5659c7f3373b4ff365659f7b3ef0b83b..3450d6b6aed3f4115a7c1a287d362b28
      provider: Type.Optional(ProviderRetrySettingsSchema),
      maxDelayMs: Type.Optional(Type.Number({
          description: "Legacy retry delay setting. Use provider.maxRetryDelayMs instead.",
+diff --git a/dist/core/compaction/compaction.js b/dist/core/compaction/compaction.js
+--- a/dist/core/compaction/compaction.js
++++ b/dist/core/compaction/compaction.js
+@@ -151,9 +151,16 @@
+         let latestInvalidatingEntryIndex = -1;
+         for (let i = branchEntries.length - 1; i >= 0; i--) {
+             const entry = branchEntries[i];
+-            if (entry.type === "context_edit" || entry.type === "compaction") {
++            if (entry.type === "compaction") {
+                 latestInvalidatingEntryIndex = i;
+                 break;
+             }
++            if (entry.type === "context_edit") {
++                const targetIndex = branchEntries.findIndex((target) => target.id === entry.targetId);
++                if (targetIndex === -1 || targetIndex <= usageEntryIndex) {
++                    latestInvalidatingEntryIndex = i;
++                    break;
++                }
++            }
+         }
+         if (usageEntryIndex > latestInvalidatingEntryIndex)
