@@ -816,7 +816,7 @@ const liveProofs = new WeakMap()
 const liveValidity = Symbol('live-proof-validity')
 const historyData = Symbol('history-candidate-data')
 const historyCache=new WeakMap(), exposureProofs=new Map()
-const projectionBudget=8*1024*1024, cacheTTL=12000, cacheLimit=4, exposureTTL=120000
+const projectionBudget=8*1024*1024, historyBudget=32*1024*1024, cacheTTL=12000, cacheLimit=4, exposureTTL=120000
 async function measure(timing,name,fn){
   const start=performance.now()
   try{return await fn()}finally{if(timing)timing[name]=(timing[name]??0)+(performance.now()-start)}
@@ -827,7 +827,13 @@ function cachedHistory(authority,key,read){
   if(!cache){cache=new Map();historyCache.set(authority,cache)}
   for(const [id,value] of cache)if(value.expires<=Date.now())cache.delete(id)
   if(read===undefined)return cache.get(key)
-  if(cache.size>=cacheLimit)cache.delete(cache.keys().next().value)
+  cache.delete(key)
+  let bytes=[...cache.values()].reduce((total,value)=>total+value.bytes,0)
+  while(cache.size>=cacheLimit||bytes+read.bytes>historyBudget){
+    const oldest=cache.keys().next().value
+    bytes-=cache.get(oldest).bytes
+    cache.delete(oldest)
+  }
   cache.set(key,{...read,expires:Date.now()+cacheTTL})
 }
 const resourceHash=row=>digest(JSON.stringify([row.text,row.redacted,row.skillName]))
@@ -942,8 +948,11 @@ async function projection({base, identity, persistence, validIdentity, notStarte
   // Never retain independently authorized readback text or a native snapshot.
   // Only verified selectors with body digests and redacted projection belong here.
   if(routerTitles)routerTitleKey=await titleKey()
-  if(canProve && Buffer.byteLength(JSON.stringify([items,[...data.candidates]]))<=projectionBudget)
-    cachedHistory(authority,scoped,{nativeDigest:snapshot.journalDigest,inputKey,routerTitleKey,fixed,data,calls:liveCalls})
+  const budget=identity.fullRouterHistory?historyBudget:projectionBudget
+  if(canProve){
+    const bytes=Buffer.byteLength(JSON.stringify([items,[...data.candidates]]))
+    if(bytes<=budget)cachedHistory(authority,scoped,{bytes,nativeDigest:snapshot.journalDigest,inputKey,routerTitleKey,fixed,data,calls:liveCalls})
+  }
   return {...base,...fixed,...(live?{live}:{}),...(nextProof?{liveProof:nextProof}:{}),[historyData]:{...data,scoped,authority}}
 }
 function readExposure(token,context){

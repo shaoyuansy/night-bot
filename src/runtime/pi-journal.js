@@ -16,13 +16,13 @@ export function decodePiJournal(bytes, id, {codec, requireComplete = false} = {}
   let text
   try { text = new TextDecoder('utf-8', {fatal:true,ignoreBOM:true}).decode(bytes) }
   catch { throw failure('PI_SESSION_JOURNAL_CORRUPT') }
-  let offset=0, committedBytes=0, entries=[], committed=[], header, previousCommit=null, batch=[], auditCount=0
-  const seen=new Set()
-  for (const raw of text.split(/(?<=\n)/)) {
-    if (!raw.endsWith('\n')) break
+  let offset=0, committedBytes=0, committedCount=0, header, previousCommit=null, batch=[], auditCount=0
+  const entries=[], seen=new Set()
+  for (let start=0,end; (end=text.indexOf('\n',start))!==-1; start=end+1) {
+    const raw=text.slice(start,end)
     let entry
     try { entry=JSON.parse(raw) } catch { throw failure('PI_SESSION_JOURNAL_CORRUPT') }
-    offset+=Buffer.byteLength(raw)
+    offset+=Buffer.byteLength(raw)+1
     if (!header) {
       if (entry?.type!=='session'||entry.version!==3||entry.id!==id) throw failure('PI_SESSION_FORMAT_UNSUPPORTED')
       header=entry;continue
@@ -34,18 +34,20 @@ export function decodePiJournal(bytes, id, {codec, requireComplete = false} = {}
       const hash=digest((previousCommit===null?JSON.stringify(header)+'\n':'')+batch.map(e=>JSON.stringify(e)).join('\n'))
       if((entry.data?.version!==2||entry.data.entryCount!==entries.length-1||entry.data.auditCount!==auditCount))throw failure('PI_SESSION_COMMIT_INVALID')
       if (entry.data?.previousCommit!==previousCommit||entry.data?.entriesHash!==hash) throw failure('PI_SESSION_CHECKSUM_MISMATCH')
-      committed=entries.slice();committedBytes=offset;previousCommit=entry.id;batch=[]
+      committedCount=entries.length;committedBytes=offset;previousCommit=entry.id;batch=[]
     } else batch.push(entry)
   }
-  if (!header||!committed.length) throw failure('PI_SESSION_COMMIT_REQUIRED')
+  if (!header||!committedCount) throw failure('PI_SESSION_COMMIT_REQUIRED')
   if (requireComplete&&committedBytes!==bytes.length) throw failure('PI_SESSION_UNCOMMITTED_TAIL')
-  const headers=committed.filter(e=>e.type==='custom'&&e.customType==='night.header')
+  // Keep one verified prefix instead of copying it at every commit marker.
+  entries.length=committedCount
+  const headers=entries.filter(e=>e.type==='custom'&&e.customType==='night.header')
   const metadata=headers[0]?.data
   if (headers.length!==1||metadata?.header?.id!==id) throw failure('PI_SESSION_IDENTITY_MISMATCH')
   if (metadata.importedFrom!==undefined) throw failure('PI_SESSION_IMPORT_UNSUPPORTED')
   const logicalHeader=codec?.readHeader(metadata.header)??metadata.header
-  const audit=committed.filter(e=>e.type==='custom'&&e.customType==='night.audit').map(e=>codec?.readAuditReceipt?.(e.data,{sourceHeader:metadata.header,logicalHeader})??e.data)
-  return {format:'pi-native-v1',header:logicalHeader,audit,entries:committed,piHeader:header,committedBytes,totalBytes:bytes.length}
+  const audit=entries.filter(e=>e.type==='custom'&&e.customType==='night.audit').map(e=>codec?.readAuditReceipt?.(e.data,{sourceHeader:metadata.header,logicalHeader})??e.data)
+  return {format:'pi-native-v1',header:logicalHeader,audit,entries,piHeader:header,committedBytes,totalBytes:bytes.length}
 
 }
 

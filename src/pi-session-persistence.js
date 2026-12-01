@@ -77,7 +77,7 @@ async function load(path,id,codec,requireComplete=false) {
 }
 function decode(bytes,id,codec,requireComplete=false){
   const result=decodePiJournal(bytes,id,{codec,requireComplete})
-  convertToLlm(buildSessionProjection(result.entries,result.entries.at(-1)?.id??null).messages)
+  verifiedProjection(result)
   return result
 }
 function sessionStat(data){
@@ -88,9 +88,14 @@ export async function validatePiArchiveSession(path,id){return load(path,id,unde
  * Never re-open a physical tail with Pi's permissive parser. */
 function projectedContext(projection){return {projection,piMessages:projection.messages}}
 
-function committedContext(data){
-  const projection=clean(buildSessionProjection(data.entries??[],data.entries?.at(-1)?.id??null))
-  return {engine:'pi-session-manager',format:data.format,nativeEntryCount:data.entries.length,auditCount:data.audit.length,...projectedContext(projection)}
+function verifiedProjection(data){
+  const projection=buildSessionProjection(data.entries,data.entries.at(-1)?.id??null)
+  convertToLlm(projection.messages)
+  return projection
+}
+
+function committedContext(data,projection){
+  return {engine:'pi-session-manager',format:data.format,nativeEntryCount:data.entries.length,auditCount:data.audit.length,...projectedContext(clean(projection))}
 }
 
 export default class PiSessionPersistence extends Service {
@@ -193,7 +198,8 @@ export default class PiSessionPersistence extends Service {
       return clean({...cached.snapshot,journalDigest})
     }
     if(cached){this.readCache.delete(id);this.readCacheBytes-=cached.bytes.length}
-    const data=decode(bytes,id,codec,options.requireComplete===true)
+    const data=decodePiJournal(bytes,id,{codec,requireComplete:options.requireComplete===true})
+    const projection=verifiedProjection(data)
     if(data.format!=='pi-native-v1')throw fail('PI_SESSION_NATIVE_UPGRADE_REQUIRED')
     options.signal?.throwIfAborted()
     const nameManager=SessionManager.inMemory(data.header.cwd,undefined,[data.piHeader,...data.entries])
@@ -201,7 +207,7 @@ export default class PiSessionPersistence extends Service {
     const snapshot={format:data.format,journalDigest,header:data.header,entries:data.entries,audit:data.audit,
       sessionName:{name:nameManager.getSessionName(),nameEntryId:nameEntry?.id},
       auditEntries:data.entries.filter(entry=>entry.type==='custom'&&entry.customType==='night.audit').map((entry,index)=>({entryId:entry.id,parentId:entry.parentId,data:data.audit[index]})),
-      context:committedContext(data)}
+      context:committedContext(data,projection)}
     if(data.committedBytes===bytes.length&&bytes.length<=READ_CACHE_BYTES){
       while(this.readCacheBytes+bytes.length>READ_CACHE_BYTES){
         const oldest=this.readCache.keys().next().value

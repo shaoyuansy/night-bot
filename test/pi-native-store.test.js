@@ -52,6 +52,22 @@ test('native open rejects uncommitted tails without mutation and rejects legacy 
  assert.deepEqual(await readFile(f.backend.path('old')),before)
  assert.equal(f.backend.create,undefined);assert.equal(f.backend.open,undefined)
 })
+test('native reader keeps the last committed cut and never reuses it for changed bytes',async t=>{
+ const f=await fixture(t),h=await f.backend.createNative(f.header('multi-commit'))
+ h.manager.appendMessage(message('已提交甲'));await h.commit()
+ h.manager.appendMessage(message('已提交乙'));await h.close()
+ const path=f.backend.path(h.id),bytes=await readFile(path),first=await f.backend.readNative(h.id,{requireComplete:true})
+ await appendFile(path,JSON.stringify({type:'message',id:'tail-only',parentId:first.entries.at(-1).id,timestamp:'2026-01-01T00:00:00.000Z',message:message('未提交')})+'\n')
+ const prefix=decodePiJournal(await readFile(path),h.id)
+ assert.equal(prefix.committedBytes,bytes.length)
+ assert.deepEqual(prefix.entries,first.entries)
+ await assert.rejects(f.backend.readNative(h.id,{requireComplete:true}),{code:'PI_SESSION_UNCOMMITTED_TAIL'})
+ const changed=Buffer.from(bytes.toString('utf8').replace('已提交甲','已提交丙'))
+ assert.equal(changed.length,bytes.length)
+ await writeFile(path,changed)
+ await assert.rejects(f.backend.readNative(h.id,{requireComplete:true}),{code:'PI_SESSION_CHECKSUM_MISMATCH'})
+})
+
 test('native owner shares lease with old writer and abort never publishes',async t=>{
  const f=await fixture(t),h=await f.backend.createNative(f.header('lease'))
  await assert.rejects(f.backend.openNative('lease'))

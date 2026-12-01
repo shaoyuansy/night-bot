@@ -1711,6 +1711,35 @@ test('unified Router HTTP exposes one verified committed branch in order, includ
  assert.equal((await f.fetchApi('/api/router/session')).status,503)
 })
 
+test('unified Router reuses a large verified projection but rejects old cursors after rewrite',async t=>{
+ const snapshot=routerJournal()
+ const block=snapshot.entries.find(row=>row.id==='alpha-reply').message.content[0]
+ const longText='核对资料。'.repeat(600_000)
+ assert.ok(Buffer.byteLength(longText)>8*1024*1024)
+ block.text='甲'+longText
+ snapshot.journalDigest='first-digest'
+ let reads=0
+ const f=await fixture(t,{persistence:{
+   readNative:async()=>{reads++;return snapshot},
+   readNativeDigest:async()=>snapshot.journalDigest,
+ }})
+ await f.login()
+ const path='/api/router/session?stream=1&limit=2'
+ const first=(await f.fetchApi(path)).body
+ assert.equal(first.status,'ready')
+ const older=path+'&'+new URLSearchParams({checkpoint:first.checkpoint,before:first.before})
+ const previous=await f.fetchApi(older)
+ assert.equal(previous.status,200)
+ assert.equal(previous.body.items.length,2)
+ assert.equal(reads,1)
+ assert.doesNotMatch(previous.response.headers.get('Server-Timing')??'',/projection;/)
+ block.text='乙'+longText
+ snapshot.journalDigest='changed-digest'
+ const stale=await f.fetchApi(older)
+ assert.equal(stale.status,409)
+ assert.equal(reads,2)
+})
+
 test('conversation display name is authenticated, conflict-safe, and durable without changing messages', async t => {
   const f=await fixture(t),path='/api/conversations/room-one/name';
   const write=(body,headers)=>f.fetchApi(path,{method:'PATCH',body,headers});
