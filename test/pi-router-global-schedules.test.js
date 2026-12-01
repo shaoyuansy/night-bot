@@ -1,5 +1,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import {DatabaseSync} from 'node:sqlite'
+import {mkdtemp,rm} from 'node:fs/promises'
+import {tmpdir} from 'node:os'
+import {join} from 'node:path'
+import {openDynamicTaskStore} from '../packages/dingtalk-core/dynamic-task-store.js'
 import {residentRouterHost,channelMessage,requestEnvelope,requestText,eventually} from './fixtures/resident-router-host.js'
 import {nativeTestTimeout} from './fixtures/native-lifecycle.js'
 import {GLOBAL_ROUTER_SCOPE,GLOBAL_ROUTER_SESSION} from '../src/channels/router-identity.js'
@@ -13,13 +18,14 @@ test('one-shot can notify another channel; repeating silent schedule uses only t
   const rooms={a:channelMessage('origin',{text:'Set a one-shot reminder and a silent repeating check.',conversationName:'Origin'}),b:channelMessage('target',{channelId:'another',conversationId:'other-room',senderId:'bob',conversationName:'Reports',text:'Fixture destination'})}
   const created=[],wakes=new Set(),completed=new Set(),sessions=[],notified=new Set()
   let at,firstDeliveryLost=false,stage=0
+  const scheduledCandidates=new Map(),proofHandoff='Acceptance Evidence is now registered; verify the offline fixture again.'
   const h=await residentRouterHost(t,body=>{
     const router=requestEnvelope(body,'Router 请求：'),last=lastCall(body)
     if(!router){
       const work=taskInput(body)
       if(!work)return {text:'Idle'}
       sessions.push(work.task.taskId)
-      return last==='task_result'?{text:'Done'}:call('task_result',{decision:{action:'complete',summary:'Verified the offline fixture.',evidence:[],limitations:[]}})
+      return last==='task_result'?{text:'Done'}:call('task_result',{decision:{action:'complete',summary:work.handoffs?.some(item=>item.text===proofHandoff)?'Acceptance evidence verified.':'Acceptance evidence unavailable.',evidence:[],limitations:[]}})
     }
     if(last==='resident_router_settle')return {text:'Settled'}
     const event=router.events[0]
@@ -29,8 +35,24 @@ test('one-shot can notify another channel; repeating silent schedule uses only t
       wakes.add(event.id)
       assert.equal(event.source.conversationId,GLOBAL_ROUTER_SCOPE)
       if(event.schedule.instruction.includes('silent')){
-        if(last==='resident_task_plan')return settle(router)
-        return call('resident_task_plan',{operationId:'one-work',sourceId:event.sourceId,messageVersion:1,tasks:[{taskId:'timer-work',title:'Verify fixture',objective:'Check the offline fixture',requirements:[],handoff:'Verify the offline fixture.'}],dependencies:[]})
+        const toolResult=()=>JSON.parse(body.messages.at(-1).content)
+        if(last==='resident_task_plan'||last==='resident_task_action')return settle(router)
+        if(last==='resident_schedule_task_query'){
+          const {tasks,nextCursor}=toolResult()
+          assert.equal(nextCursor,null)
+          if(!tasks.length)return call('resident_task_plan',{operationId:'one-work',sourceId:event.sourceId,messageVersion:1,tasks:[{taskId:'timer-work',title:'Verify fixture',objective:'Check the offline fixture',requirements:[],handoff:'Verify the offline fixture.'}],dependencies:[]})
+          assert.deepEqual(tasks.map(task=>[task.taskId,task.status]),[['timer-work','completed']])
+          assert.equal(tasks[0].result.summary,'Acceptance evidence unavailable.')
+          scheduledCandidates.set(event.id,tasks[0])
+          return call('resident_schedule_channels',{})
+        }
+        if(last==='resident_schedule_channels'){
+          if(!toolResult().channels.some(row=>row.conversationName==='Acceptance Evidence'))return settle(router)
+          const prior=scheduledCandidates.get(event.id)
+          return call('resident_task_action',{operationId:'resume-after-evidence',kind:'reopen',sameGoal:true,taskId:prior.taskId,
+            sourceId:event.sourceId,messageVersion:event.messageVersion,expectedRequirementRevision:prior.requirementRevision,expectedControlRevision:prior.controlRevision,handoff:proofHandoff})
+        }
+        return call('resident_schedule_task_query',{eventId:event.id,limit:1})
       }
       if(last==='resident_schedule_reply'){notified.add(event.id);return settle(router)}
       if(last==='resident_schedule_channels'){
@@ -94,6 +116,23 @@ test('one-shot can notify another channel; repeating silent schedule uses only t
   assert.equal(notice.payload.sourceRef,undefined)
   assert.equal(notice.payload.conversationId,destination.sessionId)
   assert.equal(wakes.size,2)
+  const following=recurring.get(created[1])
+  await recurring.put(created[1],{...following,record:{...following.record,scheduledAt:new Date(Date.now()-100).toISOString()}})
+  next.start()
+  await eventually(()=>wakes.size===3,'second recurring occurrence sees prior work')
+  await h.service.whenIdle()
+  assert.equal(completed.size,1)
+  const priorTask=await h.query('task.get',{taskId:'timer-work'})
+  await h.host.ctx.channels.registerConversation(channelMessage('new-proof',{channelId:'another',conversationId:'acceptance-evidence',senderId:'bob',conversationName:'Acceptance Evidence'}))
+  const unblocked=recurring.get(created[1])
+  await recurring.put(created[1],{...unblocked,record:{...unblocked.record,scheduledAt:new Date(Date.now()-100).toISOString()}})
+  next.start()
+  await eventually(()=>completed.size===2,'third occurrence completes the original task after evidence becomes available')
+  await h.service.whenIdle()
+  const advanced=await h.query('task.get',{taskId:'timer-work'})
+  assert.ok(advanced.runSequence>priorTask.runSequence)
+  assert.match(JSON.stringify(advanced.completion),/Acceptance evidence verified/)
+  assert.deepEqual([...new Set(sessions)],['timer-work'])
   assert.equal((await next.catalog()).find(row=>row.id===created[1]).status,'active')
   assert.ok(!h.host.ctx.agents.get('session-platform-schedule-'+created[0]))
 })
@@ -173,4 +212,54 @@ test('daily work log reads actual committed Router schedule registrations, not t
  assert.ok(evidence.plans[0].text.includes(registered))
  assert.ok(evidence.plans[0].text.includes(tomorrow+' 09:00'))
  assert.doesNotMatch(evidence.plans[0].text,/Unique private fixture instructions/)
+})
+
+test('schedule task pages retain older active work and exclude current, archived and other scopes',async t=>{
+  const root=await mkdtemp(join(tmpdir(),'night-schedule-pages-')),dbPath=join(root,'tasks.sqlite')
+  const store=await openDynamicTaskStore({dbPath,initialize:true,instanceId:'schedule-pages',ownerActorId:'operator',webActorId:'operator'})
+  t.after(async()=>{await store.close();await rm(root,{recursive:true,force:true})})
+  const enqueue=async(scheduleId,occurrenceAt)=>(await store.command({id:scheduleId+occurrenceAt,kind:'router.schedule.enqueue',
+    args:{scheduleId,occurrenceAt,instruction:'Follow up on fixture.',actorId:'operator'}})).result.eventId
+  const origins=[]
+  for(const [scheduleId,time] of [['primary','2026-01-01'],['other','2026-01-01'],['primary','2026-01-02'],['primary','2026-01-03']]){
+    const eventId=await enqueue(scheduleId,time+'T12:00:00.000Z')
+    const [event]=await store.query({kind:'router.batch-events',eventIds:[eventId],conversationId:GLOBAL_ROUTER_SCOPE})
+    origins.push(event)
+  }
+  const [older,other,recent,current]=origins
+  const db=new DatabaseSync(dbPath)
+  try{
+    const live=db.prepare('INSERT INTO dynamic_tasks(id,body) VALUES (?,?)')
+    const archived=db.prepare('INSERT INTO dynamic_archived_tasks(id,body,sequence) VALUES (?,?,1)')
+    const route=db.prepare('INSERT INTO dynamic_router_work_routes(id,body) VALUES (?,?)')
+    const seed=(taskId,sourceId,{status='completed',scope=GLOBAL_ROUTER_SCOPE,isArchived=false}={})=>{
+      ;(isArchived?archived:live).run(taskId,JSON.stringify({taskId,title:taskId,sourceRefs:[sourceId],metadata:{routerOwned:true},status,control:'active',drained:true,requirementRevision:1,controlRevision:1}))
+      route.run(taskId,JSON.stringify({conversationId:scope}))
+    }
+    seed('old-active',older.sourceId,{status:'active'})
+    for(let i=10;i<20;i++)seed('completed-'+i,recent.sourceId)
+    seed('other-schedule',other.sourceId)
+    seed('other-scope',older.sourceId,{scope:'unrelated'})
+    seed('current-occurrence',current.sourceId)
+    seed('archived',older.sourceId,{isArchived:true})
+  }finally{db.close()}
+  const query=(cursor,conversationId=GLOBAL_ROUTER_SCOPE)=>store.query({kind:'router.schedule-tasks',conversationId,eventId:current.id,cursor,limit:5})
+  const first=await query()
+  assert.deepEqual(first.tasks.map(task=>task.taskId),Array.from({length:5},(_,i)=>'completed-'+(i+10)))
+  await assert.rejects(query(undefined,'unrelated'),/ROUTER_SCHEDULE_EVENT_REQUIRED/)
+  await assert.rejects(query({...first.nextCursor,eventId:recent.id}),/ROUTER_SCHEDULE_CURSOR_INVALID/)
+  // Archive two rows already returned, including the anchor, before loading the next page.
+  const archiveDb=new DatabaseSync(dbPath)
+  try{
+    archiveDb.exec('BEGIN')
+    for(const [id,sequence] of [['completed-10',2],['completed-14',3]]){
+      archiveDb.prepare('INSERT INTO dynamic_archived_tasks(id,body,sequence) SELECT id,body,? FROM dynamic_tasks WHERE id=?').run(sequence,id)
+      archiveDb.prepare('DELETE FROM dynamic_tasks WHERE id=?').run(id)
+    }
+    archiveDb.exec('COMMIT')
+  }finally{archiveDb.close()}
+  const second=await query(first.nextCursor),third=await query(second.nextCursor)
+  assert.deepEqual(second.tasks.map(task=>task.taskId),Array.from({length:5},(_,i)=>'completed-'+(i+15)))
+  assert.deepEqual(third.tasks.map(task=>[task.taskId,task.status]),[['old-active','active']])
+  assert.equal(third.nextCursor,null)
 })

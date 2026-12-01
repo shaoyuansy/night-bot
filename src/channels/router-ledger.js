@@ -51,7 +51,14 @@ const selfCheckWorkCandidate=`json_extract(body,'$.control') IN ('active','pause
   AND coalesce(json_extract(body,'$.archivedAt'),'')=''
   AND (json_extract(body,'$.status')='active' OR
     (json_extract(body,'$.status')='completed' AND coalesce(json_extract(body,'$.completion.goalDeliveredAt'),'')=''))`
-export const routerOutcomeInspectionIndex = `CREATE INDEX IF NOT EXISTS dynamic_router_outcome_pending_decision
+const scheduleSourceId=(body="body")=>`json_extract(${body},'$.requestIdentity.routerSchedule.scheduleId')`
+const scheduleOccurrence=(body="body")=>`julianday(json_extract(${body},'$.requestIdentity.routerSchedule.occurrenceAt'))`
+const scheduleTaskOrigin=(body="body")=>`coalesce(json_extract(${body},'$.metadata.authorizationSourceId'),json_extract(${body},'$.sourceRefs[0]'))`
+export const routerOutcomeInspectionIndex = `CREATE INDEX IF NOT EXISTS dynamic_router_schedule_source
+ ON dynamic_sources(${scheduleSourceId()},${scheduleOccurrence()} DESC,id) WHERE ${scheduleSourceId()} IS NOT NULL;
+CREATE INDEX IF NOT EXISTS dynamic_router_schedule_task_origin
+ ON dynamic_tasks(${scheduleTaskOrigin()},id);
+CREATE INDEX IF NOT EXISTS dynamic_router_outcome_pending_decision
  ON dynamic_router_inbox(json_extract(body,'$.state'),json_extract(body,'$.createdAt')) WHERE ${outcomeCandidates};
 CREATE INDEX IF NOT EXISTS dynamic_router_self_check_recent
  ON dynamic_router_inbox(${selfCheckCreatedAt},id) WHERE ${selfCheckRecentCandidate};
@@ -1684,6 +1691,37 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
     if(q.kind==='router.list')return rows('conversations')
     if(q.kind==='router.operator.request'){const event=rows('router_inbox').find(row=>row.conversationId===q.conversationId&&row.kind==='operator.message'&&row.operator?.requestId===q.requestId&&row.operator.actorId===q.actorId);return event?{requestId:q.requestId,eventId:event.id,status:'accepted',webOnly:true}:null}
     if(q.kind==='router.pending-conversations')return [...new Set([...rows('router_inbox').filter(row=>row.state==='pending'&&(row.selfCheck?.readyAt??0)<=Date.now()&&(!row.sharedHold&&!row.deliveryHold||heldSource(row)&&!row.heldReviews?.some(review=>review.handoffId===reviewHoldId(row)))).map(row=>row.conversationId),...rows('conversations').filter(row=>row.phase!=='active').map(row=>row.id)])]
+    if(q.kind==='router.schedule-tasks'){
+      const event=read('router_inbox',required(q.eventId),true)
+      if(q.conversationId!==GLOBAL_ROUTER_SCOPE||event?.conversationId!==q.conversationId
+        ||event.kind!=='router.schedule'||event.state!=='pending'||!event.schedule)fail('ROUTER_SCHEDULE_EVENT_REQUIRED')
+      const limit=q.limit??20,cursor=q.cursor
+      bounded(limit,50)
+      if(cursor!==undefined&&(!cursor||cursor.eventId!==event.id||!Number.isFinite(cursor.occurrence)
+        ||typeof cursor.sourceId!=='string'||!cursor.sourceId||typeof cursor.taskId!=='string'||!cursor.taskId))fail('ROUTER_SCHEDULE_CURSOR_INVALID')
+      const {scheduleId,occurrenceAt}=event.schedule,occurrence=scheduleOccurrence('s.body')
+      // Seek after the immutable sort key, even if the anchor was archived.
+      const seek=cursor?`AND ${occurrence}<=? AND
+        (${occurrence}<? OR (${occurrence}=? AND (s.id,t.id)>(?,?)))`:''
+      const found=db.prepare(`SELECT t.body,t.id AS taskKey,s.id AS sourceKey,${occurrence} AS occurrence
+        FROM dynamic_sources s
+        CROSS JOIN dynamic_tasks t ON ${scheduleTaskOrigin('t.body')}=s.id
+        LEFT JOIN dynamic_router_work_routes r ON r.id=t.id
+        WHERE ${scheduleSourceId('s.body')}=?
+        AND ${occurrence}<julianday(?) ${seek}
+        AND CASE WHEN json_extract(t.body,'$.metadata.routerOwned')=1 THEN json_extract(r.body,'$.conversationId')
+          ELSE coalesce(json_extract(t.body,'$.conversationId'),json_extract(t.body,'$.groupId')) END=?
+        ORDER BY ${occurrence} DESC,s.id,t.id LIMIT ?`)
+        .all(scheduleId,occurrenceAt,...cursor?[cursor.occurrence,cursor.occurrence,cursor.occurrence,cursor.sourceId,cursor.taskId]:[],q.conversationId,limit+1)
+      const tasks=found.slice(0,limit).map(({body})=>{
+        const task=JSON.parse(body),{taskId,title,status,control,drained,updatedAt,requirementRevision,controlRevision,completion,lastDecision}=task
+        const result=completion?.result??lastDecision
+        return {taskId,title:evidenceText(title,256),status,control,drained,updatedAt,requirementRevision,controlRevision,
+          delivered:taskGoalDelivered(task),...result?{result:completionResultView(result)}:{}}
+      })
+      const last=found[limit-1]
+      return {tasks,nextCursor:found.length>limit?{eventId:event.id,occurrence:last.occurrence,sourceId:last.sourceKey,taskId:last.taskKey}:null}
+    }
     if(q.kind==='router.batch-events'){
       required(q.conversationId)
       if(!Array.isArray(q.eventIds)||!q.eventIds.length||q.eventIds.length>30||new Set(q.eventIds).size!==q.eventIds.length)fail('ROUTER_ARGUMENT_INVALID')
