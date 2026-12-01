@@ -408,7 +408,7 @@ for(const contextual of [false,true]) test(contextual?'Router hands off a short 
     tasks:[{taskId:quotedTask,title:'甲发布',objective:'Run fixture A',handoff:'Run fixture A.',requirements:[]}],dependencies:[]})
   }
   if(e.source?.messageId==='ask-about-b'){
-   if(!submitted){submitted=true;return call('resident_task_lookup_async',{operationId:'lookup-named',sourceId:e.sourceId,messageVersion:e.messageVersion,...contextual?{lookupFocus:'乙迁移'}:{}})}
+   if(!submitted){submitted=true;return call('resident_task_lookup_async',{operationId:'lookup-named',sourceId:e.sourceId,messageVersion:e.messageVersion,...contextual?{lookupFocus:'查询 #535 的实现进度'}:{}})}
    const receipt=h.results.findLast(row=>row.name==='resident_task_lookup_async')
    assert.equal(receipt?.result.isError,false,JSON.stringify(receipt))
    lookupId=receipt.result.value.lookupId
@@ -420,7 +420,7 @@ for(const contextual of [false,true]) test(contextual?'Router hands off a short 
  await h.receive(origin);await h.service.whenIdle()
  const original=(await h.query('source.list')).find(s=>s.messageId===origin.messageId)
  assert.deepEqual((await h.query('router.source-current',{conversationId,sourceId:original.sourceId,includeTaskIds:true})).taskIds,[quotedTask])
- await h.store.command({id:'seed-named-task',kind:'task.create',args:{taskId:namedTask,groupId:conversationId,conversationId,ownerActorId:'alice',title:'乙迁移',request:'乙迁移'}})
+ await h.store.command({id:'seed-named-task',kind:'task.create',args:{taskId:namedTask,groupId:conversationId,conversationId,ownerActorId:'alice',title:contextual?'乙迁移工单 #535': '乙迁移',request:'乙迁移'}})
  await h.store.command({id:'pause-named-task',kind:'task.control',args:{taskId:namedTask,control:'paused',expectedControlRevision:1}})
  await eventually(async()=>(await h.query('task.get',{taskId:quotedTask})).status==='completed','quoted task completes')
  await h.service.recover();await h.service.whenIdle()
@@ -432,7 +432,7 @@ for(const contextual of [false,true]) test(contextual?'Router hands off a short 
  const {residentOperationId}=await import('../src/channels/resident-router-business.js')
  const record=await h.query('router.action',{conversationId,operationId:residentOperationId(conversationId,'lookup-named')})
  assert.deepEqual(record.result.lookup.result.snapshots.map(({taskId})=>taskId),[namedTask])
- if(contextual){assert.equal(selection.lookupFocus,'乙迁移');assert.equal(selection.question,'那另一项呢？');assert.equal(record.result.lookup.lookupFocus,'乙迁移')}
+ if(contextual){assert.equal(selection.lookupFocus,'查询 #535 的实现进度');assert.equal(selection.question,'那另一项呢？');assert.equal(record.result.lookup.lookupFocus,'查询 #535 的实现进度')}
  assert.deepEqual(new Set(selection.candidates.map(({taskId})=>taskId)),new Set([quotedTask,namedTask]))
 })
 

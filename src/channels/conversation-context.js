@@ -13,10 +13,15 @@ const taskProjection=`json_object(${columns.map(key=>`'${key}',json_extract(t.bo
 const refs=values=>{if(!Array.isArray(values)||values.some(value=>typeof value!=='string'||!value))fail('ROUTER_CONTEXT_REFERENCE_INVALID');return JSON.stringify([...new Set(values)])}
 
 /** Current SQLite projections never create a second ledger. */
-export function queryTaskIndex(db,{conversationId,sourceIds=[],taskIds=[],includeRecentTerminal=false,...page},{dependenciesReady}={}){
+export function queryTaskIndex(db,{conversationId,sourceIds=[],taskIds=[],includeRecentTerminal=false,keywords=[],...page},{dependenciesReady}={}){
  const {offset,limit}=checkedPage(page),sources=refs(sourceIds),tasks=refs(taskIds)
- const where=`coalesce((SELECT json_extract(r.body,'$.conversationId') FROM dynamic_router_work_routes r WHERE r.id=t.id),json_extract(t.body,'$.groupId'))=? AND ((json_extract(t.body,'$.archivedAt') IS NULL AND (? OR json_extract(t.body,'$.status') NOT IN (${terminal.map(()=>'?').join(',')}))) OR t.id IN (SELECT value FROM json_each(?)) OR EXISTS (SELECT 1 FROM dynamic_source_links l WHERE json_extract(l.body,'$.conversationId')=? AND json_extract(l.body,'$.taskId')=t.id AND json_extract(l.body,'$.sourceId') IN (SELECT value FROM json_each(?))))`
+ let where=`coalesce((SELECT json_extract(r.body,'$.conversationId') FROM dynamic_router_work_routes r WHERE r.id=t.id),json_extract(t.body,'$.groupId'))=? AND ((json_extract(t.body,'$.archivedAt') IS NULL AND (? OR json_extract(t.body,'$.status') NOT IN (${terminal.map(()=>'?').join(',')}))) OR t.id IN (SELECT value FROM json_each(?)) OR EXISTS (SELECT 1 FROM dynamic_source_links l WHERE json_extract(l.body,'$.conversationId')=? AND json_extract(l.body,'$.taskId')=t.id AND json_extract(l.body,'$.sourceId') IN (SELECT value FROM json_each(?))))`
  const args=[conversationId,includeRecentTerminal===true?1:0,...terminal,tasks,conversationId,sources]
+ if(keywords.length){
+  if(!Array.isArray(keywords)||keywords.length>12||keywords.some(k=>typeof k!=='string'||!k.trim()||k.length>160))fail('ROUTER_CONTEXT_REFERENCE_INVALID')
+  where+=` AND EXISTS (SELECT 1 FROM json_each(?) k WHERE instr(lower(t.id||' '||coalesce(json_extract(t.body,'$.title'),'')||' '||coalesce(json_extract(t.body,'$.objective'),'')),lower(k.value))>0)`
+  args.push(JSON.stringify(keywords))
+ }
  const table='(SELECT id,body FROM dynamic_tasks UNION ALL SELECT id,body FROM dynamic_archived_tasks)'
  const total=db.prepare(`SELECT count(*) AS n FROM ${table} t WHERE ${where}`).get(...args).n
  const rows=db.prepare(`SELECT ${taskProjection} AS projection FROM ${table} t WHERE ${where} ORDER BY json_extract(t.body,'$.updatedAt') DESC,t.id LIMIT ? OFFSET ?`).all(...args,limit,offset)
