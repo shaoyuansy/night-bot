@@ -1,5 +1,5 @@
 import {GLOBAL_ROUTER_SCOPE,GLOBAL_ROUTER_SESSION} from './router-identity.js'
-import {ROUTER_SELF_CHECK_INTERVAL,ROUTER_SELF_CHECK_CLOCK,selfCheckEvent,selfCheckIdleCandidate,selfCheckTaskScope,STANDALONE_SELF_CHECK_SCOPE} from './router-self-check.js'
+import {ROUTER_SELF_CHECK_INTERVAL,ROUTER_SELF_CHECK_CLOCK,selfCheckEvent,selfCheckReviewCandidate,selfCheckIdleCandidate,taskGoalDelivered,selfCheckTaskScope,STANDALONE_SELF_CHECK_SCOPE} from './router-self-check.js'
 import {collaborationKey,peerRoles,peerAvailable} from '../tasks/peer-work.js'
 import {bindTaskMilestone,taskMilestonePending} from '../tasks/milestone-notification.js'
 import {triageHandoff,routerTriageConclusion} from './triage-conclusion.js'
@@ -33,8 +33,22 @@ export const routerPendingQueueIndex = `CREATE INDEX IF NOT EXISTS dynamic_route
 // 以派生索引筛出还需要核对的行，不为巡检解码整份 Router 历史。
 const outcomeCandidates = `json_extract(body,'$.trackOutcome')=1 AND json_extract(body,'$.suppressChannelOutcome') IS NOT 1
  AND (json_extract(body,'$.state')='pending' OR json_extract(body,'$.state')='consumed' AND (json_extract(body,'$.outcomeDisposition.kind')='not-reported' OR json_extract(body,'$.reuseDecisionPending')=1))`
+const selfCheckPageSize=200
+const selfCheckCreatedAt="json_extract(body,'$.createdAt')"
+const selfCheckRecentCandidate=`json_extract(body,'$.state') IN ('pending','consumed')
+  AND json_extract(body,'$.kind') IN ('source.message','task.completed','task.blocked')`
+const selfCheckWorkCandidate=`json_extract(body,'$.control') IN ('active','paused')
+  AND coalesce(json_extract(body,'$.archivedAt'),'')=''
+  AND (json_extract(body,'$.status')='active' OR
+    (json_extract(body,'$.status')='completed' AND coalesce(json_extract(body,'$.completion.goalDeliveredAt'),'')=''))`
 export const routerOutcomeInspectionIndex = `CREATE INDEX IF NOT EXISTS dynamic_router_outcome_pending_decision
  ON dynamic_router_inbox(json_extract(body,'$.state'),json_extract(body,'$.createdAt')) WHERE ${outcomeCandidates};
+CREATE INDEX IF NOT EXISTS dynamic_router_self_check_recent
+ ON dynamic_router_inbox(${selfCheckCreatedAt},id) WHERE ${selfCheckRecentCandidate};
+CREATE INDEX IF NOT EXISTS dynamic_router_self_check_scope_recent
+ ON dynamic_router_inbox(json_extract(body,'$.conversationId'),${selfCheckCreatedAt} DESC,id) WHERE ${selfCheckRecentCandidate};
+CREATE INDEX IF NOT EXISTS dynamic_task_self_check_candidate
+ ON dynamic_tasks(id) WHERE ${selfCheckWorkCandidate};
 CREATE INDEX IF NOT EXISTS dynamic_router_cross_channel_effect
  ON dynamic_notifications(json_extract(body,'$.payload.crossChannelRequest.effectId')) WHERE json_extract(body,'$.kind')='cross-channel-reply';
 CREATE TABLE IF NOT EXISTS dynamic_reuse_audiences(id TEXT PRIMARY KEY,body TEXT NOT NULL CHECK(json_valid(body)));
@@ -579,29 +593,68 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
     saveTask(current)
     return result
   }
+  function* selfCheckWorkPages(){
+    const page=db.prepare(`SELECT id,body FROM dynamic_tasks WHERE ${selfCheckWorkCandidate}
+      AND id>? ORDER BY id LIMIT ?`)
+    let afterId=''
+    for(;;){
+      const rows=page.all(afterId,selfCheckPageSize)
+      yield rows
+      if(rows.length<selfCheckPageSize)return
+      afterId=rows.at(-1).id
+    }
+  }
+  function* selfCheckRecentPages(since,until){
+    const page=db.prepare(`SELECT id,${selfCheckCreatedAt} AS createdAt,json_extract(body,'$.conversationId') AS conversationId
+      FROM dynamic_router_inbox WHERE ${selfCheckRecentCandidate}
+      AND ${selfCheckCreatedAt}>=? AND ${selfCheckCreatedAt}<=?
+      AND (${selfCheckCreatedAt},id)>(?,?)
+      ORDER BY ${selfCheckCreatedAt},id LIMIT ?`)
+    let afterTime=since,afterId=''
+    for(;;){
+      const rows=page.all(since,until,afterTime,afterId,selfCheckPageSize)
+      yield rows
+      if(rows.length<selfCheckPageSize)return
+      const last=rows.at(-1);afterTime=last.createdAt;afterId=last.id
+    }
+  }
+  function selfCheckClock() {
+    const clock=read('router_upgrade_audit',ROUTER_SELF_CHECK_CLOCK,true)
+    // Unversioned cadence rows predate the one-hour interval.
+    if(!clock||clock.intervalMs===ROUTER_SELF_CHECK_INTERVAL)return clock??null
+    return {...clock,nextAt:(clock.lastOccurrenceAt??clock.nextAt-2*60*60*1000)+ROUTER_SELF_CHECK_INTERVAL}
+  }
   function command(kind, a, commandId) {
     if(kind==='router.self-check.tick'){
       if(!Number.isSafeInteger(a.now)||a.now<0)fail('ROUTER_SELF_CHECK_CLOCK')
-      const prior=read('router_upgrade_audit',ROUTER_SELF_CHECK_CLOCK,true)
-      if(prior&&a.now<prior.nextAt)return changed({nextAt:prior.nextAt,conversations:[],lastOccurrenceAt:prior.lastOccurrenceAt})
+      const prior=selfCheckClock()
+      if(prior&&a.now<prior.nextAt)return changed({nextAt:prior.nextAt,conversations:[],...prior.lastOccurrenceAt!==undefined?{lastOccurrenceAt:prior.lastOccurrenceAt}:{}})
       const inspected=all('dynamic_router_inbox',"WHERE json_extract(body,'$.state')='pending' AND json_extract(body,'$.kind')='task.inspection'")
       for(const taskId of new Set(inspected.map(row=>row.taskId))){
         const task=read('tasks',taskId,true)
         if(task)settleResolvedInspections(task)
       }
       const nextAt=a.now+ROUTER_SELF_CHECK_INTERVAL
-      write('router_upgrade_audit',{id:ROUTER_SELF_CHECK_CLOCK,nextAt,...prior?{lastOccurrenceAt:a.now}:{}})
+      write('router_upgrade_audit',{id:ROUTER_SELF_CHECK_CLOCK,nextAt,intervalMs:ROUTER_SELF_CHECK_INTERVAL,...prior?{lastOccurrenceAt:a.now}:{}})
       if(!prior)return changed({nextAt,conversations:[]})
       const scoped=new Map()
-      for(const task of rows('tasks')){
+      for(const page of selfCheckWorkPages())for(const row of page){
+        const task=JSON.parse(row.body)
+        if(!selfCheckReviewCandidate(task))continue
         const scope=selfScope(task)
-        if(!scope||task.archivedAt||task.archiveRestoreHold||task.archiveRestore?.reviewRequired||!selfCheckIdleCandidate(task,a.now)||!dependenciesReady(task)||taskMilestonePending(task,id=>read('notifications',id,true)))continue
+        if(!scope)continue
         if(!scoped.has(scope))scoped.set(scope,[])
         scoped.get(scope).push(task.taskId)
       }
+      const since=new Date(a.now-ROUTER_SELF_CHECK_INTERVAL).toISOString()
+      const until=new Date(a.now).toISOString()
+      // Recent ingress/outcome activity also gets reviewed when no Work is open.
+      for(const page of selfCheckRecentPages(since,until))for(const {conversationId} of page){
+        if(conversationId&&!scoped.has(conversationId))scoped.set(conversationId,[])
+      }
       for(const [id,taskIds]of scoped){
-        for(let start=0;start<taskIds.length;start+=24)enqueue(id,'self-check:'+hash([prior.nextAt,start]),
-          {kind:'router.self-check',selfCheck:{occurrenceAt:new Date(a.now).toISOString(),taskIds:taskIds.slice(start,start+24)}})
+        enqueue(id,'self-check:'+hash([prior.nextAt,0]),
+          {kind:'router.self-check',selfCheck:{occurrenceAt:until,activitySince:since,taskIds}})
       }
       // Retry a genuinely missed completion through the normal outcome path, once.
       // Frozen notices already belong to the delivery worker, even if not yet delivered.
@@ -623,6 +676,30 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
         scoped.set(STANDALONE_SELF_CHECK_SCOPE,[])
       }
       return changed({nextAt,lastOccurrenceAt:a.now,conversations:[...scoped.keys()]})
+    }
+
+    if(kind==='router.task-delivered'){
+      conversationOf(a)
+      return operation(a,()=>{
+        const task=read('tasks',required(a.taskId),true),row=read('router_inbox',required(a.eventId),true)
+        const event=row?.taskEventId&&readEvent(row.taskEventId)
+        const snap=row?.kind==='router.self-check.completed'&&row.lookupResult?.state==='completed'
+          &&row.lookupResult.snapshots?.find(item=>item.taskId===a.taskId)
+        const fromReview=task&&snap&&selfScope(task)===a.conversationId
+          &&['requirementRevision','controlRevision','contextRevision','leaseEpoch','runSequence'].every(key=>(task[key]??0)===snap[key])
+          &&snap.status==='completed'
+        if(!task||task.status!=='completed'||!task.completion||!task.drained||task.control!=='active'||task.archivedAt
+          ||task.archiveRestoreHold||task.archiveRestore?.reviewRequired||row?.conversationId!==a.conversationId
+          ||row.state!=='pending'||row.sharedHold||row.deliveryHold
+          ||!(fromReview||event?.kind==='task.completed'&&outcomeBinding(task,event,a.conversationId)))
+          fail('ROUTER_TASK_DELIVERY_STALE')
+        // Only Router judges whether the objective was met. This is not a channel receipt.
+        if(!taskGoalDelivered(task)){
+          task.completion.goalDeliveredAt=new Date().toISOString()
+          saveTask(task)
+        }
+        return changed({task})
+      })
     }
 
     if(kind==='router.self-check.continue'){
@@ -655,13 +732,16 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
           ||!latest(source)||source.retracted||source.authorizationRevoked
           ||source.triageHold||source.archiveRestoreHold))fail('ROUTER_SELF_CHECK_CONTINUATION_SCOPE')
         const pendingWakes=db.prepare("SELECT body FROM dynamic_wakes WHERE json_extract(body,'$.taskId')=?").all(task.taskId).map(row=>JSON.parse(row.body))
-        if(a.kind!=='resume'||!selfCheckIdleCandidate(task)||!dependenciesReady(task)||blockers(task.taskId).operations.length
+        const reopening=!incident&&a.kind==='reopen'&&a.sameGoal===true&&task.status==='completed'
+          &&task.control==='active'&&task.drained&&!!task.completion&&!taskGoalDelivered(task)
+        if(!(reopening||a.kind==='resume'&&selfCheckIdleCandidate(task))||!dependenciesReady(task)||blockers(task.taskId).operations.length
           ||!incident&&pendingWakes.some(wake=>wake.state!=='acked'||((task.lastDecision?.at??'')<=wake.createdAt
             &&wake.kind==='task.peer.park-permit'&&wake.payload?.senderLease===task.leaseEpoch))
           ||taskMilestonePending(task,id=>read('notifications',id,true)))fail('ROUTER_TASK_RESUME_NOT_QUIESCENT')
         const resumeKey=hash([task.requirementRevision,task.contextRevision??0])
         if(!incident&&task.selfCheckResumeKey===resumeKey)fail('ROUTER_SELF_CHECK_ALREADY_RESUMED')
         const args={taskId:task.taskId,expectedRequirementRevision:a.expectedRequirementRevision,expectedControlRevision:a.expectedControlRevision,operationId:a.operationId}
+        if(reopening)return reduce('task.reopen',{...args,sameGoal:true},commandId,{routerScheduling:true})
         if(incident)return reduce('task.control',{...args,control:'active'},commandId,{routerScheduling:true})
         // Resume the same authorized goal, without rewriting control revisions or
         // invalidating accepted dependency evidence.
@@ -686,7 +766,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
         return operation(a,()=>{
           const event=read('router_inbox',a.selfCheckEventId,true)
           if(event?.kind!=='router.self-check'||event.conversationId!==a.conversationId||event.state!=='pending'||event.sharedHold
-            ||!Array.isArray(a.taskIds)||!a.taskIds.length||a.taskIds.length>3||new Set(a.taskIds).size!==a.taskIds.length
+            ||!Array.isArray(a.taskIds)||!a.taskIds.length||new Set(a.taskIds).size!==a.taskIds.length
             ||a.taskIds.some(id=>!event.selfCheck.taskIds.includes(id)||selfScope(read('tasks',id,true))!==a.conversationId))fail('ROUTER_SELF_CHECK_SCOPE')
           const id='router-action:'+hash([a.conversationId,a.operationId])
           return changed({lookup:{id,conversationId:a.conversationId,taskIds:a.taskIds,selfCheckEventId:event.id,state:'pending',
@@ -725,7 +805,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
         lookup.diagnostics=a.diagnostics.map(({stage,code})=>({stage,code}))
       }
       if(a.status==='completed'&&fresh){
-        if(typeof a.summary!=='string'||!a.summary.trim()||a.summary.length>4000||!Array.isArray(a.limitations)||a.limitations.length>4||a.limitations.some(text=>typeof text!=='string'||text.length>300)||!Array.isArray(a.snapshots)||a.snapshots.length>3||lookup.taskIds.length>0&&a.snapshots.length!==lookup.taskIds.length||new Set(a.snapshots.map(row=>row.taskId)).size!==a.snapshots.length)fail('ROUTER_LOOKUP_RESULT_INVALID')
+        if(typeof a.summary!=='string'||!a.summary.trim()||a.summary.length>4000||!Array.isArray(a.limitations)||a.limitations.length>4||a.limitations.some(text=>typeof text!=='string'||text.length>300)||!Array.isArray(a.snapshots)||(!lookup.selfCheckEventId&&a.snapshots.length>3)||lookup.taskIds.length>0&&a.snapshots.length!==lookup.taskIds.length||new Set(a.snapshots.map(row=>row.taskId)).size!==a.snapshots.length)fail('ROUTER_LOOKUP_RESULT_INVALID')
         for(const snap of a.snapshots){const task=read('tasks',snap.taskId,true);if(lookup.taskIds.length>0&&!lookup.taskIds.includes(snap.taskId)||!task||(lookup.selfCheckEventId?selfScope(task):taskScope(task))!==a.conversationId)fail('ROUTER_LOOKUP_SCOPE');if(task.requirementRevision!==snap.requirementRevision||task.controlRevision!==snap.controlRevision||(task.contextRevision??0)!==snap.contextRevision||(task.runSequence??0)!==snap.runSequence||task.status!==snap.status||(task.leaseEpoch??0)!==snap.leaseEpoch)lookup.state='stale'}
         if(lookup.state==='completed')lookup.result={summary:a.summary,limitations:a.limitations,snapshots:a.snapshots}
       }
@@ -927,7 +1007,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
         const task=read('tasks',required(check.taskId),true),member=a.tasks[0]
         if(!selfCheckEvent(event)||event.conversationId!==a.conversationId||event.state!=='pending'||event.sharedHold||event.deliveryHold
           ||!event.selfCheck.taskIds.includes(check.taskId)||selfScope(task)!==a.conversationId||task.archivedAt||task.archiveRestoreHold||task.archiveRestore?.reviewRequired
-          ||task.control!=='active'||!(task.status==='active'||task.status==='completed'&&task.completion?.result?.action==='blocked')
+          ||task.control!=='active'||!selfCheckReviewCandidate(task)
           ||task.requirementRevision!==check.expectedRequirementRevision||task.controlRevision!==check.expectedControlRevision
           ||outcomeOriginId(task)!==source.sourceId||!task.sourceRefs.includes(source.sourceId)||task.ownerActorId!==source.actorId
           ||source.retracted||source.channel==='internal'||standalone&&source.channel!=='web'
@@ -1325,7 +1405,27 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
     if(q.kind==='triage.pending')return rows('triage').filter(row=>row.state==='pending'&&(!q.conversationId||row.conversationId===q.conversationId)).map(row=>read('sources',row.sourceId)).filter(row=>!row.routed&&!row.authorizationRevoked&&!row.triageHold&&!row.archiveRestoreHold&&latest(row)).slice(0,bounded(q.limit))
     if(q.kind==='router.upgrade-held')return {sources:rows('sources').filter(row=>row.triageHold&&(!q.conversationId||row.groupId===q.conversationId)),audit:rows('router_upgrade_audit').filter(row=>!q.conversationId||row.conversationId===q.conversationId)}
     if(q.kind==='router.source-status')return {triage:read('triage',`triage:${q.sourceId}`,true),event:rows('router_inbox').find(row=>row.sourceId===q.sourceId)??null}
-    if(q.kind==='router.self-check.clock')return read('router_upgrade_audit',ROUTER_SELF_CHECK_CLOCK,true)??null
+    if(q.kind==='router.self-check.clock')return selfCheckClock()
+    if(q.kind==='router.self-check.activity'){
+      const check=read('router_inbox',required(q.eventId),true)
+      if(check?.kind!=='router.self-check'||check.conversationId!==q.conversationId||check.state!=='pending'
+        ||!check.selfCheck.activitySince)return []
+      return all('dynamic_router_inbox',`WHERE json_extract(body,'$.conversationId')=?
+        AND json_extract(body,'$.createdAt')>=? AND json_extract(body,'$.createdAt')<=? AND id<>?
+        AND ${selfCheckRecentCandidate}
+        ORDER BY ${selfCheckCreatedAt} DESC,id LIMIT 16`,
+      [q.conversationId,check.selfCheck.activitySince,check.selfCheck.occurrenceAt,check.id]).map(row=>{
+        const source=row.sourceId&&read('sources',row.sourceId,true)
+        if(source&&(source.retracted||source.authorizationRevoked||source.archiveRestoreHold||source.triageHold||!latest(source)))return null
+        const links=source?sourceLinks.all(q.conversationId,source.sourceId,row.messageVersion).map(item=>JSON.parse(item.body).taskId):[]
+        const event=row.taskEventId&&readEvent(row.taskEventId),result=event&&row.trackOutcome?outcomeDisposition(row,event):null
+        return {kind:row.kind,state:row.state,at:row.createdAt,...source?{sourceId:source.sourceId,
+          messageVersion:row.messageVersion,disposition:row.noTaskDisposition?.outcome??null,taskIds:[...new Set(links)]}: {},
+          ...row.taskId?{taskId:row.taskId}:{},...result?{outcome:result.kind,
+            ...result.notificationId?{deliveryState:read('notifications',result.notificationId,true)?.state??null}:{}}:{}}
+      }).filter(Boolean)
+    }
+
     if(q.kind==='router.daily-review.completion'){
       const commandId=required(q.commandId),event=readEvent('task-completed:'+commandId)
       const task=read('receipts',commandId,true)?.result?.task,current=read('tasks',q.taskId,true)

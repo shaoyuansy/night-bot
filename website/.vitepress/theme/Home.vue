@@ -11,7 +11,7 @@ const capabilities = [
   { icon: 'time', label: '定时', title: '定时任务', text: '可以让 Bot 明早提醒一次，也可以每隔十分钟核查。要通知谁，直接写在定时任务里。', link: workGuide, action: '怎么设定时任务' },
   { icon: 'memory', label: '记忆', title: '记忆', text: '记住下次用得上的约定和经验。只有 hot 条目自动带入对话；记错了可以直接改。', link: workGuide, action: '记忆怎么用' },
   { icon: 'skill', label: 'Skills', title: 'Skills', text: '把排查日志这类常做的事写成可复用的步骤。可用自带的 Skills，也可以自己写或让 Bot 更新。', link: workGuide, action: '技能怎么用' },
-  { icon: 'evolution', label: '自进化', title: '自进化', text: 'Router 每两小时自检。确实踩了坑、找到更好的做法，才补记忆或更新 Skill。', link: github + '/blob/main/docs/SELF-EVOLUTION.md', action: '复盘怎么做', external: true }
+  { icon: 'evolution', label: '自进化', title: '自进化', text: 'Router 每小时自检推进任务，每日复盘再整理记忆和 Skills。', link: github + '/blob/main/docs/SELF-EVOLUTION.md', action: '复盘怎么做', external: true }
 ]
 const comparisons = [
   { name: 'Night Bot', href: guide('usage'), use: '让自己的 Bot 接任务', notes: '一个 Router 接所有渠道。执行会话可以分工，结果由 Router 回报。按周期复盘可复用的经验。' },
@@ -63,7 +63,7 @@ const faq = [
     <section class="nb-story" aria-labelledby="story-title">
       <div class="nb-story-copy">
         <h2 id="story-title">复盘任务，<br>完成自进化。</h2>
-        <p>Bot 每两小时自检。发现任务走了弯路，才把验证过、下次能用的办法记下来；顺利做完的任务不用硬凑一条经验。</p>
+        <p>Bot 每小时自检推进任务。每日复盘发现任务走了弯路，才把验证过、下次能用的办法记下来；顺利做完的任务不用硬凑一条经验。</p>
         <a class="nb-text-link" :href="github + '/blob/main/docs/SELF-EVOLUTION.md'">看复盘怎么做 <HomeIcon name="external" /></a>
       </div>
       <figure class="nb-demo">

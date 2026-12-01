@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { RiArrowDownSLine } from '@remixicon/react';
 import { ApiError, type Chat, type Task } from '../api';
 import { Button, EmptyState } from './BoardPrimitives';
-import { Loading, Notice, Status, Markdown } from './Shared';
+import { Loading, Notice, Status, TaskStatus, Markdown } from './Shared';
 import { ExecutionHistory } from './ExecutionHistory';
 import { useResource, textOf, dateTime } from '../hooks';
 
@@ -27,7 +27,7 @@ function ChatExecutionGroup({ endpoint, taskId, metadata }: { endpoint: string; 
       <span className="chat-execution-label"><strong>{taskId ? (task?.title || visibleMetadata?.title || (revoked || denied ? '任务暂不可读' : '任务名称未记录')) : '会话安排记录'}</strong>
         {taskId && <span className="chat-execution-meta">{(task?.updatedAt || visibleMetadata?.updatedAt) ? `更新于 ${dateTime(task?.updatedAt || visibleMetadata?.updatedAt)}` : '更新时间未记录'}</span>}
       </span>
-      {taskId && (task?.state || visibleMetadata?.state) && <Status value={task?.state || visibleMetadata?.state} />}
+      {taskId && (task?.state || visibleMetadata?.state) && <TaskStatus value={task?.state || visibleMetadata?.state} />}
       <span className="chat-execution-toggle">{open ? '收起' : '查看'}</span>
     </summary>
     {open && <>
@@ -35,7 +35,7 @@ function ChatExecutionGroup({ endpoint, taskId, metadata }: { endpoint: string; 
         {summary.error && <Notice error={summary.error} stale={!!task} onRetry={summary.refresh} />}
         {task ? <>
           <div className="execution-task-heading"><a href={`#/tasks/${encodeURIComponent(taskId)}`}>打开任务详情</a></div>
-          {textOf(task.result) ? <div className="execution-task-result"><strong>{task.state === 'completed' ? '处理结果' : '当前反馈'}</strong><Markdown text={textOf(task.result)} /></div> : <p className="muted">{task.state === 'running' ? '任务正在执行，尚未提交处理结果。' : '尚无已提交的处理结果。'}</p>}
+          {textOf(task.result) ? <div className="execution-task-result"><strong>{['completed','delivered'].includes(task.state) ? '处理结果' : '当前反馈'}</strong><Markdown text={textOf(task.result)} /></div> : <p className="muted">{task.state === 'running' ? '任务正在执行，尚未提交处理结果。' : '尚无已提交的处理结果。'}</p>}
           {question && <div className="execution-task-blockers"><strong>需要补充</strong><Markdown text={question}/></div>}
           {limitations.length > 0 && <details><summary>结果限制</summary><ul>{limitations.map((value,index)=><li key={index}>{value}</li>)}</ul></details>}
           {task.blockers?.length ? <div className="execution-task-blockers"><strong>等待处理</strong>{task.blockers.map(row=><p key={row.kind+row.id}>{row.title}{row.status && <Status value={row.status}/>}</p>)}</div> : null}

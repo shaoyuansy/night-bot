@@ -3,7 +3,7 @@ import {ApiError} from '../api';
 import { RiArrowRightSLine, RiCheckboxCircleLine, RiLoader4Line } from '@remixicon/react';
 import type { Overview, Page, Task } from '../api';
 import { dateTime, useResource } from '../hooks';
-import { Loading, Notice, Status } from './Shared';
+import { Loading, Notice, TaskStatus } from './Shared';
 import '../styles/activity-panel.css';
 import {ContextWindow,type ContextWindowSnapshot} from './ContextWindow';
 
@@ -11,7 +11,7 @@ function TaskRow({task}: {task: Task}) {
   const title = task.title || task.objective || '未命名任务';
   const updated = task.updatedAt || task.createdAt;
   return <a className="rail-task" href={`#/tasks/${encodeURIComponent(task.taskId)}`} title={title}>
-    <div className="rail-task-copy"><strong>{title}</strong><div className="rail-task-meta"><Status value={task.state} /><time title={dateTime(updated, false, true)}>{dateTime(updated)}</time></div></div>
+    <div className="rail-task-copy"><strong>{title}</strong><div className="rail-task-meta"><TaskStatus value={task.state} /><time title={dateTime(updated, false, true)}>{dateTime(updated)}</time></div></div>
     <RiArrowRightSLine className="rail-task-arrow" size={16} aria-hidden="true" />
   </a>;
 }

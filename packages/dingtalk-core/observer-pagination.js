@@ -10,7 +10,7 @@ const error = code => Object.assign(new Error(code), { code })
 const executionState = (indexed, filter) => `EXISTS(SELECT 1 FROM ${indexed?'observer_execution_index e':'dynamic_executions e'} WHERE ${indexed?'e.task_id':"json_extract(e.body,'$.taskId')"}=t.id AND (${filter(indexed?'e.state':"json_extract(e.body,'$.status')",indexed?'e.drained':"json_extract(e.body,'$.drained')")}))`
 const currentExecution = field => ['requirementRevision','controlRevision','contextRevision','leaseEpoch'].map(key=>`coalesce(json_extract(t.body,'$.${field}.${key}'),0)=coalesce(json_extract(t.body,'$.${key}'),0)`).join(' AND ')
 const taskState = indexed => `CASE
- WHEN json_extract(t.body,'$.status')='completed' THEN 'completed'
+ WHEN json_extract(t.body,'$.status')='completed' THEN CASE WHEN json_type(t.body,'$.completion.goalDeliveredAt')='text' THEN 'delivered' ELSE 'completed' END
  WHEN json_extract(t.body,'$.status')='cancelled' OR json_extract(t.body,'$.control')='cancelled' THEN 'cancelled'
  WHEN json_extract(t.body,'$.control')='paused' THEN 'paused'
  WHEN json_extract(t.body,'$.sessionFailure.code')='TASK_SESSION_DRAIN_FAILED' OR json_extract(t.body,'$.recovering')=1 THEN 'interrupted'
@@ -52,7 +52,7 @@ function migrateExecutionControl(db) {
 export function installObserverArchivePagination(db) {
  if (!tableExists(db,'observer_task_index') || !tableExists(db,'dynamic_archived_tasks') || !tableExists(db,'dynamic_archived_executions')) return false
  const indexed=hasExecutionControl(db), installed=db.prepare("SELECT sql FROM sqlite_master WHERE type='trigger' AND name='observer_archived_execution_delete'").get(), active=db.prepare("SELECT sql FROM sqlite_master WHERE type='trigger' AND name='observer_task_delete'").get()
- if(installed&&installed.sql.includes('e.drained')===indexed&&installed.sql.includes('$.interruption')&&active?.sql.includes('dynamic_archived_tasks'))return true
+ if(installed&&installed.sql.includes('e.drained')===indexed&&installed.sql.includes('$.interruption')&&installed.sql.includes('$.completion.goalDeliveredAt')&&active?.sql.includes('dynamic_archived_tasks'))return true
  const taskRows = id => [ ['dynamic_tasks',`WHERE t.id=${id}`], ['dynamic_archived_tasks',`WHERE t.id=${id} AND NOT EXISTS(SELECT 1 FROM dynamic_tasks live WHERE live.id=t.id)`] ]
  const reconcileTask = id => `DELETE FROM observer_task_index WHERE id=${id} AND NOT EXISTS(SELECT 1 FROM dynamic_tasks WHERE id=${id}) AND NOT EXISTS(SELECT 1 FROM dynamic_archived_tasks WHERE id=${id});`+taskRows(id).map(([table,where])=>refreshTask(where,table,indexed)).join('')
  const reconcileRefs = id => `DELETE FROM observer_task_topics WHERE task_id=${id}; DELETE FROM observer_human_index WHERE task_id=${id};`+taskRows(id).map(([table,where])=>`

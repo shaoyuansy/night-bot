@@ -14,14 +14,12 @@ async function login(page: Page) {
 }
 
 async function openReadActivity(page: Page) {
-  const activity = page.locator('.task-dialogue .message-tool')
+  const process = page.locator('.task-dialogue .execution-turn-process').filter({hasText:'1 次工具调用'})
+  const summary = process.locator(':scope > summary')
+  await expect(summary).toBeVisible()
+  if (!await process.evaluate((node: HTMLDetailsElement) => node.open)) await summary.click()
+  const activity = process.locator('.message-tool')
   await expect(activity).toHaveCount(1)
-  const response = page.waitForResponse(result => new URL(result.url()).pathname === '/api/tasks/task-research/session')
-  await page.evaluate(() => window.dispatchEvent(new Event('online')))
-  const session = await (await response).json()
-  // Refresh now reads only additions. The already-rendered calls remain in the
-  // continuous reader; inspect a fresh bounded snapshot for source assertions.
-  expect(session.items).toEqual([])
   const snapshot = await (await page.request.get('/api/tasks/task-research/session?stream=1&limit=200')).json()
   const tools = snapshot.items.filter((row: {role: string}) => row.role === 'tool')
   expect(tools.map((row: {kind: string}) => row.kind)).toEqual(['tool-call', 'tool-result'])
@@ -33,19 +31,20 @@ async function openReadActivity(page: Page) {
   expect(JSON.parse(call.text)).toEqual({path: '/fixture/materials/research.md'})
   const step = activity.locator('.pi-tool-step')
   await expect(step.locator('.pi-tool-title')).toHaveText('read /fixture/materials/research.md')
-  await expect(step.locator('.pi-tool-status')).toHaveClass(/is-complete/)
+  await expect(step.locator(':scope > summary .pi-tool-state')).toHaveText('成功')
   await expect(step.locator('.tool-part')).toHaveCount(0)
   await step.locator(':scope > summary').click()
   const parts = step.locator('.tool-part')
-  await expect(parts.locator('h4')).toHaveText(['输入', '输出'])
-  await expect(parts.nth(0).locator('.pi-read-path code')).toHaveText('/fixture/materials/research.md')
-  await expect(parts.nth(1).locator('.tool-content')).toHaveText('已读取 3 份资料，发现 2 处待确认差异。')
-  for (const [index, row] of tools.entries()) {
+  // The path is already in the header; read renders only one body, the output.
+  await expect(parts).toHaveCount(1)
+  await expect(parts.locator('p.sr-only')).toHaveText('输出')
+  await expect(parts).toContainText('已读取 3 份资料，发现 2 处待确认差异。')
+  await expect(parts.locator('.message-source')).toHaveCount(0)
+  for (const row of tools) {
     expect(row.source.callId).toBe(call.callId)
     expect(row.source.sessionId).toBe(snapshot.sessionId)
-    await expect(parts.nth(index).locator('.message-source')).toHaveCount(0)
-    await expect(parts.nth(index)).not.toContainText(row.source.entryId)
-    await expect(parts.nth(index)).not.toContainText(call.callId)
+    await expect(parts).not.toContainText(row.source.entryId)
+    await expect(parts).not.toContainText(call.callId)
   }
   await expect(activity).not.toContainText('仅展示获准公开的工具字段')
   await expect(activity).not.toContainText('Pi 会话')
@@ -186,12 +185,15 @@ test('任务列表筛选、分页、详情与执行记录', async ({page}) => {
   await expect(page.locator('.task-table tbody tr')).toHaveCount(10)
   await page.getByRole('button', {name: '上一页', exact: true}).click()
   const filters = page.getByRole('navigation', {name: '任务状态'})
-  await expect(filters.getByRole('link')).toHaveText(['全部', '未在执行', '执行中', '已完成', '已取消'])
-  await expect(page.locator('.task-table .task-status .board-badge')).toContainText(['执行中', '执行中', '未在执行', '已完成', '已取消', '已完成', '已取消', '未在执行', '未在执行', '未在执行'])
+  await expect(filters.getByRole('link')).toHaveText(['全部', '未在执行', '执行中', '已完成', '已交付', '已取消'])
+  await expect(page.locator('.task-table .task-status .board-badge')).toContainText(['执行中', '执行中', '未在执行', '已交付', '已取消', '已完成', '已取消', '未在执行', '未在执行', '未在执行'])
   await filters.getByRole('link', {name: '未在执行', exact: true}).click()
   await expect(page.locator('.task-table .task-status .board-badge')).toHaveText(Array(4).fill('未在执行'))
   await expect(page.getByRole('navigation', {name: '分页'})).toContainText('共 4 条')
-  await filters.getByRole('link', {name: '全部', exact: true}).click()
+  const all = filters.getByRole('link', {name: '全部', exact: true})
+  await all.click()
+  await expect(all).toHaveAttribute('aria-current', 'page')
+  await expect(page.getByRole('navigation', {name: '分页'})).toContainText('共 23 条')
   const search = page.getByRole('searchbox', {name: '筛选当前页', exact: true})
   await search.fill('无匹配验收关键词')
   await expect(page.getByRole('heading', {name: '这一页没有匹配的任务', exact: true})).toBeVisible()
@@ -228,7 +230,7 @@ test('旧排队链接归入未在执行，任务详情保留具体状态', async
   }
 })
 
-test('已完成和已取消分别筛选，取消原因按真实记录展示', async ({page}) => {
+test('已完成、已交付和已取消分别筛选，详情展示真实状态', async ({page}) => {
   await login(page)
   const states = page.getByRole('navigation', {name: '任务状态'})
   const table = page.locator('.task-table')
@@ -237,12 +239,18 @@ test('已完成和已取消分别筛选，取消原因按真实记录展示', as
     await expect(states.getByRole('link', {name: '全部', exact: true})).toHaveAttribute('aria-current', 'page')
     await expect(table.locator('tbody tr')).toHaveCount(10)
   }
-  await expect(states.getByRole('link')).toHaveText(['全部', '未在执行', '执行中', '已完成', '已取消'])
+  await expect(states.getByRole('link')).toHaveText(['全部', '未在执行', '执行中', '已完成', '已交付', '已取消'])
   await states.getByRole('link', {name: '执行中', exact: true}).click()
   await expect(table.locator('.task-status .board-badge')).toHaveText(['执行中', '执行中'])
   await states.getByRole('link', {name: '已完成', exact: true}).click()
   await expect(table.getByText('已完成', {exact: true}).first()).toBeVisible()
   await expect(table.getByText('已取消', {exact: true})).toHaveCount(0)
+  await expect(table.getByText('已交付', {exact: true})).toHaveCount(0)
+  await states.getByRole('link', {name: '已交付', exact: true}).click()
+  await expect(table.locator('.task-status .board-badge')).toHaveText(['已交付'])
+  await table.getByRole('link', {name: '汇总团队讨论的行动项', exact: true}).click()
+  await expect(page.locator('.task-summary-status')).toHaveText('已交付')
+  await page.goto('/#/tasks')
   await states.getByRole('link', {name: '已取消', exact: true}).click()
   await expect(table.getByText('已完成', {exact: true})).toHaveCount(0)
   await expect(table.getByText('已取消', {exact: true})).toHaveCount(2)

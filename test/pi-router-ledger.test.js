@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import {DatabaseSync} from 'node:sqlite'
 import {mkdtemp,rm} from 'node:fs/promises'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
@@ -900,7 +901,7 @@ for(const revoked of [null,'origin','support'])test('self-check resumes multi-au
  async function review(at){
   await f.command('router.self-check.tick',{now:at})
   const review=(await f.query('router.inbox',{conversationId:f.conversationId})).findLast(row=>row.kind==='router.self-check')
-  assert.deepEqual(review.selfCheck.taskIds,['a'])
+  assert.deepEqual(new Set(review.selfCheck.taskIds),new Set(['a','b']))
   const submitted=(await f.command('router.lookup.submit',{conversationId:f.conversationId,generation:f.generation,
     selfCheckEventId:review.id,taskIds:['a'],operationId:'review:'+at})).result.lookup
   const snapshots=[{taskId:'a',status:task.status,requirementRevision:task.requirementRevision,controlRevision:task.controlRevision,
@@ -910,7 +911,7 @@ for(const revoked of [null,'origin','support'])test('self-check resumes multi-au
   return {conversationId:f.conversationId,generation:f.generation,eventId:done.id,taskId:'a',kind:'resume',
     operationId:'resume:'+at,expectedRequirementRevision:task.requirementRevision,expectedControlRevision:task.controlRevision}
  }
- const args=await review(now+7200000)
+ const args=await review(now+3600000)
  if(revoked){
   const source=revoked==='support'?support:{groupId:f.conversationId,messageId:'user-order',actorId:'alice',channel:'im'}
   await f.command('source.record-direct',{source:{...source,sourceId:'retracted-v2',version:2,text:'[消息已撤回]',retracted:true}})
@@ -927,10 +928,132 @@ for(const revoked of [null,'origin','support'])test('self-check resumes multi-au
  await assert.rejects(f.command('router.self-check.continue',{...args,operationId:'already-enqueued'}),/NOT_QUIESCENT/)
  task=await idleA()
  await assert.rejects(f.command('router.self-check.continue',{...args,operationId:'old-audit'}),/REVISION_STALE/)
- const again=await review(now+14400000)
+ const again=await review(now+7200000)
  await assert.rejects(f.command('router.self-check.continue',again),/ALREADY_RESUMED/)
  assert.equal((await f.query('task.get',{taskId:'a'})).status,'active')
  assert.equal((await f.query('task.get',{taskId:'b'})).dependenciesReady,false)
+})
+
+test('hourly self-check shows recent Router activity without an open Work task',async t=>{
+ const f=await fixture(t,{channel:'im'})
+ const start=Date.now()
+ await f.command('router.self-check.tick',{now:start-3600000})
+ await f.command('router.self-check.tick',{now:start})
+ const review=(await f.query('router.inbox',{conversationId:f.conversationId})).find(row=>row.kind==='router.self-check')
+ assert.ok(review)
+ assert.deepEqual(review.selfCheck.taskIds,[])
+ const activity=await f.query('router.self-check.activity',{conversationId:f.conversationId,eventId:review.id})
+ assert.ok(activity.some(row=>row.kind==='source.message'&&row.sourceId===f.sourceId))
+ assert.deepEqual(await f.query('router.self-check.activity',{conversationId:'unrelated',eventId:review.id}),[])
+})
+
+test('hourly self-check reads past two full pages at the same timestamp and filters before paging',async t=>{
+ const f=await fixture(t,{channel:'im'}),now=Date.now()+1000
+ await f.command('router.self-check.tick',{now:now-3600000})
+ const db=new DatabaseSync(f.dbPath)
+ const put=db.prepare('INSERT INTO dynamic_router_inbox(id,body) VALUES (?,?)')
+ try{
+  const add=(id,conversationId,state='consumed',kind='source.message',at=now-2000)=>
+   put.run(id,JSON.stringify({id,eventId:id,conversationId,state,kind,createdAt:new Date(at).toISOString()}))
+  for(let i=0;i<401;i++)add('recent-'+String(i).padStart(3,'0'),i===400?'last-page':'first-pages',i%2?'consumed':'pending')
+  add('wrong-state','excluded-state','discarded')
+  add('wrong-kind','excluded-kind','consumed','router.self-check')
+  add('too-old','excluded-old','consumed','source.message',now-3600001)
+ }finally{db.close()}
+ const {result}=await f.command('router.self-check.tick',{now})
+ assert.deepEqual(new Set(result.conversations),new Set([f.conversationId,'first-pages','last-page']))
+})
+
+test('hourly self-check advances an existing two-hour clock without double waking',async t=>{
+ const f=await fixture(t),start=Date.now()
+ await f.command('router.self-check.tick',{now:start})
+ const db=new DatabaseSync(f.dbPath)
+ try{
+  db.prepare("UPDATE dynamic_router_upgrade_audit SET body=json_remove(json_set(body,'$.nextAt',?),'$.intervalMs') WHERE id='router-self-check-clock-v1'").run(start+7200000)
+ }finally{db.close()}
+ await f.reopen()
+ const due=start+3600000
+ assert.equal((await f.query('router.self-check.clock')).nextAt,due)
+ assert.deepEqual((await f.command('router.self-check.tick',{now:due-1})).result.conversations,[])
+ assert.equal((await f.command('router.self-check.tick',{now:due})).result.conversations.length,1)
+ assert.equal((await f.query('router.self-check.clock')).nextAt,due+3600000)
+ assert.deepEqual((await f.command('router.self-check.tick',{now:due})).result.conversations,[])
+})
+
+test('one self-check admits more than 24 candidates, including blocked and waiting work',async t=>{
+ const f=await fixture(t,{channel:'im'})
+ const ids=['a','b',...Array.from({length:26},(_,i)=>'extra-'+i)]
+ await f.plan({tasks:ids.map(taskId=>({taskId,request:'Verify '+taskId,ownerActorId:'alice',groupId:f.conversationId}))})
+ const claimed=(await f.command('task.claim',{taskId:'a'})).result
+ await f.command('task.wait',{binding:claimed.binding,action:'blocked',summary:'Blocked on fresh evidence',evidence:[],limitations:[]})
+ await f.command('wake.ack',{binding:claimed.binding,wakeIds:claimed.wakeIds})
+ await f.command('task.drained',{binding:claimed.binding})
+ const {event:delivered}=await f.complete('extra-0')
+ await f.complete('extra-2',{result:{action:'blocked',summary:'Missing the fixture input'}})
+ await f.complete('extra-3')
+ const mark=async(taskId,eventId,op)=>f.command('router.task-delivered',{conversationId:f.conversationId,generation:f.generation,taskId,eventId,operationId:op})
+ const outcome=(await f.query('router.inbox',{conversationId:f.conversationId})).find(row=>row.taskEventId===delivered.id)
+ await assert.rejects(mark('extra-3',outcome.id,'wrong-completion'),/DELIVERY_STALE/)
+ assert.equal((await f.query('observer.page',{collection:'tasks',state:'delivered'})).total,0)
+ const delivery=(await mark('extra-0',outcome.id,'goal-reached')).result.task.completion.goalDeliveredAt
+ await f.reopen()
+ assert.ok(delivery)
+ assert.equal((await f.query('task.get',{taskId:'extra-0'})).completion.goalDeliveredAt,delivery)
+ assert.deepEqual((await f.query('observer.page',{collection:'tasks',state:'delivered'})).items.map(t=>t.taskId),['extra-0'])
+ assert.deepEqual(new Set((await f.query('observer.page',{collection:'tasks',state:'completed'})).items.map(t=>t.taskId)),new Set(['extra-2','extra-3']))
+ const waiting=(await f.command('task.claim',{taskId:'extra-1'})).result
+ const summary='Waiting for the fixture reply'
+ await f.command('task.wait',{binding:waiting.binding,action:'wait',summary,decision:{action:'wait',summary,until:new Date(Date.now()+86400000).toISOString()}})
+ await f.command('wake.ack',{binding:waiting.binding,wakeIds:waiting.wakeIds})
+ await f.command('task.drained',{binding:waiting.binding})
+ const pausedId='extra-4',interruptedId='extra-5'
+ await f.command('task.control',{taskId:pausedId,control:'paused',expectedControlRevision:1})
+ const interrupted=(await f.command('task.claim',{taskId:interruptedId})).result
+ await f.command('task.interrupted',{binding:interrupted.binding,summary:'Fixture transport stopped',technicalFailure:{code:'TASK_PI_PROVIDER_ERROR',phase:'decision'}})
+ await f.command('wake.ack',{binding:interrupted.binding,wakeIds:interrupted.wakeIds})
+ await f.command('task.drained',{binding:interrupted.binding})
+ assert.equal((await f.query('task.get',{taskId:pausedId})).control,'paused')
+ assert.ok((await f.query('task.get',{taskId:interruptedId})).interruption)
+ const now=Date.now()
+ await f.command('router.self-check.tick',{now})
+ await f.command('router.self-check.tick',{now:now+3600000})
+ const checks=(await f.query('router.inbox',{conversationId:f.conversationId})).filter(row=>row.kind==='router.self-check')
+ assert.equal(checks.length,1)
+ const [check]=checks,expected=ids.filter(id=>id!=='extra-0')
+ assert.deepEqual(new Set(check.selfCheck.taskIds),new Set(expected))
+ assert.equal((await f.query('task.get',{taskId:'b'})).dependenciesReady,false)
+ assert.equal((await f.query('task.get',{taskId:'extra-1'})).lastDecision.action,'wait')
+ const snapshots=await Promise.all(expected.map(async taskId=>{
+  const task=await f.query('task.get',{taskId})
+  return {taskId,status:task.status,requirementRevision:task.requirementRevision,controlRevision:task.controlRevision,
+    leaseEpoch:task.leaseEpoch??0,runSequence:task.runSequence??0,contextRevision:task.contextRevision??0}
+ }))
+ const lookup=(await f.command('router.lookup.submit',{conversationId:f.conversationId,generation:f.generation,
+   selfCheckEventId:check.id,taskIds:expected,operationId:'review-all'})).result.lookup
+ const {event}=(await f.command('router.lookup.complete',{conversationId:f.conversationId,lookupId:lookup.id,
+   status:'completed',summary:'Inspected all candidates',limitations:[],snapshots})).result
+ assert.equal(event.lookupResult.snapshots.length,expected.length)
+ const b=snapshots.find(row=>row.taskId==='b')
+ await assert.rejects(f.command('router.self-check.continue',{conversationId:f.conversationId,generation:f.generation,
+   eventId:event.id,taskId:'b',kind:'resume',operationId:'must-not-start-waiting-task',expectedRequirementRevision:b.requirementRevision,
+   expectedControlRevision:b.controlRevision}),/NOT_QUIESCENT/)
+ for(const taskId of [pausedId,interruptedId,'extra-6'])assert.ok(check.selfCheck.taskIds.includes(taskId))
+ const paused=snapshots.find(row=>row.taskId===pausedId)
+ await assert.rejects(f.command('router.self-check.continue',{conversationId:f.conversationId,generation:f.generation,
+   eventId:event.id,taskId:pausedId,kind:'resume',operationId:'must-not-resume-user-pause',
+   expectedRequirementRevision:paused.requirementRevision,expectedControlRevision:paused.controlRevision}),/NOT_QUIESCENT/)
+ const c=snapshots.find(row=>row.taskId==='extra-2')
+ const reopened=await f.command('router.self-check.continue',{conversationId:f.conversationId,generation:f.generation,
+   eventId:event.id,taskId:c.taskId,kind:'reopen',sameGoal:true,operationId:'continue-unfinished-goal',
+   expectedRequirementRevision:c.requirementRevision,expectedControlRevision:c.controlRevision})
+ assert.equal(reopened.result.task.status,'active')
+ assert.equal(reopened.result.task.completion,null)
+ await assert.rejects(mark(c.taskId,event.id,'stale-after-reopen'),/DELIVERY_STALE/)
+ assert.ok((await mark('extra-3',event.id,'confirmed-by-review')).result.task.completion.goalDeliveredAt)
+ await f.command('router.self-check.tick',{now:now+7200000})
+ const later=(await f.query('router.inbox',{conversationId:f.conversationId})).filter(row=>row.kind==='router.self-check').at(-1)
+ assert.ok(later.selfCheck.taskIds.includes(c.taskId))
+ assert.ok(!later.selfCheck.taskIds.includes('extra-3'))
 })
 
 test('self-check queues one catch-up for a real completion that was not reported',async t=>{
@@ -941,11 +1064,11 @@ test('self-check queues one catch-up for a real completion that was not reported
  await f.command('router.settle',{conversationId:f.conversationId,generation:f.generation,operationId:'original-outcome',eventIds:[row.id]})
  const now=Date.now()
  await f.command('router.self-check.tick',{now})
- await f.command('router.self-check.tick',{now:now+7200000})
+ await f.command('router.self-check.tick',{now:now+3600000})
  const retry=(await f.query('router.inbox',{conversationId:f.conversationId})).find(x=>x.eventId==='self-check-outcome:'+event.id)
  assert.equal(retry?.taskEventId,event.id)
  await f.command('router.settle',{conversationId:f.conversationId,generation:f.generation,operationId:'catch-up-outcome',eventIds:[retry.id]})
- await f.command('router.self-check.tick',{now:now+14400000})
+ await f.command('router.self-check.tick',{now:now+7200000})
  assert.ok(!(await f.query('router.inbox',{conversationId:f.conversationId})).some(x=>x.taskEventId===event.id))
  assert.equal((await f.query('task.get',{taskId:'a'})).completion.commandId,event.commandId)
 })

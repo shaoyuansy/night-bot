@@ -44,6 +44,10 @@ export function Status({ value }: { value?: string }) {
   const [label, tone] = states[value ?? ''] ?? [value || '未记录', 'neutral'];
   return <Badge tone={tone}>{label}</Badge>;
 }
+export function TaskStatus({ value }: { value?: string }) {
+  return value === 'delivered' ? <Badge tone="success">已交付</Badge>
+    : value === 'completed' ? <Badge>已完成</Badge> : <Status value={value} />;
+}
 export function Notice({ error, onRetry, stale = false, message, read, title, source }: { error: unknown; onRetry?: () => void; stale?: boolean; message?: string; read?: boolean; title?: string; source?: string }) {
   const grouped=useReadFailure({error,retry:onRetry,stale,message,title,source}, read ?? !!onRetry);
   if ((read ?? !!onRetry) && grouped) return null;

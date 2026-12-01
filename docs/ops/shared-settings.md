@@ -126,7 +126,7 @@ node bin/night-bot-settings.js CONFIG model-entry --action edit --provider PROVI
 
 安装操作者可在 Web「设置 → 工作原则」分别编辑 Router 和执行会话的 Markdown 文件：
 
-- Router：`data/config/router/AGENTS.md`，由整个 Bot 的常驻 Router 加载，包括两小时自检触发和自检核查结果回到 Router 的轮次。从下一轮开始使用，当前已在处理的一轮继续使用开始时的版本，无需重启。
+- Router：`data/config/router/AGENTS.md`，由整个 Bot 的常驻 Router 加载，包括每小时自检触发和自检核查结果回到 Router 的轮次。从下一轮开始使用，当前已在处理的一轮继续使用开始时的版本，无需重启。
 - 执行会话：`data/config/execution/AGENTS.md`，仅任务执行会话在 Pi 上下文刷新时读取，沿用原有行为，无需重启。
 
 两个文件互不覆盖，独立的自检只读核查和复盘推理不加载 Router 工作原则。已有通用与项目指令文件不变。未创建或正文为空白时，不为对应角色附加指令。文件属于安装持久数据，不应进入代码库。

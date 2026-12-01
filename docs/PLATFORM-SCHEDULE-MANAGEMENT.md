@@ -9,6 +9,6 @@
 
 Router 通过 `platform_schedule_list` 查 `scheduleId`，再用 `platform_schedule_update` 修改指定字段，或用 `platform_schedule_delete` 取消。修改和取消以工具实际回执为准；在任务正文写「已取消」不等于停止排期。超时或断线后先核对原排期，不重复创建或发送。
 
-停机错过的单次任务在恢复后交给 Router；周期任务只补最新一期。旧版绑定渠道的排期不会自动迁入，仍需要的请重新安排。两小时自检是 Bot 的内置唤醒，不是这里由用户创建的排期。
+停机错过的单次任务在恢复后交给 Router；周期任务只补最新一期。旧版绑定渠道的排期不会自动迁入，仍需要的请重新安排。每小时自检是 Bot 的内置唤醒，不是这里由用户创建的排期。
 
 详见[渠道协议中的定时任务](CHANNELS.md#定时任务)，核心回归见 [统一 Router 定时测试](../test/pi-router-global-schedules.test.js)。

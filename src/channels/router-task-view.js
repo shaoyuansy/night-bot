@@ -13,7 +13,7 @@ export function routerTaskSummary(task){
   if(task.sourceRefs!==undefined){value.sourceRefs=list(task.sourceRefs,'sourceRefs');value.sourceCount=task.sourceRefs.length}
   if(task.completion===null)value.completion=null
   else if(task.completion){
-    value.completion={...pick(task.completion,['at','commandId','runSequence','requirementRevision','controlRevision','contextRevision','leaseEpoch']),summary:preview(task.completion.summary,'completion.summary'),
+    value.completion={...pick(task.completion,['at','goalDeliveredAt','commandId','runSequence','requirementRevision','controlRevision','contextRevision','leaseEpoch']),summary:preview(task.completion.summary,'completion.summary'),
       resultAvailable:!!task.completion.result}
   }
   if(task.lastDecision)value.lastDecision={...pick(task.lastDecision,['action','at','requirementRevision','controlRevision']),summary:preview(task.lastDecision.summary,'lastDecision.summary')}

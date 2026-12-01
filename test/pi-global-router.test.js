@@ -171,7 +171,7 @@ test('Router sees dynamic delegation on its first request and can dispatch a sin
  const msg=channelMessage('wording-request',{text:'把设置按钮的文案改短一点，只改文案'})
  await h.receive(msg);await h.service.whenIdle()
  assert.ok(observed)
- for(const pattern of [/一个会话能做完就只派一个/,/不套固定流程，不预设角色或阶段/,/不等整棵任务树想清楚才开工/,/同一事项已有的合适会话/,/只为确需先取得前置结果的目标建立依赖/])
+ for(const pattern of [/简单明确就派一个会话/,/不套固定角色或阶段/,/足够证据且确需拆分就直接拆派/,/优先复用已有成果和合适的会话/,/只为确需先取得前置结果的目标建立依赖/])
    assert.match(observed.prompt,pattern)
  assert.match(observed.plan.description,/交付物和完成条件/)
  assert.match(observed.plan.description,/汇报者的 handoff 必须写清要收齐哪些必需结果/)
@@ -609,25 +609,36 @@ test('a standalone task completes without requiring or inventing a reply channel
  assert.deepEqual(h.sent,[])
 })
 
-test('two-hour self-check persists cadence and delegates an asynchronous read-only audit',{timeout:nativeTestTimeout(45000)},async t=>{
- let planned=false,review=false
- let observed=0
- const h=await residentRouterHost(t,body=>{
+test('hourly self-check persists cadence and delegates an asynchronous read-only audit',{timeout:nativeTestTimeout(45000)},async t=>{
+ let planned=false,review=false,unrelated=false
+ const targets=['audit-task','audit-task-2','audit-task-3','audit-task-4','audit-task-5']
+ const seen=[],reported=[],release=Promise.withResolvers()
+ t.after(()=>release.resolve())
+ const h=await residentRouterHost(t,async body=>{
    const text=requestText(body).join('\n')
-   if(text.includes('NIGHT_ROUTER_SELF_CHECK_REVIEW')){observed++;return {text:'{"summary":"已核对样例，先不改变任务。","limitations":[]}'}}
+   if(text.includes('NIGHT_ROUTER_SELF_CHECK_REVIEW')){
+    seen.push(JSON.parse(body.messages.findLast(row=>row.role==='user').content).tasks.map(row=>row.taskId))
+    await release.promise
+    return {text:'{"summary":"已核对样例，先不改变任务。","limitations":[]}'}}
    const input=requestEnvelope(body,'Router 请求：'), last=lastCall(body)
    if(input){
      if(last==='resident_router_settle')return {text:'Settled'}
      const event=input.events[0]
-     if(event.source&&!planned){planned=true;return call('resident_task_plan',{operationId:'audit-plan',sourceId:event.sourceId,messageVersion:1,dependencies:[],tasks:[{taskId:'audit-task',title:'Fixture',objective:'test',requirements:[],handoff:'Read the fixture and record the result.'}]})}
-     if(event.kind==='router.self-check'&&!review){review=true;return call('resident_self_check_review',{eventId:event.id,taskIds:['audit-task']})}
+     if(event.source&&!planned){planned=true;return call('resident_task_plan',{operationId:'audit-plan',sourceId:event.sourceId,messageVersion:1,dependencies:[],tasks:targets.map(taskId=>({taskId,title:'Fixture '+taskId,objective:'test',requirements:[],handoff:'Read the fixture and record the result.'}))})}
+     if(!last&&event.source?.messageId==='audit-unrelated')unrelated=true
+     if(!last&&event.kind==='router.self-check.completed')reported.push(event.lookupResult.snapshots.map(row=>row.taskId))
+     if(event.kind==='router.self-check'&&!review){
+      assert.match(text,/由 Router 按关联性和证据量分组/)
+      review=true
+      return {toolBatch:[targets.slice(0,4),targets.slice(4)].map(taskIds=>call('resident_self_check_review',{eventId:event.id,taskIds}))}
+     }
      return event.source?call('resident_router_settle',{operationId:'settle-audit-input',eventIds:input.events.map(event=>event.id)}):settle(input)
    }
    if(taskInput(body))return call('task_result',{decision:{action:'blocked',summary:'Audit fixture is idle.',evidence:[],limitations:[]}})
    return {text:'Idle'}
  },{config:{globalRouter:true},wrapStore(store){
   return Object.create(store,{command:{value(action){
-   if(action.kind==='task.complete'&&action.args.binding.taskId==='audit-task'){
+   if(action.kind==='task.complete'&&targets.includes(action.args.binding.taskId)){
     const {binding,result}=action.args
     return store.command({id:'audit-idle-result',kind:'task.wait',args:{binding,...result,resultSource:'pi-task-result'}})
    }
@@ -635,27 +646,33 @@ test('two-hour self-check persists cadence and delegates an asynchronous read-on
   }}})
  }})
  await h.receive(channelMessage('audit-source'));await h.service.whenIdle()
- assert.equal(observed,0)
+ assert.equal(seen.length,0)
  assert.equal((await h.query('task.get',{taskId:'audit-task'})).status,'active')
  const end=Date.now()
  await h.service.routerSelfCheck(end-10)
  const before=await h.query('router.self-check.clock')
  await h.service.routerSelfCheck(before.nextAt-1)
- assert.equal(observed,0)
+ assert.equal(seen.length,0)
  await h.service.routerSelfCheck(before.nextAt)
- await import('./fixtures/resident-router-host.js').then(x=>x.eventually(()=>observed===1,'readonly self-check model'))
+ await eventually(()=>seen.length===2,'both Router-selected reviews start before either finishes')
+ assert.deepEqual(seen.toSorted((a,b)=>b.length-a.length),[targets.slice(0,4),targets.slice(4)])
+ await h.receive(channelMessage('audit-unrelated',{conversationId:'unrelated-room'}))
+ await eventually(()=>unrelated,'Router handles a new message while both self-check models wait')
+ release.resolve()
+ await eventually(()=>reported.length===2,'both independent results return to Router')
  await h.service.whenIdle()
- assert.ok(h.results.some(row=>row.name==='resident_self_check_review'&&!row.result.isError))
+ assert.deepEqual(reported.toSorted((a,b)=>b.length-a.length),[targets.slice(0,4),targets.slice(4)])
+ assert.equal(h.results.filter(row=>row.name==='resident_self_check_review'&&!row.result.isError).length,2)
  const scope=h.host.ctx.channels.identity(channelMessage('audit-source')).sessionId
  const records=await routerSessionView({conversationId:scope,executionActivity:true,readRouter:()=>h.query('router.get',{conversationId:scope}),persistence:h.host.ctx.sessionPersistence})
  assert.ok(records.items.some(row=>row.kind==='router-trigger'&&row.text==='定时自检'))
 
  const after=await h.query('router.self-check.clock')
- assert.equal(after.nextAt-before.nextAt,7200000)
+ assert.equal(after.nextAt-before.nextAt,3600000)
  await h.restart()
  await h.service.routerSelfCheck(after.nextAt-1)
  assert.equal((await h.query('router.self-check.clock')).nextAt,after.nextAt)
- assert.equal(observed,1)
+ assert.equal(seen.length,2)
 })
 
 test('an unavailable peer wakes Router to add a session to the original work group',{timeout:nativeTestTimeout(50000)},async t=>{
@@ -876,25 +893,42 @@ test('operator may explicitly resume the exact committed global checkpoint, not 
  assert.equal(await h.query('router.inbox-count',{conversationId}),0)
 })
 
-test('completed standalone work bypasses two-hour review and goes to daily evidence curation',{timeout:nativeTestTimeout(45000)},async t=>{
+test('only delivered standalone work bypasses later self-check; daily curation still reads the original completion',{timeout:nativeTestTimeout(45000)},async t=>{
  const events=[],reviewed=[]
+ let taskId,marked=false
  const h=await residentRouterHost(t,body=>{
+  if(requestText(body).join('\n').includes('NIGHT_ROUTER_SELF_CHECK_REVIEW'))
+   return {text:'{"summary":"The completed fixture meets the objective.","limitations":[]}'}
   const input=requestEnvelope(body,'Router 请求：'),last=lastCall(body)
   if(input){
    if(last==='resident_router_settle')return {text:'Settled'}
-   if(!last)events.push(...input.events.filter(event=>event.kind==='router.self-check'))
+   if(!last){
+    const row=input.events[0]
+    if(row.kind==='router.self-check'){
+     events.push(row)
+     if(row.selfCheck.taskIds.includes(taskId))return call('resident_self_check_review',{eventId:row.id,taskIds:[taskId]})
+    }
+    if(row.kind==='router.self-check.completed'&&!marked){
+     marked=true
+     return call('resident_task_delivered',{eventId:row.id,taskId})
+    }
+   }
    return settle(input)
   }
   return taskInput(body)?decision('Standalone task complete'):{text:'Idle'}
  },{config:{globalRouter:true}})
- const {taskId}=await h.service.createTask({requestId:'audit-standalone-fixture',objective:'Check a channel-independent task'})
+ ;({taskId}=await h.service.createTask({requestId:'audit-standalone-fixture',objective:'Check a channel-independent task'}))
  await h.service.whenIdle()
  const task=await h.query('task.get',{taskId})
  const end=Date.parse(task.completion.at)
  await h.service.routerSelfCheck(end-10)
  await h.service.routerSelfCheck((await h.query('router.self-check.clock')).nextAt)
  await h.service.whenIdle()
- assert.ok(events.length&&!events.some(event=>event.selfCheck.taskIds.includes(taskId)))
+ assert.ok(events.at(-1).selfCheck.taskIds.includes(taskId))
+ assert.ok((await h.query('task.get',{taskId})).completion.goalDeliveredAt)
+ await h.service.routerSelfCheck((await h.query('router.self-check.clock')).nextAt)
+ await h.service.whenIdle()
+ assert.ok(!events.at(-1).selfCheck.taskIds.includes(taskId))
  const reflection=h.host.ctx.reflection
  reflection.review=async(source,event)=>{assert.equal(await source.validate(),true);reviewed.push(event);return true}
  reflection.maintenance.scheduleDailyReview=async()=>{}
@@ -942,7 +976,7 @@ for(const shouldResume of [true,false])test('Host reports a standalone mismatch 
  assert.deepEqual(h.sent,[])
 })
 
-test('the two-hour background clock wakes Router even when there are no tasks',{timeout:nativeTestTimeout(30000)},async t=>{
+test('the hourly background clock wakes Router even when there are no tasks',{timeout:nativeTestTimeout(30000)},async t=>{
  let seen=0
  const h=await residentRouterHost(t,body=>{
    const router=requestEnvelope(body,'Router 请求：'),last=lastCall(body)
@@ -956,7 +990,7 @@ test('the two-hour background clock wakes Router even when there are no tasks',{
  await h.service.routerSelfCheck(clock.nextAt-1)
  assert.equal(seen,0)
  await h.service.routerSelfCheck(clock.nextAt)
- await import('./fixtures/resident-router-host.js').then(x=>x.eventually(()=>seen===1,'empty two-hour Router wake'))
+ await import('./fixtures/resident-router-host.js').then(x=>x.eventually(()=>seen===1,'empty hourly Router wake'))
  await h.service.whenIdle()
  assert.deepEqual(h.sent,[])
 })
@@ -998,7 +1032,7 @@ test('slow Work attachment preparation does not keep the shared Router from late
  }finally{releaseRead.resolve()}
 })
 
-test('a Host inspection read failure does not suppress the two-hour Router wake',{timeout:nativeTestTimeout(30000)},async t=>{
+test('a Host inspection read failure does not suppress the hourly Router wake',{timeout:nativeTestTimeout(30000)},async t=>{
  let awake=false,failInspection=false
  const h=await residentRouterHost(t,body=>{
    const input=requestEnvelope(body,'Router 请求：')
@@ -1009,14 +1043,14 @@ test('a Host inspection read failure does not suppress the two-hour Router wake'
    if(failInspection&&args.kind==='router.outcome-inspection')throw Error('Synthetic inspection failure')
    return store.query(args)
  }})})
- await h.service.routerSelfCheck(Date.now()-2*60*60*1000-1000)
+ await h.service.routerSelfCheck(Date.now()-60*60*1000-1000)
  failInspection=true
  await assert.rejects(h.service.recover(),/Synthetic inspection failure/)
  await import('./fixtures/resident-router-host.js').then(x=>x.eventually(()=>awake,'independent scheduled Router wake'))
  await h.service.whenIdle()
 })
 
-test('two-hour self-check sends a missed final result to its original channel once', {timeout:nativeTestTimeout(45000)}, async t=>{
+test('hourly self-check sends a missed final result to its original channel once', {timeout:nativeTestTimeout(45000)}, async t=>{
  let original,firstOutcome,catchUp,submitted=false
  const h=await residentRouterHost(t, body=>{
   const router=requestEnvelope(body,'Router 请求：'),last=lastCall(body)
@@ -1050,7 +1084,7 @@ test('two-hour self-check sends a missed final result to its original channel on
  assert.equal(catchUp?.taskEventId,firstOutcome.taskEventId)
  assert.equal(h.sent.length,1)
  assert.match(JSON.stringify(h.sent[0]),/样例验证通过/)
- await h.service.routerSelfCheck(clock.nextAt+7200000)
+ await h.service.routerSelfCheck(clock.nextAt+3600000)
  await h.service.whenIdle()
  assert.equal(h.sent.length,1)
 })
@@ -1110,7 +1144,7 @@ test('scheduled self-check wakes the original idle execution without changing it
  assert.deepEqual(h.sent,[])
 })
 
-for(const standalone of [true,false])test('two-hour self-check can dispatch one needed peer with the original '+(standalone?'standalone':'channel')+' authorization',{timeout:nativeTestTimeout(45000)},async t=>{
+for(const standalone of [true,false])test('hourly self-check can dispatch one needed peer with the original '+(standalone?'standalone':'channel')+' authorization',{timeout:nativeTestTimeout(45000)},async t=>{
  let parent,workTurns=0,attempt=0,binding
  const h=await residentRouterHost(t,body=>{
   if(requestText(body).join('\n').includes('NIGHT_ROUTER_SELF_CHECK_REVIEW'))
@@ -1238,7 +1272,7 @@ test('three-session source review checks the team before the real Router reply i
   assert.deepEqual(h.sent.map(row=>[row.text,row.replyToMessageId]),[['独立复核两份记录，合计 117。',message.messageId]])
 })
 
-test('two-hour self-check cannot directly mutate shared memory',{timeout:nativeTestTimeout(45000)},async t=>{
+test('hourly self-check cannot directly mutate shared memory',{timeout:nativeTestTimeout(45000)},async t=>{
  let attempted=false
  const h=await residentRouterHost(t,body=>{
   const input=requestEnvelope(body,'Router 请求：'),last=lastCall(body)

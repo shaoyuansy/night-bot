@@ -27,7 +27,7 @@ function sampleTasks() {
     ['task-research', '整理本周产品调研', 'running', '对比三个候选方案，整理功能差异和待确认问题。', 8],
     ['task-documents', '检查接口文档与实现的一致性', 'running', '核对已有接口说明，记录需要修订的段落和依据。', 16],
     ['task-schedule', '准备下周的会议安排', 'interrupted', '整理会议目标与备选时段，等待确认参会人。', 40],
-    ['task-summary', '汇总团队讨论的行动项', 'completed', '从讨论记录中提取行动项、负责人和时间约定。', 90],
+    ['task-summary', '汇总团队讨论的行动项', 'delivered', '从讨论记录中提取行动项、负责人和时间约定。', 90],
     ['task-review', '审阅新版入门说明', 'cancelled', '检查安装流程是否完整，标记含糊或缺失的步骤。', 140],
     ['task-inventory', '整理资料目录', 'completed', '按主题归纳已有资料，输出便于查找的目录。', 180],
     ['task-history-1', '历史资料核对 · 第 1 批', 'cancelled', '核对这一批样例资料。', 240],
@@ -37,17 +37,17 @@ function sampleTasks() {
     ...Array.from({length: 13}, (_, i) => [`task-history-${i + 5}`, `历史资料核对 · 第 ${i + 5} 批`, 'completed', '已完成这一批样例资料的整理与核对。', 360 + i * 30]),
   ]
   return samples.map(([taskId, title, state, objective, age]) => ({
-    taskId, title, state, objective, controlState: state === 'completed' || state === 'paused' ? state : 'active',
+    taskId, title, state, objective, controlState: state === 'delivered' ? 'completed' : state === 'completed' || state === 'paused' ? state : 'active',
     ...(taskId === 'task-review' ? {cancellationReason:'已改为审阅合并后的说明。'} : {}),
     groupId: 'room-product', createdAt: at(Number(age) + 45), updatedAt: at(Number(age)),
     session: {role: 'execution', sessionId: `fixture-pi-${taskId}`, status: state === 'running' ? 'running' : state === 'interrupted' ? 'failed' : 'idle'},
-    result: state === 'completed' ? {summary: '已整理完成，结果可在执行记录中查看。此数据为本地验收样例。'} : undefined,
+    result: ['completed','delivered'].includes(state) ? {summary: '已整理完成，结果可在执行记录中查看。此数据为本地验收样例。'} : undefined,
     blockers: {executions: [], operations: state === 'interrupted' ? [
       {operationId: 'fixture-block', state: 'unknown', definition: {toolName: 'pwsh', input: {private: 'SECRET_OPERATION_INPUT_FIXTURE'}}},
     ] : [], legacy: []},
     timeline: {version: 1, task: {status: state, startedAt: at(Number(age) + 45), events: [
       {kind: 'created', at: at(Number(age) + 45)},
-      ...(state === 'completed' ? [{kind: 'completed', at: at(Number(age))}] : []),
+      ...(['completed','delivered'].includes(state) ? [{kind: 'completed', at: at(Number(age))}] : []),
     ]}, executions: [{id: `exec-${taskId}`, status: state, milestones: [
       {id: `milestone-${taskId}-1`, at: at(Number(age) + 35), summary: '已确认任务范围，开始检查已有材料'},
       {id: `milestone-${taskId}-2`, at: at(Number(age) + 15), summary: '完成第一轮资料比对，正在整理差异与证据'},
