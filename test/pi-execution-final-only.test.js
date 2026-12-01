@@ -80,7 +80,7 @@ for(const action of ['complete','detailed','scoped-recovery','end-to-end-recover
     const text=body.tools.find(tool=>tool.function.name==='resident_router_reply').function.parameters.properties.text
     assert.match(text.description,/否则只留会改变结论或下一步的关键事实，不复述对方已给的依据、不列排查清单/u)
     assert.match(text.description,/不用为了省字生造的词或生硬的缩写/u)
-    assert.match(text.description,/把已核实的范围直接写在结论里/u)
+    assert.match(text.description,/第一句给对方问的重点/u)
     assert.match(text.description,/未做的检查仅在被问到或会影响判断时说明/u)
     assert.match(prompt,/不要照搬内部摘要或 limitations 字段/u)
     assert.match(prompt,/不在末段罗列未测项/u)
