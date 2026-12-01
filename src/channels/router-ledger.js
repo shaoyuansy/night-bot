@@ -743,15 +743,26 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
         const fromReview=task&&snap&&selfScope(task)===a.conversationId
           &&['requirementRevision','controlRevision','contextRevision','leaseEpoch','runSequence'].every(key=>(task[key]??0)===snap[key])
           &&snap.status==='completed'
+        const fromSource=task&&row?.kind==='source.message'&&!row.progressOnly
+          &&taskScope(task)===a.conversationId&&typeof a.completionCommandId==='string'
+          &&task.completion?.commandId===a.completionCommandId&&(()=>{
+            const source=sourceOf({...a,sourceId:row.sourceId,messageVersion:row.messageVersion})
+            return source.channel!=='internal'&&!source.retracted&&sourceMessageEvent(source)?.id===row.id
+          })()
         if(!task||task.status!=='completed'||!task.completion||!task.drained||task.control!=='active'||task.archivedAt
           ||task.archiveRestoreHold||task.archiveRestore?.reviewRequired||row?.conversationId!==a.conversationId
           ||row.state!=='pending'||row.sharedHold||row.deliveryHold
-          ||!(fromReview||event?.kind==='task.completed'&&outcomeBinding(task,event,a.conversationId)))
+          ||!(fromSource||fromReview||event?.kind==='task.completed'&&outcomeBinding(task,event,a.conversationId)))
           fail('ROUTER_TASK_DELIVERY_STALE')
         // Only Router judges whether the objective was met. This is not a channel receipt.
         if(!taskGoalDelivered(task)){
           task.completion.goalDeliveredAt=new Date().toISOString()
           saveTask(task)
+        }
+        // The confirmation itself has a durable effect, even without a reply.
+        if(fromSource&&!row.deliveryConfirmation){
+          row.deliveryConfirmation={taskId:task.taskId,completionCommandId:a.completionCommandId,operationId:a.operationId}
+          write('router_inbox',row)
         }
         return changed({task})
       })
@@ -1431,7 +1442,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
           const decision=matches[0], original=read('sources',row.sourceId)
           if(decision.sourceQuote!==original.text || !['handled-inline','clarification','not-assigned',...(row.directRouter?['context-only','async-query','async-materials']:[])].includes(decision.outcome) || typeof decision.reason!=='string' || !decision.reason.trim())fail('ROUTER_SOURCE_DISPOSITION_INVALID')
           if(decision.outcome==='clarification' && (!Array.isArray(decision.missingInformation)||!decision.missingInformation.length||decision.missingInformation.some(value=>typeof value!=='string'||!value.trim())))fail('ROUTER_CLARIFICATION_INFORMATION_REQUIRED')
-          if(row.directRouter&&decision.outcome==='handled-inline'&&!rows('notifications').some(notice=>(notice.kind==='router-reply'||notice.kind==='status'&&notice.payload?.taskDelivery?.reportedFiles&&!notice.payload?.artifact)&&notice.payload?.replyPurpose!=='acknowledgement'&&notice.payload?.conversationId===a.conversationId&&notice.payload.sourceId===row.sourceId&&notice.payload.sourceVersion===row.messageVersion&&notice.state!=='failed'
+          if(row.directRouter&&decision.outcome==='handled-inline'&&!row.deliveryConfirmation&&!rows('notifications').some(notice=>(notice.kind==='router-reply'||notice.kind==='status'&&notice.payload?.taskDelivery?.reportedFiles&&!notice.payload?.artifact)&&notice.payload?.replyPurpose!=='acknowledgement'&&notice.payload?.conversationId===a.conversationId&&notice.payload.sourceId===row.sourceId&&notice.payload.sourceVersion===row.messageVersion&&notice.state!=='failed'
             ||notice.kind==='cross-channel-reply'&&notice.payload.crossChannelRequest?.eventId===row.id&&notice.state!=='failed'))fail('ROUTER_DIRECT_REPLY_REQUIRED')
           if(decision.outcome==='async-materials'){
             const job=typeof decision.fetchId==='string'?read('router_actions',decision.fetchId,true)?.result?.materials:null
