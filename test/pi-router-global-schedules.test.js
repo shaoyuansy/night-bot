@@ -151,8 +151,9 @@ test('one-shot can notify another channel; repeating silent schedule uses only t
 test('bound schedules continue the original Work in two channel scopes, including a legacy timer and a lost queue acknowledgement', {timeout:nativeTestTimeout(65000)},async t=>{
   const room=(id,messageId,extra={})=>channelMessage(messageId,{conversationId:'room-'+id,senderId:id,...extra})
   const ids=['original-a','original-b'],timers=new Map(),scopes=new Map(),occurrences=new Map()
-  let lostAck=false,loseNextAck=false,legacyDenied=false,revokedOccurrence
-  const boundResults=new Map()
+  let lostAck=false,loseNextAck=false,legacyDenied=0,revokedOccurrence
+  const boundResults=new Map(),workContinuations=new Map()
+  const nextStep='The local candidate is usable. Run focused offline acceptance while the external endpoint is pending.'
   let requestedReview,reviewedInput,receivedReview,reviewReturned
   let unknownTimer,legacyCreationEvent,proofGate,secondDecisionEvent
   const toolResult=body=>{
@@ -173,6 +174,7 @@ test('bound schedules continue the original Work in two channel scopes, includin
     }
     if(!input||!body.tools?.some(tool=>tool.function.name==='resident_router_settle')){
       const work=taskInput(body)
+      if(work?.routerContinuation?.length)workContinuations.set(work.task.taskId,work.routerContinuation)
       return !work||last==='task_result'?{text:'Done'}:call('task_result',{decision:{action:'complete',summary:'Executed '+work.task.taskId,evidence:[],limitations:[]}})
     }
     const event=input.events[0]
@@ -192,7 +194,8 @@ test('bound schedules continue the original Work in two channel scopes, includin
         assert.equal(input.conversationId,GLOBAL_ROUTER_SCOPE)
         if(!last)return call('resident_task_query',{taskId:ids[1]})
         assert.match(body.messages.at(-1).content,/ROUTER_TASK_FORBIDDEN/)
-        legacyDenied=true
+        assert.match(requestText(body).join('\n'),/不反复读旧巡检或另派替代/)
+        legacyDenied++
         return settle(input)
       }
       const {targetTaskId,scheduleId}=event.schedule
@@ -219,7 +222,7 @@ test('bound schedules continue the original Work in two channel scopes, includin
         assert.deepEqual(tasks.map(task=>[task.taskId,task.status]),[[targetTaskId,'completed']])
         const [{requirementRevision,controlRevision}]=tasks
         return call('resident_task_action',{operationId:(event.id===secondDecisionEvent?'again:':'continue:')+scheduleId,taskId:targetTaskId,kind:'reopen',sameGoal:true,
-          expectedRequirementRevision:requirementRevision,expectedControlRevision:controlRevision})
+          expectedRequirementRevision:requirementRevision,expectedControlRevision:controlRevision,continuation:nextStep})
       }
       assert.equal(last,'resident_task_action')
       assert.doesNotMatch(body.messages.at(-1).content,/ROUTER_|DYNAMIC_TASK_/)
@@ -293,7 +296,10 @@ test('bound schedules continue the original Work in two channel scopes, includin
     await send(room(actor,'timer-'+id))
   }
   assert.equal(timers.size,2)
-  await fire(ids[1]);await eventually(()=>legacyDenied,'legacy timer cannot read a channel task');await h.service.whenIdle()
+  for(let i=1;i<=2;i++){
+    await fire(ids[1]);await eventually(()=>legacyDenied===i,'legacy timer cannot read a channel task');await h.service.whenIdle()
+  }
+  assert.deepEqual((await h.query('task.list')).map(row=>row.taskId).sort(),[...ids].sort())
   const before=(await table()).get(timers.get(ids[1]))
   await send(room('b','refuse-author-'+ids[1],{senderId:'other'}))
   await send(room('other','refuse-scope-'+ids[1],{senderId:'b'}))
@@ -350,6 +356,7 @@ test('bound schedules continue the original Work in two channel scopes, includin
   await h.service.whenIdle()
   assert.equal((await task(ids[1])).leaseEpoch,b.leaseEpoch)
   assert.equal(occurrences.size,2)
+  for(const id of ids)assert.equal(workContinuations.get(id)?.[0].text,nextStep)
   assert.equal(h.sent.length,0)
 })
 
@@ -478,4 +485,83 @@ test('schedule task pages retain older active work and exclude current, archived
   assert.deepEqual(second.tasks.map(task=>task.taskId),Array.from({length:5},(_,i)=>'completed-'+(i+15)))
   assert.deepEqual(third.tasks.map(task=>[task.taskId,task.status]),[['old-active','active']])
   assert.equal(third.nextCursor,null)
+})
+
+test('scheduled progress uses actual past receipts, not a consumed reminder, for notification decisions', {timeout:nativeTestTimeout(50000)},async t=>{
+ const views=new Map(),outcomeViews=[]
+ const target=channelMessage('report-room',{conversationName:'Authorized Reports'})
+ const blocker='The review is blocked on the external acceptance endpoint.'
+ const progress='The offline candidate passed focused regression; external acceptance is still pending.'
+ const uncertain='The acceptance link was requested.'
+ let scopeId,sendAttempts=0,workRuns=0
+ const h=await residentRouterHost(t,body=>{
+  const input=requestEnvelope(body,'Router 请求：'),last=lastCall(body)
+  if(!input){
+   const work=taskInput(body)
+   if(!work||last==='task_result')return {text:'Done'}
+   workRuns++
+   return call('task_result',{decision:{action:'blocked',summary:progress,evidence:['Offline verification passed.'],limitations:['No external endpoint.']}})
+  }
+  if(last==='resident_router_settle')return {text:'Settled'}
+  const row=input.events[0],schedule=row.schedule
+  if(!schedule)return settle(input)
+  const result=()=>JSON.parse(body.messages.at(-1).content)
+  if(!last)return call('resident_schedule_reply_history',{eventId:row.id})
+  if(last==='resident_schedule_reply')return settle(input)
+  if(last==='resident_task_plan')return settle(input)
+  assert.equal(last,'resident_schedule_reply_history')
+  const {replies,nextCursor}=result()
+  assert.equal(nextCursor,null)
+  views.set(row.id,replies)
+  if(row.kind==='task.completed'){
+   assert.equal(row.taskEvent.result.summary,progress)
+   outcomeViews.push(row.id)
+   return call('resident_schedule_reply',{eventId:row.id,scopeId,text:progress})
+  }
+  assert.match(requestText(body).join('\n'),/原交办明确授权且能用 resident_schedule_channels 核实目标/)
+  switch(schedule.instruction){
+   case 'No notification authorized.':return settle(input)
+   case 'Notify Authorized Reports of first blocker.':return call('resident_schedule_reply',{eventId:row.id,scopeId,text:blocker})
+   case 'Notify Authorized Reports when unchanged only if not already sent.':
+    assert.equal(replies[0]?.state,'delivered');assert.equal(replies[0]?.textPreview,blocker);return settle(input)
+   case 'Prepare the offline candidate and notify Authorized Reports of new progress.':
+    return call('resident_task_plan',{operationId:'prepare-once',sourceId:row.sourceId,messageVersion:row.messageVersion,dependencies:[],
+     tasks:[{taskId:'candidate-check',title:'Candidate check',objective:'Verify the offline candidate',requirements:[],handoff:'Run focused offline regression.'}]})
+   case 'Notify Authorized Reports of a new request.':return call('resident_schedule_reply',{eventId:row.id,scopeId,text:uncertain})
+   case 'Review the prior uncertain request.':
+    assert.deepEqual(replies.map(({state,textPreview})=>[state,textPreview]),[['unknown',uncertain],['delivered',progress],['delivered',blocker]])
+    return settle(input)
+   default:throw new Error('Unexpected fixture instruction')
+  }
+ },{config:{globalRouter:true},send(envelope){
+   sendAttempts++
+   if(envelope.text===uncertain)throw new Error('Transport lost its acknowledgement')
+   return {messageId:'fixture-'+sendAttempts}
+ },readback(envelope){return envelope.text===uncertain?undefined:{messageId:'fixture-'+sendAttempts,visible:true}}})
+ scopeId=(await h.host.ctx.channels.registerConversation(target)).sessionId
+ const fire=async(scheduleId,day,instruction)=>{
+  const occurrenceAt='2026-11-'+day+'T12:00:00.000Z'
+  const {result:{eventId}}=await h.store.command({id:scheduleId+day,kind:'router.schedule.enqueue',args:{scheduleId,occurrenceAt,instruction,actorId:'owner'}})
+  await h.service.recover();await h.service.whenIdle()
+  const [event]=await h.query('router.batch-events',{conversationId:GLOBAL_ROUTER_SCOPE,eventIds:[eventId]})
+  assert.equal(event.state,'consumed')
+  assert.ok(views.has(eventId),'Router received the actual scoped history')
+  return views.get(eventId)
+ }
+ assert.deepEqual(await fire('other','20','No notification authorized.'),[])
+ assert.deepEqual(await fire('fixture','21','Notify Authorized Reports of first blocker.'),[])
+ assert.equal((await fire('fixture','22','Notify Authorized Reports when unchanged only if not already sent.')).length,1)
+ assert.equal(sendAttempts,1)
+ await fire('fixture','23','Prepare the offline candidate and notify Authorized Reports of new progress.')
+ assert.equal(workRuns,1)
+ assert.equal(outcomeViews.length,1)
+ const [outcome]=await h.query('router.batch-events',{conversationId:GLOBAL_ROUTER_SCOPE,eventIds:outcomeViews})
+ const progressNotice=(await h.query('notification.list')).find(row=>row.payload.text===progress)
+ assert.equal(progressNotice.state,'delivered')
+ assert.deepEqual(outcome.outcomeDisposition,{kind:'notification-frozen',notificationId:progressNotice.id})
+ assert.equal((await fire('fixture','24','Notify Authorized Reports of a new request.')).length,2)
+ assert.equal((await fire('fixture','25','Review the prior uncertain request.')).length,3)
+ assert.deepEqual(await fire('other','26','No notification authorized.'),[])
+ assert.equal(sendAttempts,3,'the uncertain notification is never sent twice')
+ assert.deepEqual(h.sent.map(row=>row.text),[blocker,progress,uncertain])
 })

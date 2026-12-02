@@ -71,6 +71,12 @@ export function executionContext(input,audit=[]){
    return source?[{id:row.id,text:row.text,sourceId:origin.sourceId,messageVersion:origin.messageVersion}]:[]
  }):[]
  if(directSource&&updates.some(row=>row.id===directInput.id)&&!directUpdates.some(row=>row.id===directInput.id))directUpdates.push(project(directInput,['id','sourceId','messageVersion','text']))
+ const continuationNotes=(input.wakes??[]).flatMap(({kind,payload})=>
+  ['task.reopen','router.self-check.resume','router.schedule.resume'].includes(kind)&&payload?.routerContinuation
+    &&payload.requirementRevision===input.task.requirementRevision&&payload.controlRevision===input.task.controlRevision
+    &&payload.contextRevision===(input.task.contextRevision??0)
+    ?[payload.routerContinuation]:[])
+ const continuation=continuationNotes.length?{routerContinuation:continuationNotes}:{}
  const peers=input.peers===undefined?{}:{peers:input.peers}
  const materials=input.materials?.filter(item=>ids.has(item.sourceId)).map(item=>usesHandoff
    ? {...project(item,['taskId','sourceId','messageId','version','actorId']),
@@ -81,10 +87,10 @@ export function executionContext(input,audit=[]){
    ({resource,...item})=>({...project(item,['status','reason','path','bytes','sha256','file']),...resource?project(resource,['type','name','fileName','mediaType']):{}})),
    updates:directUpdates.map(({sourceId,messageVersion,...value})=>value),
    handoffs:handoffs.map(({sourceId,messageVersion,...value})=>value),
-   ...peers,peerMessages:peerMessages(input),blockers:input.blockers,jobReconciliations:jobReconciliations(audit)}
+   ...continuation,...peers,peerMessages:peerMessages(input),blockers:input.blockers,jobReconciliations:jobReconciliations(audit)}
  }
  return {task:executionTaskBrief(input.task),sources:selected,materials,updates:usesHandoff?directUpdates:sourceOnlyTaskInput(input.task)?[]:updates,
-  ...(usesHandoff?{handoffs}:{}),...peers,...(input.task.metadata?.work?{peerMessages:peerMessages(input)}:{}),dialogue:input.dialogue,humanReview:input.humanReview,blockers:input.blockers,
+  ...(usesHandoff?{handoffs}:{}),...continuation,...peers,...(input.task.metadata?.work?{peerMessages:peerMessages(input)}:{}),dialogue:input.dialogue,humanReview:input.humanReview,blockers:input.blockers,
   jobReconciliations:jobReconciliations(audit)}
 }
 

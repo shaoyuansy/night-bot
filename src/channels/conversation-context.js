@@ -34,7 +34,7 @@ export function queryReplyHistory(db,{conversationId,sourceId,taskId,notificatio
  if(!Number.isSafeInteger(limit)||limit<1||limit>100||cursor!==undefined&&(!Number.isSafeInteger(cursor)||cursor<1))fail('ROUTER_CONTEXT_PAGE_INVALID')
  const clauses=["json_extract(n.body,'$.payload.conversationId')=?","json_extract(n.body,'$.kind') IN ('triage-reply','router-reply','schedule-reply','cross-channel-reply','platform-reply','fixed-topic-reply','question','status')"],args=[conversationId]
  if(sourceId!==undefined){clauses.push("json_extract(n.body,'$.payload.sourceId')=?");args.push(sourceId)}
- if(taskId!==undefined){clauses.push("(json_extract(n.body,'$.taskId')=? OR EXISTS (SELECT 1 FROM json_each(n.body,'$.payload.taskIds') WHERE value=?))");args.push(taskId,taskId)}
+ if(taskId!==undefined){clauses.push("(json_extract(n.body,'$.taskId')=? OR json_extract(n.body,'$.payload.completionBinding.taskId')=? OR json_extract(n.body,'$.payload.blockedBinding.taskId')=? OR EXISTS (SELECT 1 FROM json_each(n.body,'$.payload.taskIds') WHERE value=?))");args.push(taskId,taskId,taskId,taskId)}
  if(notificationId!==undefined){
   // The initiating Router may check the exact receipt without browsing the destination's history.
   clauses[0]="(json_extract(n.body,'$.payload.conversationId')=? OR (json_extract(n.body,'$.kind')='cross-channel-reply' AND json_extract(n.body,'$.payload.crossChannelRequest.conversationId')=?))"
@@ -45,7 +45,7 @@ export function queryReplyHistory(db,{conversationId,sourceId,taskId,notificatio
  const rows=db.prepare(`SELECT n.rowid AS sequence,n.body FROM dynamic_notifications n WHERE ${clauses.join(' AND ')} ORDER BY n.rowid DESC LIMIT ?`).all(...args,limit+1)
  const selected=rows.slice(0,limit),replies=selected.map(row=>{
   const n=JSON.parse(row.body),p=n.payload??{},text=p.text??''
-  const fields={notificationId:n.notificationId??n.id,kind:n.kind,...p.completionBinding?{completionEventId:p.completionBinding.eventId}:{},replyPurpose:p.replyPurpose,sourceId:p.sourceId,messageVersion:p.sourceVersion??p.sourceRef?.messageVersion,taskId:n.taskId??p.taskIds?.[0],state:n.state,createdAt:n.createdAt,updatedAt:n.updatedAt,deliveredAt:n.deliveredAt}
+  const fields={notificationId:n.notificationId??n.id,kind:n.kind,...p.completionBinding?{completionEventId:p.completionBinding.eventId}:{},replyPurpose:p.replyPurpose,sourceId:p.sourceId,messageVersion:p.sourceVersion??p.sourceRef?.messageVersion,taskId:n.taskId??p.completionBinding?.taskId??p.blockedBinding?.taskId??p.taskIds?.[0],state:n.state,createdAt:n.createdAt,updatedAt:n.updatedAt,deliveredAt:n.deliveredAt}
   const {recipientActorIds,atAll}=notificationAudience(p)
   const delivery=p.taskDelivery?{
    deliveryId:p.deliveryId??n.id,

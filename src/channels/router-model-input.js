@@ -20,6 +20,7 @@ export function routerModelEvent(event,{compactCompletion=false,fullSelfCheckIds
   const view=pick(event,['id','kind','sourceId','messageVersion','taskId','taskEventId','directRouter','suppressChannelOutcome'])
   if(event.kind==='router.follow-up')view.followUp=pick(event.wake,['occurrenceAt','sourceId','sourceVersion','actorId','instruction'])
   if(event.selfCheck)view.selfCheck=!fullSelfCheckIds&&event.kind==='router.self-check'&&event.selfCheck.taskIds.length>200?{...event.selfCheck,taskIds:event.selfCheck.taskIds.slice(0,200),totalTasks:event.selfCheck.taskIds.length}:event.selfCheck
+  if(event.externalProgress)view.externalProgress=event.externalProgress
   if(event.schedule)view.schedule=pick(event.schedule,['scheduleId','occurrenceAt','instruction','targetTaskId'])
   if(event.scheduleOccurrences)view.scheduleOccurrences=event.scheduleOccurrences
   if(event.assessmentReplacement){
@@ -140,6 +141,7 @@ export function routerModelBatch(row,inbox){
   let users=0
   for(const event of inbox){
     if(batch.length&&[event.kind,batch[0].kind].some(kind=>['router.follow-up','router.self-check','router.dependency-recheck','router.reuse.result','router.schedule'].includes(kind)))break
+    if(batch.length&&(event.kind==='router.external-progress.completed')!==(batch[0].kind==='router.external-progress.completed'))break
     if(batch.length&&(event.kind==='router.self-check.completed'||batch[0].kind==='router.self-check.completed')
       &&(event.kind!==batch[0].kind||!event.selfCheck?.readyAt||event.selfCheck.readyAt!==batch[0].selfCheck?.readyAt||event.selfCheck.round!==batch[0].selfCheck?.round))break
     if(batch.length&&(event.outcomeAssessment||batch[0].outcomeAssessment))break

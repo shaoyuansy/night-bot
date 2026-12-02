@@ -33,7 +33,7 @@ export async function apply(ctx,config={},dependencies={}){
   const environment=dwsEnvironment(paths,privateHome,cache,{accountMode:accountPolicy.mode,...dependencies.environment?{inherited:dependencies.environment}:{}})
   for(const directory of [...accountPolicy.mode==='private'?[privateHome,join(privateHome,'config'),join(privateHome,'keychain')]:[],workspace,cache])await privateDirectory(directory)
   const runnerFor=cwd=>dependencies.runner?{...dependencies.runner,cwd}:createNodeDwsRunner({executable:config.executable??'dws',cwd,env:environment}),runner=runnerFor(workspace)
-  let app,adapter,stopBridge,ingressStore,stopAuthObserver,readyBound=false,terminal=false,closed=false,cursorError=false,deferredReadError,targetValidated=false
+  let app,adapter,stopBridge,ingressStore,stopAuthObserver,progressReader,readyBound=false,terminal=false,closed=false,cursorError=false,deferredReadError,targetValidated=false
   let health={healthy:false,configured:true,state:'starting'},startTail=Promise.resolve(),settingsTail=Promise.resolve(),ingressTail=Promise.resolve()
   const ingressCalls=new Set()
   const readSavedBinding=async()=>{
@@ -51,6 +51,9 @@ export async function apply(ctx,config={},dependencies={}){
       Object.assign(config,{profile:binding.profile,binding,groupId:config.conversationType==='chat-room'?binding.conversationId:undefined,groups:config.conversationType==='chat-room'?[binding.conversationId]:[],directPeers:config.conversationType==='chat'?[binding.peerId]:[],assistantActorId:binding.actorId})
     })
     adapter=createDwsAdapter({enabled:true,writesAuthorized:config.writesAuthorized===true,profile:config.profile,runner})
+    progressReader=Object.freeze({module:new URL('./dingtalk-progress-reader.js',import.meta.url).href,
+      options:{channelId,type:config.conversationType,conversationId:config.binding.conversationId,profile:config.profile,
+        executable:config.executable??'dws',cwd:workspace,paths:{temp:paths.temp},privateHome,cache,accountMode:accountPolicy.mode}})
   }
   let closing,preparing,unregister=()=>{},unregisterPlugin=()=>{},stopObserver=()=>{},stopOperator
   const stop=()=>closing??=(async()=>{
@@ -92,6 +95,7 @@ export async function apply(ctx,config={},dependencies={}){
       return {...await resolveTarget(runner,{conversationType:type,...selection},account),accountId:account.actorId,accountKey:outboundAccountKey(account)}
     },
     searchRecipients:args=>{requireSend();return searchDingtalkRecipients(runner,config.binding.profile,args)},
+    progressMessageReader:context=>!closed&&inBoundScope(context)?progressReader:undefined,
     formatNewReplyText:config.conversationType==='chat-room'?formatDwsGroupReplyText:formatDwsReplyText,
     privatePeer:input=>inBoundScope(input)&&input.type==='chat'&&isBoundPrivateAuthor(config.binding,input.senderId)?config.binding.peerId:undefined,
     capabilities:{account:accountPolicy,privateSubscription:{scope:'explicit-peers',peerCount:privatePeers.length+(config.conversationType==='chat'?1:0)},conversationTypes:[config.conversationType],files:[config.conversationType],maxAttachmentSendBytes:MAX_TASK_ATTACHMENT_BYTES,quotedReplies:[config.conversationType],standaloneMarkdown:true},

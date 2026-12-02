@@ -1,4 +1,4 @@
-const readOnly=new Set(['resident_task_query','resident_source_query','resident_source_get','resident_reply_query','platform_task_query','platform_config_query','platform_schedule_list','communication_guidance_read','resident_self_check_tasks'])
+const readOnly=new Set(['resident_task_query','resident_source_query','resident_source_get','resident_reply_query','platform_task_query','platform_config_query','platform_schedule_list','communication_guidance_read','resident_self_check_tasks','resident_external_progress_readers','resident_external_progress_query'])
 function committedRouterTurn(native,{conversationId,generation,eventId,packetId}){
   const entries=native.entries
   const inputs=entries.filter(entry=>entry.type==='custom_message'&&entry.customType==='night.business-input'
@@ -30,7 +30,7 @@ export function noEffectRouterPacket(native,scope){
 // These tools synchronously return the durable action/outbox receipt or
 // accept a separately durable background review. A successful receipt is
 // not evidence that the background review, task or send itself is complete.
-const selfCheckActionReceipts=new Set(['resident_self_check_review','resident_task_action',
+const selfCheckActionReceipts=new Set(['resident_self_check_review','resident_task_action','resident_progress_follow_up','resident_external_progress_put','resident_external_progress_remove','resident_external_progress_check',
   'resident_task_plan','resident_task_delivered','resident_dependency_evaluate','resident_router_reply','resident_router_settle'])
 export function settledSelfCheckPacket(native,scope){
   const turn=committedRouterTurn(native,scope)

@@ -956,7 +956,8 @@ export async function openDynamicTaskStore({ dbPath, instanceId, initialize = fa
       saveTask(task)
       const reuseConversations=routerLedger.taskMutation(reactivated?'task.reopen':kind,task,{sameGoal:reactivated||a.sameGoal,previousRequirementRevision})
       wake(task.taskId, kind, { requirementRevision: task.requirementRevision, controlRevision: task.controlRevision,
-        ...routerScheduling&&kind==='task.reopen'&&a.routerScheduleEventId?{routerScheduleEventId:a.routerScheduleEventId}:{} }, `wake:${commandId}`)
+        ...routerScheduling&&kind==='task.reopen'&&a.routerScheduleEventId?{routerScheduleEventId:a.routerScheduleEventId}:{},
+        ...routerScheduling&&kind==='task.reopen'&&a.routerContinuation?{routerContinuation:a.routerContinuation,contextRevision:task.contextRevision??0}:{} }, `wake:${commandId}`)
       return changed({task,...reuseConversations.length?{reuseConversations}:{}})
     }
     if(kind==='task.effect-reconciliation.prepare'){
@@ -1014,7 +1015,7 @@ export async function openDynamicTaskStore({ dbPath, instanceId, initialize = fa
       const humanReview = a.humanReview === true ? pendingTaskHumanReview(task, wakes(task.taskId)) : null
       if (a.humanReview === true && !humanReview) fail('DYNAMIC_HUMAN_REVIEW_NOT_PENDING')
       if (taskHumanWait(task) && !humanReview && a.dialogue !== true) fail('DYNAMIC_HUMAN_RESPONSE_REQUIRED')
-      task.leaseEpoch++; task.drained = false; task.recovering = false
+      task.leaseEpoch++; task.leaseClaimedAt=stamp; task.drained = false; task.recovering = false
       task.humanReviewLease = humanReview ? task.leaseEpoch : null
       task.claimRequirementRevision = task.requirementRevision; task.claimControlRevision = task.controlRevision
       task.claimContextRevision = task.contextRevision ?? 0

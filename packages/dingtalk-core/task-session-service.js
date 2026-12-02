@@ -1,3 +1,4 @@
+import {createExternalProgressJobs} from '../../src/channels/router-external-progress.js'
 import {withRouterPrinciplesVersion} from '../../src/settings/execution-principles.js'
 import {createRouterOutcomeAssessment} from '../../src/channels/router-outcome-assessment.js'
 import {crossChannelReplyId,reassessedReplyId} from '../../src/channels/router-task-context.js'
@@ -1791,6 +1792,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
       signal:exec.signal,assessmentRef,replacementScopeId:bound.replacementScopeId,
       audience:{recipientActorIds,recipientNames,replyToMessageId,atAll},artifactFiles})
   }
+  const externalProgress=config.globalRouter===true?createExternalProgressJobs({ctx,query,command,wake:readonlyLookups.wakeSelfCheck}):undefined
   const outcomeAssessment=config.globalRouter===true&&config.asyncOutcomeAssessment!==false?createRouterOutcomeAssessment({
     ctx,query,command,models:()=>roleModels('router'),schedule:scope=>kickGroup(scope,{foreground:true}),reportFailure:recordRouterFailure
   }):undefined
@@ -1798,7 +1800,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
   residentRouter=await (config.globalRouter===true?openGlobalRouterLifecycle:openRouterLifecycle)({ctx,store,root,outcomeAssessment,settle:(args,id)=>command('router.settle',args,id),recordStage:recordResidentStage,models:()=>roleModels('router'),agentPreset:legacy.getAgentConfig().agentPreset,setupBusiness:(agentCtx,binding)=>{
     const platformPages=new Map()
     return registerResidentRouterTools(agentCtx,binding,{
-    query,command,responsibilityFor,followUpGrantActive,...binding.global?{routerSchedules,sendCrossChannel,outcomeAssessment}:{},correctMessage,startLookup:args=>readonlyLookups.submit(args),
+    query,command,responsibilityFor,followUpGrantActive,...binding.global?{routerSchedules,sendCrossChannel,outcomeAssessment,externalProgress}:{},correctMessage,startLookup:args=>readonlyLookups.submit(args),
     ...binding.global?{startSelfCheck:args=>readonlyLookups.submit({...args,operationId:'self-check-review:'+hash([args.selfCheckEventId,[...args.taskIds].sort()])}),continueStandaloneSelfCheck}:{},
     applyTaskAction:applyDirectTaskAction,submitMaterials,maintainShared:shared?routerMaintainShared:undefined,importShared:shared?importReportedWorkFile:undefined,publishShared:shared?routerPublishShared:undefined,forwardShared:(source,args,exec,validate)=>routerForwardShared(source,args,binding,exec,validate),prepareReply:(args,exec)=>{if([...platformPages.values()].some(page=>page.consumed<page.total))fail('platform_task_pages_unread');return prepareDirectReply(args,exec)},
     platformQuery:async(groupId,args)=>{
@@ -2436,6 +2438,9 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
 
       void schedulePending()
       await deliverNotifications()
+      // The Router and channel startup must never wait for progress receipts.
+      // The background service coalesces recovery and joins its writes on close.
+      void externalProgress?.recover().catch(error=>ctx.logger.warn(error.code??'ROUTER_PROGRESS_RECOVERY_FAILED'))
       return { status:failures.size?'degraded':'ok', failures: [...failures.values()], recovery: pending }
     })().finally(() => { recovering = undefined })
   }
@@ -3011,6 +3016,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
       materialShutdown.abort()
       await attempt(()=>Promise.allSettled(materialJobs.values()))
       await attempt(()=>nativeDws.close())
+      await attempt(()=>externalProgress?.close())
       await attempt(()=>readonlyLookups.close())
       await attempt(()=>outcomeAssessment?.close())
       const counts = () => ({ observationPending: observationQueue.pending, tasks: inflightTasks.size, executions: inflightExecutions.size, groups: inflightGroups.size,

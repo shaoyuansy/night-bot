@@ -255,6 +255,7 @@ export function createRouterReadonlyLookups({ctx,query,command,models,schedule,t
    submitting.add(pending);void pending.then(()=>submitting.delete(pending),()=>submitting.delete(pending))
    return pending
   },
+  wakeSelfCheck,
   async recover(){
    const pending=await query('router.lookup.pending')
    await Promise.allSettled([...submitting])

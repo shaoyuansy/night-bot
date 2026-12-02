@@ -39,6 +39,8 @@ test('optional DWS plugin registers the typed boundary, preserves authenticated 
   const historical=await f.host.ctx.channels.registerConversation({type:'chat-room',channelId:'dingtalk-dws',conversationId:'room-fixture',senderId:'authenticated-sender',messageId:'historical',text:'retained'})
   await f.host.ctx.parallel('night/ready',{config:{resident:{taskSessions:{ingressEpoch:'2026-01-01T00:00:00Z'}}},runtime:{},tasks:{isOwnNotification:()=>false}})
   assert.equal(f.host.ctx.channels.groupContext(historical.sessionId).conversationName,'Verified room title')
+  assert.ok(f.host.ctx.channels.externalProgressReaders(historical.sessionId).some(reader=>reader.id==='channel-message'))
+  assert.equal(f.host.ctx.channels.externalProgressReaders('unbound-channel').length,0)
   let captured;const receive=f.host.ctx.channels.receive.bind(f.host.ctx.channels);f.host.ctx.channels.receive=input=>{captured=input;return receive(input)}
   const response=await plugin.acceptHistoryMessage({groupId:'room-fixture',messageId:'real-source-1',senderOpenDingTalkId:'authenticated-sender',senderName:'Verified sender name',text:'quoted boundary proof',occurredAt:'2026-11-05T10:00:00.000Z',quotedMessage:{messageId:'original-quoted-message',text:'earlier context',senderOpenDingTalkId:'quoted-person'}})
   assert.equal(captured.conversationName,'Verified room title');assert.equal(captured.senderName,'Verified sender name');assert.equal(captured.senderId,'authenticated-sender');assert.equal(captured.sentAt,'2026-11-05T10:00:00.000Z');assert.deepEqual(captured.quotedMessage,{messageId:'original-quoted-message',text:'earlier context',senderId:'quoted-person'});

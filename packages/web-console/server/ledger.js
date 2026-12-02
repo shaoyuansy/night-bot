@@ -4,13 +4,32 @@ import {join} from 'node:path'
 import {isDeepStrictEqual} from 'node:util'
 import {digest, fail} from './security.js'
 import {readWebChatAttachment} from './chat-attachments.js'
+import {channelMessageProgress} from '../../../src/channels/external-progress-message.js'
 
-export async function openWebLedger(directory, scope) {
-  const file = join(directory, 'delivery.sqlite')
+async function assertLedgerPath(file) {
   for (const suffix of ['', '-wal', '-shm', '-journal']) {
     const stat = await lstat(file + suffix).catch(error => {if (error.code !== 'ENOENT') throw error})
     if (stat && (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1)) fail('WEB_LEDGER_PATH_UNSAFE')
   }
+}
+const readRequest=(db,messageId,conversationId,senderId,channelId)=>db.prepare(
+  "SELECT * FROM requests WHERE id=? AND conversation=? AND json_extract(payload, '$[3]')=? AND json_extract(payload, '$[4]')=?"
+).get(messageId,conversationId,senderId,channelId)
+
+export async function readExternalProgress({target,channel},{file,channelId,senderId}){
+  if(channel?.type!=='chat'||channel.channelId!==channelId)return {complete:false}
+  await assertLedgerPath(file)
+  const db=new DatabaseSync(file,{readOnly:true})
+  try{
+    const row=readRequest(db,target,channel.conversationId,senderId,channelId)
+    return row?.status==='accepted'?channelMessageProgress({messageId:row.id,conversationId:row.conversation,
+      messageVersion:1,text:row.text},target,channel.conversationId):{complete:false}
+  }finally{db.close()}
+}
+
+export async function openWebLedger(directory, scope) {
+  const file = join(directory, 'delivery.sqlite')
+  await assertLedgerPath(file)
   const db = new DatabaseSync(file)
   try {
     db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
@@ -121,9 +140,10 @@ export async function openWebLedger(directory, scope) {
       return {conversationId, ...(scope ? {canonicalConversationId} : {}), messages: rows.slice(-500), truncated: rows.length > 500, status: latest.status === 'accepted' ? 'ready' : latest.status}
     },
     transport(channelId, senderId, getAttachments) {
+      const progressReader=Object.freeze({module:import.meta.url,options:{file,channelId,senderId}})
       const readSource = envelope => {
         if (envelope.type !== 'chat' || envelope.channelId !== channelId) fail('WEB_DELIVERY_SCOPE_INVALID', 403)
-        const row = db.prepare("SELECT * FROM requests WHERE id=? AND conversation=? AND json_extract(payload, '$[3]')=? AND json_extract(payload, '$[4]')=?").get(envelope.messageId, envelope.conversationId, senderId, channelId)
+        const row = readRequest(db,envelope.messageId,envelope.conversationId,senderId,channelId)
         if (!row) fail('WEB_MESSAGE_NOT_FOUND', 404)
         return row
       }
@@ -151,6 +171,8 @@ export async function openWebLedger(directory, scope) {
           return readback(envelope)
         },
         readback,
+        progressMessageReader:context=>context.type==='chat'&&context.channelId===channelId
+          &&context.participants?.[context.memoryBinding?.actorId]===senderId?progressReader:undefined,
         async readMessage(envelope) {
           const row=readSource(envelope), resources=JSON.parse(row.payload)[5]
           return {messageId: row.id, conversationId: row.conversation, senderId, text: row.text, occurredAt: row.created_at, ...(resources?.length?{resources}:{})}

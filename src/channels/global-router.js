@@ -14,7 +14,7 @@ export {GLOBAL_ROUTER_SCOPE,GLOBAL_ROUTER_SESSION} from './router-identity.js'
 const hash=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex')
 const fail=code=>Object.assign(new Error(code),{code})
 const ROUTER_INTERNAL_AGE_MS=60000
-const isSelfCheck=event=>event?.kind==='router.self-check'||event?.kind==='router.self-check.completed'
+const isSelfCheck=event=>event?.kind==='router.self-check'||event?.kind==='router.self-check.completed'||event?.kind==='router.external-progress.completed'
 const backgroundBatch=batch=>batch.length>0&&batch.every(isSelfCheck)
 const isUserMessage=event=>event.kind==='source.message'||event.kind==='operator.message'
 const aged=(at,now)=>Number.isFinite(Date.parse(at))&&now-Date.parse(at)>=ROUTER_INTERNAL_AGE_MS

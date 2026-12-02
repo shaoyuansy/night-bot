@@ -1511,6 +1511,9 @@ test('hourly self-check sends a missed final result to its original channel once
  assert.equal(catchUp?.taskEventId,firstOutcome.taskEventId)
  assert.equal(h.sent.length,1)
  assert.match(JSON.stringify(h.sent[0]),/样例验证通过/)
+ const {replies}=await h.query('router.reply-history',{conversationId:h.host.ctx.channels.identity(channelMessage('missed-result')).sessionId,taskId:'catch-up-task'})
+ assert.deepEqual(replies.map(({taskId,state,completionEventId})=>({taskId,state,completionEventId})),
+  [{taskId:'catch-up-task',state:'delivered',completionEventId:firstOutcome.taskEventId}])
  await h.service.routerSelfCheck(clock.nextAt+3600000)
  await h.service.whenIdle()
  assert.equal(h.sent.length,1)
@@ -1614,22 +1617,27 @@ test('hourly self-check continuation uses only the receipt chosen by Router',asy
  assert.deepEqual(called,['receipt-1','receipt-2'])
 })
 
-test('scheduled self-check wakes the original idle execution without changing its goal', {timeout:nativeTestTimeout(45000)}, async t=>{
+for(const status of ['active','completed'])test('scheduled self-check continues the original '+status+' execution with verified next steps', {timeout:nativeTestTimeout(45000)}, async t=>{
  let taskId,workTurns=0,resumeAsked=false
- const sessions=new Set()
+ const sessions=new Set(),nextStep='The related Work registered the candidate. Run its offline regression while awaiting online acceptance.'
+ let applied
  const h=await residentRouterHost(t, async body=>{
   if(requestText(body).join('\n').includes('NIGHT_ROUTER_SELF_CHECK_REVIEW'))
    return {text:'{"summary":"The alternative fixture is now available; verify it in the same task.","limitations":[]}'}
   const router=requestEnvelope(body,'Router 请求：'),last=lastCall(body)
   if(router){
+   const prompt=requestText(body).join('\n')
    if(last==='resident_router_settle')return {text:'Settled'}
    const row=router.events[0]
-   if(row.kind==='router.self-check'&&!last&&row.selfCheck.taskIds.includes(taskId))
+   if(row.kind==='router.self-check'&&!last&&row.selfCheck.taskIds.includes(taskId)){
+    assert.match(prompt,/初查没有动作所需的回报，不调用 resident_task_action/)
     return call('resident_self_check_review',{eventId:row.id,taskIds:[taskId]})
+   }
    if(row.kind==='router.self-check.completed'&&!last&&!resumeAsked){
+    assert.match(prompt,/关联工作线最新回执及已有通知/)
     resumeAsked=true
     const [snap]=row.lookupResult.snapshots
-    return call('resident_task_action',{operationId:'single-audit-wake',kind:'resume',taskId,selfCheckEventId:row.id,
+    return call('resident_task_action',{operationId:'single-audit-wake',kind:status==='active'?'resume':'reopen',...status==='completed'?{sameGoal:true}:{},taskId,selfCheckEventId:row.id,continuation:nextStep,
       expectedRequirementRevision:snap.requirementRevision,expectedControlRevision:snap.controlRevision})
    }
    return settle(router)
@@ -1637,13 +1645,14 @@ test('scheduled self-check wakes the original idle execution without changing it
   const input=taskInput(body)
   if(!input||last==='task_result')return {text:'Idle'}
   sessions.add(input.task.sessionId)
+  if(workTurns===1)applied=input.routerContinuation
   return ++workTurns===1?call('task_result',{decision:{action:'blocked',summary:'Primary fixture unavailable.',evidence:[],limitations:[]}})
    :decision('Verified alternative fixture.')
  },{config:{globalRouter:true},wrapStore(store){
   return Object.create(store,{command:{value(action){
    // Keep the first result in the historical idle representation. Current
    // ordinary Work rounds already close automatically, even when blocked.
-   if(action.kind==='task.complete'&&workTurns===1){
+   if(status==='active'&&action.kind==='task.complete'&&workTurns===1){
     const {binding,result}=action.args
     return store.command({id:'first-idle-result',kind:'task.wait',args:{binding,...result,resultSource:'pi-task-result'}})
    }
@@ -1654,7 +1663,7 @@ test('scheduled self-check wakes the original idle execution without changing it
  taskId=created.taskId
  await h.service.whenIdle()
  const initial=await h.query('task.get',{taskId})
- assert.equal(initial.status,'active')
+ assert.equal(initial.status,status)
  assert.equal(workTurns,1)
  await h.service.routerSelfCheck(Date.now())
  const clock=await h.query('router.self-check.clock')
@@ -1664,7 +1673,9 @@ test('scheduled self-check wakes the original idle execution without changing it
  const done=await h.query('task.get',{taskId})
  assert.equal(done.status,'completed')
  assert.equal(done.objective,initial.objective)
- assert.equal(done.controlRevision,initial.controlRevision)
+ assert.equal(done.controlRevision,initial.controlRevision+(status==='completed'?1:0))
+ assert.equal(done.runSequence,initial.runSequence+(status==='completed'?1:0))
+ assert.equal(applied?.length,1);assert.equal(applied[0].text,nextStep)
  assert.equal(sessions.size,1)
  assert.deepEqual(h.sent,[])
 })
