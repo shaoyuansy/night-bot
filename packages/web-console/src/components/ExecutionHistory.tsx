@@ -6,7 +6,7 @@ import { useExecutionStream } from '../useExecutionStream';
 import { TaskTokenUsage } from './TaskTokenUsage';
 import { ExecutionSearch } from './ExecutionSearch';
 import { AgentProgress } from './AgentProgress';
-import { Button, EmptyState } from './BoardPrimitives';
+import { Button, EmptyState, Spinner } from './BoardPrimitives';
 import { Loading, Markdown, MessageList, Notice, Status } from './Shared';
 
 const unavailableRecord = new ApiError(503, 'SESSION_UNAVAILABLE');
@@ -18,7 +18,7 @@ const emptyWithConclusion = <></>;
 const HistoryMessageList = memo(MessageList);
 
 // 聊天与任务共用连续执行流、提交等待和版本冲突处理。
-export function ExecutionHistory({ endpoint, router = false, sessionKind, status, taskTitle, taskState, controlsTarget, conclusion, conclusionDuration, tokenTarget, taskError, taskRetry, refreshAfterInput, inputPreviews, onInputsRecorded }: { refreshAfterInput?: string; inputPreviews?: Message[]; onInputsRecorded?: (requestIds: Set<string>) => void; tokenTarget?: HTMLElement | null; taskError?: Error | null; taskRetry?: () => void; conclusionDuration?: string | null; conclusion?: string | null; taskTitle?: string; taskState?: string; endpoint: string; router?: boolean; sessionKind?: 'router'; status?: string; controlsTarget?: HTMLElement | null }) {
+export function ExecutionHistory({ endpoint, router = false, sessionKind, commitStatusTarget, status, taskTitle, taskState, controlsTarget, conclusion, conclusionDuration, tokenTarget, taskError, taskRetry, refreshAfterInput, inputPreviews, onInputsRecorded }: { refreshAfterInput?: string; inputPreviews?: Message[]; onInputsRecorded?: (requestIds: Set<string>) => void; tokenTarget?: HTMLElement | null; taskError?: Error | null; taskRetry?: () => void; conclusionDuration?: string | null; conclusion?: string | null; taskTitle?: string; taskState?: string; endpoint: string; router?: boolean; sessionKind?: 'router'; commitStatusTarget?: HTMLElement | null; status?: string; controlsTarget?: HTMLElement | null }) {
   const query = useExecutionStream(endpoint);
   const [focusRecord, setFocusRecord] = useState<{id: string; version: number; scope: string}>();
   const forbidden = query.error instanceof ApiError && [401, 403, 404].includes(query.error.status);
@@ -106,7 +106,9 @@ export function ExecutionHistory({ endpoint, router = false, sessionKind, status
     {controlsTarget === undefined ? controls : controlsTarget ? createPortal(controls, controlsTarget) : null}
     {router && !blocked && query.data?.routingMode === 'shared' && query.data.scope !== 'global-router-transcript' && <div className="execution-scope router-conversation-scope">统一 Router · 当前对话</div>}
     {query.error && hasRecords && <Notice read stale error={query.error} message={query.error instanceof TypeError ? '连接已断开，当前显示上次记录' : '更新失败，当前显示上次记录'} onRetry={query.loading ? undefined : latest} />}
-    {!blocked && query.committing && !routerCommitWaiting && <div className="execution-scope" role="status">记录正在提交，当前显示上次已提交记录。</div>}
+    {!blocked && !query.error && query.committing && hasRecords && commitStatusTarget &&
+      createPortal(<><Spinner/><span>同步中</span></>, commitStatusTarget)}
+    {commitStatusTarget === undefined && !blocked && query.committing && !routerCommitWaiting && <div className="execution-scope" role="status">记录正在提交，当前显示上次已提交记录。</div>}
     {!router && !blocked && query.data?.status === 'ready' && query.data.todos && <AgentProgress key={endpoint} items={query.data.todos.items} title={taskTitle} status={taskState} />}
 
     {!blocked && !query.error && query.data?.status === 'ready' && <ExecutionSearch key={`search:${endpoint}:${query.epoch}:${readerEpoch}`} messages={searchable} onLocate={locate} />}

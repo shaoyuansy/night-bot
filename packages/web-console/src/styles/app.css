@@ -608,6 +608,7 @@ html, body, #root { width: 100%; min-width: 0; }
 .chat-panel { position: relative; }
 .task-panel-tools { position: absolute; top: 8px; right: 16px; }
 .task-panel-tools .conversation-search-slot { display: contents; }
+.task-panel-tools .execution-sync-status { margin-inline-end: 6px; }
 @media (max-width: 520px) {
   .task-panel-tools { right: 12px; }
   .task-panel-tools .conversation-search-slot > .board-icon-button { width: 30px; height: 32px; }
@@ -634,6 +635,9 @@ html, body, #root { width: 100%; min-width: 0; }
 .router-records .execution-transcript .message-column:has(> .execution-history-start) { padding-top: 4px; }
 .router-conversation-select { flex: 1 1 180px; max-width: 350px; min-width: 0; }
 .router-tools { display: flex; gap: 8px; align-items: center; justify-content: flex-end; flex: 1 1 auto; min-width: 0; }
+.execution-sync-status { display: inline-flex; flex: none; align-items: center; gap: 5px; color: var(--board-muted); font-size: 11px; white-space: nowrap; }
+.execution-sync-status:empty { position: absolute; width: 1px; height: 1px; overflow: hidden; }
+.execution-sync-status .board-spinner { width: 12px; height: 12px; }
 .router-tools .router-origin-link { white-space: nowrap; }
 .router-search-slot { min-width: 0; display: contents; }
 .router-search-slot:has(> .execution-search) { display: block; flex: 0 1 310px; min-width: 0; }
