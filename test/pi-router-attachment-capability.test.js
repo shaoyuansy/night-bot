@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {readFile} from 'node:fs/promises'
+import {readFile,writeFile} from 'node:fs/promises'
 import {createHash} from 'node:crypto'
 import {taskWorkspace} from '../packages/dingtalk-core/session-workspaces.js'
 import {join} from 'node:path'
@@ -69,6 +69,9 @@ async function attachmentFixture(t,files=['chat-room'],holdCompletion=false,maxA
     crossChannelRead=reply
     return call('task_result',{decision:{action:'complete',summary:'已读共享原件。',evidence:[],limitations:[]}})
    }
+   if(texts.some(text=>text.includes('仅补充合成链接，不改原文件'))){
+    return call('task_result',{decision:{action:'complete',summary:'补充链接：https://example.com/report',evidence:[],limitations:[]}})
+   }
    if(!result(body,'write'))return call('write',{path:'work/report.md',content:contents})
    if(mixed&&JSON.parse(body.messages.findLast(msg=>msg.tool_calls).tool_calls.at(-1).function.arguments).path==='work/report.md')
     return call('write',{path:'work/small.md',content:'small'})
@@ -109,7 +112,15 @@ async function attachmentFixture(t,files=['chat-room'],holdCompletion=false,maxA
   const sendId=event?.source.messageId
   const legacySource=['legacy-receipt-lookup','send-new-legacy-audience','send-retracted-source'].includes(sendId)
   const historyRequest=legacySource||['send-historical','retry-historical','send-wrong-source-version'].includes(sendId)
-  const excluded=['send-other-room','send-wrong-version','send-wrong-path','send-wrong-recipient','send-wrong-source-version','send-retracted-source']
+  const excluded=['send-other-room','send-wrong-version','send-wrong-path','send-unreported-file','send-wrong-recipient','send-wrong-source-version','send-retracted-source']
+  if(sendId==='append-link-only'){
+   if(result(body,'resident_task_action'))return call('resident_router_settle',{operationId:'settle-'+sendId,eventIds:packet.events.map(row=>row.id)})
+   const task=await h.query('task.get',{taskId:'task-reported'})
+   return call('resident_task_action',{operationId:sendId,sourceId:event.sourceId,messageVersion:event.messageVersion,kind:'reopen',sameGoal:true,
+    taskId:task.taskId,expectedRequirementRevision:task.requirementRevision,expectedControlRevision:task.controlRevision,handoff:'仅补充合成链接，不改原文件'})
+  }
+  if(sendId==='send-prior-version-file'&&!result(body,'resident_task_query')&&!result(body,'resident_router_reply'))
+   return call('resident_task_query',{taskId:'task-reported',detail:'full'})
   if(sendId==='keep-original-private')return call('resident_router_settle',{
     operationId:'settle-'+sendId,eventIds:packet.events.map(row=>row.id),
     noTaskDispositions:[{eventId:event.id,outcome:'context-only',reason:'Router chose not to send.',sourceQuote:event.source.text}]})
@@ -119,7 +130,7 @@ async function attachmentFixture(t,files=['chat-room'],holdCompletion=false,maxA
    const old=(await h.query('notification.list')).find(row=>row.payload.sourceRef?.messageId==='send-legacy-file')
    return call('resident_reply_query',{sourceId:old.payload.sourceId})
   }
-  if(['send-existing','send-legacy-file','send-reported','send-bound-account','send-other-author','send-historical','retry-historical','send-new-legacy-audience',...excluded].includes(sendId)){
+  if(['send-existing','send-legacy-file','send-reported','send-bound-account','send-other-author','send-historical','retry-historical','send-new-legacy-audience','send-prior-version-file',...excluded].includes(sendId)){
    const fromReported=sendId!=='send-existing', task=await h.query('task.get',{taskId:fromReported?'task-reported':'task-private'})
    if(result(body,'resident_router_reply'))return call('resident_router_settle',{operationId:'settle-'+sendId,eventIds:packet.events.map(row=>row.id),
     noTaskDispositions:[{eventId:event.id,outcome:excluded.includes(sendId)?'context-only':'handled-inline',reason:'Request checked through Router.',sourceQuote:event.source.text}]})
@@ -131,7 +142,7 @@ async function attachmentFixture(t,files=['chat-room'],holdCompletion=false,maxA
    return call('resident_router_reply',{operationId,sourceId:original.sourceId,messageVersion:(historyRequest?original.sourceVersion:event.messageVersion)+Number(sendId==='send-wrong-source-version'),
     ...fromReported?{completionEventId:'irrelevant-historical-event'}:{},text:historyRequest&&!legacySource?'按已核实的历史消息回发原件。':'原文件见附件。',replyPurpose:'direct-answer',
     ...recipient?{recipientActorIds:[recipient]}:{},
-    taskDelivery:{taskId:task.taskId,requirementRevision:task.requirementRevision+Number(sendId==='send-wrong-version'),...(fromReported?{reportedFiles:[{path:sendId==='send-wrong-path'?'work/../materials/other.md':reportedPath,caption:'原草稿'}]}:{artifactIds:task.completion.result.artifactFiles.map(file=>file.artifact.artifactId)})}})
+    taskDelivery:{taskId:task.taskId,requirementRevision:task.requirementRevision+Number(sendId==='send-wrong-version'),...(fromReported?{reportedFiles:[{path:sendId==='send-wrong-path'?'work/../materials/other.md':sendId==='send-unreported-file'?'work/unreported.md':reportedPath,caption:'原草稿'}]}:{artifactIds:task.completion.result.artifactFiles.map(file=>file.artifact.artifactId)})}})
   }
   if(event&&!planned.has(event.source.messageId)){
    const id='task-'+event.source.messageId
@@ -435,6 +446,40 @@ test('the shared Router chooses existing file delivery for a current participant
  for(const row of moved.tables.notifications)if(row.body.payload.sourceId===current.payload.sourceId)row.body.payload.conversationId='other-conversation'
  moved.digest=ledgerDigest({version:moved.version,taskId:moved.taskId,tables:moved.tables})
  assert.throws(()=>validateTaskLedger(moved),/TASK_ARCHIVE_ROW_SCOPE_INVALID/)
+ setPhase('verified')
+})
+
+test('Router delivers a reported original after a later revision completes with only a link',{timeout:nativeTestTimeout(65000)},async t=>{
+ const {h,attempts,parts,setPhase}=await attachmentFixture(t,['chat-room'],false,undefined,false,true)
+ const message=(id,text)=>channelMessage(id,{type:'chat-room',conversationId:'original-room',text})
+ async function receive(id,text){setPhase(id);await h.receive(message(id,text));await h.service.whenIdle()}
+ await receive('reported','保存一份合成草稿，先不发。')
+ const taskId='task-reported',original=await h.query('task.get',{taskId})
+ assert.deepEqual(original.completion.result.artifacts,[reportedPath])
+ await receive('append-link-only','补充链接，保留原草稿。')
+ const current=await h.query('task.get',{taskId})
+ assert.equal(current.sessionId,original.sessionId)
+ assert.equal(current.requirementRevision,original.requirementRevision+1)
+ assert.match(current.completion.result.summary,/example\.com\/report/)
+ assert.equal(current.completion.result.artifacts?.length??0,0)
+ assert.deepEqual(attempts,[])
+ await receive('send-prior-version-file','请把之前留下的原文件发到本群。')
+ assert.equal(h.results.findLast(row=>row.name==='resident_router_reply').result.error,undefined,JSON.stringify(h.results.findLast(row=>row.name==='resident_router_reply').result))
+ assert.deepEqual(h.results.findLast(row=>row.name==='resident_task_query').result.value.reportedFileHistory,[{path:reportedPath,requirementRevision:original.requirementRevision}])
+ const delivered=await parts('send-prior-version-file')
+ assert.equal(delivered.length,2)
+ assert.ok(delivered.every(row=>row.state==='delivered'&&row.sendAttemptCount===1&&row.requirementRevision===current.requirementRevision))
+ assert.equal(delivered.find(row=>row.payload.artifact).payload.artifact.sha256,cleanupHash)
+ assert.deepEqual(attempts.map(row=>row.kind),['text','file'])
+ assert.deepEqual(await h.query('task.get',{taskId}),current)
+ const directory=await taskWorkspace(h.host.ctx.runtimePaths.workspaces,taskId,current)
+ await writeFile(join(directory,'work','unreported.md'),contents)
+ await receive('send-unreported-file','请发另一份未登记的文件。')
+ assert.match(JSON.stringify(h.results.findLast(row=>row.name==='resident_router_reply').result),/TASK_DELIVERY_ARTIFACT_NOT_REPORTED/)
+ assert.deepEqual(await parts('send-unreported-file'),[])
+ await h.restart()
+ await h.service.whenIdle()
+ assert.deepEqual(attempts.map(row=>row.kind),['text','file'])
  setPhase('verified')
 })
 

@@ -14,19 +14,17 @@ export async function freezeSingleTaskFiles({selected=[],reported=[],task,direct
   return frozen
 }
 
-/** Bind a new, same-conversation action to a file reported by a completed task. */
-function reportedWorkFileInScope(task,source,requirementRevision,path,conversationId){
-  return !!task&&typeof path==='string'&&path.startsWith('work/')&&!path.includes('\\')
-    &&path.slice(5).split('/').every(part=>part&&part!=='.'&&part!=='..')&&!!conversationId&&conversationId===source.groupId
-    &&task.status==='completed'&&task.control==='active'&&task.drained&&!task.archivedAt&&!task.archiveRestoreHold&&!task.archiveRestore?.reviewRequired
+export function isReportedWorkPath(path){
+  return typeof path==='string'&&path.startsWith('work/')&&!path.includes('\\')
+    &&path.slice(5).split('/').every(part=>part&&part!=='.'&&part!=='..')
+}
+
+export function canUseReportedWorkFiles(task,requirementRevision){
+  return task?.status==='completed'&&task.control==='active'&&task.drained&&!task.archivedAt&&!task.archiveRestoreHold&&!task.archiveRestore?.reviewRequired
     &&task.requirementRevision===requirementRevision&&task.completion?.requirementRevision===requirementRevision
-    &&task.completion.result?.artifacts?.includes(path)===true
 }
 
 export function reportedWorkFile(task,source,requirementRevision,path,conversationId){
-  return task?.ownerActorId===source.actorId&&reportedWorkFileInScope(task,source,requirementRevision,path,conversationId)
-}
-
-export function reportedDeliveryFile(task,source,requirementRevision,path,conversationId){
-  return reportedWorkFileInScope(task,source,requirementRevision,path,conversationId)
+  return task?.ownerActorId===source.actorId&&!!conversationId&&conversationId===source.groupId&&canUseReportedWorkFiles(task,requirementRevision)
+    &&isReportedWorkPath(path)&&task.completion.result?.artifacts?.includes(path)===true
 }

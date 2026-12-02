@@ -18,7 +18,7 @@ import {assertPiTaskBackend} from '../../src/runtime/pi-task-backend.js'
 import {AsyncLocalStorage} from 'node:async_hooks'
 import {agentObservationSchema} from '../../src/runtime/pi-agent-observation.js'
 import {TaskArchives} from '../../src/tasks/archive.js'
-import {freezeSingleTaskFiles,reportedWorkFile,reportedDeliveryFile} from '../../src/tasks/delivery.js'
+import {freezeSingleTaskFiles,reportedWorkFile} from '../../src/tasks/delivery.js'
 import {createSingleTaskSessions,historicalTaskResultEvidence} from '../../src/tasks/single-session.js'
 import {routerHandoffTaskInput} from '../../src/tasks/execution-context.js'
 import {createTaskEffectReconciliation,taskEffectReconciliationIdentity,taskEffectDigest,effectReconciliationAuditKinds} from '../../src/tasks/effect-reconciliation.js'
@@ -1369,8 +1369,9 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
         ||task.status!=='completed'||task.archivedAt||task.requirementRevision!==selection.requirementRevision||task.archiveRestore?.reviewRequired)fail('TASK_DELIVERY_SOURCE_STALE')
       if(context?.type==='chat'&&!args.completionBinding&&(args.atAll||requestedRecipients?.some(actor=>actor!==channels.privateScopeActor(context,conversationId))))fail('CHANNEL_TARGET_AUDIENCE_INVALID')
       if(selection.reportedFiles){
-        if(!selection.reportedFiles.every(file=>reportedDeliveryFile(task,source,selection.requirementRevision,file.path,conversationId)))fail('TASK_DELIVERY_ARTIFACT_NOT_REPORTED')
-        artifactFiles=await freezeSingleTaskFiles({reported:task.completion.result.artifacts,selected:selection.reportedFiles,
+        const reported=(await query('task.reported-delivery-files',{taskId:task.taskId,conversationId,requirementRevision:selection.requirementRevision})).map(file=>file.path)
+        if(!selection.reportedFiles.every(file=>reported.includes(file.path)))fail('TASK_DELIVERY_ARTIFACT_NOT_REPORTED')
+        artifactFiles=await freezeSingleTaskFiles({reported,selected:selection.reportedFiles,
           task,directory:await taskWorkspace(root,task.taskId,task),files:deliveryFiles,reportedDelivery:true})
       }else artifactFiles=selection.artifactIds.map(id=>{
         const file=task.completion?.result?.artifactFiles?.find(file=>file.artifact.artifactId===id)

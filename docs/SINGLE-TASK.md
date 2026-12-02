@@ -93,7 +93,7 @@ digest, and validates task/version ownership before preparing channel delivery.
 Later edits do not change the frozen artifact. Selection is not a transport receipt;
 actual upload/readback belongs to the optional channel.
 
-Router 经 `resident_router_reply.taskDelivery` 显式选择该任务当前完成版本的冻结 `artifactIds`，或在回发时选择完成结果已报告的 `work/` 路径 `reportedFiles`。先查结果，不自动附全部产物，不猜路径、不自造 descriptor。回发由 Router 判断是否发送及同会话受众，可引用有效历史消息。Host 核对真实工作会话、来源、任务版本和 manifest；最终说明和原文件名/caption 进入该任务的父子通知，说明确认送达后才发送附件。任务完成、文件冻结、Router settle 和 transport 送达分别记录；未知发送继续回读，恢复 hold 不解除。
+Router 经 `resident_router_reply.taskDelivery` 显式选择该任务当前完成版本的冻结 `artifactIds`，或在回发时用 `reportedFiles` 选择同一任务当前或历史完成结果登记的 `work/` 路径。历史登记另列，原件按发送时的字节冻结，发送仍绑定当前任务版本。先查结果，不自动附全部产物，不猜路径、不自造 descriptor。回发由 Router 判断是否发送及同会话受众，可引用有效历史消息。Host 核对真实工作会话、来源、任务版本和 manifest；最终说明和原文件名/caption 进入该任务的父子通知，说明确认送达后才发送附件。任务完成、文件冻结、Router settle 和 transport 送达分别记录；未知发送继续回读，恢复 hold 不解除。
 
 Local tests exercise the
 real single-session completion and reject unreported files and path/link escapes.

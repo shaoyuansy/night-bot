@@ -165,7 +165,7 @@ Router 的业务工具按实际职责区分：
 
 ## Router 最终文件交付
 
-`resident_router_reply.taskDelivery` 绑定 `taskId` 和 `requirementRevision`。Router 先用 `resident_task_query` 核对当前完成结果，再决定发不发、发哪些文件、发给同会话的哪个受众。可选择 1–20 个不同文件：已冻结的用 `artifactIds`；原件只登记未冻结时，用 `reportedFiles: [{path, caption}]` 选择任务已报告的 `work/` 路径。本轮完成事件交付用 `artifactIds` 和当前 `completionEventId`；后续回发可引用同会话仍有效的历史 `sourceId` / `messageVersion`，不要求来源属于本批或任务作者。历史只作依据，不自动触发发送；目标或授权不清时由 Router 澄清或不发。旧 `reportedFiles` 调用多余的 `completionEventId` 会被忽略，不接受 `outcomeEventId` 或混用两种文件选择。
+`resident_router_reply.taskDelivery` 绑定 `taskId` 和 `requirementRevision`。Router 先用 `resident_task_query(detail=full)` 核对当前完成结果和单列的 `reportedFileHistory`，再决定发不发、发哪些文件、发给同会话的哪个受众。可选择 1–20 个不同文件：当前已冻结的用 `artifactIds`；回发原件用 `reportedFiles: [{path, caption}]` 选择当前或本任务历史完成结果登记的准确 `work/` 路径，`requirementRevision` 仍填当前任务版本。后续只补文字或链接不抹掉旧登记。历史登记只证明路径；发送时冻结该路径当前原件，不把新冻结字节当作历史文件快照。本轮完成事件交付用 `artifactIds` 和当前 `completionEventId`；后续回发可引用同会话仍有效的历史 `sourceId` / `messageVersion`，不要求来源属于本批或任务作者。历史只作依据，不自动触发发送；目标或授权不清时由 Router 澄清或不发。旧 `reportedFiles` 调用多余的 `completionEventId` 会被忽略，不接受 `outcomeEventId` 或混用两种文件选择。
 
 Host 按真实工作路由核对会话、来源身份和版本、任务完成版本与文件；渠道解析 Router 指定的成员或原私聊唯一对端，不替换成任务作者。原稿发送前冻结字节，不修改原结论、不重开任务。同一 `operationId` 返回原收据。Router 用 `resident_reply_query` 查新旧回执中的受众和逐件送达状态，自行决定是否再发；新发送决定用新操作号，不从历史消息或文件路径猜是否重复。源已撤回、撤权或过期、任务不再完成或恢复仍 held 时不能新发；未进入发送的错误不算平台拒绝。
 

@@ -1,6 +1,6 @@
 import {peerRoles,sameCollaboration,peerAvailable,peerMessageKey,peerProjection} from '../../src/tasks/peer-work.js'
 import {currentTaskMilestone,taskMilestoneId,taskMilestonePending,taskMilestoneView} from '../../src/tasks/milestone-notification.js'
-import {reportedDeliveryFile} from '../../src/tasks/delivery.js'
+import {canUseReportedWorkFiles,isReportedWorkPath} from '../../src/tasks/delivery.js'
 import {blockedReplyId,completionReplyId,reassessedReplyId,suppressChannelOutcome} from '../../src/channels/router-task-context.js'
 import {inspectionVersion,taskInspectionReason,inspectionIsCurrent,inspectionHoldsExecution,taskProviderFailureLabels} from '../../src/tasks/inspection.js'
 import {sourceHasNewerVersion,sourceHistorySchema} from '../../src/channels/source-history.js'
@@ -557,6 +557,20 @@ export async function openDynamicTaskStore({ dbPath, instanceId, initialize = fa
     notification.payloadDigest=digest({taskId,requirementRevision,kind,payload})
     notification.attachmentSizeNotice=max
   }
+  function reportedDeliveryFiles(task,conversationId,requirementRevision) {
+    if(!conversationId||routerLedger.taskScope(task)!==conversationId||!canUseReportedWorkFiles(task,requirementRevision))return []
+    const paths=task.completion.result?.artifacts
+    const current=new Set(Array.isArray(paths)?paths.filter(isReportedWorkPath):[])
+    // Earlier completion events prove the path, not the editable file's bytes.
+    const history=db.prepare(`SELECT a.value AS path,max(json_extract(e.body,'$.requirementRevision')) AS requirementRevision
+      FROM dynamic_task_events e JOIN json_each(e.body,'$.result.artifacts') a
+      WHERE json_extract(e.body,'$.taskId')=? AND json_extract(e.body,'$.kind')='task.completed'
+        AND json_type(e.body,'$.result.artifacts')='array' AND a.type='text'
+        AND json_type(e.body,'$.requirementRevision')='integer'
+        AND json_extract(e.body,'$.requirementRevision') BETWEEN 1 AND ?
+      GROUP BY a.value ORDER BY requirementRevision DESC,a.value`).all(task.taskId,requirementRevision-1)
+    return [...Array.from(current,path=>({path,requirementRevision})),...history.filter(row=>!current.has(row.path)&&isReportedWorkPath(row.path))]
+  }
   function assertTaskDelivery(notification,{allowArchived=true}={}) {
     const p=record(notification.payload),selection=record(p.taskDelivery),task=get('dynamic_tasks',notification.taskId)
     if(notification.kind!=='status'||selection.taskId!==task.taskId||digest(p.taskIds??[])!==digest([task.taskId]))fail('DYNAMIC_TASK_DELIVERY_INVALID')
@@ -577,9 +591,10 @@ export async function openDynamicTaskStore({ dbPath, instanceId, initialize = fa
       ||all('dynamic_sources',"WHERE json_extract(body,'$.groupId')=? AND json_extract(body,'$.messageId')=?",[source.groupId,source.messageId]).some(row=>row.version>source.version))fail('DYNAMIC_TASK_DELIVERY_SOURCE_INVALID')
     const parent=p.artifact===undefined?notification:get('dynamic_notifications',text(p.deliveryId,'deliveryId'))
     const frozen=reported===undefined?task.completion?.result?.artifactFiles??[]:array(parent.payload.artifactFiles)
+    const reportedPaths=reported===undefined?null:new Set(reportedDeliveryFiles(task,conversationId,selection.requirementRevision).map(file=>file.path))
     if(reported!==undefined&&(selection.artifactIds!==undefined||p.completionBinding||reported.length!==frozen.length
       ||new Set(reported.map(entry=>entry.path)).size!==reported.length
-      ||reported.some((entry,i)=>!reportedDeliveryFile(task,source,selection.requirementRevision,entry.path,conversationId)
+      ||reported.some((entry,i)=>!reportedPaths.has(entry.path)
         ||frozen[i]?.artifact?.producer?.outputRef!=='reported:'+entry.path||frozen[i].caption!==entry.caption)))fail('DYNAMIC_TASK_DELIVERY_INVALID')
     const ids=reported===undefined?array(selection.artifactIds):frozen.map(file=>file.artifact?.artifactId)
     if(!ids.length||new Set(ids).size!==ids.length||ids.some(id=>typeof id!=='string'||!id))fail('DYNAMIC_TASK_DELIVERY_INVALID')
@@ -2599,6 +2614,7 @@ export async function openDynamicTaskStore({ dbPath, instanceId, initialize = fa
       else if (q.kind === 'coordination.job.list') value = all('dynamic_coordination_jobs')
       else if (q.kind === 'task.dependencies-ready') value = routerLedger.dependenciesReady(get('dynamic_tasks',q.taskId))
       else if (q.kind === 'task.web-input-history') value = taskWebInputHistory(q)
+      else if(q.kind==='task.reported-delivery-files')value=reportedDeliveryFiles(get('dynamic_tasks',q.taskId,true),q.conversationId,q.requirementRevision)
       else if (q.kind === 'task.get') {value = get('dynamic_tasks', q.taskId, true);if(value)value={...value,dependencies:routerLedger.query({kind:'router.dependencies',taskId:q.taskId}),dependenciesReady:routerLedger.dependenciesReady(value)}}
       else if (q.kind === 'task.decisions') {
         get('dynamic_tasks', q.taskId)
