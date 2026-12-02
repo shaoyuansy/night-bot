@@ -4,7 +4,7 @@ import {isDeepStrictEqual} from 'node:util'
 import {sessionWorkspace} from '../../packages/dingtalk-core/session-workspaces.js'
 import {pendingBusinessInputs} from '../runtime/pi-business-inputs.js'
 import {independentlyVerifiedRouterFileEffect} from '../runtime/pi-router-recovery-view.js'
-import {routerModelBatch,routerModelEvent} from './router-model-input.js'
+import {routerModelBatch,routerModelEvent,redactHistoricalRouterLookups,refreshActiveRouterLookups} from './router-model-input.js'
 import {routerPacketViews,sameRouterPacket} from './router-lifecycle.js'
 import {sourceStageTiming} from './source-stage-timing.js'
 import {scopeOf} from '../native-scope.js'
@@ -44,9 +44,9 @@ function matchesRouterPacket(owner,views,packet){
 /** A single native Pi transcript; each inference only sees turns from its
  * authenticated channel. A Bot-wide compaction summary is never sent into a
  * scoped request. The durable source ledger can read older same-scope context. */
-export function scopedRouterMessages(messages,conversationId,webOnly){
+export function scopedRouterMessages(messages,conversationId,webOnly,packetId){
   let visible=false
-  return messages.filter(message=>{
+  const scoped=messages.filter(message=>{
     // Pi has already rebuilt request-scoped application sections on these
     // system records and must retain its tool declaration deltas.
     if(message.role==='system')return true
@@ -60,6 +60,7 @@ export function scopedRouterMessages(messages,conversationId,webOnly){
     return visible&&(message.role==='assistant'||message.role==='toolResult'
       ||message.role==='custom'&&['night.tool-context','night.router-resume-turn'].includes(message.customType))
   })
+  return redactHistoricalRouterLookups(scoped,id=>typeof id==='string'&&id===packetId)
 }
 
 // Existing Router tools continue to use a fixed conversation and generation
@@ -134,7 +135,15 @@ export function openGlobalRouterLifecycle({ctx,store,root,models,setupBusiness,o
         return value
       }
       const options={agentOptions:typeof models==='function'?models():models,
-        filterContext:messages=>{if(!current)throw fail('ROUTER_SCOPE_REQUIRED');return scopedRouterMessages(messages,current.row.id,current.packet.source.webOnly===true)},
+        filterContext:async(messages,signal)=>{
+          const turn=current
+          if(!turn)throw fail('ROUTER_SCOPE_REQUIRED')
+          const scoped=scopedRouterMessages(messages,turn.row.id,turn.packet.source.webOnly===true,turn.packet.id)
+          const result=await refreshActiveRouterLookups(scoped,(id,source)=>id===turn.packet.id&&source.conversationId===turn.row.id,
+            (conversationId,eventIds)=>query('router.batch-events',{conversationId,eventIds}),signal)
+          if(current!==turn)throw fail('ROUTER_SCOPE_REQUIRED')
+          return result
+        },
         authorizeInput:async(packet,actor)=>{
           const value=await assertCurrent(actor)
           return isDeepStrictEqual(value.packet,packet)

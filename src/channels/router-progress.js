@@ -1,10 +1,51 @@
+import {isIP} from 'node:net'
 import {progressTaskView} from './conversation-context.js'
+import {LOOKUP_LINK_EVIDENCE_BYTES} from './router-lookup-constants.js'
 import {containsSecret} from '../memory/format.js'
 
 const fail=code=>{throw Object.assign(new Error(code),{code})}
 const sameRun=(binding,task)=>binding?.taskId===task.taskId&&binding.sessionId===task.sessionId&&binding.requirementRevision===task.requirementRevision&&binding.controlRevision===task.controlRevision&&binding.leaseEpoch===task.leaseEpoch
 const text=content=>typeof content==='string'?content:(content??[]).filter(part=>part.type==='text').map(part=>part.text).join('\n')
 const previewLength=1200
+const shellTools=new Set(['bash','pwsh'])
+function successfulOutput(message){
+ const receipt=message.details?.nativeResult,value=receipt?.value
+ if(message.isError!==false||receipt?.isError===true||!value)return
+ if(shellTools.has(message.toolName)&&value.kind==='foreground'&&value.exitCode===0&&!value.signal&&!value.timedOut&&!value.aborted&&!value.sandbox?.denied&&value.stdout?.truncated===false)return value.stdout.text
+ if(message.toolName==='job_output'&&shellTools.has(value.job?.kind)&&value.job.status==='completed'&&value.job.detail==='exit code: 0'&&typeof value.text==='string'
+   &&!value.text.includes('[some output was dropped from memory;')&&!value.text.includes('[retained terminal output truncated]'))return value.text.split('\n[stderr]\n',1)[0]
+}
+
+function recordedLinks(entries,taskId){
+ const calls=new Map(),outputs=[]
+ for(const {sourceEntry:{id,message}} of entries){
+  if(message.role==='assistant'){
+   for(const call of message.content??[])if(call.type==='toolCall')calls.set(call.id,call.name)
+  }else if(message.role==='toolResult'&&calls.get(message.toolCallId)===message.toolName){
+   calls.delete(message.toolCallId)
+   const body=successfulOutput(message)
+   if(typeof body==='string'&&!containsSecret(body))outputs.push({entryId:id,toolName:message.toolName,body})
+  }
+ }
+ const links=new Map();let bytes=2,truncated=false
+ for(const {entryId,toolName,body} of outputs.reverse()){
+  // A matched pair of parentheses is framing, not part of the URL. Keep any
+  // query / credential characters inside it for the subsequent full check.
+  for(const match of body.matchAll(/\((https:\/\/[^\s<>"'`()　-〿＀-￯]+)\)|(?<![\w+./:@-])https:\/\/[^\s<>"'`　-〿＀-￯]+/gu)){
+   let url=match[1]??match[0]
+   // Treat an unwrapped final full stop in prose as sentence punctuation,
+   // not as a URL rewrite for machine output or explicitly framed URLs.
+   if(!match[1]&&url.endsWith('.')&&/^\p{L}.*\s$/u.test(body.slice(body.lastIndexOf('\n',match.index-1)+1,match.index)))url=url.slice(0,-1)
+   if(links.has(url)||!/^https:\/\/[A-Za-z0-9.\-\/_~#]+$/u.test(url)||containsSecret(url))continue
+   const parsed=URL.parse(url)
+   if(!parsed||parsed.href!==url||!parsed.hostname.includes('.')||isIP(parsed.hostname)||/\.(?:localhost|local|internal)\.?$/iu.test(parsed.hostname))continue
+   const item={taskId,entryId,toolName,url},size=Buffer.byteLength(JSON.stringify(item))+1
+   if(bytes+size<=LOOKUP_LINK_EVIDENCE_BYTES){links.set(url,item);bytes+=size}
+   else truncated=true
+  }
+ }
+ return {linkEvidence:[...links.values()],...truncated?{linkEvidenceTruncated:true}:{}}
+}
 function activity({sourceEntry,messages},textPreview,truncated){
  const message=messages.at(-1),calls=Array.isArray(message?.content)?message.content.filter(part=>part.type==='toolCall').map(part=>({callId:part.id,name:part.name})):[]
  return {entryId:sourceEntry.id,at:sourceEntry.timestamp,kind:message.role,...Object.fromEntries(['toolName','toolCallId','isError'].filter(key=>message[key]!==undefined).map(key=>[key,message[key]])),textPreview,truncated,toolCalls:calls,verification:message.role==='toolResult'?'recorded-tool-result':'model-statement-not-independent-evidence'}
@@ -36,7 +77,7 @@ function evidenceSlice(entries,cursor){
   hasMore:nextCursor!==null,nextCursor}
 }
 /** Strict committed Pi history, projected by Pi itself, never a progress mirror. */
-export async function routerTaskProgress(task,{persistence,cursor,limit=10,evidencePage=false,acceptTimestamp=()=>true}={}){
+export async function routerTaskProgress(task,{persistence,cursor,limit=10,evidencePage=false,linkEvidence=false,acceptTimestamp=()=>true}={}){
  if(!Number.isSafeInteger(limit)||limit<1||limit>100)fail('ROUTER_CONTEXT_PAGE_INVALID')
  const base=progressTaskView(task)
  if(!persistence||!await persistence.stat(task.sessionId))return {...base,coverage:'unavailable',reason:'TASK_NATIVE_HISTORY_UNAVAILABLE',activities:[]}
@@ -54,5 +95,6 @@ export async function routerTaskProgress(task,{persistence,cursor,limit=10,evide
   const body=text(entry.messages.at(-1)?.content)
   return activity(entry,body.slice(0,previewLength),body.length>previewLength)
  })
- return {...base,coverage:'committed-current-run',activities,hasMore:before>limit,nextCursor:before>limit?selected.at(-1).sourceEntry.id:null}
+ return {...base,coverage:'committed-current-run',activities,hasMore:before>limit,nextCursor:before>limit?selected.at(-1).sourceEntry.id:null,
+  ...linkEvidence?recordedLinks(entries,task.taskId):{}}
 }

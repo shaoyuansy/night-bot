@@ -1,4 +1,4 @@
-import {LOOKUP_TIMEOUT_MS} from './router-lookup-constants.js'
+import {LOOKUP_TIMEOUT_MS,LOOKUP_LINK_EVIDENCE_BYTES} from './router-lookup-constants.js'
 import {GLOBAL_ROUTER_SCOPE,GLOBAL_ROUTER_SESSION} from './router-identity.js'
 import {ROUTER_SELF_CHECK_TIMEOUT_MS,ROUTER_SELF_CHECK_INTERVAL,ROUTER_SELF_CHECK_BATCH_MS,ROUTER_SELF_CHECK_PAGE_SIZE,ROUTER_SELF_CHECK_CLOCK,selfCheckEvent,canReviewSelfCheckGroup,unavailableSelfCheckPage,selfCheckReviewCandidate,selfCheckIdleCandidate,taskGoalDelivered,selfCheckTaskScope,STANDALONE_SELF_CHECK_SCOPE} from './router-self-check.js'
 import {collaborationKey,peerRoles,peerAvailable} from '../tasks/peer-work.js'
@@ -378,6 +378,21 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       &&taskScope(task)===conversationId&&task?.sourceRefs.includes(job.sourceId)
       &&(!job.saveOriginal||read('sources',job.requestSourceId,true)?.actorId===task.ownerActorId)
   }
+  const lookupSnapshotMatches=(task,snap)=>task.requirementRevision===snap.requirementRevision&&task.controlRevision===snap.controlRevision
+    &&(task.contextRevision??0)===snap.contextRevision&&(task.runSequence??0)===snap.runSequence&&task.status===snap.status&&(task.leaseEpoch??0)===snap.leaseEpoch
+  function projectedLookup(row){
+    const result=row.lookupResult
+    if(row.kind!=='router.lookup.completed'||result?.state!=='completed')return result
+    const {lookupId,sourceId,messageVersion,completedAt}=result
+    const current=currentMaterialSource(row.conversationId,sourceId,messageVersion)
+    const valid=current&&Array.isArray(result.snapshots)&&result.snapshots.every(snap=>{
+      const task=read('tasks',snap.taskId,true)
+      return task&&taskScope(task)===row.conversationId&&lookupSnapshotMatches(task,snap)
+    })
+    // Keep durable receipt and event byte-identical; only redact a stale
+    // projected callback. The stale summary may also contain a raw link.
+    return valid?result:{lookupId,sourceId,messageVersion,completedAt,state:current?'stale':'discarded'}
+  }
   function inboxEvent(row){
     const source=row.sourceId?read('sources',row.sourceId):undefined,conclusion=triageConclusion(row,source)
     const schedule=row.schedule??(['task.completed','task.blocked'].includes(row.kind)?scheduledSource(read('tasks',row.taskId,true)):null)
@@ -392,7 +407,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       }
     }
     const dependencyReviewState=row.initialAssessment&&row.state==='pending'?initialReview(row).state:undefined
-    return {...row,source,...dependencyReviewState?{dependencyReviewState}:{},...materialsResult?{materialsResult,materialsRequest}:{},...assessmentActionReceipt?{assessmentActionReceipt}:{},...schedule?{schedule}:{},triageReply:row.triageReplyId?read('notifications',row.triageReplyId):undefined,taskEvent:row.taskEventId?readEvent(row.taskEventId):undefined,...conclusion?{triageConclusion:conclusion}:{}}
+    return {...row,source,...row.lookupResult?{lookupResult:projectedLookup(row)}:{},...dependencyReviewState?{dependencyReviewState}:{},...materialsResult?{materialsResult,materialsRequest}:{},...assessmentActionReceipt?{assessmentActionReceipt}:{},...schedule?{schedule}:{},triageReply:row.triageReplyId?read('notifications',row.triageReplyId):undefined,taskEvent:row.taskEventId?readEvent(row.taskEventId):undefined,...conclusion?{triageConclusion:conclusion}:{}}
   }
   function dependencyRecheckTarget(a){
     const conversation=conversationOf(a)
@@ -1005,9 +1020,16 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       if(a.status==='completed'&&fresh){
         if(typeof a.summary!=='string'||!a.summary.trim()||a.summary.length>4000||!Array.isArray(a.limitations)||a.limitations.length>4||a.limitations.some(text=>typeof text!=='string'||text.length>300)||!Array.isArray(a.snapshots)||a.snapshots.length!==lookup.taskIds.length||new Set(a.snapshots.map(row=>row.taskId)).size!==a.snapshots.length)fail('ROUTER_LOOKUP_RESULT_INVALID')
         const acceptedIds=new Set(lookup.taskIds)
-        for(const snap of a.snapshots){const task=read('tasks',snap.taskId,true);if(!acceptedIds.has(snap.taskId)||!task||(lookup.selfCheckEventId?selfScope(task):taskScope(task))!==a.conversationId)fail('ROUTER_LOOKUP_SCOPE');if(task.requirementRevision!==snap.requirementRevision||task.controlRevision!==snap.controlRevision||(task.contextRevision??0)!==snap.contextRevision||(task.runSequence??0)!==snap.runSequence||task.status!==snap.status||(task.leaseEpoch??0)!==snap.leaseEpoch)lookup.state='stale'}
+        for(const snap of a.snapshots){const task=read('tasks',snap.taskId,true);if(!acceptedIds.has(snap.taskId)||!task||(lookup.selfCheckEventId?selfScope(task):taskScope(task))!==a.conversationId)fail('ROUTER_LOOKUP_SCOPE');if(!lookupSnapshotMatches(task,snap))lookup.state='stale'}
         if(lookup.mode==='evidence-page'&&a.nextCursor!==null&&(typeof a.nextCursor!=='string'||!a.nextCursor||a.nextCursor.length>300||a.nextCursor===lookup.cursor))fail('ROUTER_LOOKUP_RESULT_INVALID')
+        if(a.linkEvidenceTruncated!==undefined&&(a.linkEvidenceTruncated!==true||lookup.selfCheckEventId||lookup.arrangement))fail('ROUTER_LOOKUP_RESULT_INVALID')
+        if(a.linkEvidence!==undefined&&(lookup.selfCheckEventId||lookup.arrangement||!Array.isArray(a.linkEvidence)
+          ||Buffer.byteLength(JSON.stringify(a.linkEvidence))>LOOKUP_LINK_EVIDENCE_BYTES
+          ||a.linkEvidence.some(item=>!item||!acceptedIds.has(item.taskId)||typeof item.entryId!=='string'||!item.entryId
+            ||typeof item.toolName!=='string'||!item.toolName||typeof item.url!=='string'||!item.url.startsWith('https://'))))fail('ROUTER_LOOKUP_RESULT_INVALID')
         if(lookup.state==='completed')lookup.result={summary:a.summary,limitations:a.limitations,snapshots:a.snapshots,
+          ...a.linkEvidenceTruncated?{linkEvidenceTruncated:true}:{},
+          ...a.linkEvidence?.length?{linkEvidence:a.linkEvidence.map(({taskId,entryId,toolName,url})=>({taskId,entryId,toolName,url}))}:{},
           ...lookup.mode==='evidence-page'?{nextCursor:a.nextCursor}:{}}
       }
       write('router_actions',row)
@@ -2022,7 +2044,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
     let sourceId,sourceVersion,effectId=row.id
     if(row.kind==='source.message'&&row.directRouter)({sourceId,messageVersion:sourceVersion}=row)
     else if(row.kind==='router.lookup.completed'){
-      const lookup=row.lookupResult
+      const lookup=projectedLookup(row)
       if(lookup?.state!=='completed')return null
       sourceId=lookup.sourceId;sourceVersion=lookup.messageVersion
     }else if(row.trackOutcome&&row.taskEventId){

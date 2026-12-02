@@ -4,7 +4,7 @@ import {createHash} from 'node:crypto'
 import {isDeepStrictEqual} from 'node:util'
 import {sessionWorkspace} from '../../packages/dingtalk-core/session-workspaces.js'
 import {conversationSource} from './message-safety.js'
-import {routerModelBody,routerModelBatch,routerModelEvent,followUpSettlementArgs} from './router-model-input.js'
+import {routerModelBody,routerModelBatch,routerModelEvent,followUpSettlementArgs,redactHistoricalRouterLookups,refreshActiveRouterLookups} from './router-model-input.js'
 import {pendingBusinessInputs} from '../runtime/pi-business-inputs.js'
 import {residentOperationId} from './resident-router-business.js'
 import {independentlyVerifiedRouterFileEffect,unresolvedRouterCalls} from '../runtime/pi-router-recovery-view.js'
@@ -182,6 +182,11 @@ export function openRouterLifecycle({ctx,store,root,models,setupBusiness,settle,
       return candidate?.row.deliveryHold.handoffId===packet.source.handoffId&&candidate.source.sourceId===packet.source.sourceId&&candidate.source.version===packet.source.messageVersion&&candidate.reviewCount===packet.source.reviewCount
     }
     const options={agentOptions:typeof models==='function'?models():models,authorizeInput,
+      filterContext:(messages,signal)=>{
+        const active=(packetId,source)=>source.conversationId===row.id&&source.generation===generation&&packets.has(packetId)
+        return refreshActiveRouterLookups(redactHistoricalRouterLookups(messages,active),active,
+          (conversationId,eventIds)=>query('router.batch-events',{conversationId,eventIds}),signal)
+      },
       beforeRequest:async actor=>{
         assertOpen()
         const current=await query('router.get',{conversationId:row.id});assertOpen()

@@ -469,6 +469,8 @@ Router 压缩图复用既有有界 Host performance trace 的 foreground/backgro
 
 查询核对到同会话任务后，严格 Pi 历史若因并发更新或提交边界暂不可读，保留账本状态，不读取任何未提交过程。摘要模型提前失败时，返回账本中已确认的状态及有记录的完成结论，并说明执行详情未汇总；模型安全拒绝时只返回状态。正常摘要、真实截止、来源及任务版本复核保持不变。
 
+普通进度查询的 `lookupResult.linkEvidence` 独立于模型摘要。它在链接证据的字节预算内保留同一任务当前执行中、与原调用配对的成功 shell/后台输出里的安全完整 HTTPS 地址和出处，不携带命令、终端原文、签名参数或凭据。它只证明地址出现在原记录，不证明外部状态或接收者的访问权限。Router 核实与原问题和受众的关系后把相关地址写成 Markdown 链接；没有可核实的地址时不猜，不要求所有短答都加链接。没有完整提交或当前绑定时不返回该证据；既有历史回执、发送正文与渠道权限不改。
+
 ### Router 接续与完成的精确只读投影
 
 `conversation-state` 在既有 sourceTaskLinks/taskIndex 旁提供 taskMatches/taskHandoffs：仅当前同会话来源版本或 Host 核验的当前引用能产生唯一绑定；无匹配、多匹配不猜任务、不自动重开。唯一匹配带原任务摘要、原要求预览、版本与依赖；requiresFullRead 或范围改变时按原 taskId 使用 resident_task_query(detail=handoff/full)。Host 仍校验 generation、来源、修订、租约、未决效果及依赖，执行沿用原单一会话；这是减少模型目录往返，不是 Router 自行调查或增加权限。记忆目录已在原按需入口；不为普通接续或无关完成强制再次读取记忆/Skill。
