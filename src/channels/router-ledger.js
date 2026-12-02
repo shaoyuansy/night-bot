@@ -2097,12 +2097,14 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
     // Never silently re-send a cross-channel lead message after a late file
     // review. A fresh request can deliver a replacement without replay.
     if(notification.kind==='cross-channel-reply'&&notification.state==='delivered')return
+    const replacementRecipient=p.directRecipient&&{type:p.channelDestination.type,
+      id:p.channelDestination.type==='chat'?p.directRecipient.peerId:p.channelDestination.conversationId}
     // A new inbox item keeps the old notice and its audit intact. It may replace
     // only this unsent target; other recipients must not receive it twice.
     return enqueue(binding.conversationId,'assessment-replacement:'+notification.id,{
       kind:event.kind,taskId:binding.taskId,taskEventId:event.id,trackOutcome:true,
       assessmentReplacement:{kind:notification.kind,conversationId:p.conversationId,...p.sourceId?{sourceId:p.sourceId,sourceVersion:p.sourceVersion}:{},
-        ...p.destinationName?{destinationName:p.destinationName}:{},
+        ...p.destinationName?{destinationName:p.destinationName}:{},...replacementRecipient?{replacementRecipient}:{},
         attachmentCount:p.artifactFiles?.length??0,...notification.state==='delivered'?{textAlreadyDelivered:true}:{},
         ...p.crossChannelRequest?.destinationSourceId?{destinationSourceId:p.crossChannelRequest.destinationSourceId}:{}}
     }).conversationId
@@ -2193,7 +2195,8 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
     const request={conversationId,eventId,sourceId,sourceVersion,effectId}
     if(!crossChannelSourceCurrent(request))return null
     const source=read('sources',sourceId),replacementScopeId=row.assessmentReplacement?.conversationId
-    const target=replacementScopeId?{replacementScopeId}:{}
+    const replacementRecipient=row.assessmentReplacement?.replacementRecipient
+    const target=replacementScopeId?{replacementScopeId,...replacementRecipient?{replacementRecipient}:{}}:{}
     if(destinationSourceId===undefined)return {request,source,...target}
     const context=read('sources',destinationSourceId,true)
     if(!isCrossChannelDestinationContext(context,source,conversationId))return null

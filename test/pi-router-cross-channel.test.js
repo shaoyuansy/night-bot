@@ -273,8 +273,8 @@ test('Router resolves a follow-up destination from the same sender’s earlier m
   assert.deepEqual(h.sent.map(x=>[x.conversationId,x.text]),[['target-room','核查已完成。']])
 })
 
-for(const variant of ['origin','renamed-group','attachments','delayed-file','silent'])test('a reopened teammate invalidates an unsent reply across restart: '+variant, {timeout:nativeTestTimeout(45000)},async t=>{
-  const delayed=variant==='delayed-file',cross=variant==='renamed-group',files=variant==='attachments'||delayed,silent=variant==='silent',filesSent=[]
+for(const variant of ['origin','renamed-group','directory','attachments','delayed-file','silent'])test('a reopened teammate invalidates an unsent reply across restart: '+variant, {timeout:nativeTestTimeout(45000)},async t=>{
+  const delayed=variant==='delayed-file',directory=variant==='directory',cross=variant==='renamed-group'||directory,files=variant==='attachments'||delayed,silent=variant==='silent',filesSent=[]
   const releasePeer=Promise.withResolvers();t.after(()=>releasePeer.resolve())
   let available=false,peerRuns=0,finalRuns=0,original,reviews=0
   let h,replacementId
@@ -311,7 +311,11 @@ for(const variant of ['origin','renamed-group','attachments','delayed-file','sil
       if(event.replaceUnsentReply)replacementId=event.id
       if(silent&&event.replaceUnsentReply)return settle(event)
       if(event.replaceUnsentReply)assert.deepEqual(event.replaceUnsentReply,cross?{destinationName:'示例＆验证进度…',tool:'resident_channel_send'}:{tool:'resident_router_reply',...delayed?{textAlreadyDelivered:true}:{}})
-      if(cross)return send(event,'示例＆验证进度…',event.outcomeAssessment.review.met[0]??'复核后发现导出有问题。')
+      if(cross){
+        const reply=send(event,'示例＆验证进度…',event.outcomeAssessment.review.met[0]??'复核后发现导出有问题。')
+        if(directory&&!event.replaceUnsentReply)Object.assign(reply.args,{destinationType:'chat-room',destinationBy:'name'})
+        return reply
+      }
       const withFile=files&&!(delayed&&event.replaceUnsentReply)
       const task=withFile?await h.query('task.get',{taskId:event.taskId}):null
       return call('resident_router_reply',{operationId:'report-export',sourceId:original.sourceId,messageVersion:original.messageVersion,
@@ -321,10 +325,13 @@ for(const variant of ['origin','renamed-group','attachments','delayed-file','sil
     }
     return settle(event)
   },{config:{globalRouter:true,asyncOutcomeAssessment:true,maxConcurrentTasks:1},strictModelDecisions:true,
-    canSend:row=>available||delayed&&!row.payload.artifact,...files?{transportCapabilities:{files:['chat-room']},async sendFile(envelope){
+    canSend:row=>available||delayed&&!row.payload.artifact,...directory?{correctionTransport:{async resolveRecipient({by,target}){
+      if(available)assert.deepEqual([by,target],['id','target-room'])
+      return {accountId:'fixture-account',conversationId:'target-room'}
+    }}}:{},...files?{transportCapabilities:{files:['chat-room']},async sendFile(envelope){
       filesSent.push(envelope);return {messageId:'synthetic-file'}
     },async readbackFile(){return {visible:true,messageId:'synthetic-file'}}}:{},channelIds:['resident-fixture','other-connector']})
-  if(cross)await h.host.ctx.channels.registerConversation(resultMessage())
+  if(cross&&!directory)await h.host.ctx.channels.registerConversation(resultMessage())
   const message=channelMessage('work',{text:'验证导出功能，'+(cross?'结果发到「示例＆验证进度…」。':'结果回复到这里。')})
   await h.receive(message);await h.service.whenIdle()
   let old,oldFile
@@ -340,7 +347,7 @@ for(const variant of ['origin','renamed-group','attachments','delayed-file','sil
   assert.equal(peer.status,'completed')
   await h.store.command({id:'reopen-peer-assessment',kind:'task.reopen',args:{taskId:peer.taskId,expectedRequirementRevision:peer.requirementRevision,
     expectedControlRevision:peer.controlRevision,objective:'Verify revised export scope',requirements:['Check the discrepancies']}})
-  if(cross){
+  if(cross&&!directory){
     await h.host.ctx.channels.registerConversation({...resultMessage(),messageId:'renamed',conversationName:'新导出验证群'})
     await h.host.ctx.channels.registerConversation({...resultMessage(),messageId:'namesake',conversationId:'namesake-room'})
   }
@@ -442,6 +449,67 @@ for(const oversized of [false,true])test(oversized?'oversized cross-channel file
   assert.equal(order.length,oversized?1:2)
 })
 
+
+for(const type of ['chat','chat-room'])test('blocked Work reports internally and Router notifies a directory '+type,{timeout:nativeTestTimeout(40000)},async t=>{
+ const assistantName='协助方',targetId='directory-target',targetConversation='unsubscribed-target',text='请在明天前提供测试日志。'
+ const sends=[],searches=[],resolutions=[]
+ let taskEvent
+ const h=await residentRouterHost(t,body=>{
+  const names=requestTools(body),last=lastCall(body)
+  if(names.includes('task_result')){
+   assert.ok(!names.includes('resident_channel_search')&&!names.includes('resident_channel_send'))
+   return last==='task_result'?{text:'Reported internally'}:call('task_result',{decision:{action:'blocked',summary:'缺测试日志。',evidence:['项目分工表指向协助方。'],limitations:[text]}})
+  }
+  const event=requestEnvelope(body,'Router 请求：')?.events[0]
+  if(!event||last==='resident_router_settle')return {text:'Done'}
+  if(event.sourceId){
+   if(last==='resident_task_plan')return settle(event)
+   return call('resident_task_plan',{operationId:'plan-blocker',sourceId:event.sourceId,messageVersion:event.messageVersion,
+    tasks:[{taskId:'blocked-work',title:'复核日志',objective:'复核日志',requirements:[],handoff:'复核日志；缺日志时只向 Router 报告。'}],dependencies:[]})
+  }
+  if(event.taskEvent?.result?.action!=='blocked')return settle(event)
+  const systemText=requestText({messages:body.messages.filter(message=>message.role==='system')}).join('\n')
+  assert.match(systemText,/确需外部协助时[^\n]+resident_channel_search[^\n]+resident_channel_send/)
+  taskEvent=event
+  if(last==='resident_channel_send'){
+   sends.push(lastResult(body))
+   if(sends.length===1&&sends[0]?.notification)return type==='chat'
+     ?call('resident_channel_send',{eventId:event.id,destination:targetId,destinationType:type,destinationBy:'id',text:'不同的通知正文。'})
+     :send(event,targetConversation,text)
+   return settle(event)
+  }
+  if(last==='resident_channel_search'){
+   const {candidates}=lastResult(body)
+   assert.deepEqual(candidates,[{id:targetId,name:assistantName}])
+   return call('resident_channel_send',{eventId:event.id,destination:candidates[0].id,destinationType:type,destinationBy:'id',text})
+  }
+  return call('resident_channel_search',{type,query:assistantName})
+ },{config:{globalRouter:true,asyncOutcomeAssessment:true},strictModelDecisions:true})
+ Object.assign(h.host.ctx.channels.transports.get('resident-fixture'),{
+  searchRecipients:async args=>{searches.push(args);return [{id:targetId,name:assistantName}]},
+  resolveRecipient:async args=>{resolutions.push(args);return {accountId:'test-account',conversationId:targetConversation,...type==='chat'?{peerId:targetId}:{}}},
+  canSend:()=>true,
+ })
+ if(type==='chat-room')await h.host.ctx.channels.registerConversation(channelMessage('alias',{conversationId:targetConversation,conversationName:assistantName}))
+ const source=channelMessage('verify-blocker',{text:'复核测试日志。如果缺日志，请通知协助方索取，不用在这里重复发。'})
+ await h.receive(source);await h.service.whenIdle()
+ assert.ok(taskEvent,'Router received the committed blocked decision')
+ assert.deepEqual(searches,[{type,query:assistantName}])
+ assert.ok(sends[0]?.notification,JSON.stringify(sends))
+ const id=sends[0].notification.id, notice=await h.query('notification.get',{notificationId:id})
+ assert.equal(sends.length,2)
+ assert.equal(resolutions.length,type==='chat'?2:1)
+ assert.ok(resolutions.every(call=>call.type===type&&call.by==='id'&&call.target===targetId))
+ if(type==='chat'){
+   assert.equal(sends[1]?.status,'delivery-conflict')
+   assert.equal(sends[1].existingNotificationId,id)
+ }else assert.equal(sends[1]?.notification?.id,id)
+ assert.equal(notice.assessmentDelivery.taskEventId,taskEvent.taskEventId)
+ assert.equal(notice.state,'delivered');assert.equal(notice.receipt.messageId,'visible-1')
+ assert.deepEqual(h.sent.map(row=>[row.type,row.conversationId,row.text]),[[type,targetConversation,text]])
+ await h.restart();await h.service.whenIdle()
+ assert.equal(h.sent.length,1)
+})
 
 for (const type of ['chat','chat-room']) test('directory sends to an unsubscribed '+type+' exactly once and records the receipt',{timeout:nativeTestTimeout(25000)},async t=>{
  const receipts=[]

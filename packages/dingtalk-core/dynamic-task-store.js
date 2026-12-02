@@ -1922,12 +1922,12 @@ export async function openDynamicTaskStore({ dbPath, instanceId, initialize = fa
         if(a.taskId||!Number.isSafeInteger(a.routerGeneration))fail('ROUTER_CROSS_CHANNEL_REPLY_INVALID')
         const p=record(a.payload)
         routerLedger.assertCrossChannelReply(id,p,a.routerGeneration,assessmentDelivery)
-        if(!assessmentDelivery){
+        {
           // A directory destination and a registered scope can name the same
           // transport target. Reuse its first receipt inside the outbox transaction.
           const {crossChannelRequest:request,channelDestination:destination}=p
           const where=`WHERE id<>? AND json_extract(body,'$.kind')='cross-channel-reply'
-            AND json_extract(body,'$.assessmentDelivery') IS NULL
+            AND json_extract(body,'$.assessmentDelivery.eventId') IS ?
             AND json_extract(body,'$.payload.artifact') IS NULL
             AND json_extract(body,'$.payload.crossChannelRequest.conversationId')=?
             AND json_extract(body,'$.payload.crossChannelRequest.effectId')=?
@@ -1940,7 +1940,7 @@ export async function openDynamicTaskStore({ dbPath, instanceId, initialize = fa
                 AND json_extract(body,'$.payload.actorId') IS ?))
             ORDER BY json_extract(body,'$.createdAt'),id LIMIT 1`
           const targetKey=p.crossChannelTargetKey??null
-          const destinationKey=[id,request.conversationId,request.effectId,targetKey,targetKey,p.directRecipient?1:0,
+          const destinationKey=[id,assessmentDelivery?.eventId??null,request.conversationId,request.effectId,targetKey,targetKey,p.directRecipient?1:0,
             destination.channelId,destination.type,destination.conversationId,p.actorId??null]
           const [same]=all('dynamic_notifications',where,destinationKey)
           const first=same??all('dynamic_archived_notifications',where,destinationKey)[0]
