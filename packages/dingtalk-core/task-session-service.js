@@ -1620,8 +1620,8 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
   const routerSchedules={
     list:async conversationId=>{
       const records=await routerScheduleService().list({sessionId:GLOBAL_ROUTER_SESSION})
-      const visible=new Set(await query('router.schedule-visible',{conversationId,scheduleIds:records.map(record=>record.id)}))
-      return {schedules:records.filter(record=>visible.has(record.id)).map(({id,...record})=>({...record,scheduleId:id}))}
+      const visible=new Map((await query('router.schedule-visible',{conversationId,scheduleIds:records.map(record=>record.id)})).map(({scheduleId,targetTaskId})=>[scheduleId,targetTaskId]))
+      return {schedules:records.filter(({id})=>visible.has(id)).map(({id,...record})=>({...record,scheduleId:id,targetTaskId:visible.get(id)}))}
     },
     create:async({title,prompt,at,every_seconds,requestId,targetTaskId,authority},signal)=>{
       if(Number(at!==undefined)+Number(every_seconds!==undefined)!==1)fail('ROUTER_SCHEDULE_TIMING_REQUIRED')

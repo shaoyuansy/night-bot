@@ -206,7 +206,9 @@ test('bound schedules continue the original Work in two channel scopes, includin
         return call('platform_schedule_list',{})
       }
       if(last==='platform_schedule_list'){
-        assert.ok(Array.isArray(toolResult(body).schedules), 'a reminder does not replace ordinary Router tools')
+        const {schedules}=toolResult(body)
+        assert.equal(schedules.find(timer=>timer.scheduleId===scheduleId)?.targetTaskId,targetTaskId)
+        assert.ok(!schedules.some(timer=>timer.scheduleId===timers.get(ids.find(id=>id!==targetTaskId))), 'other conversations cannot see a bound timer')
         return call('resident_schedule_task_query',{eventId:event.id})
       }
       if(last==='resident_schedule_task_query'){
@@ -255,8 +257,13 @@ test('bound schedules continue the original Work in two channel scopes, includin
       const args={operationId,title:'Check '+taskId,prompt:'Recheck the existing work without notifying anyone.',every_seconds:600}
       if(taskId===ids[1])legacyCreationEvent=event.id
       return call('platform_schedule_submit',taskId===ids[0]?{...args,...source,targetTaskId:taskId}:args)
+    }else if(messageId.startsWith('bind-')&&!last){
+      assert.match(requestText(body).join('\n'),/原会话明确要求恢复已有排期跟进/)
+      return call('platform_schedule_list',{})
     }else if(/^(bind|refuse|unknown)-/.test(messageId)){
-      return call('platform_schedule_update',{...source,operationId,scheduleId:messageId.startsWith('unknown-')?unknownTimer:timers.get(taskId),change:{targetTaskId:taskId}})
+      const scheduleId=messageId.startsWith('unknown-')?unknownTimer:timers.get(taskId)
+      if(last==='platform_schedule_list')assert.equal(toolResult(body).schedules.find(timer=>timer.scheduleId===scheduleId)?.targetTaskId,null)
+      return call('platform_schedule_update',{...source,operationId,scheduleId,change:{targetTaskId:taskId}})
     }
     return settle(input,{noTaskDispositions:[{eventId:event.id,sourceQuote:text,outcome:'handled-inline',reason:'Processed the timer request.'}]})
   },{config:{globalRouter:true,asyncOutcomeAssessment:true},strictModelDecisions:true,wrapStore:store=>({...store,async query(query){
@@ -293,7 +300,7 @@ test('bound schedules continue the original Work in two channel scopes, includin
   unknownTimer=(await h.host.ctx.schedule.createRouter({title:'Unproven timer',prompt:'Fixture without a committed creation call',every_seconds:600},'fixture-unproven')).id
   await send(room('b','unknown-'+ids[1]))
   proofGate=Promise.withResolvers()
-  const bound=send(room('b','bind-'+ids[1]))
+  const bound=send(room('b','bind-'+ids[1],{text:'恢复原来的定时排期，继续推进 Check original-b，保持原频率。'}))
   try{
     await eventually(()=>proofGate.started,'legacy creation proof is being read')
     let timerEntered=false

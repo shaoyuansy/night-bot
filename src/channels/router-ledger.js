@@ -1910,9 +1910,9 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
     if(q.kind==='router.list')return rows('conversations')
     if(q.kind==='router.operator.request'){const event=rows('router_inbox').find(row=>row.conversationId===q.conversationId&&row.kind==='operator.message'&&row.operator?.requestId===q.requestId&&row.operator.actorId===q.actorId);return event?{requestId:q.requestId,eventId:event.id,status:'accepted',webOnly:true}:null}
     if(q.kind==='router.pending-conversations')return [...new Set([...rows('router_inbox').filter(row=>row.state==='pending'&&(row.selfCheck?.readyAt??0)<=Date.now()&&(!row.sharedHold&&!row.deliveryHold||heldSource(row)&&!row.heldReviews?.some(review=>review.handoffId===reviewHoldId(row)))).map(row=>row.conversationId),...rows('conversations').filter(row=>row.phase!=='active').map(row=>row.id)])]
-    if(q.kind==='router.schedule-visible')return q.scheduleIds.filter(id=>{
-      const grant=scheduleGrant(id)
-      return !grant||grant.conversationId===q.conversationId
+    if(q.kind==='router.schedule-visible')return q.scheduleIds.flatMap(scheduleId=>{
+      const grant=scheduleGrant(scheduleId)
+      return !grant||grant.conversationId===q.conversationId?[{scheduleId,targetTaskId:grant?.taskId??null}]:[]
     })
     if(q.kind==='router.schedule-binding'){
       const grant=scheduleGrant(required(q.scheduleId))

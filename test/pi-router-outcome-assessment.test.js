@@ -7,11 +7,16 @@ import {nativeTestTimeout} from './fixtures/native-lifecycle.js'
 const call=(tool,args)=>({tool,args})
 const latestTool=body=>body.messages.at(-1)?.role==='tool'?body.messages.findLast(row=>row.role==='assistant')?.tool_calls?.at(-1)?.function?.name:undefined
 const settle=(events,extra={})=>call('resident_router_settle',{eventIds:events.map(e=>e.id),operationId:'settle:'+events.map(e=>e.id).join(','),...extra})
-for(const noNewPath of [false,true])test(noNewPath?'Router reports a remaining gap without reopening when no new evidence path exists':'Router uses review evidence to continue the same goal and sends only its final decision', {timeout:nativeTestTimeout(45000)},async t=>{
+for(const mode of ['review','blocked','direct'])test({
+ review:'Router uses review evidence to continue the same goal and sends only its final decision',
+ blocked:'Router reports a remaining gap without reopening when no new evidence path exists',
+ direct:'Router checks ordinary Work completion against the original acceptance goal without requiring a review',
+}[mode], {timeout:nativeTestTimeout(45000)},async t=>{
+ const noNewPath=mode==='blocked',requiresReview=mode!=='direct'
  const finalText=noNewPath?'格式 A 已通过，格式 B 缺少样本，无法确认。':'两种格式都通过了。'
- let source,rounds=0,sentFinal=false
+ let source,rounds=0,sentFinal=false,originalSessionId
  const reviewed=new Set()
- const h=await residentRouterHost(t,body=>{
+ const h=await residentRouterHost(t,async body=>{
   const texts=requestText(body).join('\n'),last=latestTool(body),tools=requestTools(body)
   if(texts.includes('NIGHT_ROUTER_OUTCOME_REVIEW')){
    const input=JSON.parse(body.messages.at(-1).content)
@@ -31,10 +36,17 @@ for(const noNewPath of [false,true])test(noNewPath?'Router reports a remaining g
   if(!events||['resident_router_settle','resident_task_outcome_review'].includes(last))return {text:'Done'}
   const result=events.find(row=>row.kind==='task.completed')
   if(result){
-   if(!result.outcomeAssessment)return call('resident_task_outcome_review',{eventId:result.id})
+   // 重开已使本轮完成证据失效；依据动作回执结清旧事件。
+   if(last==='resident_task_action')return settle(events)
+   if(requiresReview&&!result.outcomeAssessment)return call('resident_task_outcome_review',{eventId:result.id})
+   if(!requiresReview){
+    assert.equal(result.schedule,undefined)
+    assert.match(texts,/Work 的 complete 只表示这一轮执行结束/)
+    assert.match(texts,/有授权范围内可执行的下一步.*交回原 Work/)
+   }
    if(rounds===1){
-    if(last==='resident_task_action')return settle(events)
-    assert.ok(result.outcomeAssessment.review.gaps.some(gap=>gap.nextStep))
+    if(requiresReview)assert.ok(result.outcomeAssessment.review.gaps.some(gap=>gap.nextStep))
+    originalSessionId=(await h.query('task.get',{taskId:'two-formats'})).sessionId
     return call('resident_task_action',{operationId:'continue',taskId:'two-formats',kind:'reopen',sameGoal:true,sourceId:source.sourceId,messageVersion:source.messageVersion,handoff:'运行格式 B 的验收。',expectedRequirementRevision:1,expectedControlRevision:1})
    }
    if(last==='resident_router_reply'){sentFinal=true;return settle(events)}
@@ -53,10 +65,62 @@ for(const noNewPath of [false,true])test(noNewPath?'Router reports a remaining g
  await eventually(()=>sentFinal,'Router resumes original Work and sends only final result')
  await h.service.whenIdle()
  assert.equal(rounds,2)
- assert.equal(reviewed.size,2)
+ assert.equal(reviewed.size,requiresReview?2:0)
+ const finished=await h.query('task.get',{taskId:'two-formats'})
+ assert.equal(finished.status,'completed')
+ assert.equal(finished.runSequence,2)
+ assert.equal(finished.sessionId,originalSessionId)
+ assert.deepEqual(h.results.filter(row=>row.name==='resident_task_action').map(row=>row.result.isError===true),[false])
  assert.deepEqual(h.sent.map(x=>x.text),[finalText])
 })
 
+
+test('silent ordinary Work continues the original goal without sending a reply',{timeout:nativeTestTimeout(45000)},async t=>{
+ const taskId='silent-acceptance'
+ let original,rounds=0,firstResult,finalResult
+ const h=await residentRouterHost(t,async body=>{
+  const texts=requestText(body).join('\n'),tools=requestTools(body),last=latestTool(body)
+  if(tools.includes('task_result')){
+   if(last==='task_result')return {text:'Done'}
+   rounds++
+   if(rounds===1)return {error:'400 litellm.ContentPolicyViolationError: synthetic first attempt'}
+   if(rounds===3)assert.match(texts,/验收格式 B/)
+   return call('task_result',{decision:{action:'complete',summary:rounds===2?'格式 A 已通过。':'两种格式均已通过。',evidence:[],limitations:[]}})
+  }
+  const events=requestEnvelope(body,'Router 请求：')?.events
+  if(!events||last==='resident_router_settle')return {text:'Done'}
+  if(!original){
+   original=events.find(row=>row.source)
+   return call('resident_task_plan',{operationId:'plan-silent',sourceId:original.sourceId,messageVersion:original.messageVersion,tasks:[{taskId,title:'验收两种格式',objective:'验收两种格式',requirements:['格式 A','格式 B'],handoff:'验收两种格式，不向渠道发消息。'}],dependencies:[]})
+  }
+  if(last==='resident_task_action')return settle(events)
+  const event=events.find(row=>row.kind==='task.completed')
+  if(!event)return settle(events)
+  if(rounds===2){
+   firstResult=event
+   assert.equal(event.suppressChannelOutcome,true)
+   assert.match(texts,/Work 的 complete 只表示这一轮执行结束/)
+   assert.match(texts,/照常对照原目标判断是否在授权范围内续办/)
+   assert.doesNotMatch(texts,/"taskOutcomeReplies":/)
+   const task=await h.query('task.get',{taskId})
+   return call('resident_task_action',{operationId:'continue-silently',taskId,kind:'reopen',sameGoal:true,sourceId:original.sourceId,messageVersion:original.messageVersion,handoff:'验收格式 B，仍不向渠道发消息。',expectedRequirementRevision:task.requirementRevision,expectedControlRevision:task.controlRevision})
+  }
+  finalResult=event
+  return settle(events,event.suppressChannelOutcome?{}:{noReplyOutcomeEventIds:[event.id]})
+ },{config:{globalRouter:true,asyncOutcomeAssessment:true},strictModelDecisions:true})
+ await h.receive(channelMessage('silent-acceptance',{text:'验收两种格式，不用回渠道。'}));await h.service.whenIdle()
+ const before=await h.query('task.get',{taskId})
+ await h.service.appendTaskContext({taskId,requestId:'silent-context',context:'继续按原目标验收，保持静默。',progressImpact:'preserve',suppressChannelOutcome:true,expectedRequirementRevision:before.requirementRevision,expectedControlRevision:before.controlRevision})
+ await h.service.whenIdle()
+ const task=await h.query('task.get',{taskId})
+ assert.ok(firstResult&&finalResult)
+ assert.equal(rounds,3)
+ assert.equal(task.sessionId,before.sessionId)
+ assert.equal(task.requirementRevision,before.requirementRevision+1)
+ assert.equal(task.status,'completed')
+ assert.deepEqual(h.results.filter(row=>row.name==='resident_task_action').map(row=>row.result.isError===true),[false])
+ assert.equal(h.sent.length,0)
+})
 
 for(const mode of ['simple','complex-known','complex-unknown'])test('scope probe: '+mode,{timeout:nativeTestTimeout(45000)},async t=>{
  const started=[],plans=[]
