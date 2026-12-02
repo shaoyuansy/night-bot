@@ -184,7 +184,7 @@ test('Router sees dynamic delegation on its first request and can dispatch a sin
  for(const pattern of [/简单明确就派一个会话/,/不套固定角色或阶段/,/足够证据且确需拆分就直接拆派/,/优先复用已有成果和合适的会话/,/只为确需先取得前置结果的目标建立依赖/])
    assert.match(observed.prompt,pattern)
  assert.match(observed.plan.description,/交付物和完成条件/)
- assert.match(observed.plan.description,/汇报者的 handoff 必须写清要收齐哪些必需结果/)
+ assert.match(observed.plan.description,/汇报者的 handoff[^。]*结果必须收齐[^。]*如何核对/u)
  assert.match(observed.prompt,/收齐且核对必需结果后才给原渠道完整结论/)
  assert.ok(!Object.hasOwn(observed.plan.parameters.properties,'workflow'))
  const groupId=h.host.ctx.channels.identity(msg).sessionId
