@@ -31,7 +31,12 @@ test('one-shot can notify another channel; repeating silent schedule uses only t
     const event=router.events[0]
     if(event.schedule){
       assert.equal(router.conversationId,GLOBAL_ROUTER_SCOPE)
-      if(event.kind==='task.completed'){completed.add(event.id);return settle(router)}
+      const prompt=requestText(body).join('\n')
+      if(event.kind==='task.completed'){
+        assert.doesNotMatch(prompt,/查询此排期的历史任务和结果用 resident_schedule_task_query/)
+        completed.add(event.id);return settle(router)
+      }
+      assert.match(prompt,/查询此排期的历史任务和结果用 resident_schedule_task_query/)
       wakes.add(event.id)
       assert.equal(event.source.conversationId,GLOBAL_ROUTER_SCOPE)
       if(event.schedule.instruction.includes('silent')){

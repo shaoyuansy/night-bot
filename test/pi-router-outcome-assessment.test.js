@@ -11,6 +11,11 @@ import {nativeTestTimeout} from './fixtures/native-lifecycle.js'
 const call=(tool,args)=>({tool,args})
 const latestTool=body=>body.messages.at(-1)?.role==='tool'?body.messages.findLast(row=>row.role==='assistant')?.tool_calls?.at(-1)?.function?.name:undefined
 const settle=(events,extra={})=>call('resident_router_settle',{eventIds:events.map(e=>e.id),operationId:'settle:'+events.map(e=>e.id).join(','),...extra})
+const assessedContext=body=>{
+ const line=requestText(body).flatMap(text=>text.split('\n')).findLast(text=>text.startsWith('{')&&text.includes('"assessedOutcome":'))
+ assert.ok(line,'Router tool turn has the current assessment and event bindings')
+ return JSON.parse(line)
+}
 const answer='已经核实两种导入格式。'
 const finalAnswer='两种导入格式都核实了。'
 const principle='先核实两种格式，再结案。'
@@ -44,9 +49,14 @@ test('Router stays responsive through both stages, discards a stale decision and
   if(result){
    assessment=result.outcomeAssessment
    assert.equal(assessment?.decision.text,answer)
+   const context=assessedContext(body)
+   assert.equal(context.assessedOutcome.eventId,result.id)
+   assert.equal(context.assessedOutcome.action,'reply')
+   assert.match(system,/本轮为 reply/)
    if(last==='resident_router_reply'){applied=true;return settle(events)}
-   return call('resident_router_reply',{sourceId:source.sourceId,messageVersion:source.messageVersion,outcomeEventId:result.taskEventId,
-    operationId:'send-checked-result',text:finalAnswer})
+   const [target]=context.taskOutcomeReplies
+   assert.equal(target.outcomeEventId,result.taskEventId)
+   return call('resident_router_reply',{...target,operationId:'send-checked-result',text:finalAnswer})
   }
   if(fresh?.source.messageId==='work'){
    source=fresh
@@ -110,16 +120,29 @@ for(const noNewPath of [false,true])test(noNewPath?'Router reports a remaining g
    return call('task_result',{decision:{action:'complete',summary:rounds===1?'只验了格式 A。':noNewPath?finalText:'两种格式都通过验收。',evidence:[],limitations:[]}})
   }
   const events=requestEnvelope(body,'Router 请求：')?.events
-  if(!events||last==='resident_router_settle')return {text:'Done'}
+  if(!events||last==='resident_router_settle'&&!String(body.messages.at(-1).content).includes('ROUTER_OUTCOME_ACTION_REQUIRED'))return {text:'Done'}
   const result=events.find(row=>row.outcomeAssessment)
   if(result){
    const reply=()=>call('resident_router_reply',{operationId:'reply-'+result.id,sourceId:source.sourceId,messageVersion:source.messageVersion,
     outcomeEventId:result.taskEventId,text:result.outcomeAssessment.decision.text??'还有很多未确认，暂不下结论。'})
    if(result.outcomeAssessment.decision.action==='continue'){
-    if(last==='resident_task_action')return settle(events)
+    const {assessedOutcome,taskOutcomeReplies}=assessedContext(body)
+    assert.equal(taskOutcomeReplies,undefined,'a continuation must not present reply arguments')
+    if(last==='resident_task_action'){
+     assert.equal(assessedOutcome.actionRecorded,true)
+     assert.equal(assessedOutcome.eventId,result.id)
+     assert.match(texts,/已经有持久回执/)
+     return settle(events)
+    }
+    assert.deepEqual(assessedOutcome,{eventId:result.id,taskEventId:result.taskEventId,action:'continue',taskId:'two-formats',sourceId:source.sourceId,messageVersion:source.messageVersion})
+    assert.match(texts,/本轮为 continue[^\n]+resident_task_action/)
     if(!firstTried){firstTried=true;return reply()}
-    assert.match(body.messages.at(-1).content,/ROUTER_OUTCOME_ASSESSMENT_SCOPE/)
-    return call('resident_task_action',{operationId:'continue',taskId:'two-formats',kind:'reopen',sameGoal:true,sourceId:source.sourceId,messageVersion:source.messageVersion,handoff:'运行格式 B 的验收。',expectedRequirementRevision:1,expectedControlRevision:1})
+    if(last==='resident_router_reply'){
+     assert.match(body.messages.at(-1).content,/ROUTER_OUTCOME_ASSESSMENT_SCOPE/)
+     return settle(events)
+    }
+    assert.match(body.messages.at(-1).content,/ROUTER_OUTCOME_ACTION_REQUIRED/)
+    return call('resident_task_action',{operationId:'continue',taskId:assessedOutcome.taskId,kind:'reopen',sameGoal:true,sourceId:assessedOutcome.sourceId,messageVersion:assessedOutcome.messageVersion,handoff:'运行格式 B 的验收。',expectedRequirementRevision:1,expectedControlRevision:1})
    }
    if(last==='resident_router_reply'){sentFinal=true;return settle(events)}
    return reply()
@@ -177,8 +200,18 @@ for(const mode of ['simple','complex-known','complex-unknown'])test('scope probe
   if(!events||last==='resident_router_settle')return {text:'Done'}
   const result=events.find(event=>event.outcomeAssessment)
   if(result?.outcomeAssessment.decision.action==='delegate'){
-   assert.match(text,/摸底完成不等于原目标完成/)
-   if(last==='resident_task_plan')return settle(events)
+   const {assessedOutcome,taskOutcomeReplies}=assessedContext(body)
+   assert.equal(assessedOutcome.action,'delegate')
+   assert.equal(assessedOutcome.eventId,result.id)
+   assert.equal(taskOutcomeReplies,undefined)
+   if(last==='resident_task_plan'){
+    assert.equal(assessedOutcome.actionRecorded,true)
+    assert.match(text,/已经有持久回执/)
+    return settle(events)
+   }
+   assert.equal(assessedOutcome.sourceId,source.sourceId)
+   assert.equal(assessedOutcome.messageVersion,source.messageVersion)
+   assert.match(text,/本轮为 delegate[^\n]+resident_task_plan/)
    plans.push('split')
    return split()
   }

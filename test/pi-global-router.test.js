@@ -737,7 +737,12 @@ for(const interrupted of [false,true])test(interrupted?'an interrupted five-task
      if(event.kind==='router.self-check.completed'&&event.lookupResult.state==='failed'&&!split){
       oversized=event
       assert.equal(event.lookupResult.selfCheckDiagnostics.code,'ROUTER_SELF_CHECK_INPUT_TOO_LARGE')
-      assert.match(text,/eventId 用当前失败回报的 ID/)
+      const projection=text.split('\n').findLast(line=>line.startsWith('{"reviewAvailability":'))
+      assert.ok(projection)
+      const {reviewAvailability}=JSON.parse(projection)
+      assert.deepEqual(reviewAvailability.find(row=>row.eventId===event.id),{
+       eventId:event.id,taskIds:event.selfCheck.taskIds,split:true,summary:false,evidencePage:null,
+      })
       split=true
       return interrupted?call('resident_self_check_review',{eventId:event.id,taskIds:replacementGroups[0]}):{toolBatch:replacementGroups.map(taskIds=>call('resident_self_check_review',{eventId:event.id,taskIds}))}
      }
@@ -1509,6 +1514,79 @@ test('hourly self-check sends a missed final result to its original channel once
  await h.service.routerSelfCheck(clock.nextAt+3600000)
  await h.service.whenIdle()
  assert.equal(h.sent.length,1)
+})
+
+test('a silent original outcome preserves independent cross-channel reply candidates',async()=>{
+ const tools={register(){},get(){},view:()=>({restrictableNames:new Set()}),restrict(){},guard(){}}
+ const binding={conversationId:'room',sessionId:'router',generation:1,global:true}
+ const audience={id:'separate-request',actorId:'bob',conversationId:'other-room'}
+ const event={id:'result-inbox',taskEventId:'result',taskId:'a',kind:'task.completed',trackOutcome:true,state:'pending',
+   taskEvent:{id:'result',kind:'task.completed'},outcomeAssessment:{decision:{action:'silent'}}}
+ let context
+ registerResidentRouterTools({get:key=>({tools,systemPrompt:{section(){},context(spec){if(spec.name==='conversation-state')context=spec.officialText}}})[key]},binding,{
+   outcomeAssessment:{},
+   query:async(kind,args)=>{
+     if(kind==='router.batch-events')return [event]
+     if(kind==='router.reuse-audiences'){
+       assert.equal(args.taskId,event.taskId)
+       return [audience]
+     }
+     if(kind==='task.get')return {ownerActorId:'alice'}
+     if(kind==='router.rotations')return []
+     return null
+   },
+ })
+ const packet={source:{kind:'conversation-router',conversationId:'room',generation:1,eventIds:[event.id]}}
+ const actor={id:'router',piSession:{sessionManager:{getBranch:()=>[]}},admission:{current:()=>({messages:[packet]})}}
+ const read=async()=>{
+   const text=await context({actor})
+   return {text,view:JSON.parse(text.split('\n').find(line=>line.startsWith('{')))}
+ }
+ const {text,view}=await read()
+ assert.equal(view.assessedOutcome.action,'silent')
+ assert.equal(view.taskOutcomeReplies,undefined)
+ assert.deepEqual(view.reusableOutcomes,[{eventId:event.id,original:{conversationId:'room',actorId:'alice'},audiences:[audience]}])
+ assert.match(text,/原提问填 replyOriginal=false/)
+ for(const action of ['continue','delegate','wait','unavailable']){
+   event.outcomeAssessment.decision={action}
+   assert.equal((await read()).view.reusableOutcomes,undefined)
+ }
+})
+
+test('mixed self-check receipts expose only their own review transitions',async()=>{
+ const registered=new Map(),tools={register:tool=>registered.set(tool.name,tool),get:()=>null,view:()=>({restrictableNames:new Set()}),restrict(){},guard(){}}
+ const binding={conversationId:'room',sessionId:'router',generation:1,global:true}
+ const failed=code=>({state:'failed',selfCheckDiagnostics:{code}})
+ const receipt=(id,taskIds,mode,lookupResult)=>({id,kind:'router.self-check.completed',state:'pending',selfCheck:{taskIds,mode},lookupResult})
+ const oversized=failed('ROUTER_SELF_CHECK_INPUT_TOO_LARGE')
+ const events=[receipt('normal',['a','b'],undefined,{state:'completed'}),receipt('split',['c','d'],undefined,oversized),
+   receipt('single',['e'],undefined,oversized),receipt('summary',['e'],'summary',{state:'completed'}),
+   receipt('page',['e'],'evidence-page',{state:'completed',nextCursor:'part-2'}),receipt('last',['e'],'evidence-page',{state:'completed',nextCursor:null}),
+   receipt('unreadable',['e'],'evidence-page',failed('ROUTER_SELF_CHECK_EVIDENCE_UNAVAILABLE'))]
+ let context
+ const launches=[]
+ registerResidentRouterTools({get:key=>({tools,systemPrompt:{section(){},context(spec){if(spec.name==='conversation-state')context=spec.officialText}}})[key]},binding,{
+   query:async kind=>kind==='router.get'?{generation:1,phase:'active'}:kind==='router.batch-events'?events:kind==='router.rotations'?[]:null,
+   startSelfCheck:async args=>{launches.push(args);return {status:'accepted'}},
+ })
+ const packet={source:{kind:'conversation-router',conversationId:'room',generation:1,eventIds:events.map(event=>event.id)}}
+ const exec={agent:{id:'router',piSession:{sessionManager:{getBranch:()=>[]}},admission:{current:()=>({messages:[packet]})}}}
+ const modelContext=await context({actor:exec.agent})
+ const {reviewAvailability}=JSON.parse(modelContext.split('\n').at(-1))
+ assert.deepEqual(reviewAvailability.map(({eventId,split,summary,evidencePage})=>[eventId,split,summary,evidencePage]),[
+   ['normal',false,false,null],['split',true,false,null],['single',false,true,null],['summary',false,false,'first'],
+   ['page',false,false,'next'],['last',false,false,null],['unreadable',false,false,'same-position-unavailable']])
+ assert.match(modelContext,/不是|不代表必须再查/)
+ const review=(eventId,taskIds,mode)=>registered.get('resident_self_check_review').execute({eventId,taskIds,...mode?{mode}:{}},exec)
+ await assert.rejects(review('normal',['a'],'evidence-page'),/ROUTER_SELF_CHECK_RECURSION.*"evidencePage":null/)
+ await assert.rejects(review('last',['e'],'evidence-page'),/ROUTER_SELF_CHECK_RECURSION/)
+ await assert.rejects(review('summary',['a'],'evidence-page'),{message:'ROUTER_SELF_CHECK_SCOPE'})
+ assert.equal(launches.length,0)
+ await review('split',['c'])
+ await review('single',['e'],'summary')
+ for(const id of ['summary','page','unreadable'])await review(id,['e'],'evidence-page')
+ assert.deepEqual(launches.map(({selfCheckEventId,mode})=>[selfCheckEventId,mode]),[
+   ['split',undefined],['single','summary'],['summary','evidence-page'],['page','evidence-page'],['unreadable','evidence-page']])
 })
 
 test('hourly self-check continuation uses only the receipt chosen by Router',async()=>{

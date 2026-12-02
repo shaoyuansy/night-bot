@@ -1,4 +1,4 @@
-import {routerSelfCheckTools,selfCheckEvent,oversizedSelfCheck,unavailableSelfCheckPage,selfCheckTaskScope,STANDALONE_SELF_CHECK_SCOPE} from './router-self-check.js'
+import {routerSelfCheckTools,selfCheckEvent,selfCheckReviewAvailability,selfCheckTaskScope,STANDALONE_SELF_CHECK_SCOPE} from './router-self-check.js'
 import {milestoneParameters} from '../tasks/milestone-notification.js'
 import {routerPreexecutionFailure} from '../runtime/router-preexecution-proof.js'
 import {disjointRouterFileCall,unresolvedRouterCalls} from '../runtime/pi-router-recovery-view.js'
@@ -171,7 +171,9 @@ export function registerResidentRouterTools(agentCtx,binding,{query,command,resp
   agentCtx.get('systemPrompt').context({name:'conversation-state',order:140,required:true,interpolate:false,officialText:async({actor})=>{
     const events=await currentEvents(actor),concurrency=readConcurrency()
     const timed=events.filter(event=>event.schedule)
-    if(timed.length)return '这是定时任务触发或这轮定时任务派出的执行结果，不是新用户消息。按 schedule.instruction 处理；需要长线工作就派 Work。用 resident_schedule_channels 查可用会话，仅当这次有应通知的内容时用 resident_schedule_reply 指定会话；没有默认渠道、不发例行收悉。工作未完成时不要提前报告。达到提示词里的结束条件时可用 platform_schedule_delete 停止后续触发。'
+    if(timed.length)return '这是定时任务触发或这轮定时任务派出的执行结果，不是新用户消息。按 schedule.instruction 处理；需要长线工作就派 Work。'
+      +(timed.some(event=>event.kind==='router.schedule')?'查询此排期的历史任务和结果用 resident_schedule_task_query，eventId 填本轮触发事件的 id，不把历史任务 ID 当成本轮工作范围。':'')
+      +'用 resident_schedule_channels 查可用会话，仅当这次有应通知的内容时用 resident_schedule_reply 指定会话；没有默认渠道、不发例行收悉。工作未完成时不要提前报告。达到提示词里的结束条件时可用 platform_schedule_delete 停止后续触发。'
     if(events.length&&events.every(event=>event.kind==='router.reuse.result')){
       const candidates=(await mapIndependentReads(events,concurrency,async event=>{
         const delivery=await query('router.reuse-delivery',{conversationId,generation,eventId:event.id})
@@ -186,12 +188,12 @@ export function registerResidentRouterTools(agentCtx,binding,{query,command,resp
       const deferredReceipts=events.filter(event=>event.kind==='router.self-check.completed'&&event.reviewedPacketIds?.length)
       const accepted=deferredReceipts.length?await query('router.self-check.accepted',{conversationId,eventIds:deferredReceipts.map(event=>event.id)}):[]
       const continuation=deferredReceipts.length?' 本批是让路后续办。保留已提交的动作回执，不重复执行；只处理剩余事项，全部处理后再显式结清。已接纳的深查任务：'+JSON.stringify(accepted):''
-      if(events.length===1&&oversizedSelfCheck(check)&&!check.selfCheck.mode)return '这组异步核查的输入超过 16 KB，尚未汇总。由 Router 把多任务组拆成更小、互不重复的组；单任务用 mode=summary 只核对目标和账本结果。调用 resident_self_check_review 时 eventId 用当前失败回报的 ID，不用原触发 ID。若返回 overlappingTaskIds，本组未接纳；去掉重复项后只提交仍需查的任务。把所有仍需查的分组处理完才显式结清，不等异步结果。'+continuation
-      if(events.length===1&&unavailableSelfCheckPage(check))return '这段执行证据暂不可读，没有翻到下一页，原位置已保留。由 Router 判断是否有理由再查；需要时用当前失败回报的 eventId 调用 resident_self_check_review(mode=evidence-page) 继续原位置，不连续重试。没有新依据就结清，保留原任务状态。'+continuation
-      const evidenceHint=check.lookupResult?.state==='completed'&&(check.selfCheck.mode==='summary'||check.lookupResult.nextCursor)
-        ?' 当前是简查或一段证据，不等于已核验全程。证据不足且确有需要时，用当前回报的 eventId 调用 resident_self_check_review(mode=evidence-page) 异步查下一段，再结清当前事件；不要原样重查。':''
-
-      if(check.kind==='router.self-check.completed')return selfCheckOwnership+' 这是每小时自检的只读核查回报，同一批可包含多份，各用自身 eventId。超限的拆小；单项用 summary，仍需执行证据时改 evidence-page。逐项决定后结清已处理的回执；批内要外发，resident_router_reply 的 selfCheckEventId 填对应回执。只有核查确认具体可行的下一步时才续跑：活动任务用 resident_task_action(resume)，已完成但未交付的任务用 resident_task_action(reopen, sameGoal=true)；都要用 selfCheckEventId 指定你本次采用的核查回执。已完成且有证据确认达到当前任务目标，用 resident_task_delivered 标记；仍受阻或等补充，不标记。若需另一项执行能力且没有可用同行，使用 resident_task_plan.selfCheck 为本轮列出的原目标补派一个成员，不扩大原目标或授权。不要重开已交付任务，不按闲置时间取消，不重复催相同阻塞。重新核对阻塞、依赖、回复或协作结果；条件没变就保留，不绕过原条件。已满足的依赖按证据评估；还有可独立推进的工作可继续安排。本轮只推进任务和反馈必要结果；经验复盘和资料整理由每日后台流程负责。办妥本轮可执行的动作，或确认确实没有可执行项，再结清本次自检事件。'+evidenceHint+continuation
+      if(check.kind==='router.self-check.completed'){
+        const reviewAvailability=events.filter(event=>event.kind==='router.self-check.completed').map(selfCheckReviewAvailability)
+        return selfCheckOwnership+' 这是每小时自检的只读核查回报，同批各用自身 eventId。下列 reviewAvailability 是每份回报的工具条件，不代表必须再查。只有还缺必要证据才调用 resident_self_check_review：split=true 可省略 mode，拆成更小且不重叠的组；summary=true 可用 mode=summary 看单项账本；evidencePage=first/next 可用 mode=evidence-page 查单项证据。same-position-unavailable 表示证据暂不可读、原位置已保留，有新依据才用同一 mode 再查。evidencePage=null 不调用证据翻页；简查或单页证据不代表已核验全程。若没有可用的复查方式，就根据已有证据判断，保留未证实项。要再查则用当前回报 ID 和它自己的任务范围，接纳后不等异步结果；分组重叠时只重提仍需查且未接纳的任务。'
+          +' 核查确认有具体可行的下一步才续跑：活动任务用 resident_task_action(resume)，已完成但未交付的用 reopen、sameGoal=true；都传所采用的 selfCheckEventId，不传新来源或 handoff。确有证据达到当前任务目标才用 resident_task_delivered。若缺执行能力且没有可用同行，可用 resident_task_plan.selfCheck 补派原目标的一个成员。已满足的依赖按证据评估；等待条件没变就保留，不重复催促，不重开已交付任务。确需外发时，resident_router_reply 的 selfCheckEventId 也填对应回报。办妥本轮动作或确认无可执行项后，结清已处理的回报。经验复盘和资料整理仍由每日后台流程负责。'+continuation
+          +'\n'+JSON.stringify({reviewAvailability})
+      }
       const activity=await query('router.self-check.activity',{conversationId,eventId:check.id})
       return selfCheckOwnership+' 每小时复盘 Router 在本会话的整体工作，不只找漏派、错派和漏回。结合工作原则、近期账本样本和会话中的真实反馈，判断对需求的理解、拆分与协作、推进节奏、结果核验、回复质量和上下文开销哪里可以改进；按现场情况看，不逐项打勾。不足以判断时只核对必要的原消息、任务和回执；执行证据的深查交异步复核，不在 Router 展开长线调查。样本不是新交办；无任务链接可能是正常答疑或静默，不能只凭状态下结论。找到有证据、可执行的改进就在当轮应用：例如调整现有任务分工、减少重复工作、补办有依据的漏回，或在处理后续消息时改变判断和回复方式。不重放旧消息、不重复派发、不自动修改用户配置的工作原则；可复用的经验与规则建议留给每日后台复盘。不为复盘本身发例行报告。近期 Router 记录：'+JSON.stringify(activity)+'\n每小时逐项复核本轮未结清候选。先用 resident_self_check_tasks 从保存位置读账本。当前页判断完才用 nextOffset 继续，翻到末页后才结清整轮；acceptedTaskIds 已有深查回执，不重派。由 Router 判断：有新结果、依赖变化、用户补充、约定时间到或执行失配才深查；等待条件没变且未到跟进时间，不翻日志。可直接推进的不必深查。未在执行（包括空闲、暂停、中断）、阻塞、等依赖或等回复也要看一次；不因没在执行跳过，不覆盖仍有效的用户暂停。需核查执行证据时，由 Router 按任务关联性和证据量分组；证据多的任务拆小，必要时单独核查。各组同轮并行提交异步只读核查，不固定组大小，不限本轮总任务数量或并发组数；回执若报分组重叠，只重提仍需查且未接纳的任务；不重复派活，不亲自翻日志。所需核查均获接纳后结清本轮，不等结果；已有具体证据且原目标需要而没有可用同行时，用 resident_task_plan.selfCheck 补派。已完成但未交付的也要复核，判断目标已满足、需要续跑或仍在等待；跳过已交付的任务。不重复发送已汇报的结果。不要把闲置或缺日志当成故障，不发收悉。'+(conversationId===STANDALONE_SELF_CHECK_SCOPE?'本次是无渠道的独立任务，只做内部核查和推进，没有原渠道可供外发。':'')
     }
@@ -225,9 +227,19 @@ export function registerResidentRouterTools(agentCtx,binding,{query,command,resp
     const context=await conversationContext(query,conversationId,{sources:await currentSources(actor,events),taskIds:events.map(event=>event.taskId).filter(Boolean),router:true,events,readConcurrency:concurrency})
     const targets=await mapIndependentReads(events.filter(pendingOutcome),concurrency,textOutcomeTarget)
     const outcomes=targets.filter(Boolean)
-    const taskOutcomeReplies=outcomes.map(({outcome,original})=>({operationId:outcome.eventId,outcomeEventId:outcome.eventId,sourceId:original.sourceId,messageVersion:original.version}))
-    const taskOutcomeQuestions=await mapIndependentReads(outcomes,concurrency,({task,event,original})=>outcomeReplyScope(query,conversationId,task,event,original))
-    const reusableOutcomes=(binding.global?await mapIndependentReads(events.filter(pendingOutcome),concurrency,async event=>{
+    const assessed=outcomeAssessment&&events.find(event=>event.outcomeAssessment)
+    const decision=assessed?.outcomeAssessment.decision
+    const canReply=!decision||['reply','blocked'].includes(decision.action)
+    const replyTargets=canReply?outcomes:[]
+    const taskOutcomeReplies=replyTargets.map(({outcome,original})=>({operationId:outcome.eventId,outcomeEventId:outcome.eventId,sourceId:original.sourceId,messageVersion:original.version}))
+    const taskOutcomeQuestions=await mapIndependentReads(replyTargets,concurrency,({task,event,original})=>outcomeReplyScope(query,conversationId,task,event,original))
+    const original=outcomes.find(({event})=>event.id===assessed?.taskEventId)?.original
+    const actionRecorded=!!assessed?.assessmentActionReceipt
+    const assessedOutcome=assessed?{eventId:assessed.id,taskEventId:assessed.taskEventId,action:decision.action,
+      ...decision.taskId?{taskId:decision.taskId}:{},...original?{sourceId:original.sourceId,messageVersion:original.version}:{},
+      ...actionRecorded?{actionRecorded:true}:{}}:null
+    // A silent decision applies to the original request, not independent subscribers.
+    const reusableOutcomes=(binding.global&&(canReply||decision?.action==='silent')?await mapIndependentReads(events.filter(pendingOutcome),concurrency,async event=>{
       const audiences=await query('router.reuse-audiences',{conversationId,taskId:event.taskId})
       if(!audiences.length)return null
       const task=await query('task.get',{taskId:event.taskId})
@@ -235,10 +247,25 @@ export function registerResidentRouterTools(agentCtx,binding,{query,command,resp
     }):[]).filter(Boolean)
     const teamOutcomes=(await mapIndependentReads(outcomes.filter(({event})=>event.kind==='task.completed'),concurrency,
       ({task,event})=>query('router.team-outcome',{conversationId,taskId:task.taskId,eventId:event.id}))).filter(Boolean)
-    return currentContextPolicy+'\n'+JSON.stringify({...context,...taskOutcomeReplies.length?{taskOutcomeReplies,taskOutcomeQuestions}:{},...teamOutcomes.length?{teamOutcomes}:{},...reusableOutcomes.length?{reusableOutcomes}:{}})
+    const assessmentGuidance=actionRecorded
+      ? '\n本轮续办或派单已经有持久回执。由你处理本事件剩下的事项，用 assessedOutcome.eventId 结清；不重复派单、不回复。'
+      : assessedOutcome?
+      '\n这是已审核的结果，以下是本轮事件绑定。由你核对 Router 请求中的 outcomeAssessment 和当前证据，并发起本轮动作；通用回报示例不能替代这次决定。结清用 assessedOutcome.eventId（inbox 事件），不是 taskEventId。先看本轮已提交的回执，不重复调用；过期、绑定失效或工具拒绝不等于已执行，不换工具绕过。\n'+({
+        continue:'本轮为 continue：对 assessedOutcome.taskId 调用 resident_task_action。从当前状态和版本选择 resume、reopen 或 supplement。沿用原目标时不要改需求，重开原目标使用 sameGoal=true；有证据与新交接要一起交回时，使用已核实的 sourceId/messageVersion 和 handoff，只恢复原执行则不传 handoff。动作有持久回执后再结清；不回复、不另派。',
+        delegate:'本轮为 delegate：根据已核实的缺项决定工作范围和分工，用 resident_task_plan，绑定原交办的 sourceId/messageVersion。只派尚无人承担的工作，按真实先后关系登记依赖。派单有持久回执后再结清；不回复、不把摸底记成交付。',
+        reply:'本轮为 reply：结合 decision.text、当前证据和投递范围写正文。',
+        blocked:'本轮为 blocked：结合 decision.text 只报告已确认结果和具体卡点，不把发送拒绝或绑定失效写成渠道不可读。',
+        silent:'本轮为 silent：不回复原提问、不向其发附件，不续办或派单。有 reusableOutcomes 时，分别判断其他来源是否需要答复，结清时用 sharedOutcomes 记录，原提问填 replyOriginal=false。仅核对必要的依赖证据后结清。',
+        wait:'本轮为 wait：已有工作在推进，不重复续办、派单或回复；结清的是这条结果事件，不是整个任务。',
+        unavailable:'本轮审核不可用：不把失败当业务结论，不强行结清仍有效的结果。',
+      })[decision.action]+(['continue','delegate'].includes(decision.action)?' 若交接指出 Router 可补证据，先从已有授权入口核对；原群是当前会话时，用 resident_source_query 查已收录的对应时段，再把证据交执行会话。':'')
+      +(canReply?' 选原会话时用 taskOutcomeReplies 的同一完成事件绑定；明确要求其他会话时用 resident_channel_send，eventId 用 assessedOutcome.eventId。按 replaceUnsentReply 核对有无仅待补发的内容，已送达部分不重发。先拿回复回执再结清，回执不等于已送达。':'')
+      :''
+    return currentContextPolicy+'\n'+JSON.stringify({...context,...assessedOutcome?{assessedOutcome}:{},...taskOutcomeReplies.length?{taskOutcomeReplies,taskOutcomeQuestions}:{},...teamOutcomes.length?{teamOutcomes}:{},...reusableOutcomes.length?{reusableOutcomes}:{}})
       +(taskOutcomeReplies.length?'\n'+routerOutcomeReplyRule:'')+materialsHint
       +(reusableOutcomes.length?'\n根据 reusableOutcomes 和上下文决定这一个事项要回哪些原提问、分别怎么回。同一人重复问同一事项只选一处；不同人分别答，不能只凭同名认定同一人。相关但目标不同的事项独立交付，即使发起人相同。选原渠道时照常用 resident_router_reply；不回原渠道就在 sharedOutcomes 明确 replyOriginal=false。给其他来源的每条回复在 sharedOutcomes 单独填对应 audienceId 和正文；确定不需要回复的放进 skipAudienceIds；省略代表还没决定，不会代替你设为不回复。不照搬另一渠道的消息或材料。':'')
-      +(teamOutcomes.length?'\n团队验收：检查同组结果、失败和反馈。入队不等于收到，收到不等于解决。用用户实际要求的核验范围判断缺口；恢复动作成功不等于已复核。如果必需的核验尚可继续，沿现有任务恢复或请缺少的成员协作，等核验结果再结单。已有足够独立证据可结合本次汇报回报；无法继续则交付已核实部分并说明实质限制。needsReview=true 时，最终回报带 teamReview，引用当前 snapshotId；这些内部字段不写入用户正文。':'')
+      +(teamOutcomes.length?'\n团队验收：检查同组结果、失败和反馈。入队不等于收到，收到不等于解决。用用户实际要求的核验范围判断缺口；恢复动作成功不等于已复核。'+(assessedOutcome?'核查是否仍有可做的验证、已有证据是否足够，按本轮审核决定处理。':'如果必需的核验尚可继续，沿现有任务恢复或请缺少的成员协作，等核验结果再结单。已有足够独立证据可结合本次汇报回报；无法继续则交付已核实部分并说明实质限制。')+' needsReview=true 时，最终回报带 teamReview，引用当前 snapshotId；这些内部字段不写入用户正文。':'')
+      +assessmentGuidance
   }})
   const string={type:'string'},integer={type:'integer',minimum:1},strings={type:'array',items:string}
   const identity={operationId:string,sourceId:string,messageVersion:integer}
@@ -761,8 +788,7 @@ export function registerResidentRouterTools(agentCtx,binding,{query,command,resp
   agentCtx.get('systemPrompt').section({name:'resident-router-memory-reconciliation',order:153,text:'同一问题的后续补充、引用保存确认或任务完成后，评估确有相关的既有记忆；接续任务或答复完成结果不无条件读记忆/Skill目录。当前人类消息可按现有工具直接修订；任务完成且确有相关记忆需核对时用resident_memory_review分层读取目录、相关正文与原来源，再用resident_memory_reconcile明确保留、更新或删除。比较的是语义与证据，不按时间或关键词自动覆盖。补充不推翻时整合最新结论和未确认边界；明确推翻时纠正或删除；表面相似实际无关时保留，不误改。任务复盘新增经验不是旧条目已被维护的证明。不要把任务结果或历史引用冒充当前人类消息；需要绑定特定完成证据时用专用端口；也可直接用 resident_memory_remember 的 content 纠正。先提交有证据的回复，不让无关维护阻塞本次答复；结清完成事件前完成必要的相关维护，写失败如实保留失败，不声称成功。'})
   agentCtx.get('systemPrompt').section({name:'resident-router-inspection',order:154,text:'task.inspection 是 Host 发现当前执行失配或中断后的内部复核事件，不是交办或授权。用当前任务和已有收据做短判断；需要深查 Bot 自身执行记录时派异步后台；涉及业务数据、代码、线上日志或业务判断时派执行会话，即使只读。Router 不亲自调查。能安全推进就显式恢复原会话；决定停止就 control(cancelled) 并写具体原因。不要把无输出当卡死，不重复未决副作用。状态已经变化的旧事件只结清。历史 wait-overdue 若结清工具要求 inspectionReviews，按返回的当前修订号和 inspectionKey 记录历史处置；Host 不再扫描等待时长。'})
   agentCtx.get('systemPrompt').section({name:'resident-router-task-outcome',order:153,text:[
-    outcomeAssessment?'本轮事件有 outcomeAssessment 时，后台已先审结果、再决定下一步。由你按最新上下文执行：continue 为指定任务按当前状态选续跑方式并填写版本和交接；delegate 按缺项确定要派的工作；若交接指出证据可由 Router 补，先用已有授权核对。原群就是当前会话时用 resident_source_query 查 Bot 已收录的相应时段；没有覆盖或不是当前会话时只用已有获准入口，不扩大权限。把查到的证据交给原任务，别重试被拒的发送；确实缺入口才向用户说明，不把发送拒绝或来源绑定失效写成群消息不可读。摸底结果不是整单完成，由 Router 结合原目标、已有子项和依赖决定是否拆分，必要时一次派出多个已就绪的工作目标。续跑或补派后结清，不回复。reply/blocked 结合 decision.text 和目标会话写最终正文，按用户要求选收件方及附件。silent 只内部结清，有依赖才按证据评估。提交工具前核对最新上下文；过期结论不可发送。replaceUnsentReply 描述旧稿。textAlreadyDelivered 为真表示正文已送达，只有待发附件作废。由你决定是否补发、更正和带哪些附件；若补发，回到原已核验会话，不重复已送达内容。':'',
-
+    '已审核的结果按本轮 conversation-state 的 assessedOutcome 和 Router 请求的 outcomeAssessment 处理。下列通用续办和回报建议不能覆盖已记录的决定。',
     '收到当前 task.completed 或 task.blocked，先对照原目标核对内部结果的证据和限制；摸底完成不等于原目标完成。已有足够证据时由 Router 决定沿用原会话还是拆派，勿让摸底会话接管整单；内部结果不走对外回复规则。写结单正文前按 outcomeEventId 对照 taskOutcomeQuestions 的原问题与该事件结果；原问题是已有交办，不是本轮新指令。不要照搬内部摘要或 limitations 字段。按原问题写明已核实的对象与范围；按对方明确要求给必要依据；未要求时，只有影响当前答案或下一步的缺口才进入正文，不在末段罗列未测项。带 taskOutcomeReplies 绑定的 task.inspection 表示本轮技术停止，不是业务决定。若有具体、尚未尝试且获准的独立步骤，沿原会话推进；没有新依据不重复唤醒，明确被拒的请求不改写或换路重送。',
     '任务文件需要编辑时，由 Router 交给该文件所属任务的执行会话，交代具体的 work/ 路径和预期结果；不要派发对归档原件的直接修改。要更新交付文件，先在 work/ 准备新版本，再走正常的产物登记和交付流程。',
     '区分已完成和已交付：task.completed 只代表本轮执行结束。确认对应任务目标及验收要求均已达到后，用 resident_task_delivered 标记，是否对外回复另行决定。只完成部分、仍阻塞或等补充时不标记；不得因为模型说完成或消息发出就标记。',

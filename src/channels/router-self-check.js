@@ -7,7 +7,7 @@ export const ROUTER_SELF_CHECK_CLOCK='router-self-check-clock-v1'
 export const STANDALONE_SELF_CHECK_SCOPE='night-bot-self-check-standalone'
 export const selfCheckTaskScope=task=>!task?undefined:task.groupId&&task.conversationId?task.groupId:
   task.groupId==null&&task.conversationId==null?STANDALONE_SELF_CHECK_SCOPE:undefined
-const fail=code=>Object.assign(new Error(code),{code})
+const fail=(code,details)=>Object.assign(new Error(details?code+': '+JSON.stringify(details):code),{code})
 export const selfCheckEvent=event=>event?.kind==='router.self-check'||event?.kind==='router.self-check.completed'
 export const oversizedSelfCheck=event=>event?.kind==='router.self-check.completed'&&event.lookupResult?.state==='failed'
   &&event.lookupResult.selfCheckDiagnostics?.code==='ROUTER_SELF_CHECK_INPUT_TOO_LARGE'
@@ -21,6 +21,16 @@ export function canReviewSelfCheckGroup(event,taskIds,mode){
       ||event.selfCheck.mode==='evidence-page'&&typeof event.lookupResult.nextCursor==='string'))
   return mode===undefined&&(event?.kind==='router.self-check'
     ||oversizedSelfCheck(event)&&!event.selfCheck.mode&&taskIds.length<count)
+}
+// Describe each receipt's input contract without deciding whether more review is useful.
+export function selfCheckReviewAvailability(event){
+  const {taskIds}=event.selfCheck
+  const one=taskIds.slice(0,1)
+  const evidencePage=canReviewSelfCheckGroup(event,one,'evidence-page')
+    ?unavailableSelfCheckPage(event)?'same-position-unavailable':event.selfCheck.mode==='summary'?'first':'next'
+    :null
+  return {eventId:event.id,taskIds,split:one.length===1&&canReviewSelfCheckGroup(event,one),
+    summary:canReviewSelfCheckGroup(event,one,'summary'),evidencePage}
 }
 export const taskGoalDelivered=task=>task?.status==='completed'&&!!task.completion?.goalDeliveredAt
 // Review is read-only; pending dependencies, replies and blocked results must be
@@ -58,7 +68,7 @@ export function routerSelfCheckTools({binding,currentEvents,startLookup,query,co
       parameters:{type:'object',additionalProperties:false,required:['eventId','taskIds'],properties:{eventId:text(300),mode:{enum:['summary','evidence-page']},taskIds:{type:'array',minItems:1,uniqueItems:true,items:text(300)}}},
       async execute({eventId,taskIds,mode},exec){
         const event=await scope(exec,eventId,taskIds)
-        if(!canReviewSelfCheckGroup(event,taskIds,mode))throw fail('ROUTER_SELF_CHECK_RECURSION')
+        if(!canReviewSelfCheckGroup(event,taskIds,mode))throw fail('ROUTER_SELF_CHECK_RECURSION',event.kind==='router.self-check.completed'?selfCheckReviewAvailability(event):undefined)
         return startLookup({conversationId:binding.conversationId,generation:binding.generation,selfCheckEventId:eventId,taskIds,...mode?{mode}:{}})
       }},
   ]
