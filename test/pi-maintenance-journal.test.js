@@ -7,6 +7,7 @@ import assert from 'node:assert/strict'
 import {mkdtemp,rm,mkdir,readFile,writeFile,rename,link} from 'node:fs/promises'
 import {join} from 'node:path'
 import {Context} from '@deepseek-ai/cordis'
+import {GLOBAL_ROUTER_SESSION,GLOBAL_ROUTER_SCOPE} from '../src/channels/router-identity.js'
 import {nativeSessionHeader} from './fixtures/native-session-header.js'
 import PiPersistence from '../src/pi-session-persistence.js'
 import {apply as authority} from '../src/pi-authority.js'
@@ -96,4 +97,39 @@ test('warm strict reads never conceal physical tails, missing files or unsafe li
  await assert.rejects(f.backend.readNative(f.row.sessionId,options),{name:'SessionPersistenceNotFoundError'})
  await link(saved,f.path)
  await assert.rejects(f.backend.readNative(f.row.sessionId,options),{code:'PI_SESSION_PATH_UNSAFE'})
+})
+
+test('Router index lifetime follows consumers and does not admit a pending headless commit',async t=>{
+ const {backend,root}=await fixture(t)
+ const id=GLOBAL_ROUTER_SESSION
+ const writer=await backend.createNative({id,cwd:root,createdAt:Date.now(),runtimeOwner:'conversation-router',conversationId:GLOBAL_ROUTER_SCOPE,generation:1})
+ const append=text=>writer.manager.appendMessage({role:'assistant',content:[{type:'text',text}],stopReason:'stop',timestamp:Date.now()})
+ try{
+  append('first while headless');await writer.commit()
+  assert.equal(backend.routerHistoryIndexToken(),undefined)
+  await assert.rejects(backend.readRouterJournal(),{code:'PI_ROUTER_HISTORY_INDEX_INACTIVE'})
+  const end=backend.beginRouterCommit(id)
+  const release=backend.retainRouterHistoryIndex(), token=backend.routerHistoryIndexToken()
+  await assert.rejects(backend.readRouterJournal(),{code:'PI_SESSION_CHANGED'})
+  end()
+  const one=await backend.readRouterJournal()
+  const releaseOther=backend.retainRouterHistoryIndex()
+  release();release()
+  assert.equal(backend.routerHistoryIndexToken(),token)
+  append('visible to second consumer');await writer.commit()
+  const two=await backend.readRouterJournal(one.cut)
+  assert.equal(two.offset,one.cut.count)
+  assert.equal(two.entries[0].message.content[0].text,'visible to second consumer')
+  releaseOther()
+  assert.equal(backend.routerHistoryIndexToken(),undefined)
+  assert.equal(await backend.checkRouterJournal(two.cut),false)
+  append('second while headless');await writer.commit()
+  const releaseReplacement=backend.retainRouterHistoryIndex()
+  try{
+   assert.notEqual(backend.routerHistoryIndexToken(),token)
+   const restored=await backend.readRouterJournal(two.cut)
+   assert.equal(restored.offset,0)
+   assert.equal(restored.entries.findLast(row=>row.type==='message').message.content[0].text,'second while headless')
+  } finally {releaseReplacement()}
+ } finally {await writer.close()}
 })

@@ -41,6 +41,7 @@ export function nativeStore({backend,path,header,initial,lease,data,options={}})
     const leaf=manager.getLeafId(),entryCount=initial.length-1
     if(!newFile&&entryCount===committedCount&&leaf===lastCommit.id)return
     const suffix=initial.slice(committedCount+1),ids=new Set(),batchAudits=[]
+    const index=backend.routerHistoryIndexToken(id),observed=index?[]:undefined
     const entries={has:id=>seen.has(id)||ids.has(id)}
     const lines=suffix.map(entry=>{
       const stored=JSON.parse(JSON.stringify(entry))
@@ -55,6 +56,7 @@ export function nativeStore({backend,path,header,initial,lease,data,options={}})
       const local=target?[{...target,parentId:null},{...stored,parentId:target.id}]:[{...stored,parentId:null}]
       convertToLlm(buildSessionProjection(local,stored.id).messages)
       ids.add(stored.id)
+      observed?.push(deepFreeze(stored))
       return JSON.stringify(stored)
     })
     if(newFile){
@@ -65,7 +67,7 @@ export function nativeStore({backend,path,header,initial,lease,data,options={}})
     if(leaf!==null&&!entries.has(leaf))throw fail('PI_SESSION_TREE_CORRUPT')
     for(const entry of suffix)deepFreeze(entry)
     const batch=(newFile?JSON.stringify(piHeader)+'\n':'')+lines.join('\n')
-    let file,marker,started=false
+    let file,marker,endRouterCommit,started=false
     const temp=newFile?join(dirname(path),'.pending-pi-'+randomUUID()):undefined
     try {
       signal?.throwIfAborted()
@@ -75,6 +77,7 @@ export function nativeStore({backend,path,header,initial,lease,data,options={}})
       if(initial.at(-1)!==commit||commit.parentId!==leaf)throw fail('PI_SESSION_PREFIX_CHANGED')
       const bytes=(batch?batch+'\n':'')+JSON.stringify(commit)+'\n'
       started=true
+      endRouterCommit=backend.beginRouterCommit(id)
       file=await open(temp??path,newFile?'wx':constants.O_WRONLY|constants.O_APPEND|(constants.O_NOFOLLOW??0),0o600)
       if(!newFile){const opened=await file.stat();if(!opened.isFile()||opened.nlink!==1||fileStamp(opened)!==stamp)throw fail('PI_SESSION_PREFIX_CHANGED')}
       await file.writeFile(bytes);await file.sync()
@@ -87,14 +90,19 @@ export function nativeStore({backend,path,header,initial,lease,data,options={}})
       if(backend.path(id)!==path)throw fail('PI_SESSION_ROUTE_CHANGED')
       const published=await backend.checkedFile(id)
       if(published.dev!==written.dev||published.ino!==written.ino||published.size!==written.size)throw fail('PI_SESSION_PREFIX_CHANGED')
+      const previousStamp=stamp
       stamp=fileStamp(published);committedCount=entryCount+1;lastCommit=commit
       for(const entry of suffix)seen.add(entry.id)
       seen.add(marker);for(const entry of batchAudits)audits.push(entry)
+      // Publishing the first hard link changes ctime, but not the written mtime.
+      if(observed&&(newFile?published.mtimeMs===written.mtimeMs:stamp===fileStamp(written))){
+        backend.recordRouterCommit(id,index,path,previousStamp,stamp,header,observed,commit)
+      }
     }catch(error){
       if(started)poisoned=Object.assign(new Error('PI_SESSION_COMMIT_UNCERTAIN',{cause:error}),{code:'PI_SESSION_COMMIT_UNCERTAIN'})
       else if(marker)poisoned=error
       throw poisoned??error
-    }finally{await file?.close();if(temp)await unlink(temp).catch(error=>{if(error.code!=='ENOENT')throw error})}
+    }finally{endRouterCommit?.();await file?.close();if(temp)await unlink(temp).catch(error=>{if(error.code!=='ENOENT')throw error})}
     backend.notifySessionView?.(id,'history')
   }
   const pathCodec=backend.ctx.get('portablePaths')

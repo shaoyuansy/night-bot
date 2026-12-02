@@ -4,9 +4,10 @@ import {readFile} from 'node:fs/promises'
 import {residentRouterHost, channelMessage, requestEnvelope, requestTools} from '../../../test/fixtures/resident-router-host.js'
 import {nativeTestTimeout} from '../../../test/fixtures/native-lifecycle.js'
 import {memoryScope} from '../../../src/memory/scope.js'
+import {GLOBAL_ROUTER_SESSION} from '../../../src/channels/router-identity.js'
 import {createWebConsole} from '../server/plugin.js'
 
-test('authenticated HTTP reopens actual Router memory reads without disclosing changed or forgotten history', {timeout:nativeTestTimeout(40000)}, async t => {
+for (const globalRouter of [false,true]) test(`authenticated ${globalRouter?'unified':'scoped'} Router HTTP withdraws changed or forgotten memory`, {timeout:nativeTestTimeout(40000)}, async t => {
   let selector, issued, settled
   const h = await residentRouterHost(t, body => {
     if (!requestTools(body).includes('resident_router_settle')) return {text:'Ready'}
@@ -20,7 +21,7 @@ test('authenticated HTTP reopens actual Router memory reads without disclosing c
       return {tool:'resident_router_settle', args:{eventIds:input.events.map(event=>event.id), operationId:'settle-'+input.events.map(event=>event.id).join(',')}}
     }
     return {text:'已核对记忆'}
-  })
+  },{config:{globalRouter}})
   const memory = h.host.ctx.memory, scope = memoryScope({actorId:'fixture-writer'})
   const source = n => ({sessionId:'private-fixture-origin', messageId:'private-fixture-message-'+n})
   const original = '发布测试的可复用实践：先核对实际部署版本，再检查健康探针。'
@@ -34,13 +35,14 @@ test('authenticated HTTP reopens actual Router memory reads without disclosing c
     await h.service.whenIdle()
   }
   const router=await h.query('router.get',{conversationId})
-  const snapshot=await h.host.ctx.sessionPersistence.readNative(router.activeSessionId,{requireComplete:true})
+  if(globalRouter)assert.equal(router.sharedSessionId,GLOBAL_ROUTER_SESSION)
+  const snapshot=await h.host.ctx.sessionPersistence.readNative(router.sharedSessionId??router.activeSessionId,{requireComplete:true})
   assert.equal(snapshot.entries.filter(e=>e.message?.role==='toolResult'&&e.message?.toolName==='memory_read'&&e.message?.isError===false).length,4)
 
   const web=await createWebConsole({channels:h.host.ctx.channels,paths:h.host.ctx.runtimePaths,config:{channelId:'web-memory-read-fixture',senderId:'fixture-operator',port:0},
     getApplication:()=>({config:{channelPlugins:[]},tasks:h.service}),getMemory:()=>memory,getReflection:()=>h.host.ctx.reflection,getSessionPersistence:()=>h.host.ctx.sessionPersistence})
   try {
-    const endpoint=web.origin+'/api/conversations/'+encodeURIComponent(conversationId)+'/session'
+    const endpoint=web.origin+(globalRouter?'/api/router/session':'/api/conversations/'+encodeURIComponent(conversationId)+'/session')
     const headers={origin:web.origin}
     assert.equal((await fetch(endpoint+'?stream=1',{headers})).status,401)
     const login=await fetch(web.origin+'/api/login',{method:'POST',headers:{...headers,'content-type':'application/json'},

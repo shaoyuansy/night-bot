@@ -450,39 +450,44 @@ function compactionSummaryVisible(entry, entries, secrets) {
   }
   return true
 }
-async function projectEntries(snapshot, identity, secrets, calls = new Map(), resultMessages = true, taskInputs = [], executionActivity = false, executionTiming, resourceCandidates, readRouterTasks) {
+function updatePacketProof(proof, audit) {
+  for (const {domain,version,kind,payload} of audit ?? []) {
+    if (domain !== 'admission' || version !== 1 || typeof payload?.id !== 'string') continue
+    const map = ['enqueued','enqueued-internal'].includes(kind) ? proof.packets : kind === 'admitted' ? proof.admitted : undefined
+    if (map) map.set(payload.id,map.has(payload.id)?null:kind==='admitted'?payload.entryId:payload)
+  }
+  return proof
+}
+const newPacketProof = () => ({packets:new Map(),admitted:new Map()})
+async function projectEntries(snapshot, identity, secrets, calls = new Map(), resultMessages = true, taskInputs = [], executionActivity = false, executionTiming, resourceCandidates, readRouterTasks, indexed) {
   const {taskId, sessionId} = identity
-  let packetScope
-  const items = [], sources = new Set(), operatorReplies = new Set(), seenTaskInputs = new Set(), subagentCalls = new Map()
+  let packetScope = indexed?.packetScope
+  const items = [], sources = new Set(), operatorReplies = indexed?.operatorReplies ?? new Set(), seenTaskInputs = new Set(), subagentCalls = new Map()
   const inputsById = new Map(taskInputs.map(row => [row.inputId, row]))
   const inputsBySource = new Map(taskInputs.map(row => [row.sourceId, row]))
-  const provedRouterEvents = new Map()
+  const provedRouterEvents = indexed?.provedRouterEvents ?? new Map()
   let authorizedTaskTitles
   const sourceRows = new Map()
-  let routerPacketProof, processed = 0
+  let routerPacketProof = indexed?.packetProof, processed = 0
   function isOriginalRouterPacket(entry, message) {
     const packetId = entry.details?.packetId
     if (entry.type !== 'custom_message' || entry.customType !== 'night.business-input' || typeof packetId !== 'string' || !packetId
       || !isDeepStrictEqual(entry.details, message.details) || !isDeepStrictEqual(entry.content, message.content)) return false
-    if (!routerPacketProof) {
-      const packets = new Map(), admitted = new Map()
-      const unique = (map, id, value) => map.set(id, map.has(id) ? null : value)
-      for (const receipt of snapshot.audit ?? []) {
-        const payload = receipt.payload
-        if (receipt.domain !== 'admission' || receipt.version !== 1 || typeof payload?.id !== 'string') continue
-        if (receipt.kind === 'enqueued' || receipt.kind === 'enqueued-internal') unique(packets, payload.id, payload)
-        if (receipt.kind === 'admitted') unique(admitted, payload.id, payload.entryId)
-      }
-      routerPacketProof = {packets, admitted}
-    }
+    indexed?.packetIds.add(packetId)
+    routerPacketProof ??= updatePacketProof(newPacketProof(),snapshot.audit)
     const packet = routerPacketProof.packets.get(packetId)
     return !!packet && routerPacketProof.admitted.get(packetId) === entry.id
       && isDeepStrictEqual(packet.source, entry.details.source) && isDeepStrictEqual(packet.content, entry.content)
   }
   const opaque = (...parts) => digest(JSON.stringify([sessionId, ...parts]))
   const editReceipts = executionActivity && identity.taskId ? new Map() : undefined
-  const nativeEntries=executionActivity&&snapshot.context.projection.entries.some(row=>row.sourceEntry?.type==='compaction')?new Map(snapshot.entries.map((entry,index)=>[entry.id,{entry,index}])):undefined
-  const timeline=nativeEntries?new WeakMap():undefined
+  const nativeEntries=indexed?.nativeEntries??(executionActivity&&snapshot.context.projection.entries.some(row=>row.sourceEntry?.type==='compaction')?new Map(snapshot.entries.map((entry,index)=>[entry.id,{entry,index}])):undefined)
+  const timeline=!indexed&&nativeEntries?new WeakMap():undefined
+  const noteTiming = (row,...recipe) => {
+    if(!indexed||!row)return
+    const recipes=indexed.timing.get(row)??[]
+    recipes.push(recipe);indexed.timing.set(row,recipes)
+  }
   const add = (entry, suffix, role, value, extra = {}, message, preparedVisible) => {
     const visible = preparedVisible ?? visibleText(value, secrets, {maxLength: Infinity, preservePaths:extra.kind!=='compaction'})
     if (!visible.text && !extra.toolName && !['compaction','router-packet-boundary'].includes(extra.kind)) return
@@ -490,6 +495,7 @@ async function projectEntries(snapshot, identity, secrets, calls = new Map(), re
       source: {sessionId, entryId: opaque(entry.id), ...(extra.callId ? {callId: extra.callId} : {})}}
     items.push(row)
     if(timeline)timeline.set(row,nativeEntries.get(entry.id)?.index??Number.MAX_SAFE_INTEGER)
+    return row
   }
   const peerIds=new Set(),peerRoles=new Set(['development','verification','investigation','general'])
   const showPeers=(entry,index,message,rows)=>{
@@ -520,6 +526,7 @@ async function projectEntries(snapshot, identity, secrets, calls = new Map(), re
     if(identity.fullRouterHistory&&entry.type==='custom_message'&&entry.customType==='night.business-input'){
       const source=entry.details?.source, message=projected.messages[0]
       calls.clear()
+      sources.clear();sourceRows.clear()
       packetScope=message&&['conversation-router','conversation-router-held-review'].includes(source?.kind)
         &&typeof source.conversationId==='string'&&source.conversationId&&Number.isSafeInteger(source.generation)&&source.generation>0
         &&isOriginalRouterPacket(entry,message)?{...identity,conversationId:source.conversationId,generation:source.generation}:undefined
@@ -544,7 +551,8 @@ async function projectEntries(snapshot, identity, secrets, calls = new Map(), re
             add(entry, 'assistant-' + index + '-' + blockIndex, 'assistant', summary ?? block.text, {kind: summary !== null ? 'context-summary' : 'message', ...(['stop', 'length', 'toolUse', 'error', 'aborted'].includes(message.stopReason) ? {status: message.stopReason} : {})}, message, redactBlock(summary ?? block.text))
           } else if (block.type === 'thinking' && typeof block.thinking === 'string' && block.redacted !== true) {
             const timing = timingFields({durationMs:executionTiming?.thinking(entry.id,blockIndex)})
-            add(entry, 'thinking-' + index + '-' + blockIndex, 'assistant', block.thinking, {kind: 'thinking',...(timing?{timing}:{})}, message, redactBlock(block.thinking))
+            const row=add(entry, 'thinking-' + index + '-' + blockIndex, 'assistant', block.thinking, {kind: 'thinking',...(timing?{timing}:{})}, message, redactBlock(block.thinking))
+            noteTiming(row,'thinking',entry.id,blockIndex)
           }
           if (block.type !== 'toolCall' || typeof block.name !== 'string') continue
           const callId = opaque(entry.id, index, blockIndex)
@@ -568,6 +576,7 @@ async function projectEntries(snapshot, identity, secrets, calls = new Map(), re
         }
         const timing = timingFields(executionTiming?.assistant(entry.id))
         if (timing&&items.length>firstRow) items[firstRow].timing={...items[firstRow].timing,...timing}
+        if (items.length>firstRow) noteTiming(items[firstRow],'assistant',entry.id)
       } else if (message.role === 'toolResult') {
         const nativeId = message.toolCallId, pending = calls.get(nativeId)
         const call = pending?.name === message.toolName ? pending : undefined
@@ -586,7 +595,8 @@ async function projectEntries(snapshot, identity, secrets, calls = new Map(), re
         const editDiff = expectedEdit && committedEditDiff(message, entry, expectedEdit, secrets)
         const selected = childId ? {toolName: 'subagent', text: '子代理已启动。', redacted: true, resourceContent: true} : toolOutput(call, message, scope, entry)
         const timing = typeof nativeId === 'string' && call?.entryId ? timingFields({durationMs:executionTiming?.tool(call.entryId,nativeId)}) : undefined
-        add(entry, 'result-' + index, 'tool', editDiff || selected.text, {kind: 'tool-result', toolName: selected.toolName, ...(editDiff ? {editDiff:true} : {}), ...(selected.redacted ? {redacted: true} : {}), ...(selected.detailState ? {detailState:selected.detailState}:{}), ...(selected.resourceContent ? {resourceContent: true} : {}), ...(selected.failure ? {failure: selected.failure} : {}), ...(timing?{timing}:{}), callId, isError: message.isError === true, status: message.isError ? 'error' : childId ? 'accepted' : 'completed'}, message)
+        const row=add(entry, 'result-' + index, 'tool', editDiff || selected.text, {kind: 'tool-result', toolName: selected.toolName, ...(editDiff ? {editDiff:true} : {}), ...(selected.redacted ? {redacted: true} : {}), ...(selected.detailState ? {detailState:selected.detailState}:{}), ...(selected.resourceContent ? {resourceContent: true} : {}), ...(selected.failure ? {failure: selected.failure} : {}), ...(timing?{timing}:{}), callId, isError: message.isError === true, status: message.isError ? 'error' : childId ? 'accepted' : 'completed'}, message)
+        if(typeof nativeId==='string'&&call?.entryId)noteTiming(row,'tool',call.entryId,nativeId)
         if (resourceCandidates && call?.resourceArgs) {
           let candidate
           try {candidate = resourceReadCandidate(call.name, call.resourceArgs, message, entry)} catch { /* Invalid receipt proves no body. */ }
@@ -611,7 +621,8 @@ async function projectEntries(snapshot, identity, secrets, calls = new Map(), re
           ...nonnegativeInteger(observation?.tokensAfter)?{tokensAfter:observation.tokensAfter}:{},...!summaryVisible?{summaryHidden:true}:{}}
         // Use the authoritative summary and only numeric metadata. In particular
         // never return raw extension details, the full old branch, or a saved prompt.
-        add(entry,'compaction-'+index,'assistant',summaryVisible?message.summary:'',{kind:'compaction',compaction,...!summaryVisible?{redacted:true}:{},...timing?{timing}:{}},message)
+        const row=add(entry,'compaction-'+index,'assistant',summaryVisible?message.summary:'',{kind:'compaction',compaction,...!summaryVisible?{redacted:true}:{},...timing?{timing}:{}},message)
+        noteTiming(row,'compaction',entry.id)
       } else if (message.role === 'user') {
         add(entry, 'user-' + index, 'user', texts(message.content), {kind: 'source'}, message)
       } else if (message.role === 'custom' && message.customType === 'night.business-input') {
@@ -701,9 +712,86 @@ async function projectEntries(snapshot, identity, secrets, calls = new Map(), re
       }
     }
   }
+  if(indexed)indexed.packetScope=packetScope
   // Pi puts its latest summary first for model context; the Web timeline keeps
   // the actual commit position relative to still-retained earlier messages.
   return timeline?items.sort((a,b)=>timeline.get(a)-timeline.get(b)):items
+}
+
+// Keep the active branch, including pre-compaction messages, while leaving
+// context edits to Pi's own projector. Its path walk also accepts a suffix.
+function routerHistoryEntries(entries) {
+  const compactions=new Map(entries.filter(entry=>entry.type==='compaction').map(entry=>[entry.id,entry]))
+  const branch=buildSessionProjection(entries.map(entry=>compactions.has(entry.id)?{...entry,type:'label'}:entry),entries.at(-1)?.id??null)
+  return branch.entries.map(row=>{
+    const entry=compactions.get(row.sourceEntry.id)
+    return entry?{sourceEntry:entry,messages:[{role:'compactionSummary',summary:entry.summary,tokensBefore:entry.tokensBefore,timestamp:entry.timestamp}]}:row
+  })
+}
+
+const routerIndexByAuthority=new WeakMap()
+function changesRouterPrefix(journal,index) {
+  let parent=index.cut.last
+  for(const entry of journal.entries){
+    if(entry.parentId!==parent||entry.type==='context_edit'&&index.nativeEntries.has(entry.targetId))return true
+    parent=entry.id
+  }
+  // The admission receipt can be committed after its business-input entry.
+  return journal.audit.some(({kind,payload})=>['enqueued','enqueued-internal','admitted'].includes(kind)&&index.packetIds.has(payload.id))
+}
+async function updateRouterIndex({persistence,authority,identity,secrets,secretKey,executionActivity,resourceDetails,requestTiming,validIdentity}) {
+  let slot=routerIndexByAuthority.get(authority)
+  if(!slot){slot={};routerIndexByAuthority.set(authority,slot)}
+  const key=JSON.stringify([secretKey,executionActivity,resourceDetails])
+  // A startup warm-up, SSE and concurrent browser windows share the same build.
+  while(slot.updating)await slot.updating.catch(()=>{})
+  const update=(async()=>{
+    let index=slot.index?.key===key?slot.index:undefined
+    const read=after=>measure(requestTiming,'journal',()=>persistence.readRouterJournal(after))
+    let journal=await read(index?.cut)
+    if(index&&journal.offset&&changesRouterPrefix(journal,index))journal=await read()
+    if(!validIdentity(journal)||journal.header.id!==identity.sessionId)fail('SESSION_IDENTITY_INVALID',503)
+    if(!journal.offset)index={key,rows:[],positions:new Map(),prefixes:[],candidates:new Map(),nativeEntries:new Map(),
+      packetIds:new Set(),packetProof:newPacketProof(),operatorReplies:new Set(),provedRouterEvents:new Map(),calls:new Map(),timing:new WeakMap()}
+    if(journal.entries.length){
+      // Do not keep a partially advanced projector if projection throws.
+      slot.index=undefined
+      await measure(requestTiming,journal.offset?'index_append':'index_build',async()=>{
+        const entries=journal.entries
+        for(const entry of entries)index.nativeEntries.set(entry.id,{entry})
+        updatePacketProof(index.packetProof,journal.audit)
+        const resourceCandidates=resourceDetails?[]:undefined
+        const projected=routerHistoryEntries(entries)
+        const snapshot={entries,context:{projection:{entries:projected}}}
+        const rows=await projectEntries(snapshot,identity,secrets,index.calls,true,[],executionActivity,undefined,resourceCandidates,undefined,index)
+        for(const row of rows){
+          index.positions.set(row.id,index.rows.length)
+          index.rows.push(row)
+          index.prefixes.push(digest((index.prefixes.at(-1)??digest(key))+digest(JSON.stringify(row))))
+        }
+        for(const {id,candidate} of resourceCandidates??[])index.candidates.set(id,candidate)
+      })
+    }
+    index.cut=journal.cut
+    slot.index=index
+    return {index,cut:journal.cut,total:index.rows.length,calls:new Map(index.calls)}
+  })()
+  slot.updating=update
+  try{return await update}finally{if(slot.updating===update)delete slot.updating}
+}
+function indexedTiming(row,timing,recipes) {
+  if(!timing||!recipes)return row
+  const result={...row}
+  for(const [kind,...args] of recipes){
+    const raw=timing[kind](...args)
+    const fields=timingFields(kind==='tool'||kind==='thinking'?{durationMs:raw}:raw)
+    if(fields)result.timing={...result.timing,...fields}
+    if(kind==='compaction'&&raw){
+      const mode=['foreground','background'].includes(raw.mode)?raw.mode:undefined
+      result.compaction={...row.compaction,...mode?{mode}:{},...nonnegativeInteger(raw.tokensAfter)?{tokensAfter:raw.tokensAfter}:{}}
+    }
+  }
+  return result
 }
 
 function pageOptions({offset = 0, limit = 50, stream = false, checkpoint, before, revision}) {
@@ -815,6 +903,7 @@ async function projectLive(snapshot, identity, secrets, raw, calls, executionAct
 const liveProofs = new WeakMap()
 const liveValidity = Symbol('live-proof-validity')
 const historyData = Symbol('history-candidate-data')
+const journalValidity = Symbol('indexed-journal-validity')
 const historyCache=new WeakMap(), exposureProofs=new Map()
 const projectionBudget=8*1024*1024, historyBudget=32*1024*1024, cacheTTL=12000, cacheLimit=4, exposureTTL=120000
 async function measure(timing,name,fn){
@@ -844,7 +933,8 @@ async function projection({base, identity, persistence, validIdentity, notStarte
   if (!sessionId || !persistence?.readNative) return {...base, status: 'unavailable', reason: 'SESSION_UNAVAILABLE'}
   const identityKey = JSON.stringify(identity), secretKey = digest(JSON.stringify(secrets))
   // Cordis 服务门面每次查询都会改变；proof 绑定底层持久化身份。
-  const authority = persistence.identity ?? persistence
+  const indexToken=identity.fullRouterHistory?persistence.routerHistoryIndexToken?.():undefined
+  const authority = indexToken ?? persistence.identity ?? persistence
   const scoped = JSON.stringify([proofScope,identityKey,secretKey,includeTaskUsage,executionActivity])
   let proofs = liveProofs.get(authority)
   if (!proofs) {proofs = new Map(); liveProofs.set(authority, proofs)}
@@ -854,10 +944,15 @@ async function projection({base, identity, persistence, validIdentity, notStarte
     const changed = () => ({...base, status:'ready', historyChanged:true, live:{active:false,items:[]}})
     if (saved && saved.secret !== secretKey) fail('SESSION_REDACTION_CHANGED',409)
     if (!saved || !proofScope || saved.scope !== proofScope || saved.identity !== identityKey || !persistence.readNativeDigest) return changed()
-    try {if (await measure(requestTiming,'journal',()=>persistence.readNativeDigest(sessionId)) !== saved.digest) return changed()} catch {return changed()}
+    try {
+      const fresh=await measure(requestTiming,'journal',()=>saved.cut?persistence.checkRouterJournal(saved.cut):persistence.readNativeDigest(sessionId).then(value=>value===saved.digest))
+      if(!fresh)return changed()
+    } catch {return changed()}
     if(resourceProof)fail('SESSION_PAGE_STALE',409)
     const live = await projectLive({context:{projection:{entries:[]}}}, identity, secrets, await persistence.readLive?.(sessionId), saved.calls, executionActivity)
-    return {...base, status:'ready', live, liveProof, historyChanged:false, [liveValidity]:()=>saved.expires>Date.now() && proofs.get(liveProof)===saved}
+    return {...base, status:'ready', live, liveProof, historyChanged:false,
+      ...(saved.cut?{[journalValidity]:()=>persistence.checkRouterJournal(saved.cut).catch(()=>false)}:{}),
+      [liveValidity]:()=>saved.expires>Date.now() && proofs.get(liveProof)===saved}
   }
   let taskInputs,inputKey
   async function refreshTaskInputs(){
@@ -871,11 +966,37 @@ async function projection({base, identity, persistence, validIdentity, notStarte
   let routerTitles,routerTitleKey
   const currentTitles=readRouterTasks&&(()=>routerTitles??=measure(requestTiming,'task_titles',readRouterTasks).catch(()=>[]))
   const titleKey=async()=>digest(JSON.stringify((await currentTitles())?.map(row=>[row.taskId,row.groupId,row.title])??[]))
-  const issueLiveProof=(nativeDigest,calls)=>{
+  const issueLiveProof=(nativeDigest,calls,cut)=>{
     while (proofs.size>=proofLimit)proofs.delete(proofs.keys().next().value)
     const token=randomUUID()
-    proofs.set(token,{scope:proofScope,identity:identityKey,secret:secretKey,digest:nativeDigest,calls,expires:Date.now()+proofTTL})
+    proofs.set(token,{scope:proofScope,identity:identityKey,secret:secretKey,digest:nativeDigest,calls,cut,expires:Date.now()+proofTTL})
     return token
+  }
+  if(indexToken&&persistence.readRouterJournal){
+    let saved
+    try{saved=await updateRouterIndex({persistence,authority,identity,secrets,secretKey,executionActivity,resourceDetails:!!readResourceContents,requestTiming,validIdentity})}
+    catch(error){
+      if(error.status)throw error
+      if(['PI_SESSION_CHANGED','PI_SESSION_UNCOMMITTED_TAIL','PI_SESSION_COMMIT_REQUIRED'].includes(error.code))return {...base,status:'pending',reason:'SESSION_COMMIT_PENDING',[historyData]:{scoped,authority}}
+      if(error.name==='SessionPersistenceNotFoundError')return {...base,status:'pending',reason:'SESSION_NOT_STARTED'}
+      return {...base,status:'unavailable',reason:'SESSION_UNAVAILABLE'}
+    }
+    const {index,cut,total,calls}=saved
+    const journalRevision=digest(JSON.stringify([sessionId,cut,secretKey]))
+    if(revision&&revision!==journalRevision)fail('SESSION_PAGE_STALE',409)
+    const validity=()=>persistence.checkRouterJournal(cut).catch(()=>false)
+    const live=persistence.readLive?await projectLive({context:{projection:{entries:[]}}},identity,secrets,await persistence.readLive(sessionId),calls,executionActivity):undefined
+    const liveCalls=new Map([...calls].map(([id,call])=>{
+      if(!call?.resourceArgs)return [id,call]
+      const {resourceArgs,...safe}=call
+      return [id,safe]
+    }))
+    const nextProof=proofScope&&liveCalls.size<=256&&JSON.stringify([...liveCalls]).length<=65536?issueLiveProof(undefined,liveCalls,cut):undefined
+    let timing
+    if(executionActivity&&readExecutionTiming)try{timing=await measure(requestTiming,'diagnostics',()=>readExecutionTiming(identity))}catch{/* Optional diagnostics. */}
+    const {positions,prefixes,candidates}=index
+    return {...base,status:'ready',revision:journalRevision,items:index.rows,total,...live?{live}:{},...nextProof?{liveProof:nextProof}:{},
+      [journalValidity]:validity,[historyData]:{positions,prefixes,candidates,total,timing:row=>indexedTiming(row,timing,index.timing.get(row)),scoped,authority}}
   }
   const cached=proofScope&&persistence.readNativeDigest&&cachedHistory(authority,scoped)
   if(cached){
@@ -914,13 +1035,7 @@ async function projection({base, identity, persistence, validIdentity, notStarte
   // Pi's normal model projection truncates at compaction. Read the active
   // committed branch with native context edits, restoring compaction markers.
   if(identity.fullRouterHistory){
-    const compactions=new Map(snapshot.entries.filter(entry=>entry.type==='compaction').map(entry=>[entry.id,entry]))
-    const branch=buildSessionProjection(snapshot.entries.map(entry=>compactions.has(entry.id)?{...entry,type:'label'}:entry),snapshot.entries.at(-1)?.id??null)
-    const entries=branch.entries.map(row=>{
-      const entry=compactions.get(row.sourceEntry.id)
-      return entry?{sourceEntry:entry,messages:[{role:'compactionSummary',summary:entry.summary,tokensBefore:entry.tokensBefore,timestamp:entry.timestamp}]}:row
-    })
-    snapshot={...snapshot,context:{...snapshot.context,projection:{...branch,entries}}}
+    snapshot={...snapshot,context:{projection:{entries:routerHistoryEntries(snapshot.entries)}}}
   }
   const revisionMaterial=scopedGlobalRouter?snapshot.context.projection.entries.map(row=>[row.sourceEntry.id,row.messages]):snapshot.journalDigest??snapshot.entries.at(-1)?.id
   const journalRevision = digest(JSON.stringify([sessionId,revisionMaterial,secretKey]))
@@ -1015,18 +1130,23 @@ function sessionPage(value, options) {
   const {offset, limit} = pageOptions(options)
   if (value.status !== 'ready') return value
   if (options.stream) return sessionStream(value, options)
-  const rows = value.items, end = Math.max(0, rows.length - offset)
-  const items = rows.slice(Math.max(0, end - limit), end)
-  return {...value, items, total: rows.length, offset, limit, nextOffset: offset + items.length < rows.length ? offset + items.length : null}
+  const rows = value.items, data=value[historyData], total=data?.total??rows.length
+  const end = Math.max(0, total - offset)
+  const items = rows.slice(Math.max(0, end - limit), end).map(data?.timing??(row=>row))
+  return {...value, items, total, offset, limit, nextOffset: offset + items.length < total ? offset + items.length : null}
 }
 
 // A checkpoint commits the entire authorized prefix, not just its last ID.
 // Appends remain readable without offset drift; branch/compaction/redaction or
 // a different session invalidates the prefix instead of mixing snapshots.
 function sessionStream(value, {limit = 200, checkpoint, before, executionActivity}) {
-  const rows = value.items
+  const rows = value.items, data=value[historyData], total=data?.total??rows.length
+  if(data?.total!==undefined)limit=Math.min(200,limit)
+  const position=id=>data?.positions.get(id)??-1
+  const timing=data?.timing??(row=>row)
   const proof = index => {
-    const known=value[historyData]?.prefixes
+    const known=data?.prefixes
+    if(Array.isArray(known))return known[index]
     if(known?.has(index))return known.get(index)
     const hash=digest(JSON.stringify(rows.slice(0, index + 1).map(row=>{
     if(!row.timing)return row
@@ -1040,33 +1160,33 @@ function sessionStream(value, {limit = 200, checkpoint, before, executionActivit
   let anchor = -1
   if (checkpoint) {
     const [id, hash] = checkpoint.split('.')
-    anchor = value[historyData]?.positions.get(id)??-1
-    if (anchor < 0 || proof(anchor) !== hash) fail('SESSION_PAGE_STALE', 409)
+    anchor = position(id)
+    if (anchor < 0 || anchor >= total || proof(anchor) !== hash) fail('SESSION_PAGE_STALE', 409)
   }
   let start, end
   if (before) {
-    end = value[historyData]?.positions.get(before)??-1
+    end = position(before)
     if (end < 0 || end > anchor) fail('SESSION_PAGE_STALE', 409)
     start = Math.max(0, end - limit)
   } else if (checkpoint) {
     start = anchor + 1
-    end = Math.min(rows.length, start + limit)
+    end = Math.min(total, start + limit)
   } else {
-    end = rows.length
+    end = total
     start = Math.max(0, end - limit)
   }
   const last = before ? anchor : end - 1
-  const items = rows.slice(start, end)
+  const items = rows.slice(start, end).map(timing)
   // Asynchronous diagnostic metadata must not rewrite a history cursor.
-  const previousTail=executionActivity&&checkpoint&&!before?rows.slice(Math.max(0,start-200),start):[]
+  const previousTail=executionActivity&&checkpoint&&!before?rows.slice(Math.max(0,start-200),start).map(timing):[]
   const timingUpdates=Object.fromEntries(previousTail.flatMap(row=>row.timing?[[row.id,row.timing]]:[]))
   const compactionUpdates=Object.fromEntries(previousTail.flatMap(row=>{
     const {mode,tokensAfter}=row.compaction??{}
     return mode||tokensAfter!==undefined?[[row.id,{...mode?{mode}:{},...tokensAfter!==undefined?{tokensAfter}:{}}]]:[]
   }))
-  return {...value, items, total: rows.length, limit, nextOffset: null,...Object.keys(timingUpdates).length?{timingUpdates}:{},...Object.keys(compactionUpdates).length?{compactionUpdates}:{},
+  return {...value, items, total, limit, nextOffset: null,...Object.keys(timingUpdates).length?{timingUpdates}:{},...Object.keys(compactionUpdates).length?{compactionUpdates}:{},
     checkpoint: last >= 0 ? `${rows[last].id}.${proof(last)}` : null,
-    before: start > 0 && start < rows.length ? rows[start].id : null, hasNewer: !before && end < rows.length}
+    before: start > 0 && start < total ? rows[start].id : null, hasNewer: !before && end < total}
 }
 function messagePage(value, {messageId, offset = 0, limit = 16000, revision}) {
   if (typeof revision !== 'string' || !revision || typeof messageId !== 'string' || !/^[a-f0-9]{64}$/.test(messageId)
@@ -1115,6 +1235,14 @@ async function routerProjection({conversationId, readRouter, readRotations, ...o
 async function finalRead(value, options) {
   if(options.guard)await measure(options.requestTiming,'final_guard',options.guard)
   const valid=value[liveValidity];delete value[liveValidity]
+  const checkJournal=value[journalValidity];delete value[journalValidity]
+  if(checkJournal&&!await checkJournal()){
+    if(options.liveProof)return {...globalBase,status:'ready',historyChanged:true,live:{active:false,items:[]}}
+    if(options.messageId)fail('SESSION_PAGE_STALE',409)
+    // A commit during readback is not a changed prefix. Retry the original
+    // cursor; the next read checks its prefix and resource grants again.
+    return {...globalBase,status:'pending',reason:'SESSION_COMMIT_PENDING'}
+  }
   if(valid&&!valid())return {...value,historyChanged:true,live:{active:false,items:[]}}
   return value
 }
@@ -1123,9 +1251,9 @@ async function readPage(project,options){
   if(options.checkpoint?.endsWith('.r')&&!options.resourceProof)fail('SESSION_PAGE_STALE',409)
   const value=await project(options)
   if(options.activityOnly) {
-    await finalRead(value,options)
-    if(value.status==='unavailable')fail(value.reason,503)
-    return {sessionId:value.sessionId,activeGeneration:value.activeGeneration,live:value.live??{active:false,items:[]},committing:value.reason==='SESSION_COMMIT_PENDING'}
+    const checked=await finalRead(value,options)
+    if(checked.status==='unavailable')fail(checked.reason,503)
+    return {sessionId:checked.sessionId,activeGeneration:checked.activeGeneration,live:checked.live??{active:false,items:[]},committing:checked.reason==='SESSION_COMMIT_PENDING'}
   }
   if(value.status!=='ready'){
     if(!options.resourceProof)return finalRead(value,options)
@@ -1145,16 +1273,22 @@ async function readPage(project,options){
 async function readBody(project,options){
   const value=await project(options)
   if(value.status!=='ready')return messagePage(await finalRead(value,options),options)
-  const found=value.items[value[historyData]?.positions.get(options.messageId)]
+  const data=value[historyData], index=data?.positions.get(options.messageId)
+  const found=index<(data?.total??value.items.length)?value.items[index]:undefined
   const {value:output,selected}=await authorizeHistory(value,options,found?[found]:[])
   return messagePage(await finalRead({...output,items:selected},options),options)
 }
 export const taskSessionView=options=>readPage(taskProjection,options)
 export const taskSessionMessageView=options=>readBody(taskProjection,options)
-const globalRouterProjection=options=>projection({...options,notStarted:true,
-  base:{sessionId:GLOBAL_ROUTER_SESSION,scope:'global-router-transcript',routingMode:'shared',items:[],total:0,nextOffset:null},
-  identity:{sessionId:GLOBAL_ROUTER_SESSION,conversationId:GLOBAL_ROUTER_SCOPE,generation:1,fullRouterHistory:true},
-  validIdentity:({header})=>header.runtimeOwner==='conversation-router'&&header.conversationId===GLOBAL_ROUTER_SCOPE&&header.generation===1})
+const globalBase={sessionId:GLOBAL_ROUTER_SESSION,scope:'global-router-transcript',routingMode:'shared',items:[],total:0,nextOffset:null}
+const globalIdentity={sessionId:GLOBAL_ROUTER_SESSION,conversationId:GLOBAL_ROUTER_SCOPE,generation:1,fullRouterHistory:true}
+const validGlobalIdentity=({header})=>header.runtimeOwner==='conversation-router'&&header.conversationId===GLOBAL_ROUTER_SCOPE&&header.generation===1
+const globalRouterProjection=options=>projection({...options,notStarted:true,base:globalBase,identity:globalIdentity,validIdentity:validGlobalIdentity})
+export async function prepareGlobalRouterHistory(persistence,secrets){
+  const indexToken=persistence?.routerHistoryIndexToken?.()
+  if(indexToken&&persistence.readRouterJournal)await updateRouterIndex({persistence,secrets,authority:indexToken,
+    identity:globalIdentity,validIdentity:validGlobalIdentity,secretKey:digest(JSON.stringify(secrets)),executionActivity:true,resourceDetails:true})
+}
 export const globalRouterSessionView=options=>readPage(globalRouterProjection,options)
 export const globalRouterSessionMessageView=options=>readBody(globalRouterProjection,options)
 export const routerSessionView=options=>readPage(routerProjection,options)

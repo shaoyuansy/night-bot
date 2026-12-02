@@ -8,6 +8,12 @@ import {mkdtemp, mkdir, readFile, writeFile, rm, link, readdir, truncate, append
 import {join} from 'node:path'
 import {tmpdir} from 'node:os'
 import {createHash} from 'node:crypto'
+import fs, {utimes} from 'node:fs/promises'
+import {syncBuiltinESMExports} from 'node:module'
+import {Context} from '@deepseek-ai/cordis'
+import PiPersistence from '../../../src/pi-session-persistence.js'
+import * as PiAuthority from '../../../src/pi-authority.js'
+import {GLOBAL_ROUTER_SESSION,GLOBAL_ROUTER_SCOPE} from '../../../src/channels/router-identity.js'
 import {acquireLock} from '../../../src/runtime/files.js'
 import {request as httpRequest} from 'node:http'
 import {MarkdownMemoryStore} from '../../../src/memory/store.js'
@@ -1738,6 +1744,133 @@ test('unified Router reuses a large verified projection but rejects old cursors 
  const stale=await f.fetchApi(older)
  assert.equal(stale.status,409)
  assert.equal(reads,2)
+})
+
+test('unified Router indexes committed rows without reading the full file for pages or appends',async t=>{
+ const options={redactionSecrets:()=>secrets}
+ let secrets=[]
+ const f=await fixture(t,options)
+ const ctx=new Context();await ctx.plugin(PiAuthority)
+ new PiPersistence(ctx,{root:join(f.root,'sessions')})
+ const persistence=options.persistence=ctx.get('sessionPersistence')
+ try {
+  const writer=await persistence.createNative({id:GLOBAL_ROUTER_SESSION,cwd:f.root,createdAt:Date.now(),runtimeOwner:'conversation-router',conversationId:GLOBAL_ROUTER_SCOPE,generation:1},
+    {auditKinds:{'admission/enqueued':()=>true,'admission/admitted':()=>true}})
+  const file=persistence.path(writer.id),manager=writer.manager
+  const packet=(packetId,kind)=>{
+    const conversationId='fixture-index-room',eventIds=[packetId],source={kind:'conversation-router',conversationId,generation:1,eventIds}
+    const content=[{type:'text',text:'Router 请求：'+JSON.stringify({conversationId,generation:1,events:[{id:packetId,kind}]})}]
+    writer.appendAudit({domain:'admission',kind:'enqueued',version:1,payload:{id:packetId,source,content}})
+    return manager.appendCustomMessageEntry('night.business-input',content,false,{packetId,source})
+  }
+  const response=text=>manager.appendMessage({role:'assistant',content:[{type:'text',text}],stopReason:'stop',timestamp:Date.now()})
+  const start=packet('long-branch','fixture')
+  writer.appendAudit({domain:'admission',kind:'admitted',version:1,payload:{id:'long-branch',entryId:start}})
+  const firstId=response('index-old-000')
+  // Hidden entries make physical JSONL length different from visible row count.
+  const padding={ignored:'x'.repeat(32768)}
+  let lastResponse
+  for(let i=1;i<510;i++){
+    if(i%5===0)manager.appendCustomEntry('fixture.padding',padding)
+    lastResponse=response(`index-old-${String(i).padStart(3,'0')}`)
+  }
+  await writer.commit()
+  const path='/api/router/session?stream=1&limit=200'
+  assert.equal(persistence.routerHistoryIndexToken(),undefined)
+  await assert.rejects(persistence.readRouterJournal(),{code:'PI_ROUTER_HISTORY_INDEX_INACTIVE'})
+  await f.restart();await f.login()
+  const initial=await f.fetchApi(path)
+  assert.equal(initial.body.status,'ready')
+  assert.equal(initial.body.total,511)
+  const nativeRead=fs.readFile,nativeOpen=fs.open
+  let physicalBytes=0
+  const stat=await fs.stat(file)
+  t.mock.method(fs,'readFile',async (path,...args)=>{
+    const data=await nativeRead(path,...args)
+    if(path===file)physicalBytes+=Buffer.byteLength(data)
+    return data
+  })
+  t.mock.method(fs,'open',async (path,...args)=>{
+    const handle=await nativeOpen(path,...args)
+    if(path===file&&args[0]==='r'){
+      const readAll=handle.readFile.bind(handle)
+      handle.readFile=async (...args)=>{const data=await readAll(...args);physicalBytes+=Buffer.byteLength(data);return data}
+    }
+    return handle
+  })
+  syncBuiltinESMExports()
+  try{
+    const get=async url=>{const result=await f.fetchApi(url);assert.equal(result.status,200,JSON.stringify(result.body));assert.equal(result.body.status,'ready');return result}
+    const {body:first}=await get(path)
+    assert.equal(first.items.length,200);assert.equal(first.total,511)
+    assert.equal(first.items[0].text,'index-old-310');assert.equal(first.items.at(-1).text,'index-old-509')
+    const olderUrl=path+'&'+new URLSearchParams({checkpoint:first.checkpoint,before:first.before})
+    const older=await get(olderUrl)
+    assert.equal(older.body.items.length,200);assert.equal(older.body.items.at(-1).text,'index-old-309')
+    assert.doesNotMatch(older.response.headers.get('Server-Timing')??'',/index_(build|append);/)
+    const {body:oldest}=await get(path+'&'+new URLSearchParams({checkpoint:first.checkpoint,before:older.body.before}))
+    assert.equal(oldest.items.length,111);assert.equal(oldest.before,null)
+    const body=await f.fetchApi(`/api/router/session/messages/${oldest.items[1].id}?revision=${first.revision}`)
+    assert.equal(body.status,200);assert.equal(body.body.text,'index-old-000')
+    manager.appendCompaction('private fixture summary',lastResponse,1234)
+    response('index-appended')
+    const reading=Promise.withResolvers(),finish=Promise.withResolvers()
+    f.app.tasks.executionHistoryTiming=async()=>{reading.resolve();await finish.promise}
+    const inFlight=f.fetchApi(olderUrl)
+    try{
+      await Promise.race([reading.promise,inFlight.then(()=>assert.fail('page must wait at readback'))])
+      await writer.commit()
+    }finally{delete f.app.tasks.executionHistoryTiming;finish.resolve()}
+    const pending=await inFlight
+    assert.equal(pending.status,200);assert.equal(pending.body.reason,'SESSION_COMMIT_PENDING')
+    assert.deepEqual(pending.body.items,[]);assert.equal(pending.body.checkpoint,undefined)
+    const next=await get(path+'&checkpoint='+first.checkpoint)
+    assert.deepEqual(next.body.items.map(row=>row.text),['','index-appended'])
+    assert.equal(next.body.items[0].compaction.summaryHidden,true)
+    assert.doesNotMatch(next.response.headers.get('Server-Timing')??'',/index_build;/)
+    assert.equal((await get(olderUrl)).body.items[0].id,older.body.items[0].id)
+    assert.equal(physicalBytes,0,`no request should read the ${stat.size}-byte journal`)
+
+    manager.appendContextEdit(firstId,{content:[{type:'text',text:'index-edited'}]});await writer.commit()
+    assert.equal((await f.fetchApi(olderUrl)).status,409,'a change outside the selected window invalidates its prefix proof')
+    manager.branch(firstId);response('index-fork');await writer.commit()
+    assert.deepEqual((await get(path)).body.items.map(row=>row.text),['','index-old-000','index-fork'])
+    const late=packet('late-packet','router.self-check');await writer.commit()
+    const unproved=(await get(path)).body
+    assert.ok(unproved.items.every(row=>row.text!=='定时自检'))
+    writer.appendAudit({domain:'admission',kind:'admitted',version:1,payload:{id:'late-packet',entryId:late}});await writer.commit()
+    assert.equal((await get(path)).body.items.at(-1).text,'定时自检')
+    assert.equal(physicalBytes,0,'native branch changes rebuild from verified entries, not from disk')
+    secrets=['index-fork']
+    assert.doesNotMatch(JSON.stringify((await get(path)).body),/index-fork/)
+    await writer.close()
+    const bytes=await nativeRead(file),timestamps=await fs.stat(file)
+    await fs.appendFile(file,'{"torn":')
+    assert.equal((await f.fetchApi(path)).body.reason,'SESSION_COMMIT_PENDING')
+    const modified=Buffer.from(bytes.toString('utf8').replace('index-old-000','index-bad-000'))
+    assert.equal(modified.length,bytes.length)
+    await fs.writeFile(file,modified);await utimes(file,timestamps.atime,timestamps.mtime)
+    assert.equal((await f.fetchApi(path)).body.reason,'SESSION_UNAVAILABLE')
+    await fs.writeFile(file,bytes)
+    assert.equal((await get(path)).body.status,'ready')
+    assert.ok(physicalBytes>=bytes.length,'external changes force strict verification')
+    const oldCut=(await persistence.readRouterJournal()).cut
+    await f.web.close()
+    assert.equal(persistence.routerHistoryIndexToken(),undefined)
+    assert.equal(await persistence.checkRouterJournal(oldCut),false)
+    const headless=await persistence.openNative(GLOBAL_ROUTER_SESSION)
+    headless.manager.appendMessage({role:'assistant',content:[{type:'text',text:'index-added-while-headless'}],stopReason:'stop',timestamp:Date.now()})
+    await headless.close()
+    await assert.rejects(persistence.readRouterJournal(oldCut),{code:'PI_ROUTER_HISTORY_INDEX_INACTIVE'})
+    await f.restart();await f.login()
+    const resumed=await get(path)
+    assert.equal(resumed.body.items.at(-1).text,'index-added-while-headless')
+    assert.notEqual((await persistence.readRouterJournal()).cut.epoch,oldCut.epoch)
+
+  } finally {
+    t.mock.restoreAll();syncBuiltinESMExports()
+  }
+ } finally {await f.web.close();await ctx.fiber.dispose()}
 })
 
 test('conversation display name is authenticated, conflict-safe, and durable without changing messages', async t => {

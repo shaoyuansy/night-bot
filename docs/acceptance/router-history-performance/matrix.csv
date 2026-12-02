@@ -1,8 +1,11 @@
-id,scenario,round-1
-H1,12900 条冷读最近 200 条且总数不变,PASS
-H2,长历史翻页命中缓存且改写后旧游标拒绝,PASS
-H3,连续三次追加按原游标返回新增行,PASS
-H4,统一分支和压缩前记录保留且隔离其他会话,PASS
-H5,完整提交校验与离线验证拒绝物理尾和同尺寸篡改,PASS
-H6,正文变化与权限撤销不依赖日志变化,PASS
-H7,扩大范围到 Web 和全量统一 Router 测试,INCOMPLETE
+id,scenario,round-1,round-2
+H1,合成长历史冷读最近 200 条且总数不变,PASS,PASS
+H2,长历史旧页定位正确且改写后旧游标拒绝,PASS,PASS
+H3,连续三次追加按原游标返回新增行,PASS,PASS
+H4,统一分支和压缩前记录保留且隔离其他会话,PASS,PASS
+H5,完整提交校验与离线验证拒绝物理尾和同尺寸篡改,PASS,PASS
+H6,正文变化与权限撤销不依赖日志变化,PASS,PASS
+H7,扩大范围回归 Web 和 Router,INCOMPLETE,FAIL
+H8,真实 HTTP 常规分页和原生追加不整读日志,,PASS
+H9,旧页与提交重叠时无正文泄露且原游标可续读,,PASS
+H10,真实共享 Router 持久重启与跨渠道上下文隔离,,PASS

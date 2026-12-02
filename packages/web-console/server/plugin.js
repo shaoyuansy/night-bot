@@ -23,7 +23,7 @@ import {openWebLedger} from './ledger.js'
 import {MAX_TASK_ATTACHMENT_BYTES} from '../../../src/tasks/material-limits.js'
 import {admitWebChatAttachments, parseWebChatAttachments, saveParsedWebChatAttachments, WEB_CHAT_BODY_BYTES,WEB_TASK_BODY_BYTES} from './chat-attachments.js'
 import {configuredChannels, conversationMessages, conversations, recentConversations, taskDialogueView, taskView, taskSummaryView} from './views.js'
-import {visibleText,taskSessionView,taskSessionMessageView,routerSessionView,routerSessionMessageView,globalRouterSessionView,globalRouterSessionMessageView} from './session-view.js'
+import {visibleText,taskSessionView,taskSessionMessageView,routerSessionView,routerSessionMessageView,globalRouterSessionView,globalRouterSessionMessageView,prepareGlobalRouterHistory} from './session-view.js'
 import {createSessionEvents} from './session-events.js'
 
 export const inject = ['channels', 'runtimePaths', 'sessionPersistence']
@@ -761,12 +761,31 @@ export async function createWebConsole({channels, paths, config, getApplication,
   server.keepAliveTimeout = 5_000
   server.maxConnections = 64
   const transport = ledger.transport(channelId, senderId, getAttachments)
-  let unregisterTransport, unregisterPlugin
+  let unregisterTransport, unregisterPlugin, unsubscribeHistory, releaseHistoryIndex, historyBuild, historyDirty=false
+  function warmRouterHistory(persistence){
+    if(stopped)return
+    historyDirty=true
+    if(historyBuild)return
+    historyBuild=(async()=>{
+      while(historyDirty&&!stopped){
+        historyDirty=false
+        try{await prepareGlobalRouterHistory(persistence,await historySecrets())}
+        catch{/* Only authenticated reads report unavailable/pending history. */}
+      }
+    })().finally(()=>{historyBuild=undefined})
+  }
   const start = () => {
     if (stopped) fail('WEB_STOPPING', 503)
     return startPromise ??= (async () => {
       await new Promise((resolve, reject) => {server.once('error', reject); server.listen(port, network.host, () => {server.off('error', reject); resolve()})})
+      if(stopped)return
       origin = network.publicOrigin ?? 'http://127.0.0.1:' + server.address().port
+      const persistence=getSessionPersistence()
+      if(persistence?.readRouterJournal&&persistence.retainRouterHistoryIndex){
+        releaseHistoryIndex=persistence.retainRouterHistoryIndex()
+        unsubscribeHistory=persistence.subscribeSessionView(GLOBAL_ROUTER_SESSION,kind=>{if(kind==='history')warmRouterHistory(persistence)})
+        warmRouterHistory(persistence)
+      }
       evolutionCache.start()
       return origin
     })()
@@ -776,6 +795,7 @@ export async function createWebConsole({channels, paths, config, getApplication,
     unregisterPlugin = channels.registerPlugin(channelId, {get health() {return {healthy: !!origin && !stopped}}})
     if (listen) await start()
   } catch (error) {
+    unsubscribeHistory?.();releaseHistoryIndex?.()
     await evolutionCache.close(); evolutionUsageCache?.close(); unregisterPlugin?.(); unregisterTransport?.(); ledger.close(); sessions.close(); throw error
   }
   return {
@@ -783,12 +803,16 @@ export async function createWebConsole({channels, paths, config, getApplication,
     close() {
       return closePromise ??= (async () => {
         stopped = true
-        executionEvents.close()
-        await evolutionCache.close()
-        evolutionUsageCache?.close()
-        await startPromise?.catch(() => {})
-        if (server.listening) await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()))
-        await Promise.allSettled([...inflight])
+        try {
+          unsubscribeHistory?.()
+          executionEvents.close()
+          await historyBuild
+          await evolutionCache.close()
+          evolutionUsageCache?.close()
+          await startPromise?.catch(() => {})
+          if (server.listening) await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()))
+          await Promise.allSettled([...inflight])
+        } finally {releaseHistoryIndex?.();releaseHistoryIndex=undefined}
         unregisterPlugin?.(); unregisterTransport?.(); sessions.close(); ledger.close()
       })()
     },
