@@ -360,3 +360,57 @@ test('Router-owned tasks without a group read and maintain shared files in their
  assert.equal(historical.bytes.toString(),oldBody)
  assert.equal(h.sent.length,0)
 })
+
+test('unified Router replaces a shared file from a reported task artifact only in its work scope',{timeout:nativeTestTimeout(60000)},async t=>{
+ const taskId='shared-roster-draft',path='work/contacts.csv',bodyText='id,name\n1,Sample\n'
+ let file,article
+ const h=await residentRouterHost(t,body=>{
+  const last=body.messages.at(-1),called=last.role==='tool'?last.name??body.messages.findLast(row=>row.role==='assistant')?.tool_calls?.at(-1)?.function?.name:null
+  if(requestTools(body).includes('task_result')){
+   if(called==='task_result')return {text:'Done'}
+   if(called==='write')return {tool:'task_result',args:{decision:{action:'complete',summary:'Draft ready.',evidence:[],limitations:[],artifacts:[path]}}}
+   return {tool:'write',args:{path,content:bodyText}}
+  }
+  const packet=requestEnvelope(body,'Router 请求：'),event=packet?.events.find(row=>row.source),completed=packet?.events.find(row=>row.kind==='task.completed'&&row.taskId===taskId)
+  if(called==='resident_router_settle'||!packet?.events.length)return {text:'Settled'}
+  if(event?.source.messageId==='create-draft'&&!called)return {tool:'resident_task_plan',args:{operationId:'plan-draft',sourceId:event.sourceId,messageVersion:event.messageVersion,tasks:[{taskId,title:'Draft contacts',objective:'Write a draft',requirements:[],handoff:'Prepare the replacement contacts file.'}],dependencies:[]}}
+  const scenario=event?.source.messageId
+  if(!called&&scenario==='import-draft')return {tool:'resident_router_shared_import',args:{sourceId:event.sourceId,messageVersion:event.messageVersion,sourceQuote:event.source.text,taskId,requirementRevision:1,path,name:'Imported contacts draft'}}
+  if(!called&&(completed||['foreign','stale','unreported'].includes(scenario)))return {tool:'resident_knowledge_mutate',args:{action:'update',operationId:completed?'replace-contacts':scenario,id:file.id,expectedVersion:completed?1:2,knowledge:{id:article.id,expectedVersion:completed?1:2},file:{taskId,requirementRevision:scenario==='stale'?2:1,path:scenario==='unreported'?'work/other.csv':path}}}
+  return {tool:'resident_router_settle',args:{operationId:'settle-'+packet.events.map(row=>row.id).join(','),eventIds:packet.events.map(row=>row.id),...completed?{noReplyOutcomeEventIds:[completed.id]}:{},...event&&scenario!=='create-draft'?{noTaskDispositions:[{eventId:event.id,outcome:'context-only',reason:'Checked replacement scope.',sourceQuote:event.source.text}]}:{}}}
+ },{config:{globalRouter:true},strictModelDecisions:true})
+ const operate=(args,bytes)=>h.service.sharedOperator(args,{bytes,requestId:'shared-roster-'+args.action+'-'+(args.id??args.kind)})
+ const oldBody=Buffer.from('id,name\n1,Old\n')
+ file=(await operate({action:'publish',kind:'file',name:'Contacts',fileName:'contacts.csv'},oldBody)).result
+ article=(await operate({action:'publish',kind:'knowledge',name:'Directory',body:'Contacts index.',links:[{id:file.id,version:1}]})).result
+ const request=channelMessage('create-draft',{text:'Prepare a new contacts draft and put it in the shared directory.'})
+ await h.receive(request)
+ await h.service.whenIdle()
+ const task=await h.query('task.get',{taskId})
+ assert.equal(task.groupId,null)
+ assert.equal(await h.query('router.work-scope',{taskId}),h.host.ctx.channels.identity(request).sessionId)
+ assert.deepEqual(task.completion.result.artifacts,[path])
+ const outcomes=()=>h.results.filter(row=>row.name==='resident_knowledge_mutate').map(row=>row.result.value??JSON.parse(row.result.content[0].text))
+ assert.equal(outcomes()[0]?.ok,true,JSON.stringify(outcomes()))
+ for(const [scenario,code] of [['foreign','SHARED_FORBIDDEN'],['stale','SHARED_REPORTED_FILE_UNAVAILABLE'],['unreported','SHARED_REPORTED_FILE_UNAVAILABLE']]){
+  const count=outcomes().length
+  await h.receive(channelMessage(scenario,{...scenario==='foreign'?{conversationId:'other-room'}:{},text:'Use the existing draft to update the directory.'}))
+  await h.service.whenIdle()
+  assert.equal(outcomes().length,count+1)
+  assert.deepEqual(outcomes().at(-1),{ok:false,code})
+ }
+ const saved=await operate({action:'read',id:file.id})
+ assert.equal(saved.result.version,2)
+ assert.equal(saved.bytes.toString(),bodyText)
+ assert.deepEqual((await operate({action:'read',id:file.id,version:1})).bytes,oldBody)
+ const linked=(await operate({action:'read',id:article.id})).result
+ assert.equal(linked.version,2)
+ assert.deepEqual(linked.links.map(({id,version})=>({id,version})),[{id:file.id,version:2}])
+ await h.receive(channelMessage('import-draft',{text:'不要把旧名册删掉，只把刚才那份新名册收录到知识库。只在本群报备，不跨群发送原件。'}))
+ await h.service.whenIdle()
+ const importResult=h.results.findLast(row=>row.name==='resident_router_shared_import')?.result
+ const imported=importResult?.value??JSON.parse(importResult?.content[0].text??'null')
+ assert.equal(imported?.verified,true,JSON.stringify(imported))
+ assert.equal((await operate({action:'read',id:imported.file.id})).bytes.toString(),bodyText)
+ assert.equal(h.sent.length,0)
+})

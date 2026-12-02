@@ -473,16 +473,20 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
       !await query('router.source-latest',{conversationId,sourceId,messageVersion:source.version}))fail('SHARED_SOURCE_STALE')
     return source
   }
+  async function assertReportedSharedFile(task,source,requirementRevision,path){
+    if(!reportedWorkFile(task,source,requirementRevision,path,await workScope(task)))fail('SHARED_REPORTED_FILE_UNAVAILABLE')
+  }
   async function importReportedWorkFile({source,taskId,requirementRevision,path,name,indexPath},exec,validate){
     if(!shared)fail('SHARED_UNAVAILABLE')
     const task=await requireTask(taskId)
-    if(!reportedWorkFile(task,source,requirementRevision,path))fail('SHARED_REPORTED_FILE_UNAVAILABLE')
+    const verifyFile=async()=>assertReportedSharedFile(await requireTask(taskId),source,requirementRevision,path)
+    await assertReportedSharedFile(task,source,requirementRevision,path)
     const file=await readSharedWorkFile(task,path,exec.signal)
-    if(!reportedWorkFile(await requireTask(taskId),source,requirementRevision,path))fail('SHARED_REPORTED_FILE_UNAVAILABLE')
+    await verifyFile()
     await validate()
     exec.signal.throwIfAborted()
     return commitSharedImport(source,task,{name,indexPath},file,async()=>{
-      if(!reportedWorkFile(await requireTask(task.taskId),source,requirementRevision,path))fail('SHARED_REPORTED_FILE_UNAVAILABLE')
+      await verifyFile()
       await validate()
     })
   }
@@ -511,11 +515,11 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
       if(request.action!=='update'||!file.path.startsWith('work/'))fail('SHARED_INVALID')
       const task=await requireTask(file.taskId)
       const origin=task.metadata?.authorizationSourceId??(task.sourceRefs?.length===1?task.sourceRefs[0]:undefined)
-      if(task.groupId!==proof.conversationId||!origin||!task.ownerActorId)fail('SHARED_FORBIDDEN')
+      if(await workScope(task)!==proof.conversationId||!origin||!task.ownerActorId)fail('SHARED_FORBIDDEN')
       const original=await sharedCurrentSource(origin,proof.conversationId,task.ownerActorId)
       verifyFile=async()=>{
         await sharedCurrentSource(origin,proof.conversationId,task.ownerActorId,original.version)
-        if(!reportedWorkFile(await requireTask(task.taskId),original,file.requirementRevision,file.path))fail('SHARED_REPORTED_FILE_UNAVAILABLE')
+        await assertReportedSharedFile(await requireTask(task.taskId),original,file.requirementRevision,file.path)
       }
       await verifyFile()
       const material=await readSharedWorkFile(task,file.path)
