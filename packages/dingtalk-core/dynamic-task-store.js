@@ -484,6 +484,9 @@ export async function openDynamicTaskStore({ dbPath, instanceId, initialize = fa
       db.exec(`CREATE INDEX IF NOT EXISTS dynamic_pending_source_sender
         ON dynamic_sources(json_extract(body,'$.groupId'),json_extract(body,'$.actorId'))
         WHERE coalesce(json_extract(body,'$.routed'),0)=0 AND json_type(body,'$.processingCompleted') IS NULL`)
+      db.exec(`CREATE INDEX IF NOT EXISTS dynamic_daily_knowledge_time
+        ON dynamic_sources(json_extract(body,'$.timestamp'))
+        WHERE json_extract(body,'$.channel') IN ('im','chat-room')`)
       db.exec(sourceHistorySchema+routerWorkSchema+routerOutcomeInspectionIndex+routerPendingQueueIndex) // 安装身份和 owner 校验后才维护派生索引。
       // Recovery never authorizes a second send. Tool/process state must first be drained or reconciled.
       installTaskArchive(db, { indexes: !existed || paginationMigrate || migrate })
@@ -2561,6 +2564,21 @@ export async function openDynamicTaskStore({ dbPath, instanceId, initialize = fa
           FROM ${table} WHERE ${conditions.join(' AND ')} ORDER BY rowid LIMIT ?`).all(...params)
         const items = rows.slice(0, limit).map(row => ({ ...JSON.parse(row.body), sequence: row.sequence }))
         return { items, nextAfter: rows.length > limit ? items.at(-1).sequence : null }
+      }
+      if(q.kind==='router.daily-knowledge-sources'){
+        const from=ingressTimestamp(q.from),through=ingressTimestamp(q.through)
+        const cursorAt=q.after?ingressTimestamp(q.after.at):from,cursorId=q.after?.id??0
+        if(!from||!through||!cursorAt||cursorAt<from||cursorAt>through||!Number.isSafeInteger(cursorId)||cursorId<0)fail('DYNAMIC_ARGUMENT_INVALID')
+        const time="json_extract(body,'$.timestamp')"
+        const rows=db.prepare(`SELECT rowid AS id,${time} AS at,
+          json_object('sourceId',json_extract(body,'$.sourceId'),'groupId',json_extract(body,'$.groupId'),
+            'messageId',json_extract(body,'$.messageId'),'actorId',json_extract(body,'$.actorId'),
+            'version',json_extract(body,'$.version'),'timestamp',${time},'text',json_extract(body,'$.text')) AS body
+          FROM dynamic_sources WHERE json_extract(body,'$.channel') IN ('im','chat-room')
+            AND ${time} BETWEEN ? AND ? AND (${time}>? OR rowid>?)
+          ORDER BY ${time},rowid LIMIT 9`).all(cursorAt,through,cursorAt,cursorId)
+        const items=rows.slice(0,8).map(row=>JSON.parse(row.body)),last=rows[7]
+        return {items,nextAfter:rows.length>8?{at:last.at,id:last.id}:null}
       }
       if (q.kind === 'ingress.policy') value = { instanceId, ingressEpoch: boundIngressEpoch }
       else if (q.kind === 'coordination.retireObservation.check') fail('INDEPENDENT_COORDINATION_RETIRED')

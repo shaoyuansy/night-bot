@@ -640,3 +640,43 @@ test('daily curation records cited Router observations even when no memory items
  assert.deepEqual(report.routerReview,{day,findings:[{text:'Router 记录了一次工具错误。',evidenceIds:['router-30']}]})
  assert.equal(report.changes.length,0)
 })
+
+test('knowledge curation checkpoints a page, retries the same day after restart, and does not block the diary',async t=>{
+ const f=await fixture(t,{now:'2026-12-01T16:20:00Z'})
+ let now=Date.parse('2026-12-01T16:20:00Z'),calls=0,resume
+ const hold=Promise.withResolvers()
+ t.after(()=>hold.resolve())
+ const cursor={at:'2026-12-01T12:00:00.000Z',id:9}
+ const options={paths:f.paths,config:{enabled:true,time:'00:00',timezone:'UTC'},collect:async()=>active(),clock:()=>now}
+ const first=new DailyWorkLog({...options,curateKnowledge:async occurrence=>{
+  calls++
+  assert.equal(occurrence.day,'2026-12-01')
+  assert.equal(occurrence.sourceAfter,null)
+  await occurrence.checkpoint(cursor)
+  await hold.promise
+  throw Object.assign(Error('temporary fixture'),{code:'FIXTURE_TIMEOUT'})
+ }})
+ t.after(()=>first.close())
+ await first.tick()
+ await first.knowledge
+ now=Date.parse('2026-12-02T00:00:00.000Z')
+ try{
+  const published=await first.tick()
+  assert.equal(published[0].status,'written')
+  assert.match(await readFile(f.file('2026-12-01'),'utf8'),/当天工作进展/)
+ }finally{hold.resolve();await first.knowledge}
+ assert.equal(first.lastKnowledgeError,'FIXTURE_TIMEOUT')
+ await first.tickKnowledge();assert.equal(calls,1)
+ const stateFile=join(f.paths.state,'work-log/knowledge.json')
+ const saved=JSON.parse(await readFile(stateFile,'utf8'))
+ assert.equal(saved.nextDay,'2026-12-01')
+ assert.deepEqual(saved.sourceAfter,cursor)
+ await first.close()
+ const restarted=new DailyWorkLog({...options,curateKnowledge:async occurrence=>{resume=occurrence}})
+ t.after(()=>restarted.close())
+ await restarted.tickKnowledge()
+ assert.equal(resume.day,'2026-12-01')
+ assert.equal(resume.cutoff,Date.parse('2026-12-01T23:59:59.999Z'))
+ assert.deepEqual(resume.sourceAfter,cursor)
+ assert.equal(JSON.parse(await readFile(stateFile,'utf8')).nextDay,'2026-12-02')
+})

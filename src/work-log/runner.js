@@ -53,8 +53,8 @@ const CURATION_STATE_INVALID='WORK_LOG_CURATION_CHECKPOINT_INVALID'
 const TASK_REVIEW_BATCH=16
 
 export class DailyWorkLog {
- constructor({paths,config,collect,curate,listCompletions,reviewTasks,secrets=async()=>[],clock=Date.now,onError=()=>{},intervalMs=30000}){
-  Object.assign(this,{paths,config,collect,curate,listCompletions,reviewTasks,secrets,clock,onError,intervalMs});this.closed=false;this.timer=undefined;this.running=undefined;this.curating=undefined;this.registering=undefined;this.reviewing=undefined;this.lastError=null;this.lastCurationError=null;this.lastRegistrationError=null;this.lastTaskReviewError=null
+ constructor({paths,config,collect,curate,curateKnowledge,listCompletions,reviewTasks,secrets=async()=>[],clock=Date.now,onError=()=>{},intervalMs=30000}){
+  Object.assign(this,{paths,config,collect,curate,curateKnowledge,listCompletions,reviewTasks,secrets,clock,onError,intervalMs});this.closed=false;this.timer=undefined;this.running=undefined;this.curating=undefined;this.knowledge=undefined;this.knowledgeRetryAt=0;this.registering=undefined;this.reviewing=undefined;this.lastError=null;this.lastCurationError=null;this.lastRegistrationError=null;this.lastTaskReviewError=null
   this.output=paths.workLogs??join(paths.data??paths.state,'work-logs');this.stateRoot=join(paths.state,'work-log')
  }
  async start(){
@@ -68,7 +68,9 @@ export class DailyWorkLog {
    if(this.curate||this.listCompletions)this.curating=withLock(join(this.stateRoot,'.curation-lock'),()=>
     withLock(join(this.stateRoot,'.task-registration-lock'),()=>disable('curation.json','.curation-state-lock',CURATION_STATE_INVALID,{preserve:true})))
     .catch(error=>this.reportError('lastCurationError',error)).finally(()=>{this.curating=undefined})
-   await Promise.all([this.running,this.curating]);return
+   if(this.curateKnowledge)this.knowledge=disable('knowledge.json','.knowledge-lock','WORK_LOG_KNOWLEDGE_CHECKPOINT_INVALID')
+    .catch(error=>this.reportError('lastKnowledgeError',error)).finally(()=>{this.knowledge=undefined})
+   await Promise.all([this.running,this.curating,this.knowledge]);return
   }
   this.arm();await this.tick()
  }
@@ -85,6 +87,7 @@ export class DailyWorkLog {
  tick(){
   if(this.closed||!this.config.enabled)return Promise.resolve([])
   void this.tickCuration()
+  void this.tickKnowledge()
   void this.tickTaskRegistration()
   if(this.running)return this.running
   this.running=this.drive().then(result=>{this.lastError=null;return result},error=>{this.reportError('lastError',error);return []}).finally(()=>{this.running=undefined})
@@ -132,6 +135,33 @@ export class DailyWorkLog {
   this.curating=this.driveCurationLane(false).then(()=>{this.lastCurationError=null},
    error=>this.reportError('lastCurationError',error)).finally(()=>{this.curating=undefined})
   return this.curating
+ }
+ tickKnowledge(){
+  if(this.closed||!this.config.enabled||!this.curateKnowledge||this.knowledge||this.clock()<this.knowledgeRetryAt)return this.knowledge
+  const invalid='WORK_LOG_KNOWLEDGE_CHECKPOINT_INVALID'
+  this.knowledge=this.checkpoint('knowledge.json','.knowledge-lock',invalid,async(prior,save)=>{
+   const now=this.clock(),today=localStamp(now,this.config.timezone).day,due=lastDueDay(now,this.config)
+   if(prior?.window&&(!validWindow(prior.window)||prior.window.day!==prior.nextDay))throw failure(invalid)
+   if(prior?.sourceAfter&&(!prior.window||!Number.isSafeInteger(prior.sourceAfter.id)||prior.sourceAfter.id<=0
+     ||typeof prior.sourceAfter.at!=='string'||!Number.isFinite(Date.parse(prior.sourceAfter.at))||
+     Date.parse(prior.sourceAfter.at)>prior.window.cutoff))throw failure(invalid)
+   let state=prior
+   if(!state||state.disabled){state={version:1,nextDay:today,...prior?.disabled?{resumeAfter:now}:{}};await save(state)}
+   if(state.nextDay>due||this.closed)return
+   if(!state.window){
+    const day=state.nextDay,timezone=this.config.timezone
+    state={...state,window:{day,timezone,cutoff:dayCutoff(now,day,timezone)}}
+    await save(state)
+   }
+   await this.curateKnowledge({...state.window,after:state.resumeAfter,sourceAfter:state.sourceAfter??null,checkpoint:async cursor=>{
+    if(this.closed)return
+    state={...state,sourceAfter:cursor};await save(state)
+   }})
+   if(!this.closed)await save({version:1,nextDay:shiftDay(state.nextDay),...state.resumeAfter===undefined?{}:{resumeAfter:state.resumeAfter}})
+  }).then(()=>{this.lastKnowledgeError=null;this.knowledgeRetryAt=0},error=>{
+   this.reportError('lastKnowledgeError',error);this.knowledgeRetryAt=this.clock()+300000
+  }).finally(()=>{this.knowledge=undefined})
+  return this.knowledge
  }
  tickTaskRegistration(){
   if(this.closed||!this.config.enabled)return
@@ -233,5 +263,5 @@ export class DailyWorkLog {
    }
   })
  }
- async close(){this.closed=true;clearTimeout(this.timer);this.timer=undefined;await Promise.all([this.running,this.curating,this.registering,this.reviewing])}
+ async close(){this.closed=true;clearTimeout(this.timer);this.timer=undefined;await Promise.all([this.running,this.curating,this.registering,this.reviewing,this.knowledge])}
 }
