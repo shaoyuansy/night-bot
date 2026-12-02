@@ -4,7 +4,7 @@ import {ROUTER_SELF_CHECK_TIMEOUT_MS,ROUTER_SELF_CHECK_INTERVAL,ROUTER_SELF_CHEC
 import {collaborationKey,peerRoles,peerAvailable} from '../tasks/peer-work.js'
 import {bindTaskMilestone,taskMilestonePending} from '../tasks/milestone-notification.js'
 import {triageHandoff,routerTriageConclusion} from './triage-conclusion.js'
-import {inspectionIsCurrent,taskWaitIdentity,MIN_WAIT_RECHECK_MS} from '../tasks/inspection.js'
+import {inspectionHoldsExecution,inspectionIsCurrent,taskWaitIdentity,MIN_WAIT_RECHECK_MS} from '../tasks/inspection.js'
 import {checkArrangementRange,queryArrangementHistory} from './router-arrangement-history.js'
 import {queryTaskIndex,queryReplyHistory} from './conversation-context.js'
 import {createHash} from 'node:crypto'
@@ -614,11 +614,17 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
     return {snapshotId:review.snapshotId,decision:review.decision,...review.decision==='verified'?{evidence:review.evidence}:{reason:review.reason}}
   }
   function settleResolvedInspections(task){
-    const inspection=task.inspection,operationId=inspection?.resolvedOperationId,conversationId=taskScope(task)
+    const inspection=task.inspection,operationId=inspection?.resolvedOperationId,conversationId=selfScope(task)
     if(!conversationId||inspection?.reason!=='execution-failed'||inspection.pending!==false||!inspection.resolvedAt||!operationId)return
-    const receipt=read('router_actions',`router-action:${hash([conversationId,operationId])}`,true)?.result?.task
+    const action=read('router_actions',`router-action:${hash([conversationId,operationId])}`,true)?.result
+    const receipt=action?.task
     if(receipt?.taskId!==task.taskId||receipt.sessionId!==task.sessionId||receipt.inspection?.key!==inspection.key
-      ||receipt.inspection?.resolvedOperationId!==operationId||receipt.inspection.pending!==false||receipt.controlRevision<=inspection.controlRevision)return
+      ||receipt.inspection?.resolvedOperationId!==operationId||receipt.inspection.pending!==false)return
+    if(receipt.controlRevision<=inspection.controlRevision){
+      const wake=action.wakeId&&read('wakes',action.wakeId,true)
+      if(receipt.controlRevision!==inspection.controlRevision||wake?.kind!=='router.self-check.resume'
+        ||wake.taskId!==task.taskId||wake.payload?.inspectionKey!==inspection.key)return
+    }
     const conversation=read('conversations',conversationId,true)
     if(!conversation)return
     for(const row of all('dynamic_router_inbox',"WHERE json_extract(body,'$.state')='pending' AND json_extract(body,'$.kind')='task.inspection' AND json_extract(body,'$.taskId')=?",[task.taskId])){
@@ -847,7 +853,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
             ||!inspectionIsCurrent(task)||!task.inspection?.pending||a.kind!=='resume')fail('ROUTER_SELF_CHECK_CONTINUATION_SCOPE')
         }else if(event.kind!=='router.self-check.completed'||lookup?.state!=='completed'||lookup.conversationId!==a.conversationId
           ||lookup.selfCheckEventId!==event.selfCheck?.requestEventId||!event.selfCheck?.taskIds.includes(a.taskId)
-          ||!lookup.taskIds.includes(a.taskId)||!snap||task.inspection?.pending)fail('ROUTER_SELF_CHECK_CONTINUATION_SCOPE')
+          ||!lookup.taskIds.includes(a.taskId)||!snap)fail('ROUTER_SELF_CHECK_CONTINUATION_SCOPE')
         if(a.expectedRequirementRevision!==task.requirementRevision||a.expectedControlRevision!==task.controlRevision
           ||!incident&&(snap.requirementRevision!==task.requirementRevision||snap.controlRevision!==task.controlRevision
           ||snap.contextRevision!==(task.contextRevision??0)||snap.runSequence!==(task.runSequence??0)
@@ -868,14 +874,20 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
           ||!incident&&pendingWakes.some(wake=>wake.state!=='acked'||((task.lastDecision?.at??'')<=wake.createdAt
             &&wake.kind==='task.peer.park-permit'&&wake.payload?.senderLease===task.leaseEpoch))
           ||taskMilestonePending(task,id=>read('notifications',id,true)))fail('ROUTER_TASK_RESUME_NOT_QUIESCENT')
+        const inspected=incident||inspectionHoldsExecution(task)
         const resumeKey=hash([task.requirementRevision,task.contextRevision??0])
-        if(!incident&&task.selfCheckResumeKey===resumeKey)fail('ROUTER_SELF_CHECK_ALREADY_RESUMED')
+        if(!inspected&&task.selfCheckResumeKey===resumeKey)fail('ROUTER_SELF_CHECK_ALREADY_RESUMED')
         const args={taskId:task.taskId,expectedRequirementRevision:a.expectedRequirementRevision,expectedControlRevision:a.expectedControlRevision,operationId:a.operationId}
         if(reopening)return reduce('task.reopen',{...args,sameGoal:true},commandId,{routerScheduling:true})
         if(incident)return reduce('task.control',{...args,control:'active'},commandId,{routerScheduling:true})
-        // Resume the same authorized goal, without rewriting control revisions or
-        // invalidating accepted dependency evidence.
-        const {result:{wakeId}}=reduce('task.wake',{taskId:task.taskId,kind:'router.self-check.resume'},commandId)
+        // Keep the accepted dependency evidence bound to the same control revision.
+        if(inspected){
+          if(task.effectReconciliations?.some(row=>row.state==='prepared'))fail('TASK_EFFECT_RECONCILIATION_PENDING')
+          task.providerRecovery=null;task.technicalFailure=null
+          Object.assign(task.inspection,{pending:false,resolvedAt:new Date().toISOString(),resolvedOperationId:a.operationId})
+        }
+        const {result:{wakeId}}=reduce('task.wake',{taskId:task.taskId,kind:'router.self-check.resume',
+          ...(inspected?{payload:{inspectionKey:task.inspection.key}}:{})},commandId)
         task.selfCheckResumeKey=resumeKey
         saveTask(task)
         return changed({task,wakeId})

@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {nativeTestTimeout} from './fixtures/native-lifecycle.js'
-import {residentRouterHost,channelMessage,requestEnvelope,requestTools,requestText} from './fixtures/resident-router-host.js'
+import {residentRouterHost,channelMessage,requestEnvelope,requestTools,requestText,eventually} from './fixtures/resident-router-host.js'
 import {initializeMemoryTaskWorkspace} from './fixtures/memory-host.js'
 
 function taskInput(body){for(const text of requestText(body).toReversed()){try{const input=JSON.parse(text);if(input.task)return input}catch{}}}
@@ -102,11 +102,15 @@ test('default Router creates A then B, rejects preliminary completion, reworks o
   assert.ok(h.results.some(row=>row.name==='resident_task_query'&&!row.result.isError&&row.result.value?.task?.completion?.result?.evidence?.includes('proof:verified')),'Router reads complete current execution evidence through the actual full-detail tool')
 })
 
-for(const continueTask of [true,false,'router-outage','router-busy'])test('an unexpected task turn exit reaches the existing Router once; continuation='+continueTask,{timeout:nativeTestTimeout(60000)},async t=>{
-  let h,turns=0,incidents=0,originalSession,arranged=false,resumed=false,outage=continueTask==='router-outage'
+for(const continueTask of [true,false,'router-outage','router-busy','self-check'])test('an unexpected task turn exit reaches the existing Router once; continuation='+continueTask,{timeout:nativeTestTimeout(60000)},async t=>{
+  const scheduled=continueTask==='self-check'
+  let h,turns=0,incidents=0,originalSession,arranged=false,handledIncident=false,outage=continueTask==='router-outage'
+  let reviewRequested=false,resumeRequested=false
   const entered=Promise.withResolvers(),release=Promise.withResolvers();let held=false;t.after(()=>release.resolve())
   h=await residentRouterHost(t,async body=>{
-    if(requestText(body).some(text=>text.includes('NIGHT_BOT_TASK_REFLECTION')))return {text:'{"lessons":[]}'}
+    const text=requestText(body)
+    if(text.some(value=>value.includes('NIGHT_ROUTER_SELF_CHECK_REVIEW')))return {text:'{"summary":"Check the saved result, then finish the original task.","limitations":[]}'}
+    if(text.some(value=>value.includes('NIGHT_BOT_TASK_REFLECTION')))return {text:'{"lessons":[]}'}
     const names=requestTools(body)
     if(names.includes('channel_triage_submit')){
       const input=requestEnvelope(body,'一级分诊请求：')
@@ -126,13 +130,23 @@ for(const continueTask of [true,false,'router-outage','router-busy'])test('an un
       const event=input.events.find(event=>event.kind==='task.inspection')
       if(event&&continueTask==='router-busy'&&!held){held=true;entered.resolve();await release.promise}
       if(event&&outage)return {error:'TEST_INSPECTION_ROUTER_UNAVAILABLE'}
-      if(event&&!resumed){resumed=true;incidents++;const task=await h.query('task.get',{taskId:'inspect-e2e'})
+      if(event&&!handledIncident){handledIncident=true;incidents++;const task=await h.query('task.get',{taskId:'inspect-e2e'})
         assert.equal(task.inspection.pending,true)
-        if(continueTask)return call('resident_task_action',{operationId:'inspection-continue',kind:'resume',taskId:task.taskId,expectedRequirementRevision:task.requirementRevision,expectedControlRevision:task.controlRevision})}
+        if(continueTask&&!scheduled)return call('resident_task_action',{operationId:'inspection-continue',kind:'resume',taskId:task.taskId,expectedRequirementRevision:task.requirementRevision,expectedControlRevision:task.controlRevision})
+      }
+      const audit=input.events.find(event=>event.kind==='router.self-check'&&event.selfCheck.taskIds.includes('inspect-e2e'))
+      if(scheduled&&audit&&!reviewRequested){reviewRequested=true;return call('resident_self_check_review',{eventId:audit.id,taskIds:['inspect-e2e']})}
+      const receipt=input.events.find(event=>event.kind==='router.self-check.completed')
+      if(scheduled&&receipt&&!resumeRequested){
+        resumeRequested=true
+        const snap=receipt.lookupResult.snapshots?.find(row=>row.taskId==='inspect-e2e')
+        assert.ok(snap,'successful read-only review contains the original task')
+        return call('resident_task_action',{operationId:'self-check-continue',kind:'resume',taskId:snap.taskId,selfCheckEventId:receipt.id,expectedRequirementRevision:snap.requirementRevision,expectedControlRevision:snap.controlRevision})
+      }
       return call('resident_router_settle',{operationId:'settle-'+input.events.map(event=>event.id).join('|'),eventIds:input.events.map(event=>event.id)})
     }
     return {text:'Done'}
-  })
+  },scheduled?{config:{globalRouter:true}}:undefined)
   await h.receive(channelMessage('inspection-work'))
   if(continueTask==='router-busy'){
     await entered.promise
@@ -142,7 +156,7 @@ for(const continueTask of [true,false,'router-outage','router-busy'])test('an un
     await h.store.command({id:'orphan-claim',kind:'task.claim',args:{taskId:'orphan-e2e'}})
     await h.service.recover()
     assert.equal((await h.query('task.get',{taskId:'orphan-e2e'})).inspection.pending,true)
-    assert.equal(resumed,false,'inspection is durable while Router inference is still held')
+    assert.equal(handledIncident,false,'inspection is durable while Router inference is still held')
     release.resolve()
   }
   if(outage){
@@ -156,6 +170,24 @@ for(const continueTask of [true,false,'router-outage','router-busy'])test('an un
     await h.service.resumeRouterBatch(proposal)
   }
   else await h.service.whenIdle()
+  if(scheduled){
+    const stopped=await h.query('task.get',{taskId:'inspect-e2e'})
+    assert.equal(stopped.inspection.reason,'execution-failed')
+    assert.equal(stopped.inspection.pending,true)
+    assert.equal(stopped.drained,true)
+    assert.equal(turns,1)
+    await h.service.routerSelfCheck(Date.now())
+    await h.service.routerSelfCheck((await h.query('router.self-check.clock')).nextAt)
+    const action=await eventually(()=>h.results.find(row=>row.name==='resident_task_action'),'hourly review attempts to resume the stopped task')
+    assert.equal(action.result.isError,false,JSON.stringify(action.result))
+    await eventually(async()=> (await h.query('task.get',{taskId:'inspect-e2e'})).status==='completed','original task reaches completion without a new message')
+    await h.service.whenIdle()
+    const finished=await h.query('task.get',{taskId:'inspect-e2e'})
+    assert.equal(finished.requirementRevision,stopped.requirementRevision)
+    assert.equal(finished.controlRevision,stopped.controlRevision,'resume must not invalidate accepted dependency evidence')
+    assert.equal(finished.inspection.pending,false)
+    assert.equal(finished.leaseEpoch,stopped.leaseEpoch+1)
+  }
   for(let i=0;i<3;i++){await h.service.recover();await h.service.whenIdle()}
   const task=await h.query('task.get',{taskId:'inspect-e2e'})
   assert.equal(task.status,continueTask?'completed':'active');assert.equal(turns,continueTask?2:1);assert.equal(incidents,1)

@@ -1044,7 +1044,46 @@ test('peer queue is durable, idempotent and refuses other work groups',async t=>
  assert.equal((await query('router.inbox',{conversationId})).filter(x=>x.kind.startsWith('task.peer')).length,0)
 })
 
-for(const revoked of [null,'origin','support'])test('self-check resumes multi-author tasks only with valid sources: '+(revoked??'valid'),async t=>{
+test('scheduled self-check must settle the matching pending standalone inspection',async t=>{
+ const f=await fixture(t)
+ const {STANDALONE_SELF_CHECK_SCOPE:conversationId}=await import('../src/channels/router-self-check.js')
+ const {inspectionVersion}=await import('../src/tasks/inspection.js')
+ const sourceId='web-origin'
+ await f.command('source.record-direct',{source:{sourceId,groupId:'web-origin-group',messageId:'web-msg',actorId:'operator',version:1,channel:'web',text:'Check the available data'}})
+ await f.command('router.ensure',{conversationId,sessionId:'standalone-router'})
+ const {generation}=await f.query('router.get',{conversationId})
+ const taskId='standalone-work'
+ await f.command('task.create',{taskId,request:'Check the available data',ownerActorId:'operator',sourceRefs:[sourceId],metadata:{authorizationSourceId:sourceId}})
+ await initializeMemoryTaskWorkspace(f.store,join(f.dbPath,'..','workspaces'),taskId)
+ const claim=(await f.command('task.claim',{taskId})).result
+ await f.command('task.interrupted',{binding:claim.binding,summary:'Fixture data unavailable',evidence:[],limitations:[]})
+ await f.command('wake.ack',{binding:claim.binding,wakeIds:claim.wakeIds})
+ await f.command('task.drained',{binding:claim.binding})
+ let task=await f.query('task.get',{taskId})
+ task=(await f.command('task.inspect',{taskId,expected:inspectionVersion(task),standalone:true})).result.task
+ const old=(await f.query('router.inbox',{conversationId})).find(row=>row.kind==='task.inspection')
+ assert.equal(old.state,'pending')
+ const now=Date.now()
+ await f.command('router.self-check.tick',{now})
+ await f.command('router.self-check.tick',{now:now+3600000})
+ const review=(await f.query('router.inbox',{conversationId})).findLast(row=>row.kind==='router.self-check')
+ const lookup=(await f.command('router.lookup.submit',{conversationId,generation,selfCheckEventId:review.id,taskIds:[taskId],operationId:'lookup'})).result.lookup
+ const snapshots=[{taskId,status:task.status,requirementRevision:task.requirementRevision,controlRevision:task.controlRevision,leaseEpoch:task.leaseEpoch??0,runSequence:task.runSequence??0,contextRevision:task.contextRevision??0}]
+ const done=(await f.command('router.lookup.complete',{conversationId,lookupId:lookup.id,status:'completed',summary:'A concrete next step',limitations:[],snapshots})).result.event
+ const resume=(await f.command('router.self-check.continue',{conversationId,generation,eventId:done.id,taskId,kind:'resume',operationId:'resume',expectedRequirementRevision:task.requirementRevision,expectedControlRevision:task.controlRevision})).result
+ assert.equal(resume.task.inspection.pending,false)
+ assert.ok(resume.wakeId)
+ assert.equal(resume.task.sessionId,task.sessionId)
+ assert.equal(resume.task.controlRevision,task.controlRevision)
+ const [row]=await f.query('router.batch-events',{conversationId,eventIds:[old.id]})
+ assert.equal(row.state,'consumed')
+ assert.deepEqual(row.inspectionDisposition,{kind:'resolved-by-task-action',operationId:'resume',inspectionKey:task.inspection.key})
+ await f.command('router.self-check.tick',{now:now+7200000})
+ assert.ok(!(await f.query('router.inbox',{conversationId})).some(event=>event.id===old.id))
+})
+
+for(const variant of ['valid','inspection','origin','support'])test('self-check resumes multi-author tasks only with valid sources: '+variant,async t=>{
+ const revoked=variant==='origin'||variant==='support'?variant:null
  const f=await fixture(t,{channel:'im'})
  const support={sourceId:'source-bob',groupId:f.conversationId,messageId:'supporting-note',actorId:'bob',version:1,channel:'im',text:'Here is the current input for verification'}
  await f.command('source.record-direct',{source:support,conversation:{conversationId:f.conversationId}})
@@ -1052,14 +1091,20 @@ for(const revoked of [null,'origin','support'])test('self-check resumes multi-au
    {taskId:'a',request:'Verify A',ownerActorId:'alice',groupId:f.conversationId,sourceRefs:[support.sourceId],metadata:{authorizationSourceId:f.sourceId}},
    {taskId:'b',request:'Produce B after verification',ownerActorId:'alice',groupId:f.conversationId},
  ]})
- async function idleA(){
+ async function idleA(interrupted=false){
   const claim=(await f.command('task.claim',{taskId:'a'})).result
-  await f.command('task.wait',{binding:claim.binding,action:'blocked',summary:'Fixture data unavailable',evidence:[],limitations:[]})
+  await f.command(interrupted?'task.interrupted':'task.wait',{binding:claim.binding,action:'blocked',summary:'Fixture data unavailable',evidence:[],limitations:[]})
   await f.command('wake.ack',{binding:claim.binding,wakeIds:claim.wakeIds})
   await f.command('task.drained',{binding:claim.binding})
   return f.query('task.get',{taskId:'a'})
  }
- let task=await idleA()
+ let task=await idleA(variant==='inspection'),inspectionEvent
+ if(variant==='inspection'){
+  const {inspectionVersion}=await import('../src/tasks/inspection.js')
+  task=(await f.command('task.inspect',{taskId:'a',expected:inspectionVersion(task)})).result.task
+  inspectionEvent=(await f.query('router.inbox',{conversationId:f.conversationId})).find(row=>row.kind==='task.inspection')
+  assert.equal(inspectionEvent.state,'pending')
+ }
  const now=Date.now()
  await f.command('router.self-check.tick',{now})
  async function review(at){
@@ -1089,6 +1134,12 @@ for(const revoked of [null,'origin','support'])test('self-check resumes multi-au
  assert.equal(result.objective,task.objective)
  assert.equal(result.sessionId,task.sessionId)
  assert.equal(result.controlRevision,task.controlRevision)
+ if(inspectionEvent){
+  assert.equal(result.inspection.pending,false)
+  const [settled]=await f.query('router.batch-events',{conversationId:f.conversationId,eventIds:[inspectionEvent.id]})
+  assert.equal(settled.state,'consumed')
+  assert.deepEqual(settled.inspectionDisposition,{kind:'resolved-by-task-action',operationId:args.operationId,inspectionKey:task.inspection.key})
+ }
  await assert.rejects(f.command('router.self-check.continue',{...args,operationId:'already-enqueued'}),/NOT_QUIESCENT/)
  task=await idleA()
  await assert.rejects(f.command('router.self-check.continue',{...args,operationId:'old-audit'}),/REVISION_STALE/)
