@@ -269,6 +269,10 @@ async function install(ctx, { root, compression } = {}) {
       await legacyConflict(id)
       return (await backendFor(route.taskId)).readNativeDigest(id)
     },
+    readRouterScheduleOriginEvents(scheduleId, requestDigest, signal) {
+      assertOpen()
+      return legacy.readRouterScheduleOriginEvents(scheduleId,requestDigest,signal)
+    },
     async readNative(id, options) {
       assertOpen();options?.signal?.throwIfAborted()
       const route=await routeFor(id)

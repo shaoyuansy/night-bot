@@ -1,3 +1,4 @@
+import {Worker} from 'node:worker_threads'
 import {readPiLiveOutput} from './runtime/pi-live-output.js'
 import {GLOBAL_ROUTER_SESSION} from './channels/router-identity.js'
 import {deepFreeze} from './native-values.js'
@@ -263,6 +264,26 @@ export default class PiSessionPersistence extends Service {
     })()
     this.digestReads.set(id,reading)
     try{return await reading}finally{if(this.digestReads.get(id)===reading)this.digestReads.delete(id)}
+  }
+  async readRouterScheduleOriginEvents(scheduleId,requestDigest,signal) {
+    signal?.throwIfAborted()
+    if(this.closed)throw fail('PI_PERSISTENCE_CLOSED')
+    const id=GLOBAL_ROUTER_SESSION,path=this.path(id),info=await this.checkedFile(id)
+    signal?.throwIfAborted()
+    const events=await new Promise((resolve,reject)=>{
+      const worker=new Worker(new URL('./channels/router-schedule-origin.js',import.meta.url),{workerData:{
+        routerScheduleOrigin:true,path,scheduleId,requestDigest,device:info.dev,inode:info.ino
+      }})
+      const abort=()=>{void worker.terminate();reject(signal.reason)}
+      worker.once('message',message=>message.error?reject(fail(message.error)):resolve(message.events))
+      worker.once('error',reject)
+      worker.once('exit',()=>{signal?.removeEventListener('abort',abort);reject(fail('PI_SCHEDULE_ORIGIN_READ_FAILED'))})
+      signal?.addEventListener('abort',abort,{once:true})
+    })
+    const current=await this.checkedFile(id)
+    if(this.path(id)!==path||current.dev!==info.dev||current.ino!==info.ino)throw fail('PI_SESSION_CHANGED')
+    signal?.throwIfAborted()
+    return events
   }
   async readNative(id,options={}) {
     options.signal?.throwIfAborted();if(this.closed)throw fail('PI_PERSISTENCE_CLOSED')

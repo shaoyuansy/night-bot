@@ -165,7 +165,7 @@ test('Router registers a generic reader, checks it in the background, and contin
   if(row.kind==='source.message'&&!source){
     source=row.source
     return call('resident_task_plan',{operationId:'prepare',sourceId:source.sourceId,messageVersion:source.version,dependencies:[],
-      tasks:tasks.map(taskId=>({taskId,title:taskId,objective:'Verify '+taskId,requirements:[],handoff:'Check only the authorized fixture.'}))})
+      tasks:tasks.map(taskId=>({taskId,title:taskId,objective:'Verify '+taskId,requirements:[],handoff:'Check only the authorized fixture.',deliveryAt:nextAt,followUpAt:observed}))})
   }
   if(row.kind==='source.message'&&row.source.messageId==='another-user-message'){
     if(last==='resident_router_reply')return settle()

@@ -160,6 +160,24 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       &&scheduleAuthority(source,grant.conversationId,grant.actorId,grant.messageVersion)
       &&scheduleAuthority(origin,grant.conversationId,grant.actorId,origin?.version)?task:null
   }
+  function legacyReminderOrigins(event){
+    if(event?.kind!=='router.schedule'||event.state!=='pending'||event.sharedHold||event.deliveryHold
+      ||event.conversationId!==GLOBAL_ROUTER_SCOPE||!event.schedule||event.schedule.targetTaskId||scheduleGrant(event.schedule.scheduleId)
+      ||event.scheduleOriginResult!=='ready')
+      fail('ROUTER_SCHEDULE_EVENT_REQUIRED')
+    const origins=new Map()
+    for(const proof of event.scheduleOriginProofs??[]){
+      const origin=proof?.sourceId&&read('sources',proof.sourceId,true)
+      if(origin&&scheduleAuthority(origin,origin.groupId,origin.actorId,proof.messageVersion))
+        origins.set(origin.actorId,origin)
+    }
+    // All sources are from the same admitted conversation. Never mix scopes.
+    if(!origins.size||new Set([...origins.values()].map(row=>row.groupId)).size!==1)
+      fail('ROUTER_SCHEDULE_ORIGIN_UNPROVEN')
+    return origins
+  }
+  const legacyGrant=(taskId,origin)=>({taskId,sourceId:origin.sourceId,actorId:origin.actorId,
+    conversationId:origin.groupId,messageVersion:origin.version})
   function optionalContinuation(value,eventId){
     if(value===undefined)return undefined
     if(typeof value!=='string'||!value.trim()||value.length>2000)fail('ROUTER_CONTINUATION_INVALID')
@@ -168,6 +186,16 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
   function boundScheduleTask(event,conversationId,allowConsumed=false){
     if(event?.kind!=='router.schedule'||(event.state!=='pending'&&!(allowConsumed&&event.state==='consumed'))||event.sharedHold||event.deliveryHold
       ||event.conversationId!==conversationId||!event.schedule?.targetTaskId)fail('ROUTER_SCHEDULE_EVENT_REQUIRED')
+    // A confirmed legacy reminder is scoped only for this occurrence, never a
+    // permanent grant or a replacement timer.
+    if(event.legacyReminderOrigin){
+      if(scheduleGrant(event.schedule.scheduleId))fail('ROUTER_SCHEDULE_GRANT_STALE')
+      const origin=read('sources',event.legacyReminderOrigin.sourceId,true)
+      const task=origin&&origin.groupId===conversationId&&origin.version===event.legacyReminderOrigin.messageVersion
+        &&scheduleGrantTask(legacyGrant(event.schedule.targetTaskId,origin))
+      if(!selfCheckReviewCandidate(task))fail('ROUTER_SCHEDULE_GRANT_STALE')
+      return task
+    }
     const grant=scheduleGrant(event.schedule.scheduleId)
     if(grant?.revision!==event.schedule.grantRevision||grant?.taskId!==event.schedule.targetTaskId
       ||grant?.conversationId!==conversationId)fail('ROUTER_SCHEDULE_GRANT_STALE')
@@ -1186,10 +1214,9 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
           write('router_actions',{...prior,revoked:true})
           return changed({status:'revoked'})
         }
-        if(a.legacyOrigin){
-          const origin=read('sources',required(a.legacyOrigin.sourceId),true)
-          if(!scheduleAuthority(origin,a.conversationId,source.actorId,a.legacyOrigin.messageVersion))fail('ROUTER_SCHEDULE_AUTHORITY_REQUIRED')
-        }
+        if(a.legacyOrigins&&!a.legacyOrigins.some(proof=>
+          scheduleAuthority(read('sources',proof.sourceId,true),a.conversationId,source.actorId,proof.messageVersion)))
+          fail('ROUTER_SCHEDULE_AUTHORITY_REQUIRED')
         const taskId=required(a.taskId),task=read('tasks',taskId,true)
         if(!task)fail('ROUTER_SCHEDULE_AUTHORITY_REQUIRED')
         const grant={id:scheduleGrantId(id),conversationId:a.conversationId,actorId:source.actorId,sourceId:source.sourceId,
@@ -1198,6 +1225,41 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
         write('router_actions',grant)
         return changed({status:'bound'})
       })
+    }
+    if(kind==='router.schedule.origin.start'){
+      conversationOf(a)
+      const event=read('router_inbox',required(a.eventId),true)
+      if(a.conversationId!==GLOBAL_ROUTER_SCOPE||event?.kind!=='router.schedule'||event.conversationId!==a.conversationId
+        ||event.state!=='pending'||event.sharedHold||event.deliveryHold||event.schedule?.targetTaskId
+        ||event.scheduleOriginResult||scheduleGrant(event.schedule?.scheduleId))fail('ROUTER_SCHEDULE_EVENT_REQUIRED')
+      if(!event.scheduleOriginLookup)write('router_inbox',{...event,scheduleOriginLookup:'pending'})
+      return changed({status:event.scheduleOriginLookup??'pending'})
+    }
+    if(kind==='router.schedule.origin.finish'){
+      const event=read('router_inbox',required(a.eventId),true)
+      if(event?.scheduleOriginLookup!=='pending')fail('ROUTER_SCHEDULE_EVENT_REQUIRED')
+      write('router_inbox',{...event,scheduleOriginLookup:'processed'})
+      if(a.status==='stale'||scheduleGrant(event.schedule.scheduleId))return changed({status:'stale'})
+      const receipt=enqueue(event.conversationId,'schedule-origin:'+hash(event.id),{kind:'router.schedule',
+        sourceId:event.sourceId,messageVersion:event.messageVersion,schedule:event.schedule,
+        scheduleOriginEventId:event.id,scheduleOriginResult:a.status,scheduleOriginProofs:a.proofs})
+      return changed({status:a.status,eventId:receipt.id})
+    }
+    if(kind==='router.schedule.follow-existing'){
+      conversationOf(a)
+      const parent=read('router_inbox',required(a.eventId),true),origins=legacyReminderOrigins(parent)
+      if(a.conversationId!==parent.conversationId)fail('ROUTER_SCHEDULE_EVENT_REQUIRED')
+      const known=read('tasks',required(a.taskId),true),origin=origins.get(known?.ownerActorId)
+      const task=origin&&scheduleGrantTask(legacyGrant(known.taskId,origin))
+      if(!task)fail('ROUTER_SCHEDULE_AUTHORITY_REQUIRED')
+      if(!selfCheckReviewCandidate(task))return changed({status:'no-follow-up-needed'})
+      if(task.requirementRevision!==a.expectedRequirementRevision||task.controlRevision!==a.expectedControlRevision)
+        fail('DYNAMIC_TASK_REVISION_STALE')
+      const key='legacy-schedule:'+hash(parent.id)
+      const event=enqueue(origin.groupId,key,{kind:'router.schedule',schedule:{...parent.schedule,targetTaskId:task.taskId},
+        legacyReminderOrigin:{sourceId:origin.sourceId,messageVersion:origin.version}})
+      if(event.schedule?.targetTaskId!==task.taskId)fail('ROUTER_SCHEDULE_FOLLOW_UP_ALREADY_SELECTED')
+      return changed({status:'queued',eventId:event.id,conversationId:origin.groupId})
     }
     if(kind==='router.schedule.continue'){
       conversationOf(a)
@@ -1454,7 +1516,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
           ||!peerRoles.includes(member.workRole)||typeof member.reportsFinal!=='boolean')fail('ROUTER_SELF_CHECK_PLAN_SCOPE')
         if(check.progressReassessment){
           const planned=externalProgress.followUp(task,a.conversationId)
-          if(event.kind!=='router.self-check'||member.workRole!=='investigation'||member.reportsFinal!==false||member.deliveryAt!==undefined
+          if(event.kind!=='router.self-check'||member.workRole!=='investigation'||member.reportsFinal!==false||member.deliveryAt!==undefined||member.followUpAt!==undefined
             ||!planned?.nextAt||planned.nextAt>event.selfCheck.occurrenceAt
             ||planned.investigation?.deadline===planned.nextAt
             ||planned.investigation&&reassessmentInFlight(planned.investigation.taskId))fail('ROUTER_PROGRESS_REASSESSMENT_STALE')
@@ -1500,7 +1562,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
         for(const id of input.sourceRefs??[]){if(id!==source.sourceId){const context=read('sources',id);if(context.channel==='internal')fail('ROUTER_SOURCE_FORBIDDEN');sourceOf({sourceId:id,messageVersion:context.version,conversationId:source.groupId})}}
         const handoff=input.handoff===undefined?undefined:normalizeRouterHandoff(input.handoff)
         if(handoff!==undefined){if(!standalone)sourceOf(a);if(source.retracted)fail('ROUTER_SOURCE_STALE')}
-        const {workRole,reportsFinal,deliveryAt,...taskInput}=input
+        const {workRole,reportsFinal,deliveryAt,deliveryAtEstimated,followUpAt,...taskInput}=input
         const work={id:workId,sourceId:source.sourceId,role:workRole??'general',reportsFinal:reportsFinal??!parent,cooperative:collaborative||!!parent||!!selfCheckParent}
         if((parent||selfCheckParent)&&work.reportsFinal){
           for(const previous of rows('tasks').filter(item=>item.metadata?.work?.id===workId&&item.metadata.work.reportsFinal===true)){
@@ -1521,7 +1583,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
         }
         const result=reduce('task.create',{...taskInput,metadata:{...metadata,work,...check?{selfCheckParent:{eventId:check.eventId,taskId:check.taskId,requirementRevision:check.expectedRequirementRevision,controlRevision:check.expectedControlRevision}}:{}},...handoff===undefined?{}:{request:handoff},groupId:standalone||routerOwned?undefined:source.groupId,ownerActorId:source.actorId,sourceRefs:[...new Set([...(input.sourceRefs ?? []),source.sourceId])],operationId:a.operationId},`${commandId}:${input.taskId}`)
         const task=result.result.task
-        if(deliveryAt!==undefined)externalProgress.setDelivery(task,a.conversationId,deliveryAt)
+        if(deliveryAt!==undefined||followUpAt!==undefined)externalProgress.setDelivery(task,a.conversationId,{deliveryAt,deliveryAtEstimated,followUpAt})
         if(routerOwned)write('router_work_routes',{id:task.taskId,conversationId:conversation.id})
         task.arrangementRevision=1
         if(previousReporter&&work.reportsFinal)transferReuse(previousReporter,task)
@@ -1924,6 +1986,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
         if(!selfCheckReviewCandidate(task)||selfScope(task)!==q.conversationId)return []
         const follow=externalProgress.followUp(task,q.conversationId)
         return [{taskId:id,title:task.title?.slice(0,160),deliveryAt:follow?.deliveryAt??null,reassessAt:follow?.nextAt??null,
+          ...follow?.deliveryAt&&follow.deliveryAtEstimated===true?{deliveryAtEstimated:true}:{},
           reassessmentTaskId:follow?.investigation?.taskId??null,reassessmentFor:follow?.investigation?.deadline??null,
           reassessmentRunning:follow?.investigation?reassessmentInFlight(follow.investigation.taskId):false,status:task.status,control:task.control,running:task.drained===false,
           recovering:task.recovering===true,updatedAt:task.updatedAt,changedSinceLastRound:!task.updatedAt||task.updatedAt>=check.selfCheck.activitySince,
@@ -2065,6 +2128,21 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
           textPreview,truncated:payload.text.length>textPreview.length}
       })
       return {replies,nextCursor:hits.length>20?hits[19].sequence:null}
+    }
+    if(q.kind==='router.schedule.origin.pending')
+      return all('dynamic_router_inbox',"WHERE json_extract(body,'$.scheduleOriginLookup')='pending'")
+    if(q.kind==='router.schedule-legacy-candidates'){
+      const event=read('router_inbox',required(q.eventId),true),origins=legacyReminderOrigins(event)
+      if(q.conversationId!==event.conversationId||!Array.isArray(q.keywords)||!q.keywords.length)
+        fail('ROUTER_SCHEDULE_EVENT_REQUIRED')
+      const result=queryTaskIndex(db,{conversationId:origins.values().next().value.groupId,ownerActorIds:[...origins.keys()],
+        keywords:q.keywords,offset:q.offset??0,limit:bounded(q.limit??10,20),includeRecentTerminal:true},{dependenciesReady})
+      return {...result,tasks:result.tasks.flatMap(({taskId,title,status,control,requirementRevision,controlRevision,drained})=>{
+        const origin=origins.get(read('tasks',taskId,true)?.ownerActorId),task=origin&&scheduleGrantTask(legacyGrant(taskId,origin))
+        if(!task)return []
+        return [{taskId,title,status,control,requirementRevision,controlRevision,drained,delivered:taskGoalDelivered(task),
+          objective:evidenceText(task.objective,240)}]
+      })}
     }
     if(q.kind==='router.schedule-tasks'){
       const event=read('router_inbox',required(q.eventId),true)

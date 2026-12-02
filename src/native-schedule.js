@@ -1,5 +1,4 @@
-import {createHash} from 'node:crypto'
-import {GLOBAL_ROUTER_SESSION} from './channels/router-identity.js'
+import {GLOBAL_ROUTER_SESSION,routerScheduleId,routerScheduleRequestDigest} from './channels/router-identity.js'
 // Management contracts derived from DeepSeek dsh-schedule 0.2.1-alpha.2 (MIT).
 // Copyright (c) 2026 DeepSeek. See licenses/dsh-schedule-MIT.txt.
 import {isDeepStrictEqual} from 'node:util'
@@ -9,8 +8,7 @@ import {randomUUID} from 'node:crypto'
 import {ScheduleRuntime} from './native-schedule-runtime.js'
 import {scheduleDomain,ScheduleId,ScheduleInputError,scheduleTitle,createAtScheduleRecord,createAfterScheduleRecord,createEveryScheduleRecord,createDailyScheduleRecord,createWeeklyScheduleRecord,createCronScheduleRecord,deliveryHistoryPage,resolveScheduleUpdate} from './native-schedule-protocol.js'
 const DEFAULT_DELIVERY_HISTORY_DAYS=30,DEFAULT_DELIVERY_HISTORY_RECORDS=200
-export const routerScheduleId=operationId=>'schedule-'+createHash('sha256').update(operationId).digest('hex')
-export const routerScheduleRequestDigest=({title,prompt,at,every_seconds})=>createHash('sha256').update(JSON.stringify([title,prompt,at,every_seconds])).digest('hex')
+export {routerScheduleId,routerScheduleRequestDigest}
 export default class NativeSchedule extends Service {
 		static inject = [
 			"agents",

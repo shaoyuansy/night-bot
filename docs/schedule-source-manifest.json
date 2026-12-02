@@ -22,7 +22,7 @@
     },
     {
       "target": "src/native-schedule.js",
-      "sha256": "06de6bde7511688acfddb315bb9b63e69daf66e8f624c7025bd35a8339d3e121"
+      "sha256": "f670fe599611cbd2236dfd2c456f25bc1d97d227f4fdadc528b7f1998af597ff"
     },
     {
       "target": "src/native-tool-schedule.js",

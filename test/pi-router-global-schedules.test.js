@@ -8,6 +8,7 @@ import {openDynamicTaskStore} from '../packages/dingtalk-core/dynamic-task-store
 import {residentRouterHost,channelMessage,requestEnvelope,requestText,eventually} from './fixtures/resident-router-host.js'
 import {nativeTestTimeout} from './fixtures/native-lifecycle.js'
 import {GLOBAL_ROUTER_SCOPE,GLOBAL_ROUTER_SESSION} from '../src/channels/router-identity.js'
+import {scheduleOriginEvents} from '../src/channels/router-schedule-origin.js'
 
 const call=(tool,args)=>({tool,args})
 const lastCall=body=>body.messages.at(-1)?.role==='tool'?body.messages.findLast(message=>message.role==='assistant')?.tool_calls?.at(-1)?.function?.name:undefined
@@ -194,7 +195,7 @@ test('bound schedules continue the original Work in two channel scopes, includin
         assert.equal(input.conversationId,GLOBAL_ROUTER_SCOPE)
         if(!last)return call('resident_task_query',{taskId:ids[1]})
         assert.match(body.messages.at(-1).content,/ROUTER_TASK_FORBIDDEN/)
-        assert.match(requestText(body).join('\n'),/不反复读旧巡检或另派替代/)
+        assert.match(requestText(body).join('\n'),/不补绑也能继续/)
         legacyDenied++
         return settle(input)
       }
@@ -564,4 +565,242 @@ test('scheduled progress uses actual past receipts, not a consumed reminder, for
  assert.deepEqual(await fire('other','26','No notification authorized.'),[])
  assert.equal(sendAttempts,3,'the uncertain notification is never sent twice')
  assert.deepEqual(h.sent.map(row=>row.text),[blocker,progress,uncertain])
+})
+
+for(const variant of ['original','edited','batched','legacy-batched','changed-goal','slow-history','recover-history','lost-start-ack','lost-finish-write','lost-finish-ack','start-not-committed'])test('an unbound legacy reminder continues the original Work: '+variant,{timeout:nativeTestTimeout(45000)},async t=>{
+ const taskId='release-alpha',keyword='release-alpha',origin=channelMessage('start-release'),reminder=channelMessage('request-old-reminder')
+ const proof='Prepare the verified candidate in the original task.'
+ const sameRoomOtherActor=channelMessage('release-other-actor',{senderId:'bob'})
+ const batched=variant.endsWith('batched')
+ const batchNeighbor=channelMessage('same-batch-unrelated',{senderId:'charlie'})
+ const held=channelMessage('hold-router',{conversationId:'hold-router-room'})
+ const holding=Promise.withResolvers(),release=Promise.withResolvers()
+ t.after(()=>release.resolve())
+ const otherRoom=channelMessage('release-other-room',{conversationId:'other-release-room'})
+ const neighbors=new Map([[sameRoomOtherActor.messageId,'release-alpha-other-actor'],[otherRoom.messageId,'release-alpha-other-room']])
+ const foreground=channelMessage('foreground-during-origin-check',{conversationId:'other-foreground'})
+ const reading=Promise.withResolvers(),finishRead=Promise.withResolvers()
+ t.after(()=>finishRead.resolve())
+ const fault=variant.startsWith('lost-')||variant==='start-not-committed', finishCalls=[]
+ let foregroundHandled=false,originEventId, faultSeen=false, backgroundReads=0, originResults=new Set()
+ let timer,creationEventIds,scope,continued=false,candidates,forwarded
+ const h=await residentRouterHost(t,async body=>{
+   const input=requestEnvelope(body,'Router 请求：'),last=lastCall(body)
+   const result=()=>{const value=body.messages.at(-1).content;assert.match(value,/^\{/,value);return JSON.parse(value)}
+   if(!input||!body.tools?.some(tool=>tool.function.name==='resident_router_settle')){
+     const work=taskInput(body)
+     if(!work||last==='task_result')return {text:'Done'}
+     if(work.task.taskId===taskId&&work.routerContinuation?.[0]?.text===proof)continued=true
+     return call('task_result',{decision:{action:continued?'complete':'blocked',summary:continued?'Prepared':'Waiting on the candidate',evidence:[],limitations:[]}})
+   }
+   if(last==='resident_router_settle')return {text:'Done'}
+   const event=input.events.find(event=>event.source?.messageId===reminder.messageId)??input.events[0]
+   if(event.kind==='source.message'&&event.source.messageId===foreground.messageId){
+     foregroundHandled=true
+     return settle(input)
+   }
+   if(event.kind==='source.message'&&!last&&event.source.messageId===held.messageId){
+     holding.resolve()
+     await release.promise
+     return settle(input)
+   }
+   if(event.kind==='source.message'&&!last&&event.source.messageId===origin.messageId){
+     scope=input.conversationId
+     return call('resident_task_plan',{operationId:'original-release',sourceId:event.sourceId,messageVersion:event.messageVersion,
+       tasks:[{taskId,title:'Release alpha',objective:'Verify and prepare release alpha',requirements:[],handoff:'Prepare the existing alpha release.'}],dependencies:[]})
+   }
+   if(event.kind==='source.message'&&!last&&neighbors.has(event.source.messageId)){
+     return call('resident_task_plan',{operationId:event.source.messageId,sourceId:event.sourceId,messageVersion:event.messageVersion,
+       tasks:[{taskId:neighbors.get(event.source.messageId),title:'Release alpha',objective:'Unrelated alpha release',requirements:[],handoff:'Verify a different release.'}],dependencies:[]})
+   }
+   if(event.kind==='source.message'&&event.source.messageId===reminder.messageId){
+     if(!last)return call('platform_schedule_submit',{operationId:'legacy-release-reminder',title:'Old timer',prompt:'Follow the existing release-alpha work.',every_seconds:600})
+     if(last==='platform_schedule_submit')({scheduleId:timer,creationEventIds}=result())
+   }
+   if(event.kind==='router.schedule'&&!event.schedule.targetTaskId){
+     assert.equal(input.conversationId,GLOBAL_ROUTER_SCOPE)
+     if(!last)return call('resident_schedule_follow_existing',{eventId:event.id,keywords:[keyword]})
+     if(!event.scheduleOriginResult){
+       originEventId=event.id
+       if(variant==='lost-start-ack'||variant==='start-not-committed'){
+         assert.match(body.messages.at(-1).content,/FIXTURE_SCHEDULE_START_FAILED/)
+         return settle(input) // Do not depend on the model retrying a technical failure.
+       }
+       assert.equal(result().status,'accepted')
+       return settle(input)
+     }
+     assert.equal(event.scheduleOriginResult,'ready')
+     originResults.add(event.id)
+     if(last==='resident_task_plan'){assert.doesNotMatch(body.messages.at(-1).content,/ROUTER_TASK_TIMING_REQUIRED/);return settle(input)}
+     if(!candidates){
+       candidates=result()
+       assert.equal(candidates.status,'candidates')
+       assert.deepEqual(candidates.tasks.map(row=>row.taskId),[taskId])
+       if(variant==='changed-goal'){
+         assert.equal(event.schedule.instruction,'Prepare the separate release-beta work.')
+         return call('resident_task_plan',{operationId:'separate-beta',sourceId:event.sourceId,messageVersion:event.messageVersion,
+           tasks:[{taskId:'release-beta',title:'Release beta',objective:'Prepare separate release beta',requirements:[],handoff:'Prepare release beta.',deliveryAt:'2099-12-31T00:00:00Z',deliveryAtEstimated:true}],dependencies:[]})
+       }
+       const [{requirementRevision,controlRevision}]=candidates.tasks
+       return call('resident_schedule_follow_existing',{eventId:event.id,taskId,expectedRequirementRevision:requirementRevision,expectedControlRevision:controlRevision})
+     }
+     forwarded=result()
+   }
+   if(event.kind==='router.schedule'&&event.schedule.targetTaskId){
+     assert.equal(input.conversationId,scope)
+     assert.equal(event.source,undefined)
+     if(!last)return call('resident_schedule_task_query',{eventId:event.id})
+     if(last==='resident_schedule_task_query'){
+       const [{requirementRevision,controlRevision}]=result().tasks
+       return call('resident_task_action',{operationId:'continue-legacy-occurrence',taskId,kind:'reopen',sameGoal:true,
+         expectedRequirementRevision:requirementRevision,expectedControlRevision:controlRevision,continuation:proof})
+     }
+   }
+   return settle(input)
+ },{config:{globalRouter:true},...fault?{wrapStore:store=>({...store,command:async input=>{
+   if(input.kind==='router.schedule.origin.start'&&!faultSeen&&(variant==='lost-start-ack'||variant==='start-not-committed')){
+     faultSeen=true
+     if(variant==='lost-start-ack')await store.command(input)
+     throw Object.assign(Error('FIXTURE_SCHEDULE_START_FAILED'),{code:'FIXTURE_SCHEDULE_START_FAILED'})
+   }
+   if(input.kind==='router.schedule.origin.finish'){
+     finishCalls.push(structuredClone(input))
+     if(!faultSeen&&variant.startsWith('lost-finish-')){
+       faultSeen=true
+       if(variant==='lost-finish-ack')await store.command(input)
+       throw Object.assign(Error('FIXTURE_SCHEDULE_FINISH_FAILED'),{code:'FIXTURE_SCHEDULE_FINISH_FAILED'})
+     }
+   }
+   return store.command(input)
+ }})}:{}})
+ for(const message of [origin,sameRoomOtherActor,otherRoom]){
+   await h.receive(message)
+   await h.service.whenIdle()
+ }
+ const before=await h.query('task.get',{taskId})
+ assert.equal(before.status,'completed')
+ if(batched){
+   await h.receive(held)
+   await holding.promise
+   try{
+     await h.receive(batchNeighbor)
+     await h.receive(reminder)
+   }finally{release.resolve()}
+ }else await h.receive(reminder)
+ await h.service.whenIdle()
+ assert.ok(timer)
+ if(batched)assert.equal(creationEventIds?.length,2,'schedule was actually created from two admitted events')
+ if(variant==='legacy-batched'){
+   // Replay only the old receipt shape, leaving the actual admitted Pi inputs unchanged.
+   const persistence=h.host.ctx.sessionPersistence
+   persistence.readRouterScheduleOriginEvents=async(scheduleId,digest)=>{
+     const snapshot=await persistence.readNative(GLOBAL_ROUTER_SESSION,{requireComplete:true})
+     for(const {message} of snapshot.entries)
+       if(message?.details?.nativeResult?.value?.scheduleId===timer)delete message.details.nativeResult.value.creationEventIds
+     return scheduleOriginEvents(snapshot,scheduleId,digest)
+   }
+ }
+ if(variant==='edited'||variant==='changed-goal'){
+   const schedule=h.host.ctx.schedule
+   const expected=(await schedule.list({sessionId:GLOBAL_ROUTER_SESSION})).find(row=>row.id===timer)
+   const edit=await schedule.update({id:timer,sessionId:GLOBAL_ROUTER_SESSION,expected,prompt:variant==='edited'?'Continue the existing release-alpha work.':'Prepare the separate release-beta work.'})
+   assert.equal(edit.updated,true)
+ }
+ if(fault){
+   const persistence=h.host.ctx.sessionPersistence,read=persistence.readRouterScheduleOriginEvents.bind(persistence)
+   persistence.readRouterScheduleOriginEvents=async(...args)=>{backgroundReads++;return read(...args)}
+ }
+ if(variant==='recover-history'){
+   const persistence=h.host.ctx.sessionPersistence
+   persistence.readRouterScheduleOriginEvents=async(_scheduleId,_digest,signal)=>{
+     reading.resolve()
+     return new Promise((resolve,reject)=>signal.addEventListener('abort',()=>reject(signal.reason),{once:true}))
+   }
+ }
+ if(variant==='slow-history'){
+   const persistence=h.host.ctx.sessionPersistence,read=persistence.readRouterScheduleOriginEvents.bind(persistence)
+   persistence.readRouterScheduleOriginEvents=async(...args)=>{
+     reading.resolve()
+     await finishRead.promise
+     return read(...args)
+   }
+ }
+ const table=(await h.host.ctx.schedule.getDomain()).table('tasks')
+ const old=table.get(timer)
+ await table.put(timer,{...old,record:{...old.record,scheduledAt:new Date(Date.now()-10).toISOString()}})
+ h.host.ctx.schedule.start()
+ if(variant==='slow-history'){
+   await reading.promise
+   try{
+     await h.receive(foreground)
+     await eventually(()=>foregroundHandled,'another channel is handled while the old history is still blocked')
+   }finally{finishRead.resolve()}
+ }
+ if(variant==='recover-history'){
+   await reading.promise
+   await eventually(async()=>{
+     if(!originEventId)return
+     const [row]=await h.query('router.batch-events',{conversationId:GLOBAL_ROUTER_SCOPE,eventIds:[originEventId]})
+     return row?.state==='consumed'
+   },'initial reminder is settled while its background lookup stays pending')
+   assert.equal((await h.query('router.schedule.origin.pending')).length,1)
+   await h.restart({waitForRouter:false})
+ }
+ if(variant==='start-not-committed'){
+   await eventually(()=>originEventId,'tool failure was visible to Router')
+   await h.service.whenIdle()
+   assert.equal(backgroundReads,0)
+   assert.equal(finishCalls.length,0)
+   assert.equal((await h.query('router.schedule.origin.pending')).length,0)
+   assert.equal(continued,false)
+   return
+ }
+ if(variant==='changed-goal'){
+   await eventually(async()=> (await h.query('task.get',{taskId:'release-beta'})),'Router chooses the new release')
+   await h.service.whenIdle()
+   assert.equal(continued,false)
+   assert.equal((await h.query('task.get',{taskId})).controlRevision,before.controlRevision)
+   return
+ }
+ await eventually(()=>continued,'legacy reminder continues the original task')
+ await h.service.whenIdle()
+ assert.equal(forwarded.status,'queued')
+ if(fault){
+   assert.equal(faultSeen,true)
+   assert.equal(backgroundReads,1)
+   assert.equal(originResults.size,1,'same occurrence produces only one result')
+   assert.equal(finishCalls.length,variant.startsWith('lost-finish-')?2:1)
+   if(finishCalls.length===2)assert.deepEqual(finishCalls[1],finishCalls[0],'retry reuses the exact receipt')
+ }
+ assert.equal((await h.query('router.schedule.origin.pending')).length,0)
+ assert.deepEqual(await h.query('router.schedule-binding',{scheduleId:timer}),null)
+ assert.equal((await h.query('task.get',{taskId})).sessionId,before.sessionId)
+ assert.deepEqual(new Set((await h.query('task.list')).map(row=>row.taskId)),new Set([taskId,...neighbors.values()]))
+})
+
+test('new Work records deadlines without requiring a follow-up for dispatch',{timeout:nativeTestTimeout(30000)},async t=>{
+ const deadline='2027-02-01T07:00:00Z',estimate='2027-02-02T05:00:00Z',followUpAt='2027-02-01T04:00:00Z'
+ let scope
+ const h=await residentRouterHost(t,body=>{
+   const input=requestEnvelope(body,'Router 请求：'),last=lastCall(body)
+   if(!input||last==='resident_router_settle'||!body.tools?.some(tool=>tool.function.name==='resident_router_settle'))return {text:'Done'}
+   const event=input.events[0]
+   if(event.kind!=='source.message')return settle(input)
+   scope=input.conversationId
+   const tasks=['with-deadline','estimated-deadline'].map(taskId=>({taskId,title:taskId,objective:'Prepare '+taskId,requirements:[],handoff:'Prepare the assigned output.'}))
+   const dispatch=items=>call('resident_task_plan',{operationId:'schedule-new-work',sourceId:event.sourceId,messageVersion:event.messageVersion,tasks:items,dependencies:[]})
+   if(!last)return dispatch([{...tasks[0],deliveryAt:deadline},{...tasks[1],deliveryAt:estimate,deliveryAtEstimated:true,followUpAt}])
+   return settle(input)
+ },{config:{globalRouter:true}})
+ await h.receive(channelMessage('new-timed-work',{text:'Please finish the first item by 2027-02-01 15:00 +08:00; schedule the second yourself.'}))
+ await h.service.whenIdle()
+ const timing=async taskId=>h.query('router.external-progress.timing',{conversationId:scope,taskId})
+ assert.deepEqual(await timing('with-deadline'),{deliveryAt:new Date(deadline).toISOString(),reassessAt:null})
+ assert.deepEqual(await timing('estimated-deadline'),{deliveryAt:new Date(estimate).toISOString(),reassessAt:new Date(followUpAt).toISOString(),deliveryAtEstimated:true})
+ const task=await h.query('task.get',{taskId:'estimated-deadline'})
+ await h.store.command({id:'replace-estimate',kind:'router.external-progress.follow-up',args:{conversationId:scope,
+   generation:(await h.query('router.get',{conversationId:scope})).generation,taskId:task.taskId,
+   taskVersion:[task.requirementRevision,task.controlRevision,task.contextRevision??0],deliveryAt:deadline}})
+ assert.deepEqual(await timing(task.taskId),{deliveryAt:new Date(deadline).toISOString(),reassessAt:new Date(followUpAt).toISOString()})
+ assert.equal((await h.host.ctx.schedule.list({sessionId:GLOBAL_ROUTER_SESSION})).length,0)
 })

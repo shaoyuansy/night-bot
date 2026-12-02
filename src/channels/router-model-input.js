@@ -22,6 +22,7 @@ export function routerModelEvent(event,{compactCompletion=false,fullSelfCheckIds
   if(event.selfCheck)view.selfCheck=!fullSelfCheckIds&&event.kind==='router.self-check'&&event.selfCheck.taskIds.length>200?{...event.selfCheck,taskIds:event.selfCheck.taskIds.slice(0,200),totalTasks:event.selfCheck.taskIds.length}:event.selfCheck
   if(event.externalProgress)view.externalProgress=event.externalProgress
   if(event.schedule)view.schedule=pick(event.schedule,['scheduleId','occurrenceAt','instruction','targetTaskId'])
+  if(event.scheduleOriginResult)view.scheduleOriginResult=event.scheduleOriginResult
   if(event.scheduleOccurrences)view.scheduleOccurrences=event.scheduleOccurrences
   if(event.assessmentReplacement){
     const {destinationName,textAlreadyDelivered}=event.assessmentReplacement
