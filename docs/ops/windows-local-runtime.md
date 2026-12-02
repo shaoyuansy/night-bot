@@ -173,7 +173,7 @@ node bin/night-bot-router.js data/config/config.json resume --proposal data/temp
 
 实际续办可能调用模型、由原 Router 调度原任务和履行原来源授权的效果。CLI 不自动重试；`ROUTER_OPERATOR_RESULT_UNKNOWN` 表示响应丢失或取消，服务端可能仍在执行，先 inspect 并查询 inbox/任务/告警。busy 时等待原轮；已消费的检查点不得再次领取。成功响应的 `settled:true` 表示联合批次已消费，任务最终交付与渠道回读仍要单独核验。控制消息会提供准确事件ID和结清工具要求，但不能保证模型一定调用；若仅文字停止或返回 `ROUTER_BATCH_UNSETTLED`，核查当前inbox及原生日志，不把任务completed当作完成事件已消费，不机械重复领取检查点。完成后删除本次 proposal 临时文件。
 
-若 `PI_ROUTER_RESUME_EFFECT_UNRESOLVED` 涉及已配对的只读排期查询或只针对原包且没有巡检评审的结清失败，原批次部分结清且不存在其它未通过的安全条件时，Host 可在同一会话有独立新来源后按[旧批次隔离合同](../CHANNELS.md#已接纳未结批次的安全续办)换代；不重放旧调用，不解除历史来源保护。没有独立新来源时仍可能保留告警，其他会话可以正常处理。不为消除告警补发消息、改 journal 或手工清状态。
+若 `PI_ROUTER_RESUME_EFFECT_UNRESOLVED` 涉及已配对的只读排期查询或只针对原包且没有巡检评审的结清失败，原批次部分结清且不存在其它未通过的安全条件时，Host 可在同一会话有独立新来源后按[旧批次隔离合同](../CHANNELS.md#已接纳未结批次的安全续办)换代；不重放旧调用，不解除历史来源保护。没有独立新来源时仍可能保留告警，其他会话可以正常处理。不为消除告警补发消息、改 journal 或手工清状态。若普通排期已触发但查原渠道任务被拒，核对是否已按[定时任务操作说明](../PLATFORM-SCHEDULE-MANAGEMENT.md)在原会话绑定目标；不要手改 SQLite、改动计时或重放旧期次来补授权。确认实际续办时对照原 `taskId`、执行会话及本轮任务结果，不能仅看排期触发或 Router 结清。
 
 ### 原依赖结果的精确复查
 

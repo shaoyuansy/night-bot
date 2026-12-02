@@ -1,0 +1,11 @@
+case,round-1,round-2
+new-and-legacy-schedules-continue-original-work,PASS,PASS
+scope-origin-and-revocation-fences,PASS,PASS
+legacy-bind-keeps-clock-and-history,PASS,PASS
+lost-ack-and-restart-do-not-replay,PASS,PASS
+active-work-resumes-once,PASS,PASS
+hourly-self-check-continuation,PASS,PASS
+cli-restart-and-affected-regression,PASS,PASS
+source-and-import-guards,PASS,PASS
+link-and-knowledge-integration,NOT_RUN,PASS
+uat-live-next-occurrence,NOT_RUN,NOT_RUN

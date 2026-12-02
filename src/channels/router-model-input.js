@@ -20,7 +20,7 @@ export function routerModelEvent(event,{compactCompletion=false,fullSelfCheckIds
   const view=pick(event,['id','kind','sourceId','messageVersion','taskId','taskEventId','directRouter','suppressChannelOutcome'])
   if(event.kind==='router.follow-up')view.followUp=pick(event.wake,['occurrenceAt','sourceId','sourceVersion','actorId','instruction'])
   if(event.selfCheck)view.selfCheck=!fullSelfCheckIds&&event.kind==='router.self-check'&&event.selfCheck.taskIds.length>200?{...event.selfCheck,taskIds:event.selfCheck.taskIds.slice(0,200),totalTasks:event.selfCheck.taskIds.length}:event.selfCheck
-  if(event.schedule)view.schedule=event.schedule
+  if(event.schedule)view.schedule=pick(event.schedule,['scheduleId','occurrenceAt','instruction','targetTaskId'])
   if(event.assessmentReplacement){
     const {destinationName,textAlreadyDelivered}=event.assessmentReplacement
     view.replaceUnsentReply={tool:destinationName?'resident_channel_send':'resident_router_reply',

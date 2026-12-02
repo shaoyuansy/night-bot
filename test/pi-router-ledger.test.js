@@ -71,6 +71,50 @@ test('A completion is not dependency acceptance; evidence and the current Router
   assert.equal(claim.task.taskId,'b');assert.ok(claim.wakeIds.length>0)
 })
 
+test('a schedule action retry after restart returns the same receipt and keeps the task source and revision',async t=>{
+  const f=await fixture(t,{channel:'chat-room'})
+  await f.plan()
+  const taskId='a',scheduleId='resume-fixture',scope={conversationId:f.conversationId,generation:f.generation}
+  await f.command('router.schedule.bind',{...scope,scheduleId,taskId,sourceId:f.sourceId,messageVersion:1,actorId:'alice',operationId:'bind'})
+  const claim=(await f.command('task.claim',{taskId})).result
+  await f.command('task.wait',{binding:claim.binding,action:'wait',summary:'Wait for the next observation',evidence:[],limitations:[]})
+  await f.command('wake.ack',{binding:claim.binding,wakeIds:claim.wakeIds})
+  await f.command('task.drained',{binding:claim.binding})
+  const prior=await f.query('task.get',{taskId})
+  const {result:{eventId}}=await f.command('router.schedule.enqueue',{scheduleId,occurrenceAt:new Date(Date.now()+1000).toISOString(),instruction:'Check again'})
+  const args={...scope,eventId,taskId,kind:'resume',operationId:'resume',expectedRequirementRevision:prior.requirementRevision,expectedControlRevision:prior.controlRevision}
+  await assert.rejects(f.command('router.schedule.continue',{...args,expectedControlRevision:prior.controlRevision+1}),/DYNAMIC_TASK_REVISION_STALE/)
+  const first=await f.command('router.schedule.continue',args)
+  await f.reopen()
+  const retry=await f.command('router.schedule.continue',args)
+  assert.equal(retry.result.wakeId,first.result.wakeId)
+  await assert.rejects(f.command('router.schedule.continue',{...args,expectedControlRevision:prior.controlRevision+1}),/ROUTER_OPERATION_CONFLICT/)
+  const observed=await f.query('router.schedule-tasks',{...scope,eventId})
+  assert.equal(observed.continuations.count,1,'a retry does not count as a new Router decision')
+  assert.equal(observed.continuations.lastAccepted.kind,'resume')
+  const next=(await f.command('task.claim',{taskId})).result
+  assert.deepEqual(next.wakeIds,[first.result.wakeId])
+  assert.equal(next.task.sessionId,prior.sessionId)
+  assert.deepEqual(next.task.sourceRefs,prior.sourceRefs)
+  assert.equal(next.task.controlRevision,prior.controlRevision)
+  assert.equal(next.task.requirementRevision,prior.requirementRevision)
+  assert.equal(next.task.leaseEpoch,prior.leaseEpoch+1)
+})
+
+test('a bound reminder carries the latest task after Router revises its goal',async t=>{
+  const f=await fixture(t,{channel:'chat-room'})
+  await f.plan()
+  const taskId='a',scheduleId='revised-reminder',scope={conversationId:f.conversationId,generation:f.generation}
+  await f.command('router.schedule.bind',{...scope,scheduleId,taskId,sourceId:f.sourceId,messageVersion:1,actorId:'alice',operationId:'bind'})
+  const task=await f.query('task.get',{taskId})
+  const title='Check the current export'
+  await f.command('task.revise',{taskId,title,objective:'Use the revised current requirements',expectedRequirementRevision:task.requirementRevision,expectedControlRevision:task.controlRevision})
+  const occurrence=await f.command('router.schedule.enqueue',{scheduleId,occurrenceAt:new Date(Date.now()+1000).toISOString(),instruction:'Look at the work again'})
+  assert.equal(occurrence.result.conversationId,f.conversationId)
+  const result=await f.query('router.schedule-tasks',{...scope,eventId:occurrence.result.eventId})
+  assert.deepEqual(result.tasks.map(({taskId,title,requirementRevision})=>[taskId,title,requirementRevision]),[[taskId,title,task.requirementRevision+1]])
+})
+
 test('a late dependency receives the original silent completion exactly once',async t=>{
   const f=await fixture(t,{channel:'chat-room'}),scope={conversationId:f.conversationId,generation:f.generation,sourceId:f.sourceId,messageVersion:1,taskId:'b'}
   const work=(taskId,reportsFinal)=>({taskId,request:`Check ${taskId}`,workRole:'general',reportsFinal})

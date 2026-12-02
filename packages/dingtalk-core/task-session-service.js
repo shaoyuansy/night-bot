@@ -54,6 +54,7 @@ import {GLOBAL_ROUTER_SCOPE,GLOBAL_ROUTER_SESSION,openGlobalRouterLifecycle} fro
 import {openRouterLifecycle} from '../../src/channels/router-lifecycle.js'
 import {registerResidentRouterTools,residentOperationId} from '../../src/channels/resident-router-business.js'
 import {createPlatformSchedules} from './platform-schedule.js'
+import {routerScheduleId,routerScheduleRequestDigest} from '../../src/native-schedule.js'
 import {platformTaskPage} from './fixed-topics.js'
 import { resolveTaskArtifactScope } from './task-artifact-scope.js'
 import { buildReplyReviewCandidates } from './decision.js'
@@ -248,7 +249,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
     if(failure)throw failure
   }
   const workScope=task=>task?.metadata?.routerOwned?query('router.work-scope',{taskId:task.taskId}):Promise.resolve(task?.groupId)
-  const targetCommandKinds=new Set(['source.record','source.record-direct','source.acceptHistory','task.create','task.reopen','task.revise','task.supplement','task.claim','task.dialogue.add','task.peer.send','task.peer.request','router.plan','router.task-action','router.materials.submit','router.operator.enqueue','router.operator.reply','router.follow-up.enqueue','notification.prepare','notification.start'])
+  const targetCommandKinds=new Set(['source.record','source.record-direct','source.acceptHistory','task.create','task.reopen','task.revise','task.supplement','task.claim','task.dialogue.add','task.peer.send','task.peer.request','router.plan','router.task-action','router.materials.submit','router.operator.enqueue','router.operator.reply','router.follow-up.enqueue','router.schedule.bind','router.schedule.revoke','router.schedule.continue','notification.prepare','notification.start'])
   const command = async (kind,args,id) => {
     if(!targetCommandKinds.has(kind))return commitCommand(kind,args,id)
     const groupId=args.groupId??args.conversationId??args.source?.groupId??args.conversation?.conversationId??args.payload?.conversationId??(args.binding?.taskId?(await query('task.get',{taskId:args.binding.taskId}))?.groupId:undefined)??taskCache.get(args.taskId)?.groupId??(args.taskId?(await query('task.get',{taskId:args.taskId}))?.groupId:undefined)??(args.notificationId?(notificationCache.get(args.notificationId)??await query('notification.get',{notificationId:args.notificationId}))?.payload?.conversationId:undefined)
@@ -1596,26 +1597,103 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
     })().finally(()=>{selfCheckFlight=undefined})
   }
   const routerScheduleService=()=>ctx.get('schedule')
+  async function legacyScheduleOrigin(scheduleId,requestDigest){
+    if(!requestDigest)fail('ROUTER_SCHEDULE_ORIGIN_UNPROVEN')
+    const native=await ctx.get('sessionPersistence').readNative(GLOBAL_ROUTER_SESSION,{requireComplete:true})
+    const entries=new Map(native.entries.map(entry=>[entry.id,entry]))
+    const admitted=new Map(native.audit.filter(row=>row.domain==='admission'&&row.kind==='admitted').map(({payload})=>[payload.entryId,payload.id]))
+    const origins=new Map()
+    for(const entry of native.entries){
+      const m=entry.message
+      if(m?.role!=='toolResult'||m.toolName!=='platform_schedule_submit'||m.isError!==false||m.details?.nativeResult?.value?.scheduleId!==scheduleId)continue
+      let args,input
+      for(let p=entries.get(entry.parentId);p;p=entries.get(p.parentId)){
+        if(p.customType==='night.business-input'){input=p;break}
+        if(p.message?.role==='assistant')args??=p.message.content.find(c=>c.type==='toolCall'&&c.name===m.toolName&&c.id===m.toolCallId)?.arguments
+      }
+      const ref=input?.details?.source,ids=ref?.eventIds
+      if(!args||!input||admitted.get(input.id)!==input.details.packetId||ref?.kind!=='conversation-router'||ids?.length!==1
+        ||routerScheduleRequestDigest(args)!==requestDigest||routerScheduleId(residentOperationId(GLOBAL_ROUTER_SESSION,JSON.stringify([ids,args.operationId])))!==scheduleId)continue
+      const [event]=await query('router.batch-events',{conversationId:ref.conversationId,eventIds:ids})
+      if(event?.kind==='source.message'&&event.sourceId&&event.messageVersion)origins.set(event.sourceId,{sourceId:event.sourceId,messageVersion:event.messageVersion})
+    }
+    if(origins.size!==1)fail('ROUTER_SCHEDULE_ORIGIN_UNPROVEN')
+    return origins.values().next().value
+  }
+  async function scheduleBinding(scheduleId,operationId,{authority,event,taskId,legacyOrigin}){
+    const args={scheduleId,operationId,...authority,...event?{eventId:event.id}:{},...taskId?{taskId}:{},...legacyOrigin?{legacyOrigin}:{}}
+    const kind=taskId?'bind':'revoke'
+    return command('router.schedule.'+kind,args,'schedule-'+kind+':'+operationId)
+  }
   const routerSchedules={
-    list:async()=>({schedules:(await routerScheduleService().list({sessionId:GLOBAL_ROUTER_SESSION})).map(({id,...record})=>({...record,scheduleId:id}))}),
-    create:async({title,prompt,at,every_seconds,requestId},signal)=>{
-      if(Number(at!==undefined)+Number(every_seconds!==undefined)!==1)fail('ROUTER_SCHEDULE_TIMING_REQUIRED')
-      const record=await routerScheduleService().createRouter({title,prompt,at,every_seconds},requestId,signal)
-      return {status:'scheduled',scheduleId:record.id,at:record.scheduledAt,...record.everySeconds?{every_seconds:record.everySeconds}:{}}
+    list:async conversationId=>{
+      const records=await routerScheduleService().list({sessionId:GLOBAL_ROUTER_SESSION})
+      const visible=new Set(await query('router.schedule-visible',{conversationId,scheduleIds:records.map(record=>record.id)}))
+      return {schedules:records.filter(record=>visible.has(record.id)).map(({id,...record})=>({...record,scheduleId:id}))}
     },
-    update:async({scheduleId,change},signal)=>{
+    create:async({title,prompt,at,every_seconds,requestId,targetTaskId,authority},signal)=>{
+      if(Number(at!==undefined)+Number(every_seconds!==undefined)!==1)fail('ROUTER_SCHEDULE_TIMING_REQUIRED')
+      const record=await routerScheduleService().createRouter({title,prompt,at,every_seconds},requestId,signal,async(scheduleId,existing)=>{
+        const binding=await query('router.schedule-binding',{scheduleId})
+        if(!targetTaskId){if(binding)fail('ROUTER_SCHEDULE_AUTHORITY_REQUIRED');return}
+        if(!authority||binding?.revoked||existing&&!binding)fail('ROUTER_SCHEDULE_AUTHORITY_REQUIRED')
+        await scheduleBinding(scheduleId,requestId,{authority,taskId:targetTaskId})
+      })
+      return {status:'scheduled',scheduleId:record.id,at:record.scheduledAt,...record.everySeconds?{every_seconds:record.everySeconds}:{},...targetTaskId?{targetTaskId}:{}}
+    },
+    update:async({scheduleId,change,requestId,authority},signal)=>{
       if(!Object.keys(change).length)fail('ROUTER_SCHEDULE_CHANGE_REQUIRED')
       if(change.at!==undefined&&change.every_seconds!==undefined)fail('ROUTER_SCHEDULE_TIMING_REQUIRED')
-      const expected=(await routerScheduleService().list({sessionId:GLOBAL_ROUTER_SESSION})).find(record=>record.id===scheduleId)
+      const scheduler=routerScheduleService()
+      if(change.targetTaskId!==undefined){
+        if(Object.keys(change).length!==1||!change.targetTaskId||!authority)fail('ROUTER_SCHEDULE_AUTHORITY_REQUIRED')
+        const timers=(await scheduler.getDomain()).table('tasks')
+        const getActive=()=>{
+          const row=timers.get(scheduleId)
+          if(row?.sessionId!==GLOBAL_ROUTER_SESSION||row.status!=='active'||row.routerCancelled)fail('ROUTER_SCHEDULE_NOT_FOUND')
+          return row
+        }
+        const {routerRequestDigest}=getActive()
+        const binding=await query('router.schedule-binding',{scheduleId})
+        // Reading the shared Pi journal must not hold up unrelated due timers.
+        const legacyOrigin=binding?undefined:await legacyScheduleOrigin(scheduleId,routerRequestDigest)
+        return scheduler.serialize(async()=>{
+          signal.throwIfAborted()
+          const {record,routerRequestDigest:currentDigest}=getActive()
+          if(currentDigest!==routerRequestDigest)fail('ROUTER_SCHEDULE_ORIGIN_UNPROVEN')
+          await scheduleBinding(scheduleId,requestId,{authority,taskId:change.targetTaskId,legacyOrigin})
+          return {status:'updated',scheduleId,at:record.scheduledAt,...record.everySeconds?{every_seconds:record.everySeconds}:{},targetTaskId:change.targetTaskId}
+        })
+      }
+      const expected=(await scheduler.list({sessionId:GLOBAL_ROUTER_SESSION})).find(record=>record.id===scheduleId)
       if(!expected)fail('ROUTER_SCHEDULE_NOT_FOUND')
       const timing=change.at!==undefined?{kind:'at',at:change.at}:change.every_seconds!==undefined?{kind:'every',every_seconds:change.every_seconds}:undefined
-      const receipt=await routerScheduleService().update({sessionId:GLOBAL_ROUTER_SESSION,id:scheduleId,expected,change:timing,title:change.title,prompt:change.prompt},signal)
+      const receipt=await scheduler.update({sessionId:GLOBAL_ROUTER_SESSION,id:scheduleId,expected,change:timing,title:change.title,prompt:change.prompt},signal,
+        ()=>query('router.schedule-binding',{scheduleId,authorizeUpdate:true,authority}))
       return receipt.record?{status:receipt.updated?'updated':'unchanged',scheduleId,at:receipt.record.scheduledAt,...receipt.record.everySeconds?{every_seconds:receipt.record.everySeconds}:{}}:receipt
     },
-    delete:async({scheduleId},signal)=>{
-      const receipt=await routerScheduleService().delete({sessionId:GLOBAL_ROUTER_SESSION,id:scheduleId},signal)
+    delete:async({scheduleId,requestId,authority,event},signal)=>{
+      const receipt=await routerScheduleService().delete({sessionId:GLOBAL_ROUTER_SESSION,id:scheduleId},signal,async()=>{
+        if(await query('router.schedule-binding',{scheduleId})){
+          if(!authority)fail('ROUTER_SCHEDULE_AUTHORITY_REQUIRED')
+          await scheduleBinding(scheduleId,requestId,{authority,event})
+        }
+      })
       return {status:receipt.deleted?'cancelled':'not-found',scheduleId}
     },
+    continue:(args,signal)=>admitTask(args.taskId,async()=>{
+      const scheduler=routerScheduleService()
+      const receipt=await scheduler.serialize(async()=>{
+        signal.throwIfAborted()
+        const event=(await query('router.batch-events',{conversationId:args.conversationId,eventIds:[args.eventId]}))[0]
+        const timer=event?.schedule&&(await scheduler.getDomain()).table('tasks').get(event.schedule.scheduleId)
+        if(!timer||timer.sessionId!==GLOBAL_ROUTER_SESSION||timer.routerCancelled)fail('ROUTER_SCHEDULE_GRANT_STALE')
+        return command('router.schedule.continue',args,'schedule-continue:'+hash(args))
+      })
+      if(!receipt.replayed)failures.delete(args.taskId)
+      void hostScheduler(()=>schedulePending())
+      return receipt
+    },args.conversationId),
     destinations:()=>ctx.get('channels').routerDeliveryTargets(),
     reply:(event,{scopeId,text},exec,generation)=>prepareStandaloneChannelReply({
       scopeId,text,kind:'schedule-reply',generation,outboundId:residentOperationId(GLOBAL_ROUTER_SCOPE,JSON.stringify(['schedule-reply',event.taskEventId??event.id,scopeId])),
@@ -1741,9 +1819,10 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
   })}})
   const detachRouterSchedule=config.globalRouter===true?routerScheduleService()?.bindRouterDispatch(async occurrences=>{
     if(closed)fail('TASK_SESSION_CLOSED')
-    for(const {id:scheduleId,occurrenceAt,routerPrompt:instruction} of occurrences)
-      await command('router.schedule.enqueue',{scheduleId,occurrenceAt,instruction,actorId:config.ownerActorId??config.webActorId},'router-schedule:'+hash([scheduleId,occurrenceAt]))
-    void kickGroup(GLOBAL_ROUTER_SCOPE).catch(()=>{})
+    for(const {id:scheduleId,occurrenceAt,routerPrompt:instruction} of occurrences){
+      const {result}=await command('router.schedule.enqueue',{scheduleId,occurrenceAt,instruction,actorId:config.ownerActorId??config.webActorId},'router-schedule:'+hash([scheduleId,occurrenceAt]))
+      if(result.eventId)void kickGroup(result.conversationId??GLOBAL_ROUTER_SCOPE).catch(()=>{})
+    }
   }):undefined
   function kickGroup(groupId,options){
     if(closed)return Promise.resolve()

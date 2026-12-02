@@ -9,6 +9,8 @@ import {randomUUID} from 'node:crypto'
 import {ScheduleRuntime} from './native-schedule-runtime.js'
 import {scheduleDomain,ScheduleId,ScheduleInputError,scheduleTitle,createAtScheduleRecord,createAfterScheduleRecord,createEveryScheduleRecord,createDailyScheduleRecord,createWeeklyScheduleRecord,createCronScheduleRecord,deliveryHistoryPage,resolveScheduleUpdate} from './native-schedule-protocol.js'
 const DEFAULT_DELIVERY_HISTORY_DAYS=30,DEFAULT_DELIVERY_HISTORY_RECORDS=200
+export const routerScheduleId=operationId=>'schedule-'+createHash('sha256').update(operationId).digest('hex')
+export const routerScheduleRequestDigest=({title,prompt,at,every_seconds})=>createHash('sha256').update(JSON.stringify([title,prompt,at,every_seconds])).digest('hex')
 export default class NativeSchedule extends Service {
 		static inject = [
 			"agents",
@@ -113,10 +115,8 @@ export default class NativeSchedule extends Service {
 		* @param signal - Optional cancellation checked before persistence begins, including after FIFO waits.
 		* @returns The durably stored schedule. Cancellation does not roll back an in-flight write.
 		*/
-		async createRouter(request,operationId,signal) {
-      const id='schedule-'+createHash('sha256').update(operationId).digest('hex')
-      const digest=createHash('sha256').update(JSON.stringify([request.title,request.prompt,request.at,request.every_seconds])).digest('hex')
-      return this.create(GLOBAL_ROUTER_SESSION,request,signal,{id,digest})
+		async createRouter(request,operationId,signal,authorize) {
+      return this.create(GLOBAL_ROUTER_SESSION,request,signal,{id:routerScheduleId(operationId),digest:routerScheduleRequestDigest(request),authorize})
     }
     bindRouterDispatch(dispatch) {
       if(this.runtime.routerDispatch)throw new Error('NIGHT_SCHEDULE_ROUTER_ALREADY_BOUND')
@@ -151,9 +151,10 @@ export default class NativeSchedule extends Service {
         if(existing){
           if(existing.sessionId!==sessionId||existing.routerRequestDigest!==routerOperation.digest)throw new Error('NIGHT_SCHEDULE_ROUTER_OPERATION_CONFLICT')
           if(existing.routerCancelled)throw new Error('NIGHT_SCHEDULE_ROUTER_CANCELLED')
-          return structuredClone(existing.record)
         }
-        const record=initial??build()
+        const record=existing?.record??initial??build()
+        await routerOperation?.authorize?.(id,!!existing)
+        if(existing)return structuredClone(existing.record)
 				await domain.table("tasks").put(id, {
 					sessionId,...routerOperation?{routerRequestDigest:routerOperation.digest}:{},
 					record,
@@ -217,7 +218,7 @@ export default class NativeSchedule extends Service {
 		* @param signal - Optional cancellation checked before persistence begins, including after FIFO waits.
 		* @returns Whether that Session owned a deleted task. Cancellation does not roll back an in-flight write.
 		*/
-		async delete(request, signal) {
+		async delete(request, signal, authorize) {
 			return this.serialize(async () => {
 				const tasks = (await this.getDomain()).table("tasks");
 				signal?.throwIfAborted();
@@ -227,6 +228,7 @@ export default class NativeSchedule extends Service {
 					deleted: false,
 					code: "schedule_not_found"
 				};
+        await authorize?.();
 				// Keep the creation identity retired: replaying the original
         // Router call must never bring a deleted timer back to life.
         if(current.routerRequestDigest)await tasks.put(request.id,{...current,status:'inactive',routerCancelled:true})
@@ -253,7 +255,7 @@ export default class NativeSchedule extends Service {
 		* @returns The committed record, unchanged record for a no-op, or a non-mutating input/lookup/conflict/refusal result.
 		* Storage and lifecycle failures reject; cancellation after a write starts does not roll it back.
 		*/
-		async update(request, signal) {
+		async update(request, signal, authorize) {
 			return this.serialize(async () => {
 				const refusal = await this.reminderTargetRefusal(request.sessionId);
 				if (refusal !== void 0) return refusal;
@@ -270,6 +272,7 @@ export default class NativeSchedule extends Service {
 					updated: false,
 					code: "schedule_ended"
 				};
+        await authorize?.();
 				const result = resolveScheduleUpdate(current.record, request.expected, request.change, Date.now(), request);
 				if (!("record" in result) || !result.updated) return structuredClone(result);
 				await tasks.put(request.id, {
