@@ -391,6 +391,18 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
   }
   const scheduledSource=task=>taskScope(task)===GLOBAL_ROUTER_SCOPE&&outcomeOriginId(task)
     ?read('sources',outcomeOriginId(task),true)?.requestIdentity?.routerSchedule:null
+  function scheduledRunSources(task,claimedWakes){
+    const schedules=new Map()
+    for(const {payload} of claimedWakes){
+      if(!payload?.routerScheduleEventId||payload.requirementRevision!==task.requirementRevision
+        ||payload.controlRevision!==task.controlRevision)continue
+      const row=read('router_inbox',payload.routerScheduleEventId,true)
+      if(row?.kind==='router.schedule'&&row.conversationId===taskScope(task)&&row.schedule?.targetTaskId===task.taskId)
+        schedules.set(row.id,{scheduleId:row.schedule.scheduleId,occurrenceAt:row.schedule.occurrenceAt,
+          instruction:row.schedule.instruction,targetTaskId:task.taskId})
+    }
+    return [...schedules.values()]
+  }
   function currentMaterialSource(conversationId,id,version){
     const source=read('sources',id,true)
     return source?.groupId===conversationId&&source.version===version&&latest(source)
@@ -419,7 +431,9 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
   }
   function inboxEvent(row){
     const source=row.sourceId?read('sources',row.sourceId):undefined,conclusion=triageConclusion(row,source)
-    const schedule=row.schedule??(['task.completed','task.blocked'].includes(row.kind)?scheduledSource(read('tasks',row.taskId,true)):null)
+    const taskEvent=row.taskEventId?readEvent(row.taskEventId):undefined
+    const occurrences=taskEvent?.scheduleOccurrences
+    const schedule=row.schedule??occurrences?.[0]??(['task.completed','task.blocked'].includes(row.kind)?scheduledSource(read('tasks',row.taskId,true)):null)
     const assessmentActionReceipt=row.state==='pending'?assessedOperation(row):null
     let materialsResult=row.materialsResult,materialsRequest
     if(materialsResult){
@@ -431,7 +445,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       }
     }
     const dependencyReviewState=row.initialAssessment&&row.state==='pending'?initialReview(row).state:undefined
-    return {...row,source,...row.lookupResult?{lookupResult:projectedLookup(row)}:{},...dependencyReviewState?{dependencyReviewState}:{},...materialsResult?{materialsResult,materialsRequest}:{},...assessmentActionReceipt?{assessmentActionReceipt}:{},...schedule?{schedule}:{},triageReply:row.triageReplyId?read('notifications',row.triageReplyId):undefined,taskEvent:row.taskEventId?readEvent(row.taskEventId):undefined,...conclusion?{triageConclusion:conclusion}:{}}
+    return {...row,source,...row.lookupResult?{lookupResult:projectedLookup(row)}:{},...dependencyReviewState?{dependencyReviewState}:{},...materialsResult?{materialsResult,materialsRequest}:{},...assessmentActionReceipt?{assessmentActionReceipt}:{},...schedule?{schedule}:{},triageReply:row.triageReplyId?read('notifications',row.triageReplyId):undefined,taskEvent,...occurrences?.length>1?{scheduleOccurrences:occurrences}:{},...conclusion?{triageConclusion:conclusion}:{}}
   }
   function dependencyRecheckTarget(a){
     const conversation=conversationOf(a)
@@ -1110,7 +1124,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
           ||task.effectReconciliations?.some(row=>row.state==='prepared'))fail('ROUTER_TASK_RESUME_NOT_QUIESCENT')
         const args={taskId:task.taskId,expectedRequirementRevision:a.expectedRequirementRevision,expectedControlRevision:a.expectedControlRevision,operationId}
         let result
-        if(a.kind==='reopen'&&a.sameGoal===true&&task.status==='completed')result=reduce('task.reopen',{...args,sameGoal:true},commandId,{routerScheduling:true})
+        if(a.kind==='reopen'&&a.sameGoal===true&&task.status==='completed')result=reduce('task.reopen',{...args,sameGoal:true,routerScheduleEventId:event.id},commandId,{routerScheduling:true})
         else{
           if(a.kind!=='resume'||a.sameGoal!==undefined||task.status!=='active'||task.humanRequests?.some(row=>row.status==='waiting-reply'))fail('ROUTER_SCHEDULE_ACTION_FORBIDDEN')
           if(inspectionHoldsExecution(task)){
@@ -1118,7 +1132,8 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
             Object.assign(task.inspection,{pending:false,resolvedAt:new Date().toISOString(),resolvedOperationId:operationId})
             saveTask(task)
           }
-          const {result:{wakeId}}=reduce('task.wake',{taskId:task.taskId,kind:'router.schedule.resume',key:'wake:'+operationId},commandId)
+          const {result:{wakeId}}=reduce('task.wake',{taskId:task.taskId,kind:'router.schedule.resume',key:'wake:'+operationId,
+            payload:{routerScheduleEventId:event.id,requirementRevision:task.requirementRevision,controlRevision:task.controlRevision}},commandId)
           result=changed({task,wakeId})
         }
         event.continuations={count:(event.continuations?.count??0)+1,lastAccepted:{kind:a.kind,at:new Date().toISOString(),
@@ -2126,6 +2141,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
     const previousHandoff=handoffs.at(-1)?.ref
     const evidence={...previousHandoff?.text?{workHandoff:previousHandoff.text}:{},eventId:event.id,kind:event.kind,taskId:task.taskId,title:task.title,objective:task.objective,
       requirements:task.requirements??[],original:{sourceId:original.sourceId,version:original.version,text:original.text},updates,
+      ...event.scheduleOccurrences?.length?{scheduleOccurrences:event.scheduleOccurrences}:{},
       result:completionResultView(event.result??task.completion?.result??task.lastDecision),technicalFailure:event.brief?.technicalFailure??null,
       team,...row.assessmentReplacement?{unsentReply:{destinationName:row.assessmentReplacement.destinationName??null,
         attachmentCount:row.assessmentReplacement.attachmentCount??0,...row.assessmentReplacement.textAlreadyDelivered?{textAlreadyDelivered:true}:{}}}:{},
@@ -2208,5 +2224,5 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
     conversationOf({conversationId,generation})
     sourceOf({conversationId,sourceId,messageVersion})
   }
-  return {command,query,dependenciesReady,taskEvent,taskMutation,assertReplySource,assertScheduleReply,assertCrossChannelReply,assertAssessmentEffect,assessmentDeliveryStatus,requeueAssessmentDelivery,crossChannelSourceCurrent,routeSource,checkTeamOutcome,endChangedReuse,taskScope,outcomeBinding}
+  return {scheduledRunSources,command,query,dependenciesReady,taskEvent,taskMutation,assertReplySource,assertScheduleReply,assertCrossChannelReply,assertAssessmentEffect,assessmentDeliveryStatus,requeueAssessmentDelivery,crossChannelSourceCurrent,routeSource,checkTeamOutcome,endChangedReuse,taskScope,outcomeBinding}
 }

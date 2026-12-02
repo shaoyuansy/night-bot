@@ -171,10 +171,17 @@ export function registerResidentRouterTools(agentCtx,binding,{query,command,resp
   agentCtx.get('systemPrompt').context({name:'conversation-state',order:140,required:true,interpolate:false,officialText:async({actor})=>{
     const events=await currentEvents(actor),concurrency=readConcurrency()
     const timed=events.filter(event=>event.schedule)
-    if(timed.some(event=>event.schedule.targetTaskId))return '这是一条给你的定时提醒，不是新用户消息。按 schedule.instruction 看当时交代了什么；schedule.targetTaskId 是原任务的引用。用 resident_schedule_task_query 看任务现状及本期已经接纳的续办；接纳不等于执行完成。由你判断怎么推进、是否还需要再执行。工具请求重试沿用原 operationId，明确决定再执行才用新的 operationId。沿原目标继续时用 resident_task_action 恢复或重开原执行会话，不造新用户交接；达到停止条件时可以停止本排期。'
-    if(timed.length)return '这是定时任务触发或这轮定时任务派出的执行结果，不是新用户消息。按 schedule.instruction 处理；需要长线工作就派 Work。'
-      +(timed.some(event=>event.kind==='router.schedule')?'查询此排期的历史任务和结果用 resident_schedule_task_query，eventId 填本轮触发事件的 id，不把历史任务 ID 当成本轮工作范围。':'')
-      +'用 resident_schedule_channels 查可用会话，仅当这次有应通知的内容时用 resident_schedule_reply 指定会话；没有默认渠道、不发例行收悉。工作未完成时不要提前报告。达到提示词里的结束条件时可用 platform_schedule_delete 停止后续触发。'
+    let boundScheduleReview=''
+    if(timed.length){
+      const guidance=[]
+      if(timed.some(event=>event.kind==='router.schedule'&&event.schedule.targetTaskId))guidance.push('这是给你的定时提醒，不是新用户消息。按 schedule.instruction 看当时交代了什么；schedule.targetTaskId 是原任务的引用。用 resident_schedule_task_query 看任务现状及本期已经接纳的续办；接纳不等于执行完成。由你判断怎么推进、是否还需要再执行。工具请求重试沿用原 operationId，明确决定再执行才用新的 operationId。沿原目标继续时用 resident_task_action 恢复或重开原执行会话，不造新用户交接；达到停止条件时可以停止本排期。')
+      if(timed.some(event=>event.kind==='router.schedule'&&!event.schedule.targetTaskId))guidance.push('这是定时任务触发，不是新用户消息。按 schedule.instruction 处理；需要长线工作就派 Work。查询此排期的历史任务和结果用 resident_schedule_task_query，eventId 填本轮触发事件的 id，不把历史任务 ID 当成本轮工作范围。工作未完成时不要提前报成功。')
+      if(timed.some(event=>event.kind==='task.completed'||event.kind==='task.blocked'))guidance.push('按原目标审核这轮执行结果：用 schedule.instruction（如有多条，同看 scheduleOccurrences）对照 taskEvent 的结果、证据和实际尝试；需要完整记录时用 resident_task_query 查原任务。一次方法失败不等于事项无法推进，一轮结束也不等于原目标达成。先看缺的条件能不能在现有授权内补齐，哪些工作不受影响；有可执行的下一步就当轮安排，优先沿原任务推进，不等下一次排期，不把重复查状态当成推进。确实要等别人时，按已核实的对象和可用渠道跟进具体事项；以实际回执为准。无法联系时按原排期的回报范围说明具体需要，不猜对象。仍未达到原目标时，不因报告卡点就当成交付或停止排期。')
+      if(timed.some(event=>!event.schedule.targetTaskId))guidance.push('用 resident_schedule_channels 查可用会话，仅当这次有应通知的内容时用 resident_schedule_reply 指定会话；没有默认渠道、不发例行收悉。达到提示词里的结束条件时可用 platform_schedule_delete 停止后续触发。')
+      if(timed.some(event=>event.kind==='router.schedule'||!event.schedule.targetTaskId))return guidance.join('\n')
+      // The reminder is context for this result, not a replacement for the channel outcome bindings.
+      boundScheduleReview=guidance.join('\n')
+    }
     if(events.length&&events.every(event=>event.kind==='router.reuse.result')){
       const candidates=(await mapIndependentReads(events,concurrency,async event=>{
         const delivery=await query('router.reuse-delivery',{conversationId,generation,eventId:event.id})
@@ -237,7 +244,7 @@ export function registerResidentRouterTools(agentCtx,binding,{query,command,resp
     }):[]).filter(Boolean)
     const teamOutcomes=(await mapIndependentReads(outcomes.filter(({event})=>event.kind==='task.completed'),concurrency,
       ({task,event})=>query('router.team-outcome',{conversationId,taskId:task.taskId,eventId:event.id}))).filter(Boolean)
-    return currentContextPolicy+'\n'+JSON.stringify({...context,...taskOutcomeReplies.length?{taskOutcomeReplies,taskOutcomeQuestions}:{},...teamOutcomes.length?{teamOutcomes}:{},...reusableOutcomes.length?{reusableOutcomes}:{}})
+    return (boundScheduleReview?boundScheduleReview+'\n':'')+currentContextPolicy+'\n'+JSON.stringify({...context,...taskOutcomeReplies.length?{taskOutcomeReplies,taskOutcomeQuestions}:{},...teamOutcomes.length?{teamOutcomes}:{},...reusableOutcomes.length?{reusableOutcomes}:{}})
       +(taskOutcomeReplies.length?'\n'+routerOutcomeReplyRule:'')+materialsHint+lookupHint
       +(reusableOutcomes.length?'\n根据 reusableOutcomes 和上下文决定这一个事项要回哪些原提问、分别怎么回。同一人重复问同一事项只选一处；不同人分别答，不能只凭同名认定同一人。相关但目标不同的事项独立交付，即使发起人相同。选原渠道时照常用 resident_router_reply；不回原渠道就在 sharedOutcomes 明确 replyOriginal=false。给其他来源的每条回复在 sharedOutcomes 单独填对应 audienceId 和正文；确定不需要回复的放进 skipAudienceIds；省略代表还没决定，不会代替你设为不回复。不照搬另一渠道的消息或材料。':'')
       +(teamOutcomes.length?'\n团队验收：核对同组结果、失败和反馈，入队或恢复动作不等于已核实。needsReview=true 时，最终回报带当前 teamReview.snapshotId，不写进用户正文。':'')

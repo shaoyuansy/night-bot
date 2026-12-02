@@ -115,6 +115,36 @@ test('a bound reminder carries the latest task after Router revises its goal',as
   assert.deepEqual(result.tasks.map(({taskId,title,requirementRevision})=>[taskId,title,requirementRevision]),[[taskId,title,task.requirementRevision+1]])
 })
 
+test('schedule review follows the claimed execution, including a blocked result across restart',async t=>{
+  const f=await fixture(t,{channel:'chat-room'})
+  await f.plan()
+  const taskId='a',scheduleId='blocked-reminder',scope={conversationId:f.conversationId,generation:f.generation}
+  await f.command('router.schedule.bind',{...scope,scheduleId,taskId,sourceId:f.sourceId,messageVersion:1,actorId:'alice',operationId:'bind'})
+  async function wait(claim,action,summary){
+    await f.command('task.wait',{binding:claim.binding,action,summary,evidence:[],limitations:[],resultSource:'pi-task-result'})
+    await f.command('wake.ack',{binding:claim.binding,wakeIds:claim.wakeIds})
+    await f.command('task.drained',{binding:claim.binding})
+  }
+  await wait((await f.command('task.claim',{taskId})).result,'wait','Original attempt.')
+  const prior=await f.query('task.get',{taskId})
+  const instruction='Check external evidence before reporting.'
+  const occurrenceAt=new Date(Date.now()+1000).toISOString()
+  const {result:{eventId}}=await f.command('router.schedule.enqueue',{scheduleId,occurrenceAt,instruction})
+  await f.command('router.schedule.continue',{...scope,eventId,taskId,kind:'resume',operationId:'resume',expectedRequirementRevision:prior.requirementRevision,expectedControlRevision:prior.controlRevision})
+  const scheduled=(await f.command('task.claim',{taskId})).result
+  await wait(scheduled,'blocked','Scheduled attempt cannot continue yet.')
+  await f.reopen()
+  const ordered=async()=>(await f.query('router.inbox',{conversationId:f.conversationId})).filter(row=>row.kind==='task.blocked'&&row.taskId===taskId)
+  const [result]=await ordered()
+  assert.deepEqual(result.schedule,{scheduleId,occurrenceAt,instruction,targetTaskId:taskId})
+  const current=await f.query('task.get',{taskId})
+  await f.command('task.control',{taskId,control:'active',expectedControlRevision:current.controlRevision})
+  await wait((await f.command('task.claim',{taskId})).result,'blocked','An independent later attempt.')
+  const ordinary=(await ordered()).find(row=>row.id!==result.id)
+  assert.ok(ordinary);assert.equal(ordinary.schedule,undefined)
+  assert.deepEqual((await ordered()).find(row=>row.id===result.id).schedule,result.schedule)
+})
+
 test('a late dependency receives the original silent completion exactly once',async t=>{
   const f=await fixture(t,{channel:'chat-room'}),scope={conversationId:f.conversationId,generation:f.generation,sourceId:f.sourceId,messageVersion:1,taskId:'b'}
   const work=(taskId,reportsFinal)=>({taskId,request:`Check ${taskId}`,workRole:'general',reportsFinal})

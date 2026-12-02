@@ -21,6 +21,7 @@ export function routerModelEvent(event,{compactCompletion=false,fullSelfCheckIds
   if(event.kind==='router.follow-up')view.followUp=pick(event.wake,['occurrenceAt','sourceId','sourceVersion','actorId','instruction'])
   if(event.selfCheck)view.selfCheck=!fullSelfCheckIds&&event.kind==='router.self-check'&&event.selfCheck.taskIds.length>200?{...event.selfCheck,taskIds:event.selfCheck.taskIds.slice(0,200),totalTasks:event.selfCheck.taskIds.length}:event.selfCheck
   if(event.schedule)view.schedule=pick(event.schedule,['scheduleId','occurrenceAt','instruction','targetTaskId'])
+  if(event.scheduleOccurrences)view.scheduleOccurrences=event.scheduleOccurrences
   if(event.assessmentReplacement){
     const {destinationName,textAlreadyDelivered}=event.assessmentReplacement
     view.replaceUnsentReply={tool:destinationName?'resident_channel_send':'resident_router_reply',
@@ -49,7 +50,11 @@ export function routerModelEvent(event,{compactCompletion=false,fullSelfCheckIds
   }
   // Task event payloads carry completion/effect evidence, not source delivery
   // bookkeeping. Preserve their exact semantics until a dedicated DTO exists.
-  if(event.taskEvent!==undefined)view.taskEvent=compactCompletion&&event.taskEvent.kind==='task.completed'?{...pick(event.taskEvent,['id','kind','taskId','commandId','taskDecisionReceiptId','requirementRevision','controlRevision','contextRevision','runSequence','leaseEpoch','recordedAt']),result:completionResultView(event.taskEvent.result),detailAvailable:true}:event.taskEvent
+  const taskEvent=event.taskEvent
+  if(taskEvent!==undefined){
+   const {scheduleOccurrences:_,...record}=taskEvent
+   view.taskEvent=compactCompletion&&event.taskEvent.kind==='task.completed'?{...pick(event.taskEvent,['id','kind','taskId','commandId','taskDecisionReceiptId','requirementRevision','controlRevision','contextRevision','runSequence','leaseEpoch','recordedAt']),result:completionResultView(event.taskEvent.result),detailAvailable:true}:record
+  }
   return view
 }
 

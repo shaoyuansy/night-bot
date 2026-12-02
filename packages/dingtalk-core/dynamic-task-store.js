@@ -940,7 +940,8 @@ export async function openDynamicTaskStore({ dbPath, instanceId, initialize = fa
       }
       saveTask(task)
       const reuseConversations=routerLedger.taskMutation(reactivated?'task.reopen':kind,task,{sameGoal:reactivated||a.sameGoal,previousRequirementRevision})
-      wake(task.taskId, kind, { requirementRevision: task.requirementRevision, controlRevision: task.controlRevision }, `wake:${commandId}`)
+      wake(task.taskId, kind, { requirementRevision: task.requirementRevision, controlRevision: task.controlRevision,
+        ...routerScheduling&&kind==='task.reopen'&&a.routerScheduleEventId?{routerScheduleEventId:a.routerScheduleEventId}:{} }, `wake:${commandId}`)
       return changed({task,...reuseConversations.length?{reuseConversations}:{}})
     }
     if(kind==='task.effect-reconciliation.prepare'){
@@ -2475,9 +2476,11 @@ export async function openDynamicTaskStore({ dbPath, instanceId, initialize = fa
         }
         // 与任务状态在同一事务保存完整决定；失败命令不留伪决定，同一命令重试不重复追加。
         const recordsDecision = ['task.wait', 'task.interrupted', 'task.complete', 'task.dialogue.reply'].includes(kind)
-        const triggers = recordsDecision ? wakes(args.binding.taskId).filter(w => w.state === 'claimed' && w.leaseEpoch === args.binding.leaseEpoch)
-          .map(w => ({ wakeId: w.wakeId, kind: w.kind, ...Object.fromEntries(['executionId', 'inputVersion', 'leaseEpoch', 'lastSequence'].filter(key => w.payload?.[key] !== undefined).map(key => [key, w.payload[key]])) })) : []
+        const claimedWakes=recordsDecision?wakes(args.binding.taskId).filter(w=>w.state==='claimed'&&w.leaseEpoch===args.binding.leaseEpoch):[]
+        const triggers=claimedWakes.map(w=>({wakeId:w.wakeId,kind:w.kind,...Object.fromEntries(['executionId','inputVersion','leaseEpoch','lastSequence'].filter(key=>w.payload?.[key]!==undefined).map(key=>[key,w.payload[key]]))}))
         const value = { ...reduce(kind, args, id), replayed: false }
+        const scheduleOccurrences=kind==='task.complete'||kind==='task.wait'&&args.action==='blocked'
+          ?routerLedger.scheduledRunSources(value.result.task,claimedWakes):[]
         if (recordsDecision) {
           const decision = kind === 'task.wait' || kind === 'task.interrupted' ? { ...value.result.task.lastDecision,
             ...(args.audience || args.humanRequest ? { audience: args.audience ?? args.humanRequest.audience ?? 'operator' } : {}),
@@ -2496,6 +2499,7 @@ export async function openDynamicTaskStore({ dbPath, instanceId, initialize = fa
             const event = { id: `task-completed:${id}`, eventVersion: 1, kind: 'task.completed', taskId: task.taskId,
               commandId: id, taskDecisionReceiptId: id, ...taskVersion(task),
               instructionCoverage, result: clone(task.completion.result), recordedAt: task.completion.at,
+              ...scheduleOccurrences.length?{scheduleOccurrences}:{},
               ...(suppressChannelOutcome(task)?{suppressChannelOutcome:true}:{}) }
             const inserted = db.prepare('INSERT INTO dynamic_task_events(id,body) VALUES (?,?)').run(event.id, canonical(event))
             value.completionEvent = { ...event, sequence: Number(inserted.lastInsertRowid) }
@@ -2523,7 +2527,7 @@ export async function openDynamicTaskStore({ dbPath, instanceId, initialize = fa
           const reuseConversations=routerLedger.endChangedReuse(value.result.task)
           if(reuseConversations.length)value.result.reuseConversations=reuseConversations
         }
-        if(['task.wait','task.revise','task.reopen','task.control','task.supplement'].includes(kind)&&routerLedger.taskScope(value.result.task)&&!args.webTaskInput)routerLedger.taskEvent({id:`task-changed:${id}`,kind:kind==='task.wait'?(args.action==='blocked'?'task.blocked':'task.waiting'):'task.changed',taskId:value.result.task.taskId,commandId:id,...kind==='task.wait'&&args.action==='blocked'?{result:clone(value.result.task.lastDecision),...(args.resultSource?{resultSource:args.resultSource}:{})}:{}})
+        if(['task.wait','task.revise','task.reopen','task.control','task.supplement'].includes(kind)&&routerLedger.taskScope(value.result.task)&&!args.webTaskInput)routerLedger.taskEvent({id:`task-changed:${id}`,kind:kind==='task.wait'?(args.action==='blocked'?'task.blocked':'task.waiting'):'task.changed',taskId:value.result.task.taskId,commandId:id,...kind==='task.wait'&&args.action==='blocked'?{result:clone(value.result.task.lastDecision),...(args.resultSource?{resultSource:args.resultSource}:{}),...scheduleOccurrences.length?{scheduleOccurrences}:{}}:{}})
         if(reassessStart) {
           // 未授许可的父件等待可按原 ID 重评估；保留热/冷收据序号，授过许可后永不重发。
           const table=db.prepare('SELECT 1 FROM dynamic_archived_receipts WHERE id=?').get(id)?'dynamic_archived_receipts':'dynamic_receipts'
