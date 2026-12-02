@@ -71,7 +71,7 @@ for(const action of ['complete','detailed','scoped-recovery','end-to-end-recover
    assert.match(prompt,/用可观察的结果说明怎样算完成，不另设交付物或验收门槛/u)
    assert.match(prompt,/已核实的对象、最小可执行动作和验收方法/u)
    assert.match(prompt,/已启动的必要验证等 Work 带回终态再作结单/u)
-   assert.match(prompt,/群聊短答默认不超过五行，只放结论和下一步/u)
+   assert.match(prompt,/群聊普通答复只写结论和下一步，默认不超过五行/u)
    assert.match(prompt,/不为缩短消息自动创建或发布 Issue/u)
    assert.match(prompt,/只读就说源码或方案证明的结论，不例行附上未跑的/u)
    assert.doesNotMatch(prompt,/复杂问题把关键依据说透|有帮助的依据不要省/u)

@@ -450,15 +450,32 @@ for(const oversized of [false,true])test(oversized?'oversized cross-channel file
 })
 
 
+test('Router same-group coordination uses collaboration guidance without changing ordinary reply guidance',{timeout:nativeTestTimeout(25000)},async t=>{
+ const text='发布前需要复核测试日志，目前缺回归日志。请在 12 月 2 日 17:00 前回复：能否把日志发到这里？如果还没拿到，请告诉我预计何时能发。'
+ const h=await residentRouterHost(t,body=>{
+  const event=requestEnvelope(body,'Router 请求：')?.events[0],last=lastCall(body)
+  if(!event||last==='resident_router_settle')return {text:'Done'}
+  const systemText=requestText({messages:body.messages.filter(message=>message.role==='system')}).join('\n')
+  assert.match(systemText,/群聊普通答复只写结论和下一步/)
+  assert.match(systemText,/在原群回复请人协助[^\n]+不受普通答复只写结论和下一步的限制[^\n]+在什么时间前反馈、确认或提供什么/)
+  if(last==='resident_router_reply')return settle(event,'handled-inline')
+  return call('resident_router_reply',{operationId:'coordinate-in-origin',sourceId:event.sourceId,messageVersion:event.messageVersion,text})
+ },{config:{globalRouter:true},strictModelDecisions:true})
+ const input=channelMessage('coordinate-in-origin',{text:'发布前需要复核测试日志，缺回归日志。请在本群帮忙问，请能提供日志的人在 12 月 2 日 17:00 前回复。'})
+ await h.receive(input);await h.service.whenIdle()
+ assert.deepEqual(h.sent.map(row=>[row.conversationId,row.text]),[[input.conversationId,text]])
+})
+
 for(const type of ['chat','chat-room'])test('blocked Work reports internally and Router notifies a directory '+type,{timeout:nativeTestTimeout(40000)},async t=>{
- const assistantName='协助方',targetId='directory-target',targetConversation='unsubscribed-target',text='请在明天前提供测试日志。'
+ const assistantName='协助方',targetId='directory-target',targetConversation='unsubscribed-target',text='发布前需要复核测试日志，目前缺回归日志。请在 12 月 3 日 17:00 前回复：能否补发回归日志？'
  const sends=[],searches=[],resolutions=[]
  let taskEvent
  const h=await residentRouterHost(t,body=>{
   const names=requestTools(body),last=lastCall(body)
   if(names.includes('task_result')){
    assert.ok(!names.includes('resident_channel_search')&&!names.includes('resident_channel_send'))
-   return last==='task_result'?{text:'Reported internally'}:call('task_result',{decision:{action:'blocked',summary:'缺测试日志。',evidence:['项目分工表指向协助方。'],limitations:[text]}})
+   assert.doesNotMatch(requestText({messages:body.messages.filter(message=>message.role==='system')}).join('\n'),/对方能访问的背景、现状或任务链接/)
+   return last==='task_result'?{text:'Reported internally'}:call('task_result',{decision:{action:'blocked',summary:'缺测试日志。',evidence:['项目分工表指向协助方。'],limitations:['缺回归日志。']}})
   }
   const event=requestEnvelope(body,'Router 请求：')?.events[0]
   if(!event||last==='resident_router_settle')return {text:'Done'}
@@ -470,6 +487,8 @@ for(const type of ['chat','chat-room'])test('blocked Work reports internally and
   if(event.taskEvent?.result?.action!=='blocked')return settle(event)
   const systemText=requestText({messages:body.messages.filter(message=>message.role==='system')}).join('\n')
   assert.match(systemText,/确需外部协助时[^\n]+resident_channel_search[^\n]+resident_channel_send/)
+  assert.match(systemText,/任务背景和当前进展或卡点[^\n]+不限制句数[^\n]+明确写对方要在什么时间前反馈、确认或提供什么[^\n]+没有时按紧急程度和后续安排提出合理的回复时间[^\n]+回复时限和任务完成时间是两回事/)
+  assert.match(systemText,/对方能访问的背景、现状或任务链接[^\n]+随正文附上[^\n]+在对方能看到的渠道记录、当前上下文中已有的信息不重复/)
   taskEvent=event
   if(last==='resident_channel_send'){
    sends.push(lastResult(body))
@@ -491,7 +510,7 @@ for(const type of ['chat','chat-room'])test('blocked Work reports internally and
   canSend:()=>true,
  })
  if(type==='chat-room')await h.host.ctx.channels.registerConversation(channelMessage('alias',{conversationId:targetConversation,conversationName:assistantName}))
- const source=channelMessage('verify-blocker',{text:'复核测试日志。如果缺日志，请通知协助方索取，不用在这里重复发。'})
+ const source=channelMessage('verify-blocker',{text:'发布前请复核测试日志。如果缺回归日志，请通知协助方补发，并在 12 月 3 日 17:00 前回复，不用在这里重复发。'})
  await h.receive(source);await h.service.whenIdle()
  assert.ok(taskEvent,'Router received the committed blocked decision')
  assert.deepEqual(searches,[{type,query:assistantName}])
