@@ -34,8 +34,8 @@ export const sameRouterPacket=(left,right)=>isDeepStrictEqual(comparableRouterPa
 function buildRouterPacketViews(row,batch,legacyProgressIdentity=false){
     const id=`router-input:${hash([row.id,batch.map(event=>event.id),...batch.some(event=>event.reviewedPacketIds?.length)?[batch.map(event=>event.reviewedPacketIds??[])]:[]])}`
     const body={conversationId:row.id,generation:row.generation,events:batch.map(event=>{
-      // The lookup receipt can make a source read-only after admission. Business
-      // tools enforce that flag from the live ledger; it is not input identity.
+      // Old ledgers can still contain a progressOnly lookup marker. Preserve
+      // the recorded legacy identity for recovery without using it for routing.
       const {selfCheckScanOffset,...original}=operatorInput(event)
       const {progressOnly,...input}=original
       return {...legacyProgressIdentity?original:input,...event.source?{source:withoutTiming(event.source)}:{}}

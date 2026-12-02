@@ -1312,6 +1312,30 @@ test('self-check queues one catch-up for a real completion that was not reported
  assert.equal((await f.query('task.get',{taskId:'a'})).completion.commandId,event.commandId)
 })
 
+test('self-check follows the exact reviewed completion and queues one missed original reply',async t=>{
+ const f=await fixture(t,{channel:'chat-room'});await f.plan()
+ const {event}=await f.complete()
+ const scope={conversationId:f.conversationId,generation:f.generation}
+ const inbox=()=>f.query('router.inbox',scope)
+ const original=(await inbox()).find(row=>row.eventId===event.id)
+ const {reviewEventId}=(await f.command('router.assessment.request',{...scope,eventId:original.id})).result
+ const {key}=(await f.query('router.assessment-input',{conversationId:f.conversationId,eventId:reviewEventId}))
+ await f.command('router.assessment.record',{...scope,eventId:reviewEventId,key,principlesVersion:'fixture',review:{met:['Verified'],gaps:[]}})
+ await f.command('router.settle',{...scope,operationId:'review-without-reply',eventIds:[reviewEventId]})
+ await f.reopen()
+ const overdueBefore='2100-01-01T00:00:00.000Z'
+ assert.deepEqual((await f.query('router.outcome-inspection',{overdueBefore})).map(row=>row.id),['router-outcome:'+reviewEventId])
+ const now=Date.now()
+ await f.command('router.self-check.tick',{now})
+ await f.command('router.self-check.tick',{now:now+3600000})
+ const retried=(await inbox()).filter(row=>row.taskEventId===event.id)
+ assert.deepEqual(retried.map(row=>row.eventId),['self-check-outcome:'+event.id])
+ await f.command('router.settle',{...scope,operationId:'settle-catch-up',eventIds:[retried[0].id]})
+ await f.command('router.self-check.tick',{now:now+7200000})
+ assert.ok(!(await inbox()).some(row=>row.taskEventId===event.id))
+ assert.deepEqual(await f.query('notification.list'),[])
+})
+
 test('three Work sessions need current team evidence before closing, and a resolved held inspection settles',async t=>{
  const {GLOBAL_ROUTER_SESSION}=await import('../src/channels/router-identity.js')
  const {inspectionVersion}=await import('../src/tasks/inspection.js')

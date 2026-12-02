@@ -1,5 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import {DatabaseSync} from 'node:sqlite'
+import {join} from 'node:path'
 import {residentRouterHost,channelMessage,requestEnvelope,requestText,eventually} from './fixtures/resident-router-host.js'
 import {nativeTestTimeout} from './fixtures/native-lifecycle.js'
 
@@ -9,7 +11,8 @@ const lastCall=body=>body.messages.at(-1)?.role==='tool'?body.messages.findLast(
 const settle=(batch,args={})=>call('resident_router_settle',{operationId:'settle:'+batch.events.map(event=>event.id).join(','),eventIds:batch.events.map(event=>event.id),...args})
 const done=(summary,evidence=[])=>call('task_result',{decision:{action:'complete',summary,evidence,limitations:[]}})
 
-for(const mode of ['projection','same-first','same-later','transfer','cancel','restart-omitted'])test('cross-channel task reuse '+({projection:'sends isolated results to both audiences','same-first':'lets Router reply only to the original source for the same person','same-later':'lets Router reply only to the later source for the same person',transfer:'moves the pending replies when another Work takes over the report',cancel:'notifies the other request after the original Work is cancelled','restart-omitted':'preserves undecided replies across restart without repeating Work'}[mode]),{timeout:nativeTestTimeout(40000)},async t=>{
+for(const mode of ['projection','same-first','same-later','transfer','cancel','restart-omitted','review-omitted'])test('cross-channel task reuse '+({projection:'sends isolated results to both audiences','same-first':'lets Router reply only to the original source for the same person','same-later':'lets Router reply only to the later source for the same person',transfer:'moves the pending replies when another Work takes over the report',cancel:'notifies the other request after the original Work is cancelled','restart-omitted':'preserves undecided replies across restart without repeating Work','review-omitted':'recovers a pending audience after explicit review without repeating the original reply'}[mode]),{timeout:nativeTestTimeout(40000)},async t=>{
+  const reviewed=mode==='review-omitted', catchUp=reviewed||mode==='restart-omitted'
   const same=mode.startsWith('same-'),sendA=mode!=='cancel'&&mode!=='same-later',sendB=mode!=='same-first'
   const key='status panel: staging / current / public service availability'
   const privateSource='A-ONLY-source-marker'
@@ -20,6 +23,8 @@ for(const mode of ['projection','same-first','same-later','transfer','cancel','r
   const aStarted=new Promise(resolve=>{startA=resolve}),aFinish=new Promise(resolve=>{finishA=resolve})
   t.after(finishA)
   const h=await residentRouterHost(t,async body=>{
+    if(reviewed&&requestText(body).join('\n').includes('NIGHT_ROUTER_OUTCOME_REVIEW'))
+      return {text:'{"met":["Public service checked"],"gaps":[]}'}
     const input=requestEnvelope(body,'Router 请求：'),last=lastCall(body)
     if(!input){
       const work=taskInput(body)
@@ -43,12 +48,19 @@ for(const mode of ['projection','same-first','same-later','transfer','cancel','r
       if(work.task.taskId===finalId)return done('Public service available',[privateEvidence])
       return done('Distinct production probe finished')
     }
+    if(last==='resident_task_outcome_review')return {text:'Review requested'}
     if(last==='resident_router_settle')return {text:'Router settled'}
     const reuse=input.events.find(row=>row.kind==='router.reuse.result')
     if(reuse){
       requestsB.push(requestText(body).join('\n'))
       assert.ok(!reuse.taskId&&!reuse.taskEvent&&!reuse.taskEventId)
       if(last==='resident_task_reuse_reply')return settle(input)
+      if(mode==='cancel'){
+        const state=requestText(body).flatMap(text=>text.split('\n')).filter(line=>line.startsWith('[{')).map(line=>{try{return JSON.parse(line)}catch{return []}}).flat().find(row=>row.eventId===reuse.id)
+        assert.equal(state?.change,'cancelled')
+        assert.equal(state?.text,undefined)
+        return call('resident_task_reuse_reply',{eventId:reuse.id,text:'排查已停止，本渠道没有可共享的结论。'})
+      }
       return call('resident_task_reuse_reply',{eventId:reuse.id})
     }
     const source=input.events.find(event=>event.kind==='source.message')?.source
@@ -88,15 +100,17 @@ for(const mode of ['projection','same-first','same-later','transfer','cancel','r
     }
     const outcome=input.events.find(event=>event.kind==='task.completed')
     if(outcome?.taskId===finalId){
+      if(reviewed&&!omitted&&!outcome.outcomeAssessment)return call('resident_task_outcome_review',{eventId:outcome.id})
       const state=requestText(body).flatMap(x=>x.split('\n')).find(line=>line.startsWith('{"asOf":')&&line.includes('taskOutcomeReplies'))
       const view=JSON.parse(state),choice=view.reusableOutcomes.find(x=>x.eventId===outcome.id)
       assert.equal(choice.audiences.length,1)
       assert.equal(choice.original.actorId===choice.audiences[0].actorId,same)
-      if(sendA&&!answered.has(outcome.id)){
-        answered.add(outcome.id)
+      const originalReplyKey=reviewed?outcome.taskEventId:outcome.id
+      if(sendA&&!answered.has(originalReplyKey)){
+        answered.add(originalReplyKey)
         return call('resident_router_reply',{...view.taskOutcomeReplies[0],replyPurpose:'task-update',text:'原渠道排查完成。'})
       }
-      if(mode==='restart-omitted'&&!omitted){omitted=true;return settle(input)}
+      if(catchUp&&!omitted){omitted=true;return settle(input)}
       return settle(input,{sharedOutcomes:[{eventId:outcome.id,replyOriginal:sendA,replies:sendB?[{audienceId:choice.audiences[0].id,text:shared}]:[],
         ...sendB?{}:{skipAudienceIds:[choice.audiences[0].id]}}]})
     }
@@ -106,7 +120,7 @@ for(const mode of ['projection','same-first','same-later','transfer','cancel','r
       return call('resident_router_reply',{...JSON.parse(state).taskOutcomeReplies[0],replyPurpose:'task-update',text:'生产环境排查完成。'})
     }
     return settle(input)
-  },{config:{globalRouter:true,maxConcurrentTasks:2},channelIds:['resident-fixture','another'],transportCapabilities:{quotedReplies:['chat-room'],standaloneMarkdown:true}})
+  },{config:{globalRouter:true,maxConcurrentTasks:2,...reviewed?{asyncOutcomeAssessment:true}:{}},channelIds:['resident-fixture','another'],transportCapabilities:{quotedReplies:['chat-room'],standaloneMarkdown:true}})
   const a=channelMessage('a',{text:'请检查测试环境公共状态页是否显示服务可用。'+privateSource,conversationName:'A-only title'})
   const b=channelMessage('b',{channelId:same?'resident-fixture':'another',conversationId:'other-room',senderId:same?'alice':'bob',text:'测试环境的公共状态页能确认服务现在可用吗？'})
   const c=channelMessage('c',{channelId:b.channelId,conversationId:b.conversationId,senderId:b.senderId,text:'请检查生产环境公共状态页是否显示服务可用。'})
@@ -139,7 +153,20 @@ for(const mode of ['projection','same-first','same-later','transfer','cancel','r
     ...(sendB?[[b.channelId,'b',mode==='cancel'?'排查已停止，本渠道没有可共享的结论。':shared]]:[]),
     [c.channelId,'c','生产环境排查完成。'],
   ]
-  if(mode==='restart-omitted'){
+  if(catchUp){
+    if(reviewed){
+      // The review runs outside the foreground Router pump. Wait for the
+      // reviewed event's durable settlement, not just the original handoff.
+      const db=new DatabaseSync(join(h.host.ctx.runtimePaths.state,'tasks.sqlite'),{readOnly:true})
+      try{
+        const pending=db.prepare(`SELECT 1 FROM dynamic_router_inbox
+          WHERE json_extract(body,'$.taskId')=? AND json_extract(body,'$.outcomeReviewRequested')=1
+          AND json_extract(body,'$.state')='consumed' AND json_extract(body,'$.reuseDecisionPending')=1
+          AND json_type(body,'$.outcomeAssessment.review')='object'`)
+        await eventually(()=>!!pending.get(finalId),'reviewed completion durably leaves B undecided')
+      }finally{db.close()}
+      await h.service.whenIdle()
+    }
     assert.equal(h.sent.filter(row=>row.replyToMessageId==='b').length,0)
     assert.equal((await h.query('task.get',{taskId:resultId})).status,'completed')
     await h.restart()
@@ -149,7 +176,7 @@ for(const mode of ['projection','same-first','same-later','transfer','cancel','r
   }
   assert.deepEqual(h.sent.map(({channelId,replyToMessageId,text})=>[channelId,replyToMessageId,text]).sort(),expected.sort())
   await h.restart();await h.service.whenIdle()
-  if(same){
+  if(same||reviewed){
     await h.service.routerSelfCheck((await h.query('router.self-check.clock')).nextAt)
     await h.service.whenIdle()
   }

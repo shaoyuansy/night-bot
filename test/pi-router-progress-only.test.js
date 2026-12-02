@@ -3,7 +3,7 @@ import test from 'node:test'
 import {channelMessage,eventually,requestEnvelope,requestText,requestTools,residentRouterHost} from './fixtures/resident-router-host.js'
 import {nativeTestTimeout} from './fixtures/native-lifecycle.js'
 
-test('live channel status check delegates to an isolated lookup and cannot supplement or conclude the existing execution',{timeout:nativeTestTimeout(45000)},async t=>{
+test('live channel status check delegates to an isolated lookup without supplementing or concluding the existing execution',{timeout:nativeTestTimeout(45000)},async t=>{
  const running=Promise.withResolvers(),release=Promise.withResolvers()
  t.after(()=>release.resolve())
  const steps=new Map(),taskId='progress-original-task',answer='The task is still running. No intermediate result has been verified.'
@@ -29,7 +29,7 @@ test('live channel status check delegates to an isolated lookup and cannot suppl
   const lookup=packet.events.find(e=>e.kind==='router.lookup.completed')?.lookupResult
   if(lookup){
    assert.equal(lookup.snapshots,undefined);assert.equal(lookup.activities,undefined)
-   assert.doesNotMatch(texts.filter(text=>text.includes('Host 当前账本投影')).join(' '),/"taskIndex":/u)
+   assert.match(texts.join(' '),/回执不是新交办，也不限制原提问/u)
    if(step===0)return {tool:'resident_router_reply',args:{sourceId:lookup.sourceId,messageVersion:lookup.messageVersion,operationId:'status-answer',text:lookup.summary,replyPurpose:'task-update'}}
    if(step===1)return settle()
    return {text:'Result delivered.'}
@@ -47,12 +47,8 @@ test('live channel status check delegates to an isolated lookup and cannot suppl
    }
    if(step===2){
     lookupId=JSON.parse(body.messages.at(-1).content).lookupId
-    // Deliberately simulate the former routing error after the query was admitted
-    // read-only, to verify rejection below at the real tool/Host boundary.
-    const task=await h.query('task.get',{taskId})
-    return {tool:'resident_task_action',args:{...source,operationId:'incorrect-supplement',kind:'supplement',taskId,expectedRequirementRevision:task.requirementRevision,expectedControlRevision:task.controlRevision,handoff:'Report the status back to the channel.'}}
+    return settle([{eventId:event.id,outcome:'async-query',lookupId,sourceQuote:event.source.text,reason:'Delegated read-only status query'}])
    }
-   if(step===3)return settle([{eventId:event.id,outcome:'async-query',lookupId,sourceQuote:event.source.text,reason:'Delegated read-only status query'}])
    return {text:'Status question settled.'}
   }
   if(step<2)return settle()
@@ -73,15 +69,7 @@ test('live channel status check delegates to an isolated lookup and cannot suppl
   assert.equal(lookupCalls,1)
   assert.match(progressPrompt,/明确要求执行、requiresFullRead=false/u)
   assert.equal(h.results.some(row=>row.name==='resident_task_query'),false)
-  const error=h.results.find(row=>row.name==='resident_task_action')
-  assert.equal(error.result.isError,true)
-  assert.match(JSON.stringify(error.result),/ROUTER_PROGRESS_SOURCE_READ_ONLY/u)
-  const currentSource=(await h.query('source.list')).find(row=>row.messageId==='ask')
-  const conversation=await h.query('router.get',{conversationId:currentSource.groupId})
-  await assert.rejects(h.store.command({id:'attempt-bypass-progress-guard',kind:'router.task-action',args:{
-    conversationId:currentSource.groupId,generation:conversation.generation,operationId:'attempt-bypass-progress-guard',kind:'task.supplement',
-    sourceId:currentSource.sourceId,messageVersion:currentSource.version,handoff:'Report status.',action:{taskId,expectedRequirementRevision:before.requirementRevision,expectedControlRevision:before.controlRevision},
-  }}),{code:'ROUTER_PROGRESS_SOURCE_READ_ONLY'})
+  assert.equal(h.results.some(row=>row.name==='resident_task_action'),false)
   const after=await h.query('task.get',{taskId})
   assert.deepEqual(after,before,'a progress question adds no requirement, wake, revision, or completion')
   assert.equal(executionCalls,1)

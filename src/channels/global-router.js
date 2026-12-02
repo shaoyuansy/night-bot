@@ -339,7 +339,7 @@ export function openGlobalRouterLifecycle({ctx,store,root,models,setupBusiness,o
   }
 
   async function reconcileAssessedOutcome(row,event){
-    if(!outcomeAssessment||!event.outcomeAssessment)return false
+    if(!outcomeAssessment)return false
     const effectId=event.assessmentNotificationId??event.assessmentActionReceipt
     if(!effectId)return false
     // The committed outbox or task action is enough to settle the exact item.
@@ -350,8 +350,9 @@ export function openGlobalRouterLifecycle({ctx,store,root,models,setupBusiness,o
   }
 
   async function recoverAssessedOutcome(row,event,packetId){
-    if(!outcomeAssessment||!event.outcomeAssessment)return false
+    if(!outcomeAssessment)return false
     if(await reconcileAssessedOutcome(row,event))return true
+    if(!event.outcomeAssessment)return false
     return outcomeAssessment.retryStalePacket(row.id,row.generation,GLOBAL_ROUTER_SESSION,event,packetId)
   }
 

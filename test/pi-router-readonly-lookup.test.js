@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import {createHash} from 'node:crypto'
 import {appendFile,readFile,writeFile} from 'node:fs/promises'
 import {join} from 'node:path'
+import {DatabaseSync} from 'node:sqlite'
 import {decodePiJournal,piJournalFilename} from '../src/runtime/pi-journal.js'
 import {residentRouterHost,channelMessage,requestEnvelope,requestTools,requestText,eventually} from './fixtures/resident-router-host.js'
 import {nativeTestTimeout} from './fixtures/native-lifecycle.js'
@@ -316,7 +317,7 @@ for(const legacy of [false,true])test(legacy
  const router=await eventually(async()=>{const row=await h.query('router.get',{conversationId});return row?.timeoutContinuation&&row},'Router defers its timed-out input')
  const events=()=>h.query('router.batch-events',{conversationId,eventIds:[source.id,completedId]})
  const waiting=await events()
- assert.deepEqual(waiting.map(e=>e.state),['pending','pending']);assert.equal(waiting[0].progressOnly,true)
+ assert.deepEqual(waiting.map(e=>e.state),['pending','pending']);assert.equal(waiting[0].progressOnly,undefined)
  assert.equal(timeouts,2)
  await h.service.whenIdle().catch(error=>{assert.equal(error.code,'ROUTER_BATCH_UNSETTLED')})
  const {packetId,failedEntryId}=router.timeoutContinuation
@@ -326,9 +327,12 @@ for(const legacy of [false,true])test(legacy
   assert.equal(waiting[0].triageReply,undefined)
   // Former compact-packet identity, when the ledger flag was already present
   // at enqueue. Only the durable admission and Pi envelope encoding differs.
-  legacyIdentity=hash(JSON.stringify({conversationId,generation:router.generation,events:[{...waiting[0],source:originalSource}]}))
+  legacyIdentity=hash(JSON.stringify({conversationId,generation:router.generation,events:[{...Object.fromEntries(Object.entries(waiting[0]).filter(([k])=>k!=='source'&&k!=='triageReply'&&k!=='taskEvent')),progressOnly:true,source:originalSource}]}))
   const file=join(h.host.ctx.runtimePaths.state,'sessions',piJournalFilename(router.activeSessionId))
+  const dbPath=join(h.host.ctx.runtimePaths.state,'tasks.sqlite')
   await h.close();await h.host.close()
+  const db=new DatabaseSync(dbPath)
+  try{db.prepare("UPDATE dynamic_router_inbox SET body=json_set(body,'$.progressOnly',json('true')) WHERE id=?").run(source.id)}finally{db.close()}
   await installLegacyLookupCheckpoint(file,router.activeSessionId,packetId,legacyIdentity)
   await h.restart()
  }else{

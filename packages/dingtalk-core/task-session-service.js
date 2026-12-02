@@ -264,7 +264,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
     const settledEvents=kind==='router.settle'?await query('router.inbox',{conversationId:args.conversationId,eventIds:args.eventIds}):[]
     const commandId=id??`${kind}:${randomUUID()}`
     const persist = values => {if(targetCommandKinds.has(kind))ctx.get('channels').assertGroupTarget(targetGroup);return store.command({id:commandId,kind,args:clean(values)})}
-    const commit = () => args.assessmentRef?withRouterPrinciplesVersion(ctx.get('runtimePaths'),version=>{
+    const commit = () => args.assessmentRef&&!args.assessmentRef.advisory?withRouterPrinciplesVersion(ctx.get('runtimePaths'),version=>{
       if(kind==='router.settle')return persist({...args,livePrinciplesVersion:version})
       if(version!==args.assessmentRef.principlesVersion)fail('ROUTER_OUTCOME_ASSESSMENT_STALE')
       return persist(args)

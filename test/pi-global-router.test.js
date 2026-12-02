@@ -1543,14 +1543,14 @@ test('a silent original outcome preserves independent cross-channel reply candid
    return {text,view:JSON.parse(text.split('\n').find(line=>line.startsWith('{')))}
  }
  const {text,view}=await read()
- assert.equal(view.assessedOutcome.action,'silent')
  assert.equal(view.taskOutcomeReplies,undefined)
- assert.deepEqual(view.reusableOutcomes,[{eventId:event.id,original:{conversationId:'room',actorId:'alice'},audiences:[audience]}])
- assert.match(text,/原提问填 replyOriginal=false/)
+ const expected=[{eventId:event.id,original:{conversationId:'room',actorId:'alice'},audiences:[audience]}]
+ assert.deepEqual(view.reusableOutcomes,expected)
  for(const action of ['continue','delegate','wait','unavailable']){
    event.outcomeAssessment.decision={action}
-   assert.equal((await read()).view.reusableOutcomes,undefined)
+   assert.deepEqual((await read()).view.reusableOutcomes,expected)
  }
+
 })
 
 test('mixed self-check receipts expose only their own review transitions',async()=>{

@@ -115,7 +115,7 @@ test('missing, ambiguous and quote-only destinations never send or fall back to 
 
 for(const transportState of ['ready','busy','disconnected','revised','crash-after-freeze'])test('Work result uses the authorized group outbox when transport is '+transportState, {timeout:nativeTestTimeout(40000)},async t=>{
   const frozen=Promise.withResolvers(),release=Promise.withResolvers();t.after(()=>release.resolve())
-  let workRuns=0,completed,notificationId,verifiedReceiptGate=false,available=transportState==='ready'
+  let workRuns=0,completed,notificationId,available=transportState==='ready'
   const h=await residentRouterHost(t,body=>{
     const tools=requestTools(body),last=lastCall(body)
     const prompt=requestText(body).join('\n')
@@ -130,17 +130,13 @@ for(const transportState of ['ready','busy','disconnected','revised','crash-afte
     const event=requestEnvelope(body,'Router 请求：')?.events[0]
     if(!event)return {text:'Done'}
     if(event.kind==='task.completed'){
-      if(last==='resident_router_settle'){
-        if(!/ROUTER_OUTCOME_REPLY_REQUIRED/.test(body.messages.at(-1).content))return {text:'Done'}
-        verifiedReceiptGate=true
-        return send(event,'示例＆验证进度…',workRuns>1?'已按新要求复核。':'导出功能正常。')
-      }
+      if(last==='resident_router_settle')return {text:'Done'}
       if(last==='resident_channel_send'){
         completed=event
         notificationId=lastResult(body).notification.id
         return settle(event)
       }
-      return settle(event)
+      return send(event,'示例＆验证进度…',workRuns>1?'已按新要求复核。':'导出功能正常。')
     }
     if(last==='resident_router_settle')return {text:'Done'}
     if(event.kind==='source.message'&&last!=='resident_task_plan')return call('resident_task_plan',{
@@ -178,7 +174,6 @@ for(const transportState of ['ready','busy','disconnected','revised','crash-afte
   await eventually(()=>notificationId,'Router freezes Work result for the target')
   await h.service.whenIdle()
   assert.equal(workRuns,1)
-  assert.equal(verifiedReceiptGate,true)
   if(transportState!=='ready'){
     assert.equal(h.sent.length,0)
     const [pending]=await h.query('notification.list')
@@ -292,11 +287,6 @@ for(const variant of ['origin','renamed-group','attachments','delayed-file','sil
       return {text:JSON.stringify(peer.status==='active'?{met:[],gaps:[{item:'复核尚在进行',nextStep:''}]}
         :{met:[peer.result.summary],gaps:[]})}
     }
-    if(prompt.includes('NIGHT_ROUTER_OUTCOME_DECIDE')){
-      const input=JSON.parse(body.messages.at(-1).content)
-      if(delayed&&input.unsentReply)assert.equal(input.unsentReply.textAlreadyDelivered,true)
-      return {text:JSON.stringify(input.review.gaps.length?{action:'wait'}:silent&&input.unsentReply?{action:'silent'}:{action:'reply',text:input.review.met[0]})}
-    }
     if(tools.includes('task_result')){
       if(last==='task_result')return {text:'Work done'}
       const peer=prompt.includes('Independent export verification.')
@@ -314,16 +304,18 @@ for(const variant of ['origin','renamed-group','attachments','delayed-file','sil
         {taskId:'report-export',title:'Report',objective:'Summarize export result',requirements:[],handoff:'Summarize export result.',workRole:'general',reportsFinal:true}
       ],dependencies:[]})
     }
+    if(last==='resident_task_outcome_review')return {text:'Review accepted'}
+    if(event.kind==='task.completed'&&!event.suppressChannelOutcome&&!event.outcomeAssessment)return call('resident_task_outcome_review',{eventId:event.id})
     if(event.outcomeAssessment){
-      if(['resident_router_reply','resident_channel_send'].includes(last))return settle(event)
+      if(['resident_router_reply','resident_channel_send'].includes(last)&&!String(body.messages.at(-1).content).includes('ROUTER_OUTCOME_ASSESSMENT_STALE'))return settle(event)
       if(event.replaceUnsentReply)replacementId=event.id
-      if(event.outcomeAssessment.decision.action==='silent')return settle(event)
+      if(silent&&event.replaceUnsentReply)return settle(event)
       if(event.replaceUnsentReply)assert.deepEqual(event.replaceUnsentReply,cross?{destinationName:'示例＆验证进度…',tool:'resident_channel_send'}:{tool:'resident_router_reply',...delayed?{textAlreadyDelivered:true}:{}})
-      if(cross)return send(event,'示例＆验证进度…',event.outcomeAssessment.decision.text)
+      if(cross)return send(event,'示例＆验证进度…',event.outcomeAssessment.review.met[0]??'复核后发现导出有问题。')
       const withFile=files&&!(delayed&&event.replaceUnsentReply)
       const task=withFile?await h.query('task.get',{taskId:event.taskId}):null
       return call('resident_router_reply',{operationId:'report-export',sourceId:original.sourceId,messageVersion:original.messageVersion,
-        text:event.outcomeAssessment.decision.text,...withFile?{completionEventId:event.taskEventId,taskDelivery:{
+        text:event.outcomeAssessment.review.met[0]??'复核后发现导出有问题。',...withFile?{completionEventId:event.taskEventId,taskDelivery:{
           taskId:event.taskId,requirementRevision:task.requirementRevision,artifactIds:task.completion.result.artifactFiles.map(file=>file.artifact.artifactId)
         }}:{outcomeEventId:event.taskEventId}})
     }
