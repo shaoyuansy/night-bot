@@ -138,3 +138,70 @@ test('related investigation starts independently; explicit replacement alone cha
  await eventually(async()=> (await h.query('task.get',{taskId:originalId}))?.status==='completed','revised task continues in the same original session',t.signal)
  assert.equal(originalTurns,2)
 })
+
+test('unlinked continuation can find and reopen the original Work, while independent work on the same project dispatches directly',{timeout:nativeTestTimeout(60000)},async t=>{
+ const originalId='atlas-release',newId='atlas-accessibility',project='https://example.invalid/projects/7'
+ const steps=new Map(),work=[]
+ let h
+ h=await residentRouterHost(t,body=>{
+  const names=requestTools(body),texts=requestText(body)
+  if(names.includes('task_result')){
+   const input=texts.map(text=>{try{return JSON.parse(text)}catch{return null}}).findLast(row=>row?.task)
+   work.push(input.task.taskId)
+   return {tool:'task_result',args:{decision:{action:'complete',summary:'Fixture work recorded.',evidence:['Fixture result'],limitations:[]}}}
+  }
+  if(!names.includes('resident_router_settle'))return {text:'No action'}
+  const packet=requestEnvelope(body,'Router 请求：'),event=packet.events.find(row=>row.source),key=event?.source.messageId??packet.events[0].id
+  const step=steps.get(key)??0;steps.set(key,step+1)
+  const binding={sourceId:event?.sourceId,messageVersion:event?.messageVersion}
+  const settle=(extra={})=>({tool:'resident_router_settle',args:{operationId:'settle-'+key,eventIds:packet.events.map(row=>row.id),...extra}})
+  const plan=(taskId,objective)=>({tool:'resident_task_plan',args:{...binding,operationId:'plan-'+key,tasks:[{taskId,title:objective,objective,handoff:objective,requirements:[]}],dependencies:[]}})
+  if(body.messages.at(-1)?.role==='tool'&&body.messages.findLast(row=>row.role==='assistant')?.tool_calls?.at(-1)?.function?.name==='resident_router_settle')return {text:'Settled.'}
+  if(key==='original'&&step===0)return plan(originalId,'推进 Atlas 对接验收和发版准备。')
+  if(key==='project')return settle({noTaskDispositions:[{eventId:event.id,sourceQuote:project,outcome:'context-only',reason:'Only a project reference'}]})
+  if(key==='continue'){
+   if(step===0){
+    const context=JSON.parse(texts.flatMap(text=>text.split('\n')).find(line=>line.startsWith('{"asOf":')&&line.includes('"taskMatches"')))
+    assert.deepEqual(context.taskMatches,[{...binding,status:'unmatched',taskIds:[]}])
+    assert.match(texts.join('\n'),/unmatched 只表示没有精确来源绑定，不表示没有原任务/u)
+    assert.match(texts.join('\n'),/像接续已有工作.*resident_task_lookup_context/u)
+    return {tool:'resident_task_lookup_context',args:{kind:'search',keywords:['Atlas 对接验收','发版准备']}}
+   }
+   const result=JSON.parse(body.messages.at(-1).content)
+   if(step===1){
+    assert.deepEqual(result.tasks.map(task=>task.taskId),[originalId])
+    return {tool:'resident_task_query',args:{taskId:result.tasks[0].taskId,detail:'handoff'}}
+   }
+   if(step===2){
+    const task=result.task
+    assert.equal(task.taskId,originalId);assert.match(task.objective,/发版准备/u)
+    return {tool:'resident_task_action',args:{...binding,operationId:'reopen-atlas',kind:'reopen',sameGoal:true,taskId:task.taskId,
+     expectedRequirementRevision:task.requirementRevision,expectedControlRevision:task.controlRevision,handoff:'继续推进 Atlas 对接验证和发版准备。'}}
+   }
+  }
+  if(key==='independent'&&step===0){
+   assert.match(texts.join('\n'),/明确是新交办.*首个模型请求直接提交resident_task_plan/u)
+   return plan(newId,'单独检查 Atlas 登录页的键盘可访问性。')
+  }
+  return settle()
+ },{strictModelDecisions:true})
+ const receive=(id,text,extra)=>h.receive(channelMessage(id,{text,...extra}))
+ await receive('original','推进 Atlas 对接验收和发版准备。');await h.service.whenIdle()
+ const original=await h.query('task.get',{taskId:originalId})
+ assert.equal(original.status,'completed')
+ await receive('project',project);await h.service.whenIdle()
+ const quote={quotedMessage:{messageId:'project',senderId:'alice',text:project}}
+ const beforeContinue=h.results.length
+ await receive('continue','推进到完成对接验证，完成发布准备。',quote);await h.service.whenIdle()
+ const later=await h.query('task.get',{taskId:originalId})
+ assert.equal(later.status,'completed');assert.ok(later.runSequence>original.runSequence)
+ assert.equal(later.sessionId,original.sessionId);assert.equal(later.objective,original.objective)
+ assert.deepEqual(h.results.slice(beforeContinue).map(row=>row.name).filter(name=>['resident_task_lookup_context','resident_task_query','resident_task_action','resident_task_plan'].includes(name)),['resident_task_lookup_context','resident_task_query','resident_task_action'])
+ assert.deepEqual((await h.query('task.list')).map(task=>task.taskId),[originalId])
+ const beforeNew=h.results.length
+ await receive('independent','另外单独检查 Atlas 登录页的键盘可访问性。',quote);await h.service.whenIdle()
+ assert.equal(h.results[beforeNew].name,'resident_task_plan')
+ assert.equal((await h.query('task.get',{taskId:newId})).status,'completed')
+ assert.deepEqual(await h.query('task.get',{taskId:originalId}),later)
+ assert.deepEqual(work,[originalId,originalId,newId])
+})
