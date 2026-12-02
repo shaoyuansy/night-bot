@@ -127,6 +127,8 @@ kubectl --kubeconfig $kube -n $ns exec deployment/night-bot -c night-bot -- dws 
 
 若普通 Router 批次只写入 `enqueued`，按同会话对照前一轮执行 trace 的 `resources-before-run`、`resources-turn-end` 和 `skills`，并用 `/state/recovery-issues` 核对当前失败。开轮或轮末资源刷新失败会中止该轮；下一待接纳批次按原失败阶段重新校验并加载资源。技能授权仍在变化时，普通批次同样沿用持久退避。以原事件 `consumed` 及必要的实际送达回执验收，不能把重复入队、局部空闲或模型调用当成完成。无需手工补发、修改账本或跳过权限校验。
 
+共享知识库读取报 `SHARED_SOURCE_STALE` 时，先核对已提交的工具回执、任务的 Router 会话绑定和消息版本，再判断是否有文件问题。不回填任务群字段，不为修复这个错误重新上传资料。见[共享知识库](../SHARED-RESOURCES.md#发起浏览与更新)。
+
 升级后核对旧 `wait` / `blocked` 的任务状态：只有成功提交了原 Pi 结果、原轮输入已确认且真实排空的普通轮次才补记「已完成」。原结论、会话、投递及回执保留，不补发、不解锁依赖。缺证据的任务不要通过 SQL 补写完成；回退镜像不撤销已验证并提交的历史结清。见[任务生命周期](../SINGLE-TASK.md#排查和补问)。
 
 若原前置完成事件已消费、当前依赖仍在 `wait`，在运行中的目标 Pod 内使用[原依赖结果复查命令](windows-local-runtime.md#原依赖结果的精确复查)。先只读核对原来源版本、目标任务和待复查数量；提交后确认原 Router 的评估、原任务终态和所需的渠道回执。不另起 Host、不对外暴露操作者端点、不复制凭据或补发原交办。

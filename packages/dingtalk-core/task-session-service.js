@@ -542,8 +542,9 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
     const origin=task.currentInput?.sourceId?task.currentInput:handoff
     const sourceId=origin?.sourceId??task.metadata?.authorizationSourceId??(task.sourceRefs.length===1?task.sourceRefs[0]:undefined)
     if(!task.sourceRefs.includes(sourceId))fail('SHARED_FORBIDDEN')
-    const source=await sharedCurrentSource(sourceId,task.groupId??'task:'+task.taskId,task.ownerActorId,origin?.messageVersion)
-    const principal={actorId:source.actorId,conversationId:task.groupId??'local-task'},attribution=sharedAttribution(source,task)
+    const scope=await workScope(task)
+    const source=await sharedCurrentSource(sourceId,scope??'task:'+task.taskId,task.ownerActorId,origin?.messageVersion)
+    const principal={actorId:source.actorId,conversationId:scope??'local-task'},attribution=sharedAttribution(source,task)
     const guard=async()=>{
       signal.throwIfAborted()
       if(!await currentTask(binding))fail('SHARED_SOURCE_STALE')
@@ -585,8 +586,11 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
     if(path!==undefined&&!['publish','update'].includes(request.action))fail('SHARED_INVALID')
     let inputFile
     if(path!==undefined){
+      const taskRelative=maintaining&&args.pathBase==='task'
+      if(taskRelative&&(!path.startsWith('work/')||path.includes('\\')))fail('SHARED_FILE_INVALID')
+      const workPath=taskRelative?path.slice('work/'.length):path
       let file
-      try{file=await openTaskWorkFile(await taskWorkspace(root,task.taskId,task),path,signal)}
+      try{file=await openTaskWorkFile(await taskWorkspace(root,task.taskId,task),workPath,signal)}
       catch(error){
         if(error?.code==='ENOENT')fail('SHARED_FILE_NOT_FOUND')
         if(String(error?.code).startsWith('TASK_ARTIFACT_'))fail('SHARED_FILE_INVALID')
