@@ -33,7 +33,7 @@ const reportedPath='work/report.md', importName='合成资料归档'
 const cleanupHash=createHash('sha256').update(contents).digest('hex')
 const cleanupPath=reportedPath, neighborPath='work/keep.md'
 const cleanupCommand=`set -eu; digest=$(sha256sum -- '${cleanupPath}'); test "\${digest%% *}" = '${cleanupHash}'; rm -- '${cleanupPath}'; test ! -e '${cleanupPath}'`
-async function attachmentFixture(t,files=['chat-room'],holdCompletion=false,maxAttachmentSendBytes,mixed=false){
+async function attachmentFixture(t,files=['chat-room'],holdCompletion=false,maxAttachmentSendBytes,mixed=false,globalRouter=false){
  let h,phase='open'
  const setPhase=value=>{phase=value}
  t.after(()=>{if(phase!=='verified')t.diagnostic('Last attachment test phase: '+phase)})
@@ -106,13 +106,32 @@ async function attachmentFixture(t,files=['chat-room'],holdCompletion=false,maxA
    return call('resident_router_shared_import',{sourceId:event.sourceId,messageVersion:event.messageVersion,sourceQuote:event.source.text,
      taskId:task.taskId,requirementRevision:task.requirementRevision+Number(event.source.messageId==='import-stale'),path:event.source.messageId==='import-unreported'?'work/../materials/source.md':reportedPath,name:importName})
   }
-  if(['send-existing','send-reported','send-bound-account','send-other-room','send-other-author'].includes(event?.source.messageId)){
-   const fromReported=event.source.messageId!=='send-existing'
-   if(result(body,'resident_router_reply'))return call('resident_router_settle',{operationId:'settle-'+event.source.messageId,eventIds:packet.events.map(row=>row.id),
-    noTaskDispositions:[{eventId:event.id,outcome:event.source.messageId.startsWith('send-other-')?'context-only':'handled-inline',reason:'Request checked through Router.',sourceQuote:event.source.text}]})
-   const task=await h.query('task.get',{taskId:fromReported?'task-reported':'task-private'})
-   return call('resident_router_reply',{operationId:event.source.messageId,sourceId:event.sourceId,messageVersion:event.messageVersion,...fromReported?{completionEventId:'irrelevant-historical-event'}:{},text:'原文件见附件。',replyPurpose:'direct-answer',
-    taskDelivery:{taskId:task.taskId,requirementRevision:task.requirementRevision,...(fromReported?{reportedFiles:[{path:reportedPath,caption:'原草稿'}]}:{artifactIds:task.completion.result.artifactFiles.map(file=>file.artifact.artifactId)})}})
+  const sendId=event?.source.messageId
+  const legacySource=['legacy-receipt-lookup','send-new-legacy-audience','send-retracted-source'].includes(sendId)
+  const historyRequest=legacySource||['send-historical','retry-historical','send-wrong-source-version'].includes(sendId)
+  const excluded=['send-other-room','send-wrong-version','send-wrong-path','send-wrong-recipient','send-wrong-source-version','send-retracted-source']
+  if(sendId==='keep-original-private')return call('resident_router_settle',{
+    operationId:'settle-'+sendId,eventIds:packet.events.map(row=>row.id),
+    noTaskDispositions:[{eventId:event.id,outcome:'context-only',reason:'Router chose not to send.',sourceQuote:event.source.text}]})
+  if(sendId==='legacy-receipt-lookup'){
+   if(result(body,'resident_reply_query'))return call('resident_router_settle',{operationId:'settle-'+sendId,eventIds:[event.id],
+    noTaskDispositions:[{eventId:event.id,outcome:'context-only',reason:'Checked prior delivery.',sourceQuote:event.source.text}]})
+   const old=(await h.query('notification.list')).find(row=>row.payload.sourceRef?.messageId==='send-legacy-file')
+   return call('resident_reply_query',{sourceId:old.payload.sourceId})
+  }
+  if(['send-existing','send-legacy-file','send-reported','send-bound-account','send-other-author','send-historical','retry-historical','send-new-legacy-audience',...excluded].includes(sendId)){
+   const fromReported=sendId!=='send-existing', task=await h.query('task.get',{taskId:fromReported?'task-reported':'task-private'})
+   if(result(body,'resident_router_reply'))return call('resident_router_settle',{operationId:'settle-'+sendId,eventIds:packet.events.map(row=>row.id),
+    noTaskDispositions:[{eventId:event.id,outcome:excluded.includes(sendId)?'context-only':'handled-inline',reason:'Request checked through Router.',sourceQuote:event.source.text}]})
+   const original=historyRequest?(await h.query('notification.list')).find(row=>row.payload.sourceRef?.messageId===(legacySource?'send-legacy-file':'send-other-author')).payload:event.source
+   const recipient=sendId==='send-wrong-recipient'?'not-a-conversation-member':['send-other-author','send-new-legacy-audience'].includes(sendId)?event.source.actorId:sendId==='send-bound-account'?task.ownerActorId:undefined
+   // Mint the ID used by a retained, source-keyed file reply via the real outbox.
+   const operationId=sendId==='send-legacy-file'?JSON.stringify(['reported-file-reply',original.sourceId,event.messageVersion])
+    :historyRequest&&!legacySource?'send-historical':sendId
+   return call('resident_router_reply',{operationId,sourceId:original.sourceId,messageVersion:(historyRequest?original.sourceVersion:event.messageVersion)+Number(sendId==='send-wrong-source-version'),
+    ...fromReported?{completionEventId:'irrelevant-historical-event'}:{},text:historyRequest&&!legacySource?'按已核实的历史消息回发原件。':'原文件见附件。',replyPurpose:'direct-answer',
+    ...recipient?{recipientActorIds:[recipient]}:{},
+    taskDelivery:{taskId:task.taskId,requirementRevision:task.requirementRevision+Number(sendId==='send-wrong-version'),...(fromReported?{reportedFiles:[{path:sendId==='send-wrong-path'?'work/../materials/other.md':reportedPath,caption:'原草稿'}]}:{artifactIds:task.completion.result.artifactFiles.map(file=>file.artifact.artifactId)})}})
   }
   if(event&&!planned.has(event.source.messageId)){
    const id='task-'+event.source.messageId
@@ -141,7 +160,7 @@ async function attachmentFixture(t,files=['chat-room'],holdCompletion=false,maxA
    }
    return store
   },
-  strictModelDecisions:true,transportCapabilities:capabilities,channelIds:['resident-fixture','other-fixture'],
+  config:{globalRouter},strictModelDecisions:true,transportCapabilities:capabilities,channelIds:['resident-fixture','other-fixture'],
   privatePeer:input=>input.channelId==='resident-fixture'&&input.conversationId==='private-room'&&input.type==='chat'&&['alice','bound-account'].includes(input.senderId)?'alice':undefined,
   canSend:row=>!(holdOldFile&&row.payload.artifact&&row.payload.sourceRef.messageId==='old')&&!(holdOldSize&&row.payload.sourceRef?.messageId==='old-size-limit'),
   async send(envelope){
@@ -298,7 +317,7 @@ test('Router sends, imports and seals an original reported by a completed task',
  for(const part of throughPeer){
   assert.notEqual(part.payload.sourceRef.actorId,original.ownerActorId)
   assert.deepEqual(part.payload.recipientActorIds,[original.ownerActorId])
-  assert.equal(part.payload.privateFileRecipientActorId,original.ownerActorId)
+  assert.equal(part.payload.privateFileRecipientActorId,undefined)
   assert.ok(part.receipt.messageId)
  }
  assert.equal(throughPeer.find(part=>part.payload.artifact).payload.artifact.sha256,sha256)
@@ -316,9 +335,9 @@ test('Router sends, imports and seals an original reported by a completed task',
  const sentBeforeRepeat=attempts.length
  await receive(channelMessage('send-reported',{type:'chat',conversationId:'private-room',text:'把刚才留的原稿发我。'}))
  assert.equal(attempts.length,sentBeforeRepeat)
- for(const id of ['send-other-room','send-other-author','import-other-room','import-stale','import-unreported']){
+ for(const id of ['send-other-room','import-other-room','import-stale','import-unreported']){
   const wrongRoom=id.endsWith('other-room')
-  await receive(channelMessage(id,{type:'chat',conversationId:wrongRoom?'unrelated-room':'private-room',...id==='send-other-author'?{senderId:'other-authenticated-actor'}:{},text:'测试无效的原文件请求。'}))
+  await receive(channelMessage(id,{type:'chat',conversationId:wrongRoom?'unrelated-room':'private-room',text:'测试无效的原文件请求。'}))
   const tool=id.startsWith('send')?'resident_router_reply':'resident_router_shared_import'
   assert.match(JSON.stringify(h.results.findLast(row=>row.name===tool)?.result),/TASK_DELIVERY_SOURCE_STALE|SHARED_REPORTED_FILE_UNAVAILABLE/)
   assert.deepEqual(await parts(id),[])
@@ -348,6 +367,74 @@ test('Router sends, imports and seals an original reported by a completed task',
  crossed.body.payload.recipientActorIds=[crossed.body.payload.sourceRef.actorId]
  wrongRecipient.digest=ledgerDigest({version:wrongRecipient.version,taskId:wrongRecipient.taskId,tables:wrongRecipient.tables})
  assert.throws(()=>validateTaskLedger(wrongRecipient),/TASK_ARCHIVE_ROW_SCOPE_INVALID/)
+ setPhase('verified')
+})
+
+test('the shared Router chooses existing file delivery for a current participant and a consumed source',{timeout:nativeTestTimeout(65000)},async t=>{
+ const {h,attempts,parts,deliver,setPhase}=await attachmentFixture(t,['chat-room'],false,undefined,false,true)
+ const message=(id,text,senderId='alice',conversationId='original-room')=>channelMessage(id,{type:'chat-room',conversationId,senderId,text})
+ async function receive(input){setPhase(input.messageId);await h.receive(input);await h.service.whenIdle()}
+ await receive(message('reported','只保存一份草稿，先不用发。'))
+ const original=await h.query('task.get',{taskId:'task-reported'})
+ assert.equal(original.groupId??null,null);assert.equal(original.metadata.routerOwned,true)
+ assert.deepEqual(original.completion.result.artifacts,[reportedPath]);assert.deepEqual(attempts,[])
+ await receive(message('keep-original-private','本条只是说明，暂不发附件。','bob'))
+ assert.deepEqual(attempts,[])
+ const rows=await deliver(message('send-other-author','我确认，请把草稿发在群里。','bob'),'delivered')
+ const current=rows.find(row=>!row.payload.artifact)
+ assert.notEqual(current.payload.sourceRef.actorId,original.ownerActorId)
+ assert.ok(!original.sourceRefs.includes(current.payload.sourceId))
+ assert.deepEqual(current.payload.recipientActorIds,[current.payload.sourceRef.actorId])
+ assert.deepEqual(attempts[0].envelope.recipientIds,['bob'])
+ assert.ok(rows.every(row=>row.receipt.messageId&&row.sendAttemptCount===1))
+ assert.equal(rows.find(row=>row.payload.artifact).payload.artifact.sha256,cleanupHash)
+ await receive(message('send-historical','按前一条确认，再回发一次。'))
+ await eventually(async()=>{const deliveries=await parts('send-other-author');return deliveries.length===4&&deliveries.every(row=>row.state==='delivered')},'file and parent for the consumed source')
+ const historyRows=(await parts('send-other-author')).filter(row=>!rows.some(old=>old.id===row.id))
+ assert.ok(historyRows.every(row=>row.receipt.messageId&&row.sendAttemptCount===1&&row.payload.sourceId===current.payload.sourceId))
+ assert.equal(historyRows.find(row=>row.payload.artifact).payload.artifact.sha256,cleanupHash)
+ assert.deepEqual(attempts.map(({kind,envelope})=>[kind,envelope.conversationId]),[['text','original-room'],['file','original-room'],['text','original-room'],['file','original-room']])
+ setPhase('restart and retry')
+ await h.restart()
+ await receive(message('retry-historical','查收据，不要重复发。'))
+ assert.equal(attempts.length,4)
+ for(const [id,code] of [['send-other-room','TASK_DELIVERY_SOURCE_STALE'],['send-wrong-version','TASK_DELIVERY_SOURCE_STALE'],['send-wrong-path','TASK_DELIVERY_ARTIFACT_NOT_REPORTED'],['send-wrong-recipient','RECIPIENT'],['send-wrong-source-version','ROUTER_SOURCE_FORBIDDEN']]){
+  await receive(message(id,'测试无法绑定到原件的请求。','bob',id==='send-other-room'?'unrelated-room':undefined))
+  assert.match(JSON.stringify(h.results.findLast(row=>row.name==='resident_router_reply')?.result),new RegExp(code,'i'))
+  assert.deepEqual(await parts(id),[])
+ }
+ assert.equal(attempts.length,4)
+ const legacyMessage=message('send-legacy-file','交付一份原件并保留旧来源键的回执。')
+ const legacy=await deliver(legacyMessage,'delivered')
+ await receive(message('legacy-receipt-lookup','核对原回执，不重复发送。'))
+ const receipt=h.results.findLast(row=>row.name==='resident_reply_query').result.value.replies
+ const oldParent=legacy.find(row=>!row.payload.artifact)
+ const oldFile=legacy.find(row=>row.payload.artifact)
+ assert.ok(receipt.some(row=>row.notificationId===oldParent.id&&row.state==='delivered'))
+ assert.deepEqual(receipt.find(row=>row.notificationId===oldFile.id).delivery.file.path,reportedPath)
+ assert.equal(attempts.length,6)
+ await receive(message('send-new-legacy-audience','引用原消息，这次请把同一份草稿发给我。','bob'))
+ await eventually(async()=>{const rows=await parts('send-legacy-file');return rows.length===4&&rows.every(row=>row.state==='delivered')},'Router made a new delivery using the legacy source')
+ assert.deepEqual(attempts.at(-2).envelope.recipientIds,['bob'])
+ await receive({...legacyMessage,messageVersion:2,text:'[消息已撤回]',platformFlags:{retracted:true,retractedBy:'alice',retractedAt:new Date().toISOString()}})
+ await receive(message('send-retracted-source','测试引用已撤回来源。'))
+ assert.match(JSON.stringify(h.results.findLast(row=>row.name==='resident_router_reply').result),/ROUTER_SOURCE_STALE/)
+ assert.equal(attempts.length,8)
+ const final=await h.query('task.get',{taskId:original.taskId})
+ assert.deepEqual([final.sessionId,final.completion],[original.sessionId,original.completion])
+ assert.equal((await h.query('task.list')).length,1)
+ setPhase('offline seal of shared Router task')
+ await h.close();await h.host.close()
+ const config={...h.config,resident:{taskSessions:{instanceId:'resident-router-fixture'}}}
+ const {destination}=await backupTask(config,original.taskId,join(h.root,'backups','shared-router-file'))
+ const sealed=await validateTaskArchive(destination)
+ assert.equal(sealed.snapshot.ledger.tables.notifications.filter(row=>row.body.payload.taskDelivery?.reportedFiles).length,8)
+ assert.ok(sealed.manifest.files.some(row=>row.path.startsWith('outputs/')&&row.sha256===cleanupHash))
+ const moved=structuredClone(sealed.snapshot.ledger)
+ moved.tables.sources.find(row=>row.id===current.payload.sourceId).body.groupId='other-conversation'
+ for(const row of moved.tables.notifications)if(row.body.payload.sourceId===current.payload.sourceId)row.body.payload.conversationId='other-conversation'
+ moved.digest=ledgerDigest({version:moved.version,taskId:moved.taskId,tables:moved.tables})
+ assert.throws(()=>validateTaskLedger(moved),/TASK_ARCHIVE_ROW_SCOPE_INVALID/)
  setPhase('verified')
 })
 

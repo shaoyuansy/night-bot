@@ -566,23 +566,20 @@ export async function openDynamicTaskStore({ dbPath, instanceId, initialize = fa
     if(task.archivedAt&&!allowArchived)fail('DYNAMIC_TASK_DELIVERY_ARCHIVED')
     const source=get('dynamic_sources',text(p.sourceId,'sourceId')),ref=record(p.sourceRef)
     const reported=selection.reportedFiles===undefined?undefined:array(selection.reportedFiles)
-    const audience=notificationAudience(p)
-    // A different author is allowed only when live transport still binds the file to the task owner.
-    const ownerRecipient=reported!==undefined&&source.actorId!==task.ownerActorId&&p.privateFileRecipientActorId!==undefined
-      &&p.privateFileRecipientActorId===task.ownerActorId&&!audience.atAll
-      &&audience.recipientActorIds?.length===1&&audience.recipientActorIds[0]===task.ownerActorId
-    const recipient=ownerRecipient?privateFileRecipient?.(source):undefined
-    const privateOwner=recipient!==undefined&&recipient===task.ownerActorId
-    if(p.privateFileRecipientActorId!==undefined&&!privateOwner)fail('DYNAMIC_TASK_DELIVERY_SOURCE_INVALID')
-    if(source.groupId!==routerLedger.taskScope(task)||p.conversationId!==routerLedger.taskScope(task)||!task.sourceRefs.includes(source.sourceId)&&source.actorId!==task.ownerActorId&&!privateOwner
+    const audience=notificationAudience(p),conversationId=routerLedger.taskScope(task)
+    // A retained private receipt still has to match its original transport peer.
+    if(p.privateFileRecipientActorId!==undefined&&(reported===undefined||audience.atAll
+      ||audience.recipientActorIds?.length!==1||audience.recipientActorIds[0]!==p.privateFileRecipientActorId
+      ||privateFileRecipient?.(source)!==p.privateFileRecipientActorId))fail('DYNAMIC_TASK_DELIVERY_SOURCE_INVALID')
+    if(source.groupId!==conversationId||p.conversationId!==conversationId
       ||p.sourceVersion!==source.version||digest(ref)!==digest({messageId:source.messageId,messageVersion:source.version,actorId:source.actorId})
-      ||source.authorizationRevoked||source.triageHold||source.archiveRestoreHold
+      ||source.retracted||source.authorizationRevoked||source.triageHold||source.archiveRestoreHold
       ||all('dynamic_sources',"WHERE json_extract(body,'$.groupId')=? AND json_extract(body,'$.messageId')=?",[source.groupId,source.messageId]).some(row=>row.version>source.version))fail('DYNAMIC_TASK_DELIVERY_SOURCE_INVALID')
     const parent=p.artifact===undefined?notification:get('dynamic_notifications',text(p.deliveryId,'deliveryId'))
     const frozen=reported===undefined?task.completion?.result?.artifactFiles??[]:array(parent.payload.artifactFiles)
-    if(reported!==undefined&&(selection.artifactIds!==undefined||p.completionBinding||source.retracted||reported.length!==frozen.length
+    if(reported!==undefined&&(selection.artifactIds!==undefined||p.completionBinding||reported.length!==frozen.length
       ||new Set(reported.map(entry=>entry.path)).size!==reported.length
-      ||reported.some((entry,i)=>!reportedDeliveryFile(task,source,selection.requirementRevision,entry.path,privateOwner?recipient:undefined)
+      ||reported.some((entry,i)=>!reportedDeliveryFile(task,source,selection.requirementRevision,entry.path,conversationId)
         ||frozen[i]?.artifact?.producer?.outputRef!=='reported:'+entry.path||frozen[i].caption!==entry.caption)))fail('DYNAMIC_TASK_DELIVERY_INVALID')
     const ids=reported===undefined?array(selection.artifactIds):frozen.map(file=>file.artifact?.artifactId)
     if(!ids.length||new Set(ids).size!==ids.length||ids.some(id=>typeof id!=='string'||!id))fail('DYNAMIC_TASK_DELIVERY_INVALID')
@@ -2455,7 +2452,7 @@ export async function openDynamicTaskStore({ dbPath, instanceId, initialize = fa
   return Object.freeze({
     info: Object.freeze({ dbPath, instanceId, version: VERSION, ingressEpoch: boundIngressEpoch }),
     get healthy() { return !closed && healthy },
-    async exportTaskArchive(taskId){if(closed)fail('DYNAMIC_STORE_CLOSED');return clone(transaction(()=>exportTaskLedger(db,taskId)))},
+    async exportTaskArchive(taskId){if(closed)fail('DYNAMIC_STORE_CLOSED');return clone(transaction(()=>exportTaskLedger(db,taskId,routerLedger.taskScope)))},
     async importTaskArchive(snapshot){if(closed)fail('DYNAMIC_STORE_CLOSED');return clone(transaction(()=>importTaskLedger(db,snapshot)))},
     async maintain() { fail('INDEPENDENT_COORDINATION_RETIRED') },
     async command(command) {

@@ -36,11 +36,11 @@ function disjointFileSelection(importing,prior,args){
  const oldPaths=paths(prior.taskDelivery),newPaths=paths(args.taskDelivery)
  return !!(oldPaths?.every(Boolean)&&newPaths?.every(Boolean)&&oldPaths.every(path=>!newPaths.includes(path)))
 }
-export function disjointRouterFileCall(name,prior,args){
+export function disjointRouterFileCall(name,prior,args,{sameSource=false}={}){
  const importing=name==='resident_router_shared_import'
  const sourceBound=call=>typeof call?.sourceId==='string'&&call.sourceId.length>0&&Number.isSafeInteger(call.messageVersion)&&call.messageVersion>0
  return (importing||name==='resident_router_reply')&&sourceBound(prior)&&sourceBound(args)
-  &&(prior.sourceId!==args.sourceId||prior.messageVersion!==args.messageVersion)
+  &&(sameSource&&!importing||prior.sourceId!==args.sourceId||prior.messageVersion!==args.messageVersion)
   &&disjointFileSelection(importing,prior,args)
 }
 

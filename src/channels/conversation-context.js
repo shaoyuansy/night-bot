@@ -1,3 +1,4 @@
+import {notificationAudience} from '../../packages/dingtalk-core/group-notification.js'
 import {mapIndependentReads} from '../runtime/parallel-read.js'
 import {routerTaskContext} from './router-task-context.js'
 import {routerTaskSummary} from './router-task-view.js'
@@ -45,7 +46,13 @@ export function queryReplyHistory(db,{conversationId,sourceId,taskId,notificatio
  const selected=rows.slice(0,limit),replies=selected.map(row=>{
   const n=JSON.parse(row.body),p=n.payload??{},text=p.text??''
   const fields={notificationId:n.notificationId??n.id,kind:n.kind,...p.completionBinding?{completionEventId:p.completionBinding.eventId}:{},replyPurpose:p.replyPurpose,sourceId:p.sourceId,messageVersion:p.sourceVersion??p.sourceRef?.messageVersion,taskId:n.taskId??p.taskIds?.[0],state:n.state,createdAt:n.createdAt,updatedAt:n.updatedAt,deliveredAt:n.deliveredAt}
-  return {...Object.fromEntries(Object.entries(fields).filter(([,value])=>value!==undefined)),...notificationId?{text}:{textPreview:text.slice(0,400),truncated:text.length>400}}
+  const {recipientActorIds,atAll}=notificationAudience(p)
+  const delivery=p.taskDelivery?{
+   deliveryId:p.deliveryId??n.id,
+   ...p.artifact?{file:{name:p.artifact.fileName,id:p.artifact.artifactId,...p.artifact.producer?.outputRef?.startsWith('reported:')?{path:p.artifact.producer.outputRef.slice('reported:'.length)}:{}}}:{},
+   recipientActorIds:recipientActorIds??[],...atAll===true?{atAll:true}:{},
+  }:undefined
+  return {...Object.fromEntries(Object.entries(fields).filter(([,value])=>value!==undefined)),...delivery?{delivery}:{},...notificationId?{text}:{textPreview:text.slice(0,400),truncated:text.length>400}}
  })
  return {asOf:new Date().toISOString(),replies,hasMore:rows.length>limit,nextCursor:rows.length>limit?selected.at(-1).sequence:null}
 }

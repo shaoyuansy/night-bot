@@ -1303,27 +1303,16 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
     const channels=ctx.get('channels'),context=channels.groupContext(source.groupId)
     const transport=channels.transports.get(context?.channelId)
     const supportsQuote=transport?.capabilities?.quotedReplies?.includes(context?.type)
-    let boundTask,requestedRecipients=audience.recipientActorIds,privateRecipient
-    if(selection?.reportedFiles){
-      if(!previous){
-        boundTask=await requireTask(boundTaskId)
-        if(boundTask.ownerActorId!==source.actorId&&boundTask.groupId===source.groupId){
-          privateRecipient=channels.privateFileRecipient(source)
-          if(privateRecipient===undefined||privateRecipient!==boundTask.ownerActorId||args.atAll
-            ||requestedRecipients?.some(actor=>actor!==privateRecipient))fail('TASK_DELIVERY_SOURCE_STALE')
-          requestedRecipients=[privateRecipient]
-          explicitQuote=false
-        }
-      }else if(previous.payload.privateFileRecipientActorId!==undefined){
-        const recipient=previous.payload.privateFileRecipientActorId
-        if(args.atAll||requestedRecipients?.some(actor=>actor!==recipient))fail('TASK_DELIVERY_SOURCE_STALE')
-        requestedRecipients=[recipient]
-        explicitQuote=false
-      }
+    let boundTask,requestedRecipients=audience.recipientActorIds
+    if(selection?.reportedFiles&&previous?.payload.privateFileRecipientActorId!==undefined){
+      const recipient=previous.payload.privateFileRecipientActorId
+      if(args.atAll||requestedRecipients?.some(actor=>actor!==recipient))fail('DYNAMIC_COMMAND_ID_CONFLICT')
+      requestedRecipients=[recipient]
+      explicitQuote=false
     }
     if(boundTaskId&&!explicitAudience&&!explicitQuote&&!args.atAll){
       if(previous)requestedRecipients=notificationAudience(previous.payload).recipientActorIds
-      else if(context?.type==='chat-room'){
+      else if((!selection||args.completionBinding)&&context?.type==='chat-room'){
         boundTask=await requireTask(boundTaskId)
         requestedRecipients=boundTask.groupId===source.groupId&&Object.hasOwn(context.participants,boundTask.ownerActorId)?[boundTask.ownerActorId]:[]
       }
@@ -1375,10 +1364,12 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
     let artifactFiles=args.artifactFiles??[]
     if(selection){
       const task=boundTask?.taskId===selection.taskId?boundTask:await requireTask(selection.taskId)
-      if(await workScope(task)!==source.groupId||!task.sourceRefs.includes(source.sourceId)&&task.ownerActorId!==source.actorId&&privateRecipient===undefined||task.status!=='completed'||task.archivedAt
-        ||task.requirementRevision!==selection.requirementRevision||task.archiveRestore?.reviewRequired)fail('TASK_DELIVERY_SOURCE_STALE')
+      const conversationId=await workScope(task)
+      if(conversationId!==source.groupId||source.retracted||source.authorizationRevoked||source.triageHold||source.archiveRestoreHold
+        ||task.status!=='completed'||task.archivedAt||task.requirementRevision!==selection.requirementRevision||task.archiveRestore?.reviewRequired)fail('TASK_DELIVERY_SOURCE_STALE')
+      if(context?.type==='chat'&&!args.completionBinding&&(args.atAll||requestedRecipients?.some(actor=>actor!==channels.privateScopeActor(context,conversationId))))fail('CHANNEL_TARGET_AUDIENCE_INVALID')
       if(selection.reportedFiles){
-        if(!selection.reportedFiles.every(file=>reportedDeliveryFile(task,source,selection.requirementRevision,file.path,privateRecipient)))fail('TASK_DELIVERY_ARTIFACT_NOT_REPORTED')
+        if(!selection.reportedFiles.every(file=>reportedDeliveryFile(task,source,selection.requirementRevision,file.path,conversationId)))fail('TASK_DELIVERY_ARTIFACT_NOT_REPORTED')
         artifactFiles=await freezeSingleTaskFiles({reported:task.completion.result.artifacts,selected:selection.reportedFiles,
           task,directory:await taskWorkspace(root,task.taskId,task),files:deliveryFiles,reportedDelivery:true})
       }else artifactFiles=selection.artifactIds.map(id=>{
@@ -1404,7 +1395,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
       exec?.signal.throwIfAborted()
     }
     const receipt=await measure('router-reply-register',()=>command('notification.prepare',{notificationId,...args.assessmentRef?{assessmentRef:args.assessmentRef}:{},...args.teamReview!==undefined?{teamReview:args.teamReview}:{},...attachmentDeliveryUnsupported?{attachmentDeliveryUnsupported:true}:{},...maxAttachmentSendBytes?{maxAttachmentSendBytes}:{},...args.milestoneBinding?{milestoneBinding:args.milestoneBinding}:{},...exec?{routerGeneration:args.generation}:{},taskId:selection?.taskId??null,requirementRevision:selection?.requirementRevision??1,kind,
-      payload:{text,...args.backgroundSelfCheck?{backgroundSelfCheck:true}:{},...standaloneMarkdown?{textFormat:'markdown'}:{},...bindings,...privateRecipient===undefined?{}:{privateFileRecipientActorId:privateRecipient},conversationId:source.groupId,sourceId:source.sourceId,sourceVersion:source.version,sourceMessageId:replyToMessageId,actorId:replyToActorId,
+      payload:{text,...args.backgroundSelfCheck?{backgroundSelfCheck:true}:{},...standaloneMarkdown?{textFormat:'markdown'}:{},...bindings,conversationId:source.groupId,sourceId:source.sourceId,sourceVersion:source.version,sourceMessageId:replyToMessageId,actorId:replyToActorId,
         sourceRef:{messageId:source.messageId,messageVersion:source.version,actorId:source.actorId},replyToMessageId,replyToActorId,
         recipientActorIds:recipients,...(args.atAll?{atAll:true}:{}),replyKind:'substantive',taskIds:selection?[selection.taskId]:[],topicRefs:[],replyRequest:request,...(args.replyPurpose?{replyPurpose:args.replyPurpose}:{}),
         ...(selection?{taskDelivery:selection}:{}),...(artifactFiles.length?{artifactFiles,deliveryId:notificationId}:{})}},'prepare-notification:'+notificationId))

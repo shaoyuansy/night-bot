@@ -27,7 +27,6 @@ export function reportedWorkFile(task,source,requirementRevision,path,conversati
   return task?.ownerActorId===source.actorId&&reportedWorkFileInScope(task,source,requirementRevision,path,conversationId)
 }
 
-export function reportedDeliveryFile(task,source,requirementRevision,path,privateRecipientActorId){
-  return (task?.ownerActorId===source.actorId||privateRecipientActorId!==undefined&&task?.ownerActorId===privateRecipientActorId)
-    &&reportedWorkFileInScope(task,source,requirementRevision,path,task?.groupId)
+export function reportedDeliveryFile(task,source,requirementRevision,path,conversationId){
+  return reportedWorkFileInScope(task,source,requirementRevision,path,conversationId)
 }

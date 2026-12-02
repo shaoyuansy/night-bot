@@ -1,5 +1,6 @@
 import {createHash} from 'node:crypto'
 import {archiveTable,receiptOwnerSql} from '../../packages/dingtalk-core/task-archive.js'
+import {notificationAudience} from '../../packages/dingtalk-core/group-notification.js'
 const fail=code=>{throw Object.assign(Error(code),{code})}
 export const ledgerDigest=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex')
 const own=['tasks','executions','operations','wakes','notifications','task_events']
@@ -44,20 +45,30 @@ export function validateTaskLedger(snapshot){
     }
   }
   if([...sourceIds].some(id=>!tables.sources.some(row=>row.id===id)))fail('TASK_ARCHIVE_SOURCE_MISSING')
+  const taskScopes=new Set(tables.sources.filter(row=>task.sourceRefs?.includes(row.id)).map(row=>row.body.groupId))
+  const deliveryById=new Map(deliveries.map(row=>[row.id,row.body.payload]))
   for(const {body} of deliveries){
-    const {sourceId,sourceVersion,sourceRef,conversationId,taskDelivery,recipientActorIds,atAll,privateFileRecipientActorId}=body.payload
+    const {sourceId,sourceVersion,sourceRef,conversationId,taskDelivery,privateFileRecipientActorId,artifact,deliveryId}=body.payload
+    const {recipientActorIds,atAll}=notificationAudience(body.payload)
     const source=tables.sources.find(row=>row.id===sourceId).body
-    // Sealed records describe a past delivery. Restore still holds side effects and requires live authorization.
-    const sealedOwnerRecipient=source.channel==='im'&&!atAll&&typeof task.ownerActorId==='string'
-            &&privateFileRecipientActorId===task.ownerActorId&&recipientActorIds?.length===1&&recipientActorIds[0]===task.ownerActorId
-    if(body.kind!=='status'||conversationId!==task.groupId||source.groupId!==task.groupId||source.actorId!==task.ownerActorId&&!sealedOwnerRecipient
+    const parent=artifact&&deliveryById.get(deliveryId)
+    const parentAudience=notificationAudience(parent)
+    // Sealed records describe a past delivery. Restore does not re-create a live route.
+    if(body.kind!=='status'||!conversationId||source.groupId!==conversationId
+      ||!taskScopes.has(conversationId)
+      ||task.metadata?.routerOwned!==true&&conversationId!==(task.conversationId??task.groupId)
+      ||privateFileRecipientActorId!==undefined&&(source.channel!=='im'||atAll
+        ||recipientActorIds?.length!==1||recipientActorIds[0]!==privateFileRecipientActorId)
+      ||artifact&&(!parent||parent.artifact||parent.sourceId!==sourceId||parent.conversationId!==conversationId
+        ||parent.privateFileRecipientActorId!==privateFileRecipientActorId||parentAudience.atAll!==atAll
+        ||ledgerDigest(parentAudience.recipientActorIds??null)!==ledgerDigest(recipientActorIds??null))
       ||source.version!==sourceVersion||sourceRef?.messageId!==source.messageId||sourceRef?.messageVersion!==source.version||sourceRef?.actorId!==source.actorId
       ||taskDelivery.taskId!==taskId||taskDelivery.requirementRevision!==body.requirementRevision)fail('TASK_ARCHIVE_ROW_SCOPE_INVALID')
   }
   return snapshot
 }
 /** 调用方持有账本事务；整群 inbox、Router 会话及前置任务全文不属于单任务归档。 */
-export function exportTaskLedger(db,taskId){
+export function exportTaskLedger(db,taskId,taskScope){
   if(typeof taskId!=='string'||!taskId)fail('TASK_ARCHIVE_ID_INVALID')
   const tables={}
   for(const name of [...own,...routing]){
@@ -68,7 +79,9 @@ export function exportTaskLedger(db,taskId){
   const history=new Map()
   for(const table of ['dynamic_topic_facts',historicalTable])if(tableExists(db,table))for(const row of db.prepare(`SELECT id,body FROM ${table} WHERE json_extract(body,'$.taskId')=? ORDER BY id`).all(taskId))history.set(row.id,{id:row.id,body:JSON.parse(row.body)})
   tables.historical_topic_facts=[...history.values()]
-  tables.sources=[...new Set([...(task.sourceRefs??[]),...reportedDeliveryRows(tables).map(row=>row.body.payload.sourceId)])].map(id=>db.prepare('SELECT id,body FROM dynamic_sources WHERE id=?').get(id)).map(row=>{if(!row)fail('TASK_ARCHIVE_SOURCE_MISSING');return {id:row.id,body:JSON.parse(row.body)}})
+  const deliveries=reportedDeliveryRows(tables)
+  if(deliveries.some(({body})=>!body.archiveRestoreHold&&body.payload.conversationId!==taskScope(task)))fail('TASK_ARCHIVE_ROW_SCOPE_INVALID')
+  tables.sources=[...new Set([...(task.sourceRefs??[]),...deliveries.map(row=>row.body.payload.sourceId)])].map(id=>db.prepare('SELECT id,body FROM dynamic_sources WHERE id=?').get(id)).map(row=>{if(!row)fail('TASK_ARCHIVE_SOURCE_MISSING');return {id:row.id,body:JSON.parse(row.body)}})
   tables.receipts=db.prepare(`SELECT id,digest,body,sequence FROM (SELECT r.id,r.rowid AS sequence,r.digest,coalesce(a.body,r.body) body FROM dynamic_receipts r LEFT JOIN dynamic_archived_receipts a ON a.id=r.id) WHERE ${receiptOwnerSql}=? ORDER BY sequence`).all(taskId).map(row=>({...row,body:JSON.parse(row.body)})).filter(row=>receiptOwned(row.body,taskId))
   const body={version:2,taskId,tables};return validateTaskLedger({...body,digest:ledgerDigest(body)})
 }
