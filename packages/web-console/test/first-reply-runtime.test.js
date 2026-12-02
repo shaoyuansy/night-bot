@@ -93,8 +93,8 @@ test('真实 Host 直入 Router 的实际回复、未知投递与静默，经HTT
  }finally{await web?.close()}
 })
 
-test('网页任务结果与随后无引用的进度追问分别送达原消息',{timeout:45000},async t=>{
- const title='合成包裹核对',taskId='web-parcel-check',summary='两批合计 12 个包裹。',steps=new Map()
+test('网页任务结果保留原文业务标识，进度追问仍分别送达',{timeout:45000},async t=>{
+ const title='合成包裹核对',taskId='web-parcel-check',marker='parcel-batch-2026-001',summary=`${marker}：两批合计 12 个包裹。`,steps=new Map()
  let runs=0,h
  h=await residentRouterHost(t,body=>{
   const tools=requestTools(body),texts=requestText(body)
@@ -114,7 +114,7 @@ test('网页任务结果与随后无引用的进度追问分别送达原消息',
   const handled=()=>settle([{eventId:sourceEvent.id,outcome:'handled-inline',sourceQuote:source.text,reason:'已答复现有任务的完成结果'}])
   const prompt=body.messages.filter(message=>['system','developer'].includes(message.role)).map(message=>message.content).join('\n')
   if(!step&&source)assert.match(prompt,/本会话的 source\.message 和任务结果通过 resident_router_reply 回到本网页对话/)
-  if(source?.messageId==='web-parcel-start'&&!step)return {tool:'resident_task_plan',args:{operationId:'parcel-plan',sourceId:source.sourceId,messageVersion:source.version,tasks:[{taskId,title,objective:'合计两批包裹数',requirements:['只回这个网页'],handoff:'合计题里的 3 个和 9 个包裹，只回这个网页。'}],dependencies:[]}}
+  if(source?.messageId===marker&&!step)return {tool:'resident_task_plan',args:{operationId:'parcel-plan',sourceId:source.sourceId,messageVersion:source.version,tasks:[{taskId,title,objective:'合计两批包裹数',requirements:['只回这个网页，原样保留标识 '+marker],handoff:`合计题里的 3 个和 9 个包裹，结果带上 ${marker}，只回这个网页。`}],dependencies:[]}}
   if(outcome&&!step){
    assert.match(prompt,/模型末尾写出结果不算发给用户/)
    assert.equal(outcome.taskEvent.result.summary,summary)
@@ -126,10 +126,12 @@ test('网页任务结果与随后无引用的进度追问分别送达原消息',
   if(source?.messageId==='web-parcel-progress'){
    if(step===0)return {tool:'resident_task_query',args:{detail:'index'}}
    if(step===1){assert.deepEqual(result().tasks,[]);return {tool:'resident_source_query',args:{keyword:title}}}
-   if(step===2){const original=result().sources.find(row=>row.messageId==='web-parcel-start');assert.ok(original);return {tool:'resident_source_get',args:{sourceId:original.sourceId}}}
+   if(step===2){const original=result().sources.find(row=>row.messageId===marker);assert.ok(original);return {tool:'resident_source_get',args:{sourceId:original.sourceId}}}
    if(step===3){assert.deepEqual(result().taskIds,[taskId]);return {tool:'resident_task_query',args:{taskId:result().taskIds[0],detail:'full'}}}
-   if(step===4){const {task}=result();assert.equal(task.status,'completed');assert.equal(task.completion.result.summary,summary);return {tool:'resident_router_reply',args:{operationId:'parcel-progress',sourceId:source.sourceId,messageVersion:source.version,replyPurpose:'task-update',text:'已经核对完了。'+summary}}}
-   if(step===5)return handled()
+   const progressReply=(operationId,text)=>({tool:'resident_router_reply',args:{operationId,sourceId:source.sourceId,messageVersion:source.version,replyPurpose:'task-update',text}})
+   if(step===4){const {task}=result();assert.equal(task.status,'completed');assert.equal(task.completion.result.summary,summary);return progressReply('parcel-hidden-id','已经核对完了。'+source.messageId)}
+   if(step===5){assert.match(body.messages.at(-1).content,/GROUP_REPLY_INTERNAL_DETAILS/);return progressReply('parcel-progress','已经核对完了。'+summary)}
+   if(step===6)return handled()
    return {text:'问答已结清'}
   }
   if(step<=1)return settle()
@@ -149,10 +151,10 @@ test('网页任务结果与随后无引用的进度追问分别送达原消息',
    assert.equal(replies.length,expectedReplyCount)
    assert.equal(replies.find(row=>row.id===timing.replyMessageId&&row.status==='delivered')?.text,text)
   }
-  await api('/api/chat',{conversationId,requestId:'web-parcel-start',text:`请建立并执行「${title}」：3 个加 9 个，共几个？只回这个网页。`})
+  await api('/api/chat',{conversationId,requestId:marker,text:`请建立并执行「${title}」：3 个加 9 个，共几个？只回这个网页，原样带上 ${marker}。`})
   await h.service.whenIdle()
   const task=await h.query('task.get',{taskId});assert.equal(task.status,'completed');assert.equal(task.drained,true)
-  await verifyReply('web-parcel-start',summary,1)
+  await verifyReply(marker,summary,1)
   await api('/api/chat',{conversationId,requestId:'web-parcel-progress',text:`「${title}」现在做到哪了？只回这个网页。`})
   await h.service.whenIdle()
   await verifyReply('web-parcel-progress','已经核对完了。'+summary,2)

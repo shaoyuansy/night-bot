@@ -75,7 +75,7 @@ pnpm start data/config/config.json
 
 打开 `http://127.0.0.1:3080`，从启动日志指向的本机令牌文件读取访问令牌并登录。不要将令牌放入 URL、截图、聊天或源码。`--check` 只校验配置，不保存；实际保存后按返回的 `restartRequired` 正常重启。
 
-Web 有独立依赖与构建，关闭浏览器不停止 Bot，禁用 Web 也不影响其他核心能力。详见 [Web 安装与排障](docs/ops/web-console-local.md)和[使用说明](docs/manual/web-console.md)。
+Web 有独立依赖与构建，关闭浏览器不停止 Bot，禁用 Web 也不影响其他核心能力。原消息写明的业务标识即使与网页请求 ID 同值，文字回复也可原样带回。详见 [Web 安装与排障](docs/ops/web-console-local.md)和[使用说明](docs/manual/web-console.md)。
 
 **第一次交业务任务前，先配置[两套工作原则](#让-night-bot-按你的业务方式工作)。**
 

@@ -1,4 +1,4 @@
-import {assertConversationReply as assertGroupReply,replyInternalTaskId} from '../../src/channels/message-safety.js'
+import {assertConversationReply as assertGroupReply,replyInternalId} from '../../src/channels/message-safety.js'
 export {conversationReplyScopeInstructions as groupReplyScopeInstructions,conversationReplyInstructions as groupReplyInstructions,assertConversationReply as assertGroupReply} from '../../src/channels/message-safety.js'
 
 export function sameDeliveredText(observed, expected, quoted = false) {
@@ -72,7 +72,7 @@ export function assertWorkflowNotificationReply(notification) {
   const payload = notification.payload
   if (payload.reportChannel === 'web' || payload.externalMessaging === false
     || notification.disclosure?.authorizationRef?.startsWith('web-rerun:')) throw new Error('WORKFLOW_WEB_NOTIFICATION_FORBIDDEN')
-  assertGroupReply(payload.text, [notification.id, replyInternalTaskId(notification.taskId, notification.replySourceText), payload.conversationId, payload.sourceMessageId,
+  assertGroupReply(payload.text, [notification.id, replyInternalId(notification.taskId, notification.replySourceText), payload.conversationId, payload.sourceMessageId,
     payload.actorId, payload.recipientUserId, payload.humanRequestId,
     ...(Array.isArray(payload.atOpenDingTalkIds) ? payload.atOpenDingTalkIds : []), ...factInternalIds(payload.fact)])
 }

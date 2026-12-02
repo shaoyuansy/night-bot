@@ -59,7 +59,7 @@ import { resolveTopicMessages, topicSourceEntries, stableId, fingerprint, replyT
 import { ingestTaskResidentMessage, projectTaskNotification, stableTaskResourceIdentity, mergeTaskResources, taskBoardState, messageProcessingSources } from './task-message-projections.js'
 import { taskWorkspace, taskDirectories, taskFilePath, checkedTaskDirectory, taskWorkspaceReady, assertTaskWorkspaceReady, initializeTaskDirectories } from './session-workspaces.js'
 import {conversationNotificationRouting,finalConversationNotificationRouting,prepareConversationNotification,notificationAudience,conversationMessageActorId,withoutAttachmentPromise,skippedOversizedAttachment,foregroundNotificationOrder} from './group-notification.js'
-import {assertConversationReply,assertNoConversationReplySecrets,replyInternalTaskId,conversationQuote} from '../../src/channels/message-safety.js'
+import {assertConversationReply,assertNoConversationReplySecrets,replyInternalId,conversationQuote} from '../../src/channels/message-safety.js'
 import { taskExecutionContext } from './execution-context.js'
 import { assertTaskContextSemantics } from './task-input-contract.js'
 import { projectTaskTimeline, readTaskLifecycle } from './task-execution-timeline.js'
@@ -1376,7 +1376,10 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
       })
       await deliveryFiles.validateManifest(artifactFiles.map(file=>file.artifact),task)
     }
-    const internalIds=[source.sourceId,source.groupId,source.messageId,source.actorId,notificationId,replyInternalTaskId(selection?.taskId,source.text)]
+    // Web 的请求 ID 由客户端提供；同一原文里完整写出的同值标记可以回到原网页。
+    const internalMessageId=exec&&kind==='router-reply'&&transport?.capabilities?.replySurface==='web'
+      ?replyInternalId(source.messageId,source.text):source.messageId
+    const internalIds=[source.sourceId,source.groupId,internalMessageId,source.actorId,notificationId,replyInternalId(selection?.taskId,source.text)]
     const attachmentDeliveryUnsupported=artifactFiles.length>0&&channels.fileDeliveryUnsupported(source.groupId)
     const maxAttachmentSendBytes=artifactFiles.length?channels.attachmentSendLimit(source.groupId):undefined
     const presented=exec&&transport?.formatNewReplyText?transport.formatNewReplyText(args.text):args.text

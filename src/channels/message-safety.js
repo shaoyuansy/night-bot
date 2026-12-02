@@ -63,10 +63,10 @@ function containsRuntimeDetails(text) {
   return matches.some(match => !urls.some(([start, end]) => match.index >= start && match.index + match[0].length <= end))
 }
 
-/** 仅任务身份与原始用户业务标记同值时不按私有身份拦截；其他身份和机制格式仍独立检查。 */
-export function replyInternalTaskId(taskId, sourceText) {
-  return typeof taskId === 'string' && taskId && typeof sourceText === 'string'
-    && new RegExp(`(?<![a-zA-Z0-9_-])${RegExp.escape(taskId)}(?![a-zA-Z0-9_-])`, 'u').test(sourceText) ? undefined : taskId
+/** 仅对调用方指定的身份核对原用户正文里的完整同值标记；其他身份和机制格式仍独立检查。 */
+export function replyInternalId(id, sourceText) {
+  return typeof id === 'string' && id && typeof sourceText === 'string'
+    && new RegExp(`(?<![a-zA-Z0-9_-])${RegExp.escape(id)}(?![a-zA-Z0-9_-])`, 'u').test(sourceText) ? undefined : id
 }
 
 export function assertNoConversationReplySecrets(text) {
