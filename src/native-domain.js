@@ -1,4 +1,4 @@
-import { mkdir, readFile, open, rename, unlink, realpath, lstat } from 'node:fs/promises'
+import { mkdir, readFile, open, rename, unlink, link, realpath, lstat } from 'node:fs/promises'
 import { resolve, join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 
@@ -29,7 +29,7 @@ export async function openNativeDomains({ root, onChange = () => {}, onObserverE
   root = resolve(root); await mkdir(root, { recursive: true, mode: 0o700 }); root = await realpath(root)
   const domains = new Map(), opening = new Set(), flights = new Set()
   let facilityClosed = false
-  async function openDomain(spec) {
+  async function openDomain(spec, { archiveRows } = {}) {
     defineDomain(spec)
     if (facilityClosed) throw new DomainError('closed', 'Native storage facility is closed')
     if (spec.layout && spec.layout !== 'single') throw new DomainError('facet-unsupported', 'Native authoritative domains require single layout')
@@ -38,16 +38,59 @@ export async function openNativeDomains({ root, onChange = () => {}, onObserverE
     if (opening.has(spec.name) || domains.has(spec.name) || active.has(path)) throw new DomainError('already-open', 'Domain is already open: ' + spec.name)
     opening.add(spec.name); active.add(path)
     try {
-      const entry = await lstat(path).catch(error => { if (error.code === 'ENOENT') return; throw error })
+      const entry = await lstat(path, { bigint: true }).catch(error => { if (error.code === 'ENOENT') return; throw error })
       if (entry && (!entry.isFile() || entry.isSymbolicLink())) throw new DomainError('invalid-record', 'Domain file must be a regular file')
       let document
       try { document = JSON.parse(await readFile(path, 'utf8')) } catch (error) {
         if (error.code !== 'ENOENT') throw new DomainError('invalid-record', 'Domain document cannot be read', { cause: error })
         document = { unit: { name: spec.name, version: spec.version }, global: null, tables: {} }
       }
-      document = pathCodec?.domain(spec.name,document,true)??document
       if (!record(document) || document.unit?.name !== spec.name || !record(document.tables)) throw new DomainError('invalid-record', 'Malformed domain document')
       if (document.unit.version !== spec.version) throw new DomainError('version-mismatch', 'Domain version mismatch: ' + spec.name)
+      let archivedRows = 0, archivePresent = false
+      if (archiveRows) {
+        const { table, name, matches, remainder } = archiveRows
+        if (!Object.hasOwn(spec.tables,table) || !unitName(name) || name === spec.name || typeof matches !== 'function' || remainder !== undefined && typeof remainder !== 'function')
+          throw new TypeError('NATIVE_DOMAIN_ARCHIVE_INVALID')
+        const saved = document.tables[table] ?? {}
+        if (!record(saved)) throw new DomainError('invalid-record', 'Invalid domain table: ' + table)
+        const keys = Object.keys(saved).filter(key => matches(key, saved[key]))
+        const archivePath = join(root, name + '.json')
+        let archive = await lstat(archivePath, { bigint: true }).catch(error => { if (error.code === 'ENOENT') return; throw error })
+        if (keys.length) {
+          if (archive && (!archive.isFile() || archive.isSymbolicLink())) throw new DomainError('invalid-record', 'Domain archive must be a regular file')
+          // The live file is atomically replaced, never changed in place. A durable
+          // same-directory link preserves the exact pre-compaction bytes.
+          if (!archive) {
+            await link(path, archivePath)
+            archive = await lstat(archivePath, { bigint: true })
+          }
+          if (!entry || archive.dev !== entry.dev || archive.ino !== entry.ino || !archive.ino)
+            throw new DomainError('archive-conflict', 'Existing domain archive differs from the live legacy snapshot')
+          const archiveHandle = await open(archivePath, 'r+')
+          let archiveFailure
+          try { await archiveHandle.sync() } catch (error) { archiveFailure = error }
+          const archiveError = await withCleanup(archiveFailure, [() => archiveHandle.close()])
+          if (archiveError) throw archiveError
+          await syncDirectory()
+          for (const key of keys) {
+            const remaining = remainder?.(saved[key])
+            if (remaining === undefined) delete saved[key]
+            else saved[key] = remaining
+          }
+          archivedRows = keys.length
+        }
+        archivePresent = Boolean(archive)
+      }
+      document = pathCodec?.domain(spec.name,document,true)??document
+      async function syncDirectory() {
+        if (process.platform === 'win32') return
+        const directory = await open(root, 'r')
+        let syncFailure
+        try { await directory.sync() } catch (error) { syncFailure = error }
+        const failure = await withCleanup(syncFailure, [() => directory.close()])
+        if (failure) throw failure
+      }
       const tables = new Map()
       const parse = (schema, value, table, key) => {
         try { return schema.parse(value) } catch (cause) { throw new DomainError('invalid-record', 'Invalid stored domain record', { cause, detail: { table, key } }) }
@@ -69,7 +112,8 @@ export async function openNativeDomains({ root, onChange = () => {}, onObserverE
       async function persist(change) {
         const nextTables = Object.fromEntries([...tables].map(([name, values]) => [name, Object.fromEntries(values)]))
         let nextGlobal = globalValue ?? null
-        if (change.table === '') nextGlobal = change.value
+        if (change.operation === 'archive-rows') { /* Persist the already validated compacted tables. */ }
+        else if (change.table === '') nextGlobal = change.value
         else if (change.operation === 'deleted') delete nextTables[change.table][change.key]
         else Object.defineProperty(nextTables[change.table], change.key, { value: change.value, enumerable: true, writable: true, configurable: true })
         const bytes = JSON.stringify(pathCodec?.domain(spec.name,{ unit: { name: spec.name, version: spec.version }, global: nextGlobal, tables: nextTables },false)??{ unit: { name: spec.name, version: spec.version }, global: nextGlobal, tables: nextTables }, null, 2) + '\n'
@@ -81,13 +125,7 @@ export async function openNativeDomains({ root, onChange = () => {}, onObserverE
           await rename(temporary, path); renamed = true; await afterRename?.({ domain: spec.name, change })
           // A committed rename must not be reported as definitely unapplied if
           // the directory fsync fails. The caller must preserve uncertainty.
-          if (process.platform !== 'win32') {
-            const directory = await open(root, 'r')
-            let syncFailure
-            try { await directory.sync() } catch (error) { syncFailure = error }
-            const failure = await withCleanup(syncFailure, [() => directory.close()])
-            if (failure) throw failure
-          }
+          await syncDirectory()
         } catch (error) { primary = error }
         const failure = await withCleanup(primary, [() => handle?.close(), () => unlink(temporary).catch(error => { if (error.code !== 'ENOENT') throw error })])
         if (failure && renamed) {
@@ -96,9 +134,11 @@ export async function openNativeDomains({ root, onChange = () => {}, onObserverE
         }
         if (failure) throw failure
       }
+      if (archivedRows) await persist({operation: 'archive-rows', table: archiveRows.table})
       const handles = new Map()
       const domain = {
         name: spec.name,
+        ...archiveRows ? { archivedRows, archivePresent } : {},
         get global() {
           if (!spec.global) throw new Error('Domain has no global slot')
           return globalHandle
@@ -141,8 +181,8 @@ export async function openNativeDomains({ root, onChange = () => {}, onObserverE
       domains.set(spec.name, domain); return domain
     } catch (error) { active.delete(path); throw error } finally { opening.delete(spec.name) }
   }
-  return { root, config: { backend: 'native-json' }, open: spec => {
-      const work = openDomain(spec); flights.add(work); work.then(() => flights.delete(work), () => flights.delete(work)); return work
+  return { root, config: { backend: 'native-json' }, open: (spec, options) => {
+      const work = openDomain(spec,options); flights.add(work); work.then(() => flights.delete(work), () => flights.delete(work)); return work
     }, get: name => domains.get(name),
     async closeAll() { facilityClosed = true; await Promise.allSettled([...flights]); await Promise.all([...domains.values()].map(domain => domain.close())) } }
 }

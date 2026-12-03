@@ -49,18 +49,18 @@ function mergeIntervals(intervals, start, end, adjacent = 0) {
 const distribution = () => ({ count: 0, sum: 0, max: 0, frequencies: {} })
 const addSample = (target, value) => { target.count++; target.sum += value; target.max = Math.max(target.max, value); target.frequencies[value] = (target.frequencies[value] ?? 0) + 1 }
 const fields = ['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens', 'reasoningTokens']
-function bucketFor(projection, identity, time) {
+function bucketFor(projection, identity, time, loadBucket) {
   const day = dayAt(time), key = JSON.stringify([day, identity.sessionId, identity.groupId, identity.taskId, identity.requestId, identity.submissionId])
-  return projection.buckets[key] ??= { ...identity, day, providerAttempts: 0, preProviderErrors: 0, modelCalls: 0, missingUsage: 0, interrupted: 0, toolCalls: 0, toolResults: 0, toolErrors: 0,
+  return projection.buckets[key] ??= loadBucket?.(key) ?? { ...identity, day, providerAttempts: 0, preProviderErrors: 0, modelCalls: 0, missingUsage: 0, interrupted: 0, toolCalls: 0, toolResults: 0, toolErrors: 0,
     missingStepStart: 0, missingToolCall: 0, missingFirstStream: 0, missingModelResult: 0, missingToolResult: 0, coordinationMessages: 0, coordinationInputBytes: 0,
     missingCoordinationQueue: 0, coordinationQueueMs: distribution(),
     usage: { ...Object.fromEntries(fields.map(field => [field, 0])), totalInputTokens: 0, missingFields: {} },
     contextTokens: distribution(), firstStreamMs: distribution(), modelResponseMs: distribution(), toolMs: distribution(), modelIntervals: [], toolIntervals: [] }
 }
-function recordInterval(projection, identity, kind, start, end) {
+function recordInterval(projection, identity, kind, start, end, loadBucket) {
   // 按上海自然日切分后求并集；跨日耗时不会全部算在完成日。
   while (start < end) {
-    const bucket = bucketFor(projection, identity, start)
+    const bucket = bucketFor(projection, identity, start, loadBucket)
     const nextMidnight = Date.parse(`${bucket.day}T00:00:00+08:00`) + 86400000
     const stop = Math.min(end, nextMidnight)
     bucket[`${kind}Intervals`] = mergeIntervals(bucket[`${kind}Intervals`], start, stop)
@@ -68,7 +68,7 @@ function recordInterval(projection, identity, kind, start, end) {
   }
 }
 
-export function projectPerformanceEvent(previous, input) {
+export function projectPerformanceEvent(previous, input, { owned = false, loadBucket } = {}) {
   const { event, seedSeq = -1 } = input
   if (!PERFORMANCE_EVENT_TYPES.has(event?.type) || event.seq <= seedSeq) return { created: false, projection: previous }
   const identity = identitySchema.parse(input), time = timestamp(event.time)
@@ -76,10 +76,11 @@ export function projectPerformanceEvent(previous, input) {
   const existing = previous?.sessions[identity.sessionId]
   if (existing?.seen.some(([start, end]) => event.seq >= start && event.seq <= end)
     || (event.type === 'assistant/chunk' && hasPerformanceFirstStream(previous, input))) return { created: false, projection: previous }
-  const projection = structuredClone(previous ?? { observedSince: new Date().toISOString(), buckets: {}, sessions: {} })
+  const initial = previous ?? { observedSince: new Date().toISOString(), buckets: {}, sessions: {} }
+  const projection = owned ? initial : structuredClone(initial)
   const session = projection.sessions[identity.sessionId] ??= { seen: [], steps: {}, completedSteps: {}, calls: {} }
   session.seen = mergeIntervals(session.seen, event.seq, event.seq, 1)
-  const bucket = bucketFor(projection, identity, time), key = stepKey(event), data = event.data ?? {}
+  const bucket = bucketFor(projection, identity, time, loadBucket), key = stepKey(event), data = event.data ?? {}
   const step = session.steps[key] ?? {}
   if (['step/start', 'assistant/chunk', 'assistant/message'].includes(event.type) && !isCompletedStep(session, event)) session.steps[key] = step
   if (event.type === 'user/message' && data.source?.kind === 'coordinator') {
@@ -115,7 +116,7 @@ export function projectPerformanceEvent(previous, input) {
       if (step.firstStreamAt === undefined) bucket.missingFirstStream++
       if (step.startedAt !== undefined && time >= step.startedAt) {
         addSample(bucket.modelResponseMs, time - step.startedAt)
-        recordInterval(projection, identity, 'model', step.startedAt, time)
+        recordInterval(projection, identity, 'model', step.startedAt, time, loadBucket)
       } else bucket.missingStepStart++
     }
   }
@@ -128,7 +129,7 @@ export function projectPerformanceEvent(previous, input) {
     if (data.error || data.message?.isError) bucket.toolErrors++
     if (call && time >= call.startedAt) {
       addSample(bucket.toolMs, time - call.startedAt)
-      recordInterval(projection, identitySchema.parse(call), 'tool', call.startedAt, time)
+      recordInterval(projection, identitySchema.parse(call), 'tool', call.startedAt, time, loadBucket)
       delete session.calls[callId]
     } else bucket.missingToolCall++
   }
@@ -144,9 +145,21 @@ export function projectPerformanceEvent(previous, input) {
   return { created: true, projection }
 }
 
+function projectionNativeSession(projection,owner,eventId){
+ projection.nativeSessions??={}
+ if(!Object.hasOwn(projection.nativeSessions,owner))Object.defineProperty(projection.nativeSessions,owner,{value:{seen:[],models:{},tools:{}},enumerable:true,writable:true,configurable:true})
+ const {seen,models,tools}=projection.nativeSessions[owner],spans={model:models,tool:tools}
+ seen.push(eventId)
+ return {
+  getSpan:(kind,id)=>Object.hasOwn(spans[kind],id)?spans[kind][id]:undefined,
+  putSpan:(kind,id,span)=>Object.defineProperty(spans[kind],id,{value:span,enumerable:true,writable:true,configurable:true}),
+  *openSpans(runId){for(const [kind,values] of Object.entries(spans))for(const [id,span] of Object.entries(values))if(span.runId===runId&&!span.completed)yield [kind,id,span]},
+ }
+}
+
 // Metadata-only SDK measurements share the existing resident performance
 // partitions. They never become Session events, turn/step sequences or messages.
-export function projectAgentObservation(previous,input,{owned=false}={}){
+export function projectAgentObservation(previous,input,{owned=false,loadBucket,openNativeSession}={}){
  const observation=agentObservationSchema.parse(input.observation)
  if(input.sessionId!==undefined&&input.sessionId!==observation.ownerId)throw new Error('agent_observation_owner_mismatch')
  const scope={...input,sessionId:observation.ownerId}
@@ -154,16 +167,15 @@ export function projectAgentObservation(previous,input,{owned=false}={}){
  // group and must not discard their SDK measurements.
  for(const key of ['groupId','taskId','requestId','submissionId'])if(scope[key]===null)delete scope[key]
  const identity=identitySchema.parse(scope),time=observation.timestamp
+ const sessionStore=openNativeSession?.(identity.sessionId)
  const row=previous?.nativeSessions&&Object.hasOwn(previous.nativeSessions,identity.sessionId)?previous.nativeSessions[identity.sessionId]:undefined
- if(row?.seen.includes(observation.eventId))return{created:false,projection:previous}
+ if(sessionStore?!sessionStore.remember(observation.eventId):row?.seen.includes(observation.eventId))return{created:false,projection:previous}
  const initial=previous??{observedSince:new Date().toISOString(),buckets:{},sessions:{}},projection=owned?initial:structuredClone(initial)
- projection.nativeSessions??={}
- if(!Object.hasOwn(projection.nativeSessions,identity.sessionId))Object.defineProperty(projection.nativeSessions,identity.sessionId,{value:{seen:[],models:{},tools:{}},enumerable:true,writable:true,configurable:true})
- const session=projection.nativeSessions[identity.sessionId],{kind,spanId,summary}=observation
- session.seen.push(observation.eventId)
+ const session=sessionStore??projectionNativeSession(projection,identity.sessionId,observation.eventId)
+ const {kind,spanId,summary}=observation
  appendObservationTrace(projection,identity,observation)
  if(['turn-completed','thinking-completed','compaction-completed'].includes(kind))return{created:true,projection}
- const bucket=bucketFor(projection,identity,time)
+ const bucket=bucketFor(projection,identity,time,loadBucket)
  if(kind==='phase-completed'){
   bucket.phaseMs??={}
   const phase=bucket.phaseMs[summary.phase]??={...distribution(),failures:0}
@@ -172,7 +184,7 @@ export function projectAgentObservation(previous,input,{owned=false}={}){
  }
  if(kind==='input-admitted'&&summary.sourceKind==='coordinator'){bucket.coordinationMessages++;bucket.coordinationInputBytes+=summary.inputBytes??0}
  if(kind.startsWith('model-')){
-  const model=session.models[spanId]??={runId:observation.runId}
+  const model=session.getSpan('model',spanId)??{runId:observation.runId}
   if(!model.completed){
    if(kind==='model-started')model.startedAt??=time
    if(kind==='model-first-token'&&model.firstStreamAt===undefined){model.firstStreamAt=time;if(model.startedAt!==undefined&&time>=model.startedAt)addSample(bucket.firstStreamMs,time-model.startedAt)}
@@ -188,29 +200,35 @@ export function projectAgentObservation(previous,input,{owned=false}={}){
     bucket.usage.totalInputTokens+=totalInput
     if(summary.usage?.input!==undefined)addSample(bucket.contextTokens,totalInput)
     if(model.firstStreamAt===undefined)bucket.missingFirstStream++
-    if(model.startedAt!==undefined&&time>=model.startedAt){addSample(bucket.modelResponseMs,time-model.startedAt);recordInterval(projection,identity,'model',model.startedAt,time)}else bucket.missingStepStart++
+    if(model.startedAt!==undefined&&time>=model.startedAt){addSample(bucket.modelResponseMs,time-model.startedAt);recordInterval(projection,identity,'model',model.startedAt,time,loadBucket)}else bucket.missingStepStart++
    }
+   session.putSpan('model',spanId,model)
   }
  }
  if(kind==='tool-started'){
-  if(!session.tools[spanId]){session.tools[spanId]={...identity,runId:observation.runId,startedAt:time};bucket.toolCalls++}
+  if(!session.getSpan('tool',spanId)){session.putSpan('tool',spanId,{...identity,runId:observation.runId,startedAt:time});bucket.toolCalls++}
  }
  if(kind==='tool-completed'){
-  const tool=session.tools[spanId]
+  const tool=session.getSpan('tool',spanId)
   if(!tool?.completed){
    bucket.toolResults++;if(summary.isError)bucket.toolErrors++
-   if(tool?.startedAt!==undefined&&time>=tool.startedAt){addSample(bucket.toolMs,time-tool.startedAt);recordInterval(projection,identitySchema.parse(tool),'tool',tool.startedAt,time)}else bucket.missingToolCall++
-   session.tools[spanId]={...tool??identity,runId:observation.runId,completed:true}
+   if(tool?.startedAt!==undefined&&time>=tool.startedAt){addSample(bucket.toolMs,time-tool.startedAt);recordInterval(projection,identitySchema.parse(tool),'tool',tool.startedAt,time,loadBucket)}else bucket.missingToolCall++
+   session.putSpan('tool',spanId,{...tool??identity,runId:observation.runId,completed:true})
   }
  }
  if(kind==='run-settled'){
   // Only spans explicitly belonging to this run may be closed. Root hashes each
   // span from run identity; the observation ledger keeps its exact run binding.
-  for(const model of Object.values(session.models))if(model.runId===observation.runId&&!model.completed){model.completed=true;bucket.missingModelResult=(bucket.missingModelResult??0)+1}
-  for(const tool of Object.values(session.tools))if(tool.runId===observation.runId&&!tool.completed){tool.completed=true;bucket.missingToolResult++}
+  for(const [spanKind,id,span] of session.openSpans(observation.runId)){
+   session.putSpan(spanKind,id,{...span,completed:true})
+   if(spanKind==='model')bucket.missingModelResult=(bucket.missingModelResult??0)+1
+   else bucket.missingToolResult++
+  }
  }
  return{created:true,projection}
 }
+
+export const PERFORMANCE_FILTER_FIELDS = ['day', 'sessionId', 'groupId', 'taskId', 'requestId', 'submissionId', 'runtimeOwner']
 
 export function listPerformance(projection, filter = {}) {
   const unionMs = intervals => intervals.reduce((sum, [start, end]) => sum + end - start, 0)
@@ -226,7 +244,7 @@ export function listPerformance(projection, filter = {}) {
   }
   return { observedSince: projection?.observedSince ?? null, coverage: 'observed-events-only', timezone: 'Asia/Shanghai',
     retention: { policy: 'full-observed-metadata', writePartition: 'session', closedStepDetails: 'compacted-to-step-ranges', limitation: 'Exact frequencies, deduplication ranges and daily interval unions grow with retained history; no arbitrary truncation.' },
-    rows: Object.values(projection?.buckets ?? {}).filter(row => ['day', 'sessionId', 'groupId', 'taskId', 'requestId', 'submissionId', 'runtimeOwner'].every(field => filter[field] === undefined || row[field] === filter[field]))
+    rows: Object.values(projection?.buckets ?? {}).filter(row => PERFORMANCE_FILTER_FIELDS.every(field => filter[field] === undefined || row[field] === filter[field]))
       .map(({ modelIntervals, toolIntervals, phaseMs, ...row }) => ({ ...structuredClone(row), phaseMs: Object.fromEntries(Object.entries(phaseMs??{}).map(([phase,value])=>[phase,summarize(value)])), ...Object.fromEntries(['contextTokens', 'firstStreamMs', 'modelResponseMs', 'toolMs', 'coordinationQueueMs'].map(field => [field, summarize(row[field] ?? distribution())])), modelActiveMs: unionMs(modelIntervals), toolActiveMs: unionMs(toolIntervals),
         combinedActiveMs: unionMs(toolIntervals.reduce((all, [start, end]) => mergeIntervals(all, start, end), modelIntervals)) })) }
 }

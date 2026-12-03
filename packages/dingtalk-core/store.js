@@ -1,5 +1,7 @@
 import {attachmentSizeNotice} from './group-notification.js'
-import {TRACE_GLOBAL_LIMIT,traceEntryTime,evictTraceEntries,sourceTraceStageSchema,projectSourceTraceStage,listExecutionTrace,executionHistoryTiming} from '../../src/runtime/performance-trace.js'
+import {sourceTraceStageSchema,listExecutionTrace,executionHistoryTiming} from '../../src/runtime/performance-trace.js'
+import { setImmediate as yieldToBusiness } from 'node:timers/promises'
+import { openPerformanceStore, PERFORMANCE_RESIDENT_ARCHIVE, isLegacyResidentPerformanceRow, residentPerformanceRemainder } from '../../src/runtime/performance-sqlite.js'
 import {agentObservationSchema} from '../../src/runtime/pi-agent-observation.js'
 import { ObserverMemoryPages } from './observer-memory-pages.js'
 import { stableTaskResourceIdentity, mergeTaskResources } from './task-message-projections.js'
@@ -15,7 +17,7 @@ import { taskPlanSchema } from './task-plan.js'
 import { storedTaskCheckpointBaseSchema, storedTaskResultSchema } from './task-result.js'
 import { routingHoldSchema, routingBlocksTopics, topicSchema, topicRefSchema, topicMessages, topicMessageCount, validateTopicRefs, stableId, fingerprint, isPendingDecision, isWebTaskDecision, topicDecisionCoversEntry, sourceRangeSchema, attachmentRefId, resolveRouteBatch, webTaskTopicReusePlan, replyTopicForMessage } from './topic-model.js'
 import { reviseTaskProgress, TaskRevisionError, normalizeRunPlan, stagePlanFor } from './task-input-revision.js'
-import { PERFORMANCE_EVENT_TYPES, performanceProjectionSchema, performanceChunkKey, hasPerformanceFirstStream, projectPerformanceEvent, projectAgentObservation, listPerformance, workflowPerformance, coordinationCosts } from './performance.js'
+import { PERFORMANCE_EVENT_TYPES, performanceProjectionSchema, performanceChunkKey, hasPerformanceFirstStream, listPerformance, workflowPerformance, coordinationCosts } from './performance.js'
 
 export { resolveTopicMessages } from './topic-model.js'
 
@@ -446,10 +448,10 @@ function taskTiming(task, activities, now = Date.now()) {
   }
 }
 
-export const performanceDomainSpec=defineDomain({name:"night_performance",version:1,tables:{scheduler:domainTable(z.object({tasks:z.array(z.never()),performanceProjection:performanceProjectionSchema}))}})
-
 export async function openResidentStore(storageDomain) {
-  const domain = await storageDomain.open(residentDomainSpec)
+  const domain = await storageDomain.open(residentDomainSpec, { archiveRows: {
+    table: 'scheduler', name: PERFORMANCE_RESIDENT_ARCHIVE, matches: isLegacyResidentPerformanceRow, remainder: residentPerformanceRemainder,
+  } })
   const groupTable = domain.table('groups')
   const groupCommitted = new Set()
   const fixedTopicPages = createFixedTopicPages(groupId => findGroupEntry(groupId)?.[1])
@@ -477,14 +479,6 @@ export async function openResidentStore(storageDomain) {
   }
   const topicPages = new ObserverMemoryPages(),topicPageScopes=new Map()
   const scheduler = domain.table('scheduler')
-  // Independent diagnostics, never a business authority. Legacy rows are readonly.
-  let performanceDomain,performanceTable,performanceFailure,performanceWriteFailure
-  try{performanceDomain=await storageDomain.open(performanceDomainSpec);performanceTable=performanceDomain.table('scheduler')}catch(error){performanceFailure=error}
-  const performanceRead=key=>{if(performanceFailure)return scheduler.get(key)?.performanceProjection;try{return performanceTable.get(key)?.performanceProjection??scheduler.get(key)?.performanceProjection}catch(error){performanceFailure=error;return scheduler.get(key)?.performanceProjection}}
-  const performanceProjectionEntries=()=>{const rows=new Map([...scheduler.entries()].filter(([key,value])=>key.startsWith('performance:')&&value.performanceProjection).map(([key,value])=>[key,value.performanceProjection]));if(!performanceFailure)try{for(const [key,value]of performanceTable.entries())if(key.startsWith('performance:')&&value.performanceProjection)rows.set(key,value.performanceProjection)}catch(error){performanceFailure=error};return [...rows.entries()]}
-  const performanceProjections=()=>performanceProjectionEntries().map(([,value])=>value)
-  const performanceAvailability=()=>({available:!(performanceFailure||performanceWriteFailure),...(performanceFailure||performanceWriteFailure)?{reason:'diagnostic-storage-unavailable',complete:false}:{}})
-
   const tasks = domain.table('tasks')
   let taskSessionReader
   const currentTask = id => taskSessionReader ? taskSessionReader.getTask(id) : tasks.get(id)
@@ -524,31 +518,38 @@ export async function openResidentStore(storageDomain) {
   }
   // v6 数据只能通过离线迁移进入；启动不再猜测旧消息来源。
   const tails = new Map()
+  // 诊断库损坏不能阻断业务；只读回退不接纳新观测，也不冒充完整统计。
+  let performanceStore, performanceFailure, performanceWriteFailure
+  const performanceImport = new AbortController()
+  const performanceReady = openPerformanceStore(storageDomain.root, { name: residentDomainSpec.name, version: residentDomainSpec.version,
+    archivePresent: domain.archivePresent, count: domain.archivedRows }, performanceImport.signal)
+    .then(store => { performanceStore = store }, error => { performanceFailure = error })
+  const readPerformance = (read, fallback) => {
+    if (performanceStore && !performanceFailure) try { return read(performanceStore) } catch (error) { performanceFailure = error }
+    return fallback()
+  }
+  const legacyProjections = () => [...scheduler.entries()].filter(([key,value]) => key.startsWith('performance:') && value.performanceProjection).map(([,value]) => value.performanceProjection)
+  const performanceAvailability = () => performanceFailure || performanceWriteFailure
+    ? { available: false, reason: 'diagnostic-storage-unavailable', complete: false }
+    : performanceStore ? { available: true } : { available: false, reason: 'diagnostic-storage-migrating', complete: false }
   const pendingPerformanceChunks = new Set()
   const performanceBatches = new Map()
   let performanceWriter, closing = false, closePromise
   function flushPerformanceBatches() {
     if (performanceWriter) return performanceWriter
-    // Domain 的所有表共用写链；一次仅提交一个计量批次，给已排队的业务写让路。
+    // 一次仅提交一个分区批次，在两个同步事务之间给已排队的业务写让路。
     performanceWriter = Promise.resolve().then(async () => {
       while (performanceBatches.size) {
         const [partition, batch] = performanceBatches.entries().next().value
         performanceBatches.delete(partition)
         try {
-          let projection = structuredClone(performanceRead(partition))
-          const results = batch.map(item => {
-            const result = item.sourceTrace === true ? projectSourceTraceStage(projection,item.input,{owned:true}) : item.agentObservation === true ? projectAgentObservation(projection, item.input,{owned:true}) : projectPerformanceEvent(projection, item.input)
-            projection = result.projection
-            return { created: result.created }
-          })
-          if(results.some(result=>result.created)){if(performanceFailure)throw performanceFailure;try{
-            const other=performanceProjectionEntries().filter(([key,value])=>key!==partition&&value.trace?.entries.length)
-            let total=(projection.trace?.entries.length??0)+other.reduce((sum,[,value])=>sum+value.trace.entries.length,0)
-            if(total>TRACE_GLOBAL_LIMIT)other.sort((a,b)=>Math.min(...a[1].trace.entries.map(traceEntryTime))-Math.min(...b[1].trace.entries.map(traceEntryTime)))
-            for(const [key,value]of other){if(total<=TRACE_GLOBAL_LIMIT)break;await performanceTable.put(key,{tasks:[],performanceProjection:{...value,trace:evictTraceEntries(value.trace)}});total-=value.trace.entries.length}
-            if(performanceFailure)throw performanceFailure
-            await performanceTable.put(partition,{tasks:[],performanceProjection:projection});performanceWriteFailure=undefined
-          }catch(error){performanceWriteFailure=error;throw error}}
+          if (performanceFailure) throw performanceFailure
+          if (!performanceStore) throw new Error('diagnostic-storage-migrating')
+          let results
+          try {
+            results = performanceStore.apply(partition, batch)
+            if (results.some(result => result.created)) performanceWriteFailure = undefined
+          } catch (error) { performanceWriteFailure = error; throw error }
           batch.forEach((item, index) => item.resolve(results[index]))
         } catch (error) {
           // 不发布失败投影；后续批次从持久状态重算，原事件可由调用方重试。
@@ -556,6 +557,7 @@ export async function openResidentStore(storageDomain) {
         } finally {
           for (const item of batch) if (item.chunkKey) pendingPerformanceChunks.delete(item.chunkKey)
         }
+        if (performanceBatches.size) await yieldToBusiness()
       }
     }).finally(() => {
       performanceWriter = undefined
@@ -595,19 +597,25 @@ export async function openResidentStore(storageDomain) {
   return {
     onGroupCommitted(listener) { groupCommitted.add(listener); return () => groupCommitted.delete(listener) },
     listPerformance: (filter) => {
-      const projections = performanceProjections()
       const base = listPerformance(undefined, filter)
-      const rows = projections.flatMap(value => listPerformance(value, filter).rows)
-      return { ...base, diagnostics:performanceAvailability(), observedSince: projections.map(value => value.observedSince).sort()[0] ?? null,
+      const { rows, observedSince } = readPerformance(store => ({
+        rows: Array.from(store.buckets(filter), bucket => listPerformance({ buckets: { bucket } }, filter).rows[0]),
+        observedSince: store.observedSince(),
+      }), () => {
+        const projections = legacyProjections()
+        return { rows: projections.flatMap(value => listPerformance(value, filter).rows), observedSince: projections.map(value => value.observedSince).sort()[0] ?? null }
+      })
+      return { ...base, diagnostics: performanceAvailability(), observedSince,
         rows, coordination: coordinationCosts(rows), workflow: workflowPerformance({ tasks: [...tasks.entries()].map(([, value]) => value), groups: [...groups.entries()].map(([, value]) => value) }, filter),
       }
     },
-    listExecutionTrace: filter=>({...listExecutionTrace(performanceProjections(),filter),diagnostics:performanceAvailability()}),
+    whenPerformanceReady: () => performanceReady,
+    listExecutionTrace: filter => ({ ...listExecutionTrace(readPerformance(store => store.traces(), legacyProjections), filter), diagnostics: performanceAvailability() }),
     executionHistoryTiming: (scope)=>{
       const {taskId,sessionId,conversationId,generation}=scope
       if(!sessionId||(taskId?currentTask(taskId)?.sessionId!==sessionId:!conversationId||!Number.isSafeInteger(generation)||generation<1))return undefined
-      const partition=performanceRead(`performance:${sessionId}`)
-      if(performanceAvailability().available&&partition)return executionHistoryTiming(partition,scope)
+      const trace = readPerformance(store => store.trace(`performance:${sessionId}`), () => undefined)
+      if (performanceAvailability().available && trace) return executionHistoryTiming({ trace }, scope)
     },
     recordSourceTraceStage: input=>{
       if(closing)return Promise.reject(new Error('resident_store_closed'))
@@ -632,7 +640,7 @@ export async function openResidentStore(storageDomain) {
       if (!PERFORMANCE_EVENT_TYPES.has(input.event?.type) || input.event.seq <= (input.seedSeq ?? -1)) return Promise.resolve({ created: false })
       const partition = `performance:${input.sessionId}`
       const chunkKey = input.event.type === 'assistant/chunk' ? performanceChunkKey(input) : undefined
-      if (chunkKey && (pendingPerformanceChunks.has(chunkKey) || hasPerformanceFirstStream(performanceRead(partition), input))) return Promise.resolve({ created: false })
+      if (chunkKey && (pendingPerformanceChunks.has(chunkKey) || readPerformance(store => hasPerformanceFirstStream(store.legacy(partition), input), () => false))) return Promise.resolve({ created: false })
       if (chunkKey) pendingPerformanceChunks.add(chunkKey)
       const batch = performanceBatches.get(partition) ?? []
       performanceBatches.set(partition, batch)
@@ -1753,10 +1761,12 @@ export async function openResidentStore(storageDomain) {
     }),
     close: () => {
       closing = true
+      performanceImport.abort()
       return closePromise ??= (async () => {
+        await performanceReady
         while (performanceWriter) await performanceWriter
         await Promise.allSettled([...tails.values()])
-        const closed=await Promise.allSettled([performanceDomain?.close(),domain.close()]);const failures=closed.filter(item=>item.status==='rejected').map(item=>item.reason);if(failures.length)throw new AggregateError(failures,'Resident store close failed')
+        const closed=await Promise.allSettled([Promise.resolve().then(() => performanceStore?.close()),domain.close()]);const failures=closed.filter(item=>item.status==='rejected').map(item=>item.reason);if(failures.length)throw new AggregateError(failures,'Resident store close failed')
       })()
     },
   }

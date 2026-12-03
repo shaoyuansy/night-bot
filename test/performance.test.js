@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict'
 import test,{after} from 'node:test'
 import { createServer } from 'node:http'
+import { DatabaseSync } from 'node:sqlite'
+import { join } from 'node:path'
+import { PERFORMANCE_SQLITE_FILE } from '../src/runtime/performance-sqlite.js'
 import { openResidentStore, residentDomainSpec } from '../packages/dingtalk-core/store.js'
 import { projectPerformanceEvent, listPerformance, performanceProjectionSchema, workflowPerformance, coordinationCosts } from '../packages/dingtalk-core/performance.js'
 import { handleRequest } from '../packages/dingtalk-core/http.js'
@@ -11,10 +14,9 @@ const input = (seq, type, time, data = {}, identity = {}) => ({ sessionId: 's1',
 const nativeResources=[]
 after(async()=>{for(const resource of nativeResources)await resource.close()})
 async function facility(snapshot={tables:{},global:null}){
- const writtenKeys=[]
- const resource=await nativeResidentSnapshot(snapshot,{beforeCommit:({change})=>{writtenKeys.push(change.table+':'+change.key)}})
+ const resource=await nativeResidentSnapshot(snapshot)
  nativeResources.push(resource)
- return {snapshot,writtenKeys,writes:()=>writtenKeys.length,storage:resource.domains}
+ return {storage:resource.domains, path:join(resource.root,PERFORMANCE_SQLITE_FILE)}
 }
 
 test('原生usage互斥分项、首流/完成、并行工具累计与并集以及隐私白名单', () => {
@@ -74,13 +76,16 @@ test('持久聚合超过500条不丢失、重启去重、高频chunk只持久一
   const memory = await facility()
   let store = await openResidentStore(memory.storage)
   await store.recordPerformanceEvent(input(0, 'step/start', 0))
-  const before = memory.writes()
+  const db = new DatabaseSync(memory.path)
+  try {
+    db.exec(`CREATE TABLE writes (key TEXT); CREATE TRIGGER count_writes AFTER UPDATE ON legacy_sessions BEGIN INSERT INTO writes VALUES (new.partition); END`);
   await Promise.all(Array.from({ length: 1000 }, (_, index) => store.recordPerformanceEvent(input(index + 1, 'assistant/chunk', index + 1))))
-  assert.equal(memory.writes() - before, 1)
+    assert.equal(db.prepare('SELECT count(*) AS n FROM writes').get().n, 1)
+  } finally { db.close() }
   for (let step = 0; step < 501; step++) await store.recordPerformanceEvent(input(step + 1001, 'assistant/message', step + 1001, { step, usage: { inputTokens: 10, outputTokens: 1 } }))
   assert.equal(store.listPerformance().rows[0].modelCalls, 501)
   await store.close()
-  store = await openResidentStore((await facility(memory.snapshot)).storage)
+  store = await openResidentStore(memory.storage)
   await store.recordPerformanceEvent(input(1001, 'assistant/message', 1001))
   await store.recordPerformanceEvent(input(2, 'assistant/chunk', 2))
   assert.equal(store.listPerformance().rows[0].modelCalls, 501)
@@ -160,22 +165,25 @@ test('关闭step清理已配对状态且缺失工具结果明确计数，替换�
 test('按会话分区持久化，一个会话增加指标不重写其它会话历史', async () => {
   const memory = await facility(), store = await openResidentStore(memory.storage)
   await store.recordPerformanceEvent(input(1, 'assistant/message', 1))
-  const first = structuredClone(memory.snapshot.diagnostics.tables.scheduler['performance:s1'])
-  memory.writtenKeys.length = 0
-  await store.recordPerformanceEvent(input(1, 'assistant/message', 1, {}, { sessionId: 's2' }))
-  assert.deepEqual(memory.writtenKeys, ['scheduler:performance:s2'])
-  assert.deepEqual(memory.snapshot.diagnostics.tables.scheduler['performance:s1'], first)
+  const db = new DatabaseSync(memory.path)
+  try {
+    db.exec(`CREATE TRIGGER no_other_bucket_update BEFORE UPDATE ON buckets WHEN old.partition='performance:s1' BEGIN SELECT RAISE(ABORT, 'unrelated partition updated'); END`);
+    const first = store.listPerformance({ sessionId: 's1' }).rows
+    await store.recordPerformanceEvent(input(1, 'assistant/message', 1, {}, { sessionId: 's2' }))
+    assert.deepEqual(store.listPerformance({ sessionId: 's1' }).rows, first)
+  } finally { db.close() }
   assert.equal(store.listPerformance().rows.length, 2)
   assert.equal(store.listPerformance().retention.writePartition, 'session')
   await store.close()
 })
 
-test('原生Domain首次写入性能分区并在重启后续写', async () => {
+test('SQLite 首次写入性能分区并在重启后续写', async () => {
   const snapshot = { tables: {}, global: null },native=await facility(snapshot)
   const storage=native.storage
   let store = await openResidentStore(storage)
   await store.recordPerformanceEvent(input(1, 'step/start', 0))
-  assert.ok(snapshot.diagnostics.tables.scheduler['performance:s1'])
+  assert.equal(store.listPerformance({sessionId:'s1'}).rows.length,1)
+  assert.equal(snapshot.diagnostics, undefined)
   await store.close()
   store = await openResidentStore(storage)
   await store.recordPerformanceEvent(input(2, 'assistant/message', 100, { usage: { inputTokens: 10, outputTokens: 2 } }))
@@ -198,59 +206,52 @@ test('协调队列只采用真实入队和分派边界，同seq不重复，错�
   assert.equal(request.queueSamples, 2); assert.equal(request.queueMs, 800); assert.equal(request.missingQueueBoundaries, 2)
 })
 
-async function queuedPerformanceStore(beforePut = async () => {}) {
-  const snapshot={tables:{},global:null},writes=[]
-  const resource=await nativeResidentSnapshot(snapshot,{beforeCommit:async({change})=>{writes.push(change.table+':'+change.key);await beforePut(change.table,change.key)}})
-  nativeResources.push(resource)
-  const store=await openResidentStore(resource.domains)
-  return {store,writes,snapshot,isClosed:()=>resource.domains.get(residentDomainSpec.name)===undefined}
+async function queuedPerformanceStore(t) {
+  const resource=await nativeResidentSnapshot(), store=await openResidentStore(resource.domains)
+  const db=new DatabaseSync(join(resource.root,PERFORMANCE_SQLITE_FILE))
+  t.after(async()=>{db.close();await store.close();await resource.close()})
+  return {store,db,isClosed:()=>resource.domains.get(residentDomainSpec.name)===undefined}
 }
 
-test('原生Domain只排一个计量写，业务写越过其余会话且同会话事件合并持久化', async () => {
-  const entered = Promise.withResolvers(), release = Promise.withResolvers()
-  const h = await queuedPerformanceStore(async (table, key) => {
-    if (key === 'performance:s1') { entered.resolve(); await release.promise }
-  })
-  const first = h.store.recordPerformanceEvent(input(1, 'assistant/message', 1))
-  await entered.promise
-  let settled = false
-  const batch = Array.from({ length: 30 }, (_, index) => h.store.recordPerformanceEvent(input(index + 1, 'assistant/message', index, { step: index }, { sessionId: 's2' })))
-  batch[0].then(() => { settled = true })
-  const other = h.store.recordPerformanceEvent(input(1, 'assistant/message', 1, {}, { sessionId: 's3' }))
-  const business = h.store.subscribe({ groupId: 'g', responsibility: '测试' })
-  await new Promise(resolve => setImmediate(resolve))
-  assert.equal(settled, false)
-  assert.deepEqual(h.writes.slice(1), ['scheduler:performance:s1','groups:g'])
-  release.resolve()
-  await Promise.all([first, ...batch, other, business])
-  assert.deepEqual(h.writes.slice(1), ['scheduler:performance:s1', 'groups:g', 'scheduler:performance:s2', 'scheduler:performance:s3'])
-  assert.equal(h.store.listPerformance({ sessionId: 's2' }).rows[0].modelCalls, 30)
-  await h.store.close()
+test('已排队的业务写不依赖性能库解锁，同会话事件合并持久化', async t => {
+  const {store,db} = await queuedPerformanceStore(t)
+  db.exec('BEGIN IMMEDIATE')
+  try {
+    await Promise.all([
+      assert.rejects(store.recordPerformanceEvent(input(1,'assistant/message',1)), /locked/),
+      store.subscribe({groupId:'g',responsibility:'测试'}),
+    ])
+  } finally { db.exec('ROLLBACK') }
+  db.exec(`CREATE TABLE writes (key TEXT); CREATE TRIGGER count_writes AFTER INSERT ON buckets BEGIN INSERT INTO writes VALUES (new.partition); END`)
+  await Promise.all(Array.from({length:30},(_,index)=>store.recordPerformanceEvent(input(index+1,'assistant/message',index,{step:index},{sessionId:'s2'}))))
+  assert.equal(db.prepare('SELECT count(*) AS n FROM writes').get().n,1)
+  assert.equal(store.listPerformance({sessionId:'s2'}).rows[0].modelCalls,30)
+  assert.equal(store.listPerformance().diagnostics.available,true)
 })
 
-test('批次写失败不发布或丢失重试机会，后续session继续且关闭等待所有计量写', async () => {
-  let fail = true
-  const h = await queuedPerformanceStore(async (table, key) => {
-    if (key === 'performance:s1' && fail) { fail = false; throw new Error('disk-test-failure') }
-  })
-  const value = input(1, 'assistant/chunk', 1)
-  const failed = h.store.recordPerformanceEvent(value)
-  const sameBatch = h.store.recordPerformanceEvent(input(2, 'step/start', 2))
-  const nextSession = h.store.recordPerformanceEvent(input(1, 'step/start', 1, {}, { sessionId: 's3' }))
-  await Promise.all([assert.rejects(failed, /disk-test-failure/), assert.rejects(sameBatch, /disk-test-failure/), nextSession])
-  assert.equal(h.store.listPerformance({ sessionId: 's1' }).rows.length, 0)
-  assert.deepEqual(await h.store.recordPerformanceEvent(value), { created: true })
-  assert.deepEqual(await h.store.recordPerformanceEvent(value), { created: false })
-  const queued = h.store.recordPerformanceEvent(input(1, 'assistant/message', 1, {}, { sessionId: 's2' }))
-  const closed = h.store.close()
-  await assert.rejects(h.store.recordPerformanceEvent(input(2, 'step/start', 2)), /resident_store_closed/)
-  await Promise.all([queued, closed])
-  assert.equal(h.isClosed(), true)
-  assert.ok(h.snapshot.diagnostics.tables.scheduler['performance:s2'])
+test('批次写失败不发布或丢失重试机会，后续session继续且关闭等待所有计量写', async t => {
+  const {store,db,isClosed}=await queuedPerformanceStore(t)
+  db.exec(`CREATE TRIGGER reject_first_partition BEFORE INSERT ON buckets WHEN new.partition='performance:s1'
+    BEGIN SELECT RAISE(ABORT,'disk-test-failure'); END`)
+  const value=input(1,'assistant/chunk',1)
+  const failed=store.recordPerformanceEvent(value)
+  const sameBatch=store.recordPerformanceEvent(input(2,'step/start',2))
+  const nextSession=store.recordPerformanceEvent(input(1,'step/start',1,{}, {sessionId:'s3'}))
+  await Promise.all([assert.rejects(failed,/disk-test-failure/),assert.rejects(sameBatch,/disk-test-failure/),nextSession])
+  assert.equal(store.listPerformance({sessionId:'s1'}).rows.length,0)
+  db.exec('DROP TRIGGER reject_first_partition')
+  assert.deepEqual(await store.recordPerformanceEvent(value),{created:true})
+  assert.deepEqual(await store.recordPerformanceEvent(value),{created:false})
+  const queued=store.recordPerformanceEvent(input(1,'assistant/message',1,{}, {sessionId:'s2'}))
+  const closed=store.close()
+  await assert.rejects(store.recordPerformanceEvent(input(2,'step/start',2)),/resident_store_closed/)
+  await Promise.all([queued,closed])
+  assert.equal(isClosed(),true)
+  assert.ok(db.prepare('SELECT 1 FROM buckets WHERE sessionId=?').get('s2'))
 })
 
-test('无新写的去重批次完成回调可立即追加事件，不留下悬空写入', async () => {
-  const h = await queuedPerformanceStore()
+test('无新写的去重批次完成回调可立即追加事件，不留下悬空写入', async t => {
+  const h = await queuedPerformanceStore(t)
   const value = input(1, 'assistant/message', 1)
   await h.store.recordPerformanceEvent(value)
   await h.store.recordPerformanceEvent(value).then(() => h.store.recordPerformanceEvent(input(2, 'assistant/message', 2, { step: 1 })))

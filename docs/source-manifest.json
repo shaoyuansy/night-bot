@@ -715,8 +715,8 @@
       "source": "performance.js",
       "sourceSha256": "ecaf9bb3d2bf5dc6dc061b6ec97a37e0f14f062ab960cd5a1514b99a206af1bb",
       "status": "adapted",
-      "sha256": "fd7bcd1b0b2c381a790e2c1c7eb802768a69131e4e4255569f7af1a01e20c1ec",
-      "adaptation": "Channel plugins: neutral source scope and metadata persistence, full DWS quote identity normalization, optional direct receive/send, compatible historical Topic field translation. Host 分流阶段元数据复用原生性能分区，保留无任务会话身份及失败次数，旧记录缺项不回填；嵌套和并行分项不相加。 已提交的 Pi 思考块、轮次和压缩计时仅入现有保留观测，不改变聚合业务口径。"
+      "sha256": "48b451f83ef985f83a24923c04a1039b5d8e30d8a6878d39a73bcb2a9ef291f2",
+      "adaptation": "Channel plugins: neutral source scope and metadata persistence, full DWS quote identity normalization, optional direct receive/send, compatible historical Topic field translation. Host 分流阶段元数据复用原生性能分区，保留无任务会话身份及失败次数，旧记录缺项不回填；嵌套和并行分项不相加。 已提交的 Pi 思考块、轮次和压缩计时仅入现有保留观测，不改变聚合业务口径。 汇总与调用跨度投影复用原有计量公式，持久层只读取命中的记录。"
     },
     {
       "source": "platform-host.js",
@@ -813,8 +813,8 @@
       "source": "store.js",
       "sourceSha256": "642f453d7baf48c065c8f504028a59e5052d027487b6433d916ab87c522bcfe2",
       "status": "adapted",
-      "sha256": "1107fec229cc4aad0f1c14daa62a8f78ec22e6a88576bf0f836a820d4ce34240",
-      "adaptation": "Persist typed triage batch membership/session/generation and preliminary reply provenance in existing authoritative domains. Channel plugins: neutral source scope and metadata persistence, full DWS quote identity normalization, optional direct receive/send, compatible historical Topic field translation. 持久平台身份区分直接source与历史unit的互斥结构；保留消息及通知旧记录可读。 增加按群只读枚举现有平台提醒绑定，包含 native 建立前的半提交记录，不增加表或 schema。 执行历史按精确任务或同一 Router 代际读取单一观测分区，不暴露原始埋点或扫描全局历史。"
+      "sha256": "cd771401a72b6f8d6e4bb7a0eb42bd2bb226a70e4a43e9dc833f4b760efb3afc",
+      "adaptation": "Persist typed triage batch membership/session/generation and preliminary reply provenance in existing authoritative domains. Channel plugins: neutral source scope and metadata persistence, full DWS quote identity normalization, optional direct receive/send, compatible historical Topic field translation. 持久平台身份区分直接source与历史unit的互斥结构；保留消息及通知旧记录可读。 增加按群只读枚举现有平台提醒绑定，包含 native 建立前的半提交记录，不增加表或 schema。 执行历史按精确任务或同一 Router 代际读取单一观测分区，不暴露原始埋点或扫描全局历史。 性能观测批处理改用独立 SQLite 事务，保留历史只读与诊断故障隔离。"
     },
     {
       "source": "task-actions.js",

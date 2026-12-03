@@ -1,0 +1,10 @@
+case,scenario,round-1
+P01,两种旧源优先级与迁移中途失败整体回滚,PASS
+P02,冷重启、准确去重、调用跨批配对与统计过滤,PASS
+P03,写事务故障、跨分区 trace 淘汰回滚和业务故障隔离,PASS
+P04,真实 Pi Router 和执行会话关闭时计量接线,PASS
+P05,211 MiB 合成旧库迁移与 40 笔增量写入,PASS
+P06,源码清单、生产导入和原生运行时守卫,PASS
+P07,默认 TaskService 模型调用次数断言,FAIL-BASELINE
+P08,Windows 运行时全套回归,FAIL
+P09,UAT 实际卷迁移与长时间堆观测,NOT-RUN

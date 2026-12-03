@@ -2,7 +2,9 @@ import {tmpdir} from 'node:os'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {createHash} from 'node:crypto'
-import {mkdtemp,readFile,rm} from 'node:fs/promises'
+import {mkdtemp,rm} from 'node:fs/promises'
+import {DatabaseSync} from 'node:sqlite'
+import {PERFORMANCE_SQLITE_FILE} from '../src/runtime/performance-sqlite.js'
 import {join} from 'node:path'
 import {makeAgentObservation,agentObservationSchema,bindPiAgentObservation,createAgentPhaseTimer} from '../src/runtime/pi-agent-observation.js'
 import {openNativeDomains} from '../src/native-domain.js'
@@ -46,9 +48,12 @@ test('native SDK metrics share durable resident batches, privacy filters and res
  assert.deepEqual(observation.listActivities(),[])
  for(const event of records)assert.deepEqual(await observation.observeNative(event),{created:false})
  row=observation.listPerformance().rows[0];assert.equal(row.modelCalls,1);assert.equal(row.toolResults,1)
- const document=await readFile(join(f.root,'dingtalk_resident.json'),'utf8').catch(async()=>{const {readdir}=await import('node:fs/promises');return(await Promise.all((await readdir(f.root)).filter(name=>name.endsWith('.json')).map(name=>readFile(join(f.root,name),'utf8')))).join('\n')})
- assert.equal(document.includes('assistant/message'),false);assert.equal(document.includes('tool/call'),false)
- assert.ok(document.includes('nativeSessions'))
+ const db=new DatabaseSync(join(f.root,PERFORMANCE_SQLITE_FILE),{readOnly:true})
+ try {
+  assert.equal(db.prepare('SELECT count(*) AS count FROM observations').get().count,records.length)
+  const persisted=JSON.stringify(['observations','spans','buckets','traces'].map(table=>db.prepare(`SELECT * FROM ${table}`).all()))
+  assert.doesNotMatch(persisted,/assistant\/message|tool\/call|SECRET|toolName|arguments/)
+ } finally { db.close() }
 })
 
 test('unfinished native spans remain explicitly incomplete, and owner keys cannot alter prototypes',async t=>{

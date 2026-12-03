@@ -11,11 +11,12 @@ const hash=value=>createHash('sha256').update(value).digest('hex')
 
 test('actual default Host TaskService records SDK model/tool progress privately and rejects foreign or expired owners', {timeout:15000}, async t=>{
  const entered=Promise.withResolvers(),release=Promise.withResolvers()
+ let service,resident,owner
+ t.after(async()=>{release.resolve();await service?.close();await resident?.close()})
  const f=await memoryHost(t,async()=>{entered.resolve();await release.promise;return{tool:'task_result',args:{decision:{action:'wait',summary:'SECRET_RESULT_SUMMARY',evidence:[],limitations:[]}}}})
- const ctx=f.host.ctx,paths=ctx.get('runtimePaths'),resident=await openResidentStore(ctx.get('storageDomain'))
- let service,owner;const errors=[],recordObservation=resident.recordAgentObservation.bind(resident)
+ const ctx=f.host.ctx,paths=ctx.get('runtimePaths');resident=await openResidentStore(ctx.get('storageDomain'))
+ const errors=[],recordObservation=resident.recordAgentObservation.bind(resident)
  resident.recordAgentObservation=input=>recordObservation(input).catch(error=>{errors.push(error.issues??error.code??error.message);throw error})
- t.after(async()=>{release.resolve();await service?.close();await resident.close()})
  const config={dbPath:join(paths.state,'observation-tasks.sqlite'),workspaceDir:paths.workspaces,instanceId:'observation-fixture',initialize:true,webActorId:'fixture-owner',ownerActorId:'fixture-owner',provider:'fixture',model:'m',reasoningMode:'model-default',maxConcurrentTasks:1}
  const legacy={getAgentConfig:()=>({...config,agentNames:['Fixture bot'],replySignature:''})}
  service=await openTaskSessionService({ctx,config,legacy,residentStore:resident,notifications:{send:async()=>({messageId:'fixture-only-notice'}),readback:async()=>({status:'sent'})},readMessage:async()=>null,readResource:async()=>null,readMentioned:async()=>[]})
@@ -53,10 +54,10 @@ test('actual default Host TaskService records SDK model/tool progress privately 
 
 test('TaskService shutdown retains final SDK cancellation measurements before closing its metadata queue', {timeout:15000}, async t=>{
  const entered=Promise.withResolvers(),release=Promise.withResolvers()
+ let service,resident
+ t.after(async()=>{release.resolve();await service?.close();await resident?.close()})
  const f=await memoryHost(t,async()=>{entered.resolve();await release.promise;return{text:'interrupted response'}})
- const ctx=f.host.ctx,paths=ctx.get('runtimePaths'),resident=await openResidentStore(ctx.get('storageDomain'))
- let service
- t.after(async()=>{release.resolve();await service?.close();await resident.close()})
+ const ctx=f.host.ctx,paths=ctx.get('runtimePaths');resident=await openResidentStore(ctx.get('storageDomain'))
  const config={dbPath:join(paths.state,'closing-observation.sqlite'),workspaceDir:paths.workspaces,instanceId:'closing-observation',initialize:true,webActorId:'fixture-owner',provider:'fixture',model:'m',reasoningMode:'model-default',maxConcurrentTasks:1}
  service=await openTaskSessionService({ctx,config,legacy:{getAgentConfig:()=>config},residentStore:resident,notifications:{send:async()=>({messageId:'local-notice'}),readback:async()=>({status:'sent'})},readMessage:async()=>null,readResource:async()=>null,readMentioned:async()=>[]})
  const task=await service.createTask({requestId:'cancel-source',objective:'Controlled pending model'})
