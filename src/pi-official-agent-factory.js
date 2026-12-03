@@ -362,7 +362,7 @@ export class OfficialAgentFactory {
      const {call,entryId}=calls.values().next().value
      if(call.name!=='resident_router_settle'||entryId!==last.id)return false
      const args=call.arguments
-     if(!args||Array.isArray(args)||typeof args.operationId!=='string'||!args.operationId||Object.keys(args).some(key=>!['eventIds','operationId','noTaskDispositions'].includes(key))||!isDeepStrictEqual(args.eventIds,packet.source.eventIds))throw fail('PI_ROUTER_RESUME_INPUT_INVALID')
+     if(!args||Array.isArray(args)||typeof args.operationId!=='string'||!args.operationId||Object.keys(args).some(key=>!['eventIds','operationId','noTaskDispositions','peerRequestDecisions'].includes(key))||!isDeepStrictEqual(args.eventIds,packet.source.eventIds))throw fail('PI_ROUTER_RESUME_INPUT_INVALID')
      const receipts=entries.filter(entry=>entry.type==='custom'&&entry.customType==='night.audit').map(entry=>entry.data)
      if(unresolvedNativeJobReceipts(receipts,id).length||receipts.some(receipt=>receipt.domain==='task'&&receipt.kind==='effect-intent'))throw fail('PI_ROUTER_RESUME_EFFECT_UNRESOLVED')
      if(typeof settle!=='function')throw new TypeError('Router Host settlement required')

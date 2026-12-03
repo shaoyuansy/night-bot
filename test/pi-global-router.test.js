@@ -1056,6 +1056,85 @@ test('an unavailable peer wakes Router to add a session to the original work gro
  assert.equal(h.sent.length,0)
 })
 
+for(const scenario of ['add','decline-before-park','decline-after-park','reuse-before-park','reuse-after-park'])test(`Router peer decision ${scenario} reaches Work while a same-role member exists`,{timeout:nativeTestTimeout(50000)},async t=>{
+ const addPeer=scenario==='add', beforePark=scenario.endsWith('before-park'), reuse=scenario.startsWith('reuse')
+ const release=Promise.withResolvers(), allowPark=Promise.withResolvers()
+ t.after(()=>{release.resolve();allowPark.resolve()})
+ let planned=false,request,peerSnapshot,queued,added=false,delivered
+ let h
+ h=await residentRouterHost(t,async body=>{
+   const input=requestEnvelope(body,'Router 请求：'),last=lastCall(body)
+   if(input){
+     if(last==='resident_router_settle')return {text:'Settled'}
+     const source=input.events.find(row=>row.source)?.source
+     if(source&&!planned){
+       planned=true
+       return call('resident_task_plan',{operationId:'same-role-work',sourceId:source.sourceId,messageVersion:1,dependencies:[],
+         tasks:[{taskId:'requesting-dev',title:'Implement fixture',objective:'Implement the fixture',requirements:[],handoff:'Request a distinct browser check.',workRole:'development',reportsFinal:true},
+           {taskId:'existing-review',title:'Check the API',objective:'Verify API contract',requirements:[],handoff:'Check only the API contract.',workRole:'verification',reportsFinal:false}]})
+     }
+     const event=input.events.find(item=>item.kind==='task.peer.request')
+     if(event&&!request){
+       request=event
+       const contexts=requestText(body).flatMap(text=>text.split('\n')).flatMap(text=>{try{return [JSON.parse(text)]}catch{return []}})
+       peerSnapshot=contexts.findLast(item=>item.peerRequests?.some(row=>row.eventId===event.id))?.peerRequests.find(row=>row.eventId===event.id)
+       if(addPeer){
+         const original=event.taskEvent.request
+         added=true
+         return call('resident_task_plan',{operationId:'same-role-browser-check',peerRequestEventId:event.id,sourceId:original.sourceId,messageVersion:original.messageVersion,dependencies:[],
+           tasks:[{taskId:'browser-review',title:'Verify the UI',objective:'Verify the UI independently',requirements:[],handoff:'Check only the browser flow.',workRole:'verification',reportsFinal:false}]})
+       }
+       // Late decision: wait for the initial execution owner to drain after parking.
+       if(!beforePark)await eventually(async()=>{const work=await h.query('task.get',{taskId:'requesting-dev'});return work?.drained&&work.runSequence===1},'requester parked before Router decision')
+       const plan=settle(input)
+       plan.args.peerRequestDecisions=[{eventId:event.id,kind:reuse?'reuse':'decline',reason:'Decision for browser verification',...reuse?{peerTaskId:'existing-review'}:{}}]
+       return plan
+     }
+     return settle(input)
+   }
+   const work=taskInput(body)
+   if(work?.task.taskId==='existing-review'){await release.promise;return decision('API verified')}
+   if(work?.task.taskId==='browser-review')return decision('Browser verified')
+   if(work?.task.taskId!=='requesting-dev')return {text:'Idle'}
+   if(work.peerMessages?.some(message=>message.senderTaskId==='browser-review'))return decision('An independent UI reviewer was assigned')
+   if(work.peerRequestDecisions?.length){
+     delivered=work.peerRequestDecisions
+     return decision('Router decision received')
+   }
+   if(last==='task_peer_request'){
+     queued=receipt(body)
+     if(beforePark)await allowPark.promise
+     return queued?.receiptId?call('task_peer_wait',{receiptId:queued.receiptId}):decision('Second reviewer request failed')
+   }
+   return call('task_peer_request',{role:'verification',requestId:'same-role-browser-request',text:'The existing reviewer is checking the API; I need an independent browser check.'})
+ },{config:{globalRouter:true,maxConcurrentTasks:3}})
+ const source=channelMessage(`same-role-peer-${addPeer}`)
+ try{
+   await h.receive(source)
+   const conversationId=h.host.ctx.channels.identity(source).sessionId
+   await eventually(async()=>request&&(await h.query('router.batch-events',{conversationId,eventIds:[request.id]}))[0]?.state==='consumed','Router settled same-role request')
+   if(beforePark)allowPark.resolve()
+   if(!addPeer)await eventually(()=>delivered?.length===1,'original requester received durable Router decision')
+   const existing=await h.query('task.get',{taskId:'existing-review'})
+   assert.equal(existing.status,'active')
+   assert.ok(queued?.receiptId)
+   assert.equal(peerSnapshot?.requestingTaskId,'requesting-dev')
+   assert.deepEqual(peerSnapshot?.sameRolePeers.map(peer=>[peer.taskId,peer.role]),[['existing-review','verification']])
+   const review=await h.query('task.get',{taskId:'browser-review'})
+   if(addPeer){
+     assert.ok(added&&review)
+     assert.equal(review.metadata.work.id,existing.metadata.work.id)
+     assert.equal(review.metadata.work.role,'verification')
+   }else{
+     assert.equal(review,null)
+     assert.deepEqual(delivered,[{requestId:'same-role-browser-request',eventId:request.id,kind:reuse?'reuse':'decline',
+       reason:'Decision for browser verification',...reuse?{peerTaskId:'existing-review'}:{}}])
+     const wakes=(await h.query('wake.list',{taskId:'requesting-dev'})).filter(wake=>wake.kind==='task.peer.decision')
+     assert.equal(wakes.length,1)
+   }
+ }finally{release.resolve();allowPark.resolve()}
+})
+
 test('a failed admitted batch does not block later sources in the same or another channel',{timeout:nativeTestTimeout(40000)},async t=>{
  const h=await residentRouterHost(t,body=>{
    const input=requestEnvelope(body,'Router 请求：')

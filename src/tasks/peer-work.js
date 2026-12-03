@@ -21,9 +21,9 @@ export function peerTools({invoke,park}){
       parameters:parameters([],{role:{enum:peerRoles}}),output,execute:(args,exec)=>invoke('list',args,exec)},
     {name:'task_peer_send',description:'Send a concise internal message directly to another execution session in this assignment. Use the exact taskId from the peers in your task input, or refresh with task_peer_list if the peer is missing or the snapshot is stale. Use a stable messageId for this handoff. It wakes an idle peer; a busy peer reads it before its next model request, without interrupting tools already running. Queued is not read. Never use this to get around a denied action or send externally.',
       parameters:parameters(['taskId','messageId','text'],{taskId:str(300),messageId:str(128),text:str(8000)}),output,execute:(args,exec)=>invoke('send',args,exec)},
-    {name:'task_peer_request',description:'Ask Router to create a missing peer when task_peer_list has no usable session for this role. Supply the specific goal, limits and needed output. Reuse the same requestId for the same request. Do not ask the user here.',
+    {name:'task_peer_request',description:'Ask Router for peer support. Supply the goal, limits, needed output and why current peers are not enough, if any. Router decides whether to reuse a peer or add one. Reuse the same requestId for the same request. Do not ask the user here.',
       parameters:parameters(['role','requestId','text'],{role:{enum:peerRoles},requestId:str(128),text:str(8000)}),output,execute:(args,exec)=>invoke('request',args,exec)},
-    {name:'task_peer_wait',description:'Yield this execution slot only when no independent work remains and you have already sent a peer handoff or requested a missing peer. Keeps the same task and Pi session available for peer messages; does not send a result to the Router.',
+    {name:'task_peer_wait',description:'Yield this execution slot only when no independent work remains and you have already sent a peer handoff or requested peer support. Keeps the same task and Pi session available for peer messages; does not send a result to the Router.',
       parameters:parameters(['receiptId'],{receiptId:str(256)}),output,execute:park},
   ]
 }

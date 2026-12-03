@@ -1096,7 +1096,6 @@ export async function openDynamicTaskStore({ dbPath, instanceId, initialize = fa
         wake(target.taskId,'task.peer.message',payload,eventId)
       }else{
         if(!peerRoles.includes(a.role))fail('TASK_PEER_ARGUMENT')
-        if(all('dynamic_tasks').some(other=>sameCollaboration(sender,other)&&peerAvailable(other)&&other.metadata.work.role===a.role))fail('TASK_PEER_ALREADY_AVAILABLE')
         eventId=peerMessageKey(sender.taskId,'router',messageId)
         const ledgerEvent=routerLedger.taskEvent({id:eventId,kind:'task.peer.request',taskId:sender.taskId,request:{requestId:messageId,role:a.role,text:a.text,sourceId:sender.metadata.work.sourceId,messageVersion:original.version}})
         if(!ledgerEvent)fail('TASK_PEER_REQUEST_STALE')

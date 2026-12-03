@@ -3,7 +3,7 @@ import {createExternalProgressLedger,externalProgressSchema,progressGoalKey} fro
 import {LOOKUP_TIMEOUT_MS,LOOKUP_LINK_EVIDENCE_BYTES} from './router-lookup-constants.js'
 import {GLOBAL_ROUTER_SCOPE,GLOBAL_ROUTER_SESSION} from './router-identity.js'
 import {ROUTER_SELF_CHECK_TIMEOUT_MS,ROUTER_SELF_CHECK_INTERVAL,ROUTER_SELF_CHECK_BATCH_MS,ROUTER_SELF_CHECK_PAGE_SIZE,ROUTER_SELF_CHECK_CLOCK,selfCheckEvent,canReviewSelfCheckGroup,unavailableSelfCheckPage,selfCheckReviewCandidate,selfCheckIdleCandidate,taskGoalDelivered,selfCheckTaskScope,STANDALONE_SELF_CHECK_SCOPE} from './router-self-check.js'
-import {collaborationKey,peerRoles,peerAvailable} from '../tasks/peer-work.js'
+import {collaborationKey,peerRoles,peerAvailable,sameCollaboration} from '../tasks/peer-work.js'
 import {bindTaskMilestone,taskMilestonePending} from '../tasks/milestone-notification.js'
 import {triageHandoff,routerTriageConclusion} from './triage-conclusion.js'
 import {inspectionHoldsExecution,inspectionIsCurrent,taskWaitIdentity,MIN_WAIT_RECHECK_MS} from '../tasks/inspection.js'
@@ -2263,6 +2263,19 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
         }
       }
       if(a.noReplyOutcomeEventIds!==undefined&&(!Array.isArray(a.noReplyOutcomeEventIds)||a.noReplyOutcomeEventIds.some(id=>!a.eventIds.includes(id)||!read('router_inbox',id,true)?.trackOutcome)))fail('ROUTER_EVENT_SCOPE')
+      const peerDecisions=new Map(),peerDecisionTaskIds=new Set()
+      if(a.peerRequestDecisions!==undefined){
+        if(!Array.isArray(a.peerRequestDecisions)||a.peerRequestDecisions.length>30)fail('ROUTER_PEER_DECISION_INVALID')
+        for(const decision of a.peerRequestDecisions){
+          const row=decision?.eventId&&read('router_inbox',decision.eventId,true)
+          const valid=decision?.kind==='reuse'?typeof decision.peerTaskId==='string'&&!!decision.peerTaskId
+            :decision?.kind==='decline'&&decision.peerTaskId===undefined
+          if(!valid||row?.kind!=='task.peer.request'||row.conversationId!==a.conversationId||!a.eventIds.includes(row.id)
+            ||peerDecisions.has(row.id)||typeof decision.reason!=='string'||!decision.reason.trim()||decision.reason.length>2000)
+            fail('ROUTER_PEER_DECISION_INVALID')
+          peerDecisions.set(row.id,{kind:decision.kind,reason:decision.reason.trim(),...decision.peerTaskId?{peerTaskId:decision.peerTaskId}:{}})
+        }
+      }
       const reuseConversations=new Set()
       for(const eventId of new Set(a.eventIds)){
         const row=rows('router_inbox').find(item=>item.conversationId===a.conversationId&&(item.id===eventId||item.eventId===eventId))
@@ -2275,9 +2288,37 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
           }else if(read('dependencies',row.dependencyRecheck.dependencyId,true)?.state==='pending')fail('ROUTER_DEPENDENCY_RECHECK_DECISION_REQUIRED')
         }
         if(row.kind==='operator.message'){if(a.webOnly!==true||row.operator?.destination!=='web'||!row.operatorReply)fail('ROUTER_OPERATOR_REPLY_REQUIRED')}else if(a.webOnly===true)fail('ROUTER_OPERATOR_BATCH_MIXED')
-        if(row.state==='consumed')continue
+        const peerDecision=peerDecisions.get(row.id)
+        if(row.state==='consumed'){
+          if(peerDecision&&digest(row.peerRequestDecision??null)!==digest(peerDecision))fail('ROUTER_PEER_DECISION_CONFLICT')
+          continue
+        }
         if(row.deliveryHold||row.sharedHold)fail('ROUTER_EVENT_DELIVERY_HELD')
         const event=row.taskEventId?readEvent(row.taskEventId):null
+        if(row.kind==='task.peer.request'){
+          if(row.peerAssignedTaskId){
+            if(peerDecision)fail('ROUTER_PEER_DECISION_CONFLICT')
+          }else{
+            const requester=read('tasks',row.taskId,true)
+            const source=event?.request?.sourceId&&read('sources',event.request.sourceId,true)
+            const current=peerAvailable(requester)&&taskScope(requester)===a.conversationId
+              &&requester.requirementRevision===event?.requirementRevision&&requester.controlRevision===event?.controlRevision
+              &&source?.actorId===requester.ownerActorId&&requester.metadata?.work?.sourceId===source?.sourceId
+              &&source?.version===event?.request?.messageVersion&&source&&!source.retracted&&!source.authorizationRevoked
+            if(current){
+              if(!peerDecision)fail('ROUTER_PEER_DECISION_REQUIRED')
+              if(peerDecision.kind==='reuse'){
+                const target=read('tasks',peerDecision.peerTaskId,true)
+                if(!sameCollaboration(requester,target)||!peerAvailable(target))fail('ROUTER_PEER_DECISION_TARGET_STALE')
+              }
+              row.peerRequestDecision=peerDecision
+              wake(requester.taskId,'task.peer.decision',{...peerDecision,requestId:event.request.requestId,
+                eventId:row.id,targetRequirementRevision:requester.requirementRevision,targetControlRevision:requester.controlRevision},
+              'peer-decision:'+row.taskEventId)
+              peerDecisionTaskIds.add(requester.taskId)
+            }else if(peerDecision)fail('ROUTER_PEER_DECISION_STALE')
+          }
+        }
         if(row.selfCheck?.historicalReview)settleHistoricalReview(row)
         if(row.kind==='router.self-check'&&row.selfCheckPageWork){
           // Fetching or paging past a delegated item does not prove the
@@ -2349,7 +2390,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
         if(event?.kind==='task.completed')for(const edge of all('dynamic_dependencies',"WHERE json_extract(body,'$.lateCompletionEventId')=?",[event.id]))enqueueInitialDependency(edge,row.id)
       }
       if(conversation.timeoutContinuation?.eventIds.every(id=>read('router_inbox',id,true)?.state==='consumed'))delete conversation.timeoutContinuation
-      write('conversations',conversation);return changed({conversation,...reuseConversations.size?{reuseConversations:[...reuseConversations]}:{}})
+      write('conversations',conversation);return changed({conversation,...reuseConversations.size?{reuseConversations:[...reuseConversations]}:{},...peerDecisionTaskIds.size?{peerDecisionTaskIds:[...peerDecisionTaskIds]}:{}})
     })
     if(kind==='router.handoff.recover'){
       const row=conversationOf(a)
