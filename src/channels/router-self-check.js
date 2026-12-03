@@ -56,6 +56,14 @@ export function routerSelfCheckTools({binding,currentEvents,startLookup,query,co
     return event
   }
   return [
+    {name:'resident_historical_review_record',description:'仅在手工历史复核轮使用。按本轮任务逐条登记保留等待或证据不足；说明实际等待条件、现有证据缺口或未能执行的原因，不填正文、凭据或猜测。已交付、确认关闭和沿原任务续办用原任务动作，不在这里代填。',
+      parameters:{type:'object',additionalProperties:false,required:['eventId','taskId','state','reason'],properties:{eventId:text(300),taskId:text(300),state:{enum:['waiting','blocked']},reason:text(1024)}},
+      async execute(args,exec){
+        const event=await scope(exec,args.eventId,[args.taskId])
+        if(!event.selfCheck.historicalReview)throw fail('ROUTER_HISTORICAL_REVIEW_STALE')
+        return command('router.historical-review.record',{...args,conversationId:binding.conversationId,generation:binding.generation,
+          operationId:`historical-disposition:${event.id}:${args.taskId}`})
+      }},
     {name:'resident_self_check_tasks',isConcurrencySafe:()=>true,description:'分页读取本轮自检任务账本：每页 200 条，不读取执行日志。省略 offset 从已保存的页继续。完成当前页判断后再使用 nextOffset，推进位置；acceptedTaskIds 已有深查回执，不重派。根据最近进展、状态、依赖和约定时间由 Router 判断是否需要深查。',
       parameters:{type:'object',additionalProperties:false,required:['eventId'],properties:{eventId:text(300),offset:{type:'integer',minimum:0}}},
       execute:async({eventId,offset=0},exec)=>{

@@ -1278,6 +1278,95 @@ test('only delivered standalone work bypasses later self-check; daily curation s
  assert.deepEqual(h.sent,[])
 })
 
+test('the authenticated historical review applies each decision once, without sending old messages',{timeout:nativeTestTimeout(60000)},async t=>{
+ const ids={},taskIds=[],outcomes=new Map(),workRuns=new Map()
+ let lookupCount=0,attemptedSend=false
+ const h=await residentRouterHost(t,async body=>{
+  if(requestText(body).join('\n').includes('NIGHT_ROUTER_SELF_CHECK_REVIEW')){
+   lookupCount++
+   return {text:'{"summary":"One concrete acceptance step is still needed.","limitations":[]}'}
+  }
+  const input=requestEnvelope(body,'Router 请求：'),last=lastCall(body)
+  if(input){
+   if(last==='resident_router_settle')return {text:'Settled'}
+   const event=input.events.find(row=>row.selfCheck?.historicalReview)
+   if(!event)return settle(input)
+   assert.equal(event.selfCheck.historicalReview,true,'private review manifest does not enter model history')
+   assert.equal(event.suppressChannelOutcome,true)
+   const args={eventId:event.id}
+   if(event.kind==='router.self-check.completed'){
+    if(last==='resident_task_action')return settle(input)
+    const {requirementRevision,controlRevision}=await h.query('task.get',{taskId:ids.reopen})
+    return call('resident_task_action',{...{taskId:ids.reopen,kind:'reopen',sameGoal:true,selfCheckEventId:event.id},
+     expectedRequirementRevision:requirementRevision,expectedControlRevision:controlRevision,operationId:'continue-original',continuation:'Run the remaining acceptance step.'})
+   }
+   if(!last&&!attemptedSend){
+    attemptedSend=true
+    return call('resident_router_reply',{operationId:'never-send',sourceId:'old-source',messageVersion:1,text:'Do not send this historical reply.'})
+   }
+   if(!last||last==='resident_router_reply')return call('resident_self_check_tasks',args)
+   if(last==='resident_self_check_tasks'){
+    const task=await h.query('task.get',{taskId:ids.deliver})
+    return call('resident_task_delivered',{...args,taskId:ids.deliver,completionCommandId:task.completion.commandId})
+   }
+   if(last==='resident_task_delivered'){
+    const task=await h.query('task.get',{taskId:ids.close})
+    return call('resident_task_close',{...args,taskId:ids.close,taskVersion:[task.requirementRevision,task.controlRevision,task.contextRevision??0],reason:'The original work is no longer pursued.'})
+   }
+   if(last==='resident_task_close')return call('resident_historical_review_record',{...args,taskId:ids.wait,state:'waiting',reason:'Still waiting for an external acceptance record.'})
+   if(last==='resident_historical_review_record')return call('resident_self_check_review',{...args,taskIds:[ids.reopen]})
+   return settle(input)
+  }
+  const work=taskInput(body)
+  if(!work)return {text:'Idle'}
+  if(last)return {text:'Done'}
+  workRuns.set(work.task.taskId,(workRuns.get(work.task.taskId)??0)+1)
+  return decision('Fixture result for '+work.task.taskId)
+ },{config:{globalRouter:true}})
+ for(const action of ['deliver','close','wait','reopen']){
+  const {taskId}=await h.service.createTask({requestId:'historical-'+action,objective:'Historical '+action})
+  ids[action]=taskId;taskIds.push(taskId)
+ }
+ await h.service.whenIdle()
+ const old=await h.query('task.get',{taskId:ids.reopen}),clock=await h.query('router.self-check.clock')
+ assert.ok(old.completion)
+ const paths=h.host.ctx.runtimePaths,auth=await createRouterOperatorAuth(paths)
+ const http=createRouterOperatorHttp({auth,getTasks:()=>h.service}),server=createServer((req,res)=>void http(req,res).catch(error=>res.destroy(error)))
+ await new Promise((resolve,reject)=>server.listen(0,'127.0.0.1',resolve).once('error',reject))
+ t.after(()=>new Promise(resolve=>server.close(resolve)))
+ const configFile=join(paths.temp,'historical-router-config.json')
+ await writeFile(configFile,JSON.stringify({...h.config,resident:{host:'127.0.0.1',port:server.address().port}}))
+ const cli=async(...flags)=>JSON.parse((await promisify(execFile)(process.execPath,[
+  fileURLToPath(new URL('../bin/night-bot-router.js',import.meta.url)),configFile,'historical-review',...flags],{timeout:10000})).stdout)
+ const before=await cli('--check')
+ assert.equal(before.total,4)
+ assert.deepEqual(before.counts,{pending:4})
+ assert.equal(await h.query('router.inbox-count',{conversationId:STANDALONE_SELF_CHECK_SCOPE}),0)
+ const unauthorized=await fetch(`http://127.0.0.1:${server.address().port}/operator/router`,{
+  method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({command:'historical-review',action:'start',digest:before.digest})})
+ assert.equal(unauthorized.status,403);await unauthorized.arrayBuffer()
+ const read=async taskId=>cli('status','--digest',before.digest,...taskId?['--task',taskId]:[])
+ const started=await cli('start','--digest',before.digest)
+ assert.equal(started.total,4)
+ const status=await eventually(async()=>{const result=await read();return result.state==='processed'&&result},'historical review durable dispositions')
+ await h.service.whenIdle()
+ for(const taskId of taskIds)outcomes.set(taskId,(await read(taskId)).task.state)
+ assert.deepEqual([...outcomes.values()],['marked-delivered','closed','waiting','reopened'])
+ assert.ok((await h.query('task.get',{taskId:ids.deliver})).completion.goalDeliveredAt)
+ assert.equal((await h.query('task.get',{taskId:ids.close})).status,'closed')
+ const resumed=await h.query('task.get',{taskId:ids.reopen})
+ assert.equal(resumed.sessionId,old.sessionId)
+ assert.ok(resumed.leaseEpoch>old.leaseEpoch)
+ assert.equal(resumed.status,'completed')
+ assert.deepEqual(await h.query('router.self-check.clock'),clock)
+ assert.equal(h.sent.length,0)
+ assert.ok(h.results.some(row=>row.name==='resident_router_reply'&&JSON.stringify(row.result).includes('ROUTER_HISTORICAL_REVIEW_SCOPE')))
+ await h.restart();await h.service.whenIdle()
+ assert.deepEqual(await cli('start','--digest',before.digest),status)
+ assert.equal(lookupCount,1)
+ assert.equal(workRuns.get(ids.reopen),2)
+})
+
 for(const shouldResume of [true,false])test('Host reports a standalone mismatch and Router '+(shouldResume?'can resume it':'can leave it stopped'),{timeout:nativeTestTimeout(40000)},async t=>{
  let turns=0,seen=0,originalSession
  const h=await residentRouterHost(t,async body=>{

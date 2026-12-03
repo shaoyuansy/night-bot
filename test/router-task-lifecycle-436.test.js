@@ -164,9 +164,10 @@ test('Router closure is explicit, scoped and versioned; legacy cancellation stay
  await f.task('old')
  await f.command('task.control',{taskId:'old',control:'cancelled',reason:'User cancelled',expectedControlRevision:1})
  const db=new DatabaseSync(f.dbPath)
- t.after(()=>db.close())
- db.prepare(`UPDATE dynamic_tasks SET body=json_set(json_remove(body,'$.closedAt','$.closeKind','$.closeReason'),'$.status','cancelled') WHERE id='old'`).run()
- db.prepare(`UPDATE observer_task_index SET state='cancelled' WHERE id='old'`).run()
+ try{
+  db.prepare(`UPDATE dynamic_tasks SET body=json_set(json_remove(body,'$.closedAt','$.closeKind','$.closeReason'),'$.status','cancelled') WHERE id='old'`).run()
+  db.prepare(`UPDATE observer_task_index SET state='cancelled' WHERE id='old'`).run()
+ }finally{db.close()}
  await f.tick(now)
  const event=await f.tick(now+hour)
  assert.deepEqual((await f.page(event)).tasks.map(row=>row.taskId),['close'])
@@ -186,7 +187,9 @@ test('Router closure is explicit, scoped and versioned; legacy cancellation stay
  assert.equal(taskView(legacy).closeReason,'User cancelled')
  assert.equal(routerTaskSummary(legacy).status,'closed')
  assert.equal(routerTaskSummary(legacy).closeReason,'User cancelled')
- assert.equal(db.prepare(`SELECT json_extract(body,'$.status') AS status FROM dynamic_tasks WHERE id='old'`).get().status,'cancelled')
+ const verify=new DatabaseSync(f.dbPath,{readOnly:true})
+ try{assert.equal(verify.prepare(`SELECT json_extract(body,'$.status') AS status FROM dynamic_tasks WHERE id='old'`).get().status,'cancelled')}
+ finally{verify.close()}
 })
 
 test('an internal investigation is settled with its actual result but does not deliver user-requested work',{timeout:40000},async t=>{
