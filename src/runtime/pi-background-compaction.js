@@ -138,7 +138,7 @@ export function createBackgroundCompaction({session,store,admission,compact,comm
   }catch(error){onError(error)}
  }
  const settled=()=>{
-  if(closed||signal?.aborted||timer)return
+  if(!compact||closed||signal?.aborted||timer)return
   timer=setTimeout(()=>{const work=start();running.add(work);void work.finally(()=>running.delete(work)).catch(onError)},0)
   timer.unref?.()
  }

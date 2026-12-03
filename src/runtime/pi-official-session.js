@@ -80,7 +80,7 @@ export async function createNightOfficialSession({ctx,store,resolved,agentDir,re
    // The next agent_start clears a prior per-request rejection. It must not
    // prevent a fresh durable input; permanent durability/policy fences remain.
    isInputHealthy:()=>!failure&&!durability.failure&&!bridge.policyFailure,
-   compact:({signal})=>compactPiCandidate({snapshot:snapshotPiCompaction(store.manager),cwd:store.header.cwd,resolved:{...resolved,model:session.model,thinkingLevel:session.thinkingLevel},agentDir,settingsManager,signal,role:store.header.runtimeOwner}),
+   compact:store.header.runtimeOwner==='channel-triage'?({signal})=>compactPiCandidate({snapshot:snapshotPiCompaction(store.manager),cwd:store.header.cwd,resolved:{...resolved,model:session.model,thinkingLevel:session.thinkingLevel},agentDir,settingsManager,signal,role:store.header.runtimeOwner}):undefined,
    onError:()=>ctx.logger?.warn('Background Pi compaction failed; original session retained'),
   })
   return {actor,session,tools,bridge,durability,background,get requestImageFailure(){return imageBudget?.failure},

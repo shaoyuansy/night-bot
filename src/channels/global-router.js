@@ -17,13 +17,16 @@ const ROUTER_INTERNAL_AGE_MS=60000
 const isSelfCheck=event=>event?.kind==='router.self-check'||event?.kind==='router.self-check.completed'||event?.kind==='router.external-progress.completed'
 const backgroundBatch=batch=>batch.length>0&&batch.every(isSelfCheck)
 const isUserMessage=event=>event.kind==='source.message'||event.kind==='operator.message'
+const isLookupReply=event=>event?.kind==='router.lookup.completed'
+const isInteractive=event=>isUserMessage(event)||isLookupReply(event)
+const LOOKUP_REPLY_BATCH_SIZE=4
 const aged=(at,now)=>Number.isFinite(Date.parse(at))&&now-Date.parse(at)>=ROUTER_INTERNAL_AGE_MS
 export function selectRouterConversation(heads,now=Date.now(),prioritizeUsers=false){
   // An aged internal event gets a turn before more user work, without
   // interrupting a batch already admitted to the shared Router.
   const candidates=heads.flatMap(row=>[
     ...!prioritizeUsers&&row.internalAt&&aged(row.internalAt,now)?[{id:row.id,at:row.internalAt,rank:0}]:[],
-    ...row.userAt?[{id:row.id,at:row.userAt,rank:1}]:[],
+    ...[row.userAt,row.lookupAt].filter(Boolean).map(at=>({id:row.id,at,rank:1})),
     ...row.internalAt?[{id:row.id,at:row.internalAt,rank:2}]:[],
     ...row.selfCheckAt?[{id:row.id,at:row.selfCheckAt,rank:3}]:[]
   ])
@@ -213,7 +216,7 @@ export function openGlobalRouterLifecycle({ctx,store,root,models,setupBusiness,o
   async function foregroundQueued(epoch){
     if(epoch!==foregroundEpoch)return true
     const heads=await query('router.queue-heads',{conversationIds:[...requests.keys()]})
-    return epoch!==foregroundEpoch||heads.some(row=>row.userAt||row.internalAt)
+    return epoch!==foregroundEpoch||heads.some(row=>row.userAt||row.lookupAt||row.internalAt)
   }
 
   async function holdEvents(conversationId,packetId,events){
@@ -467,12 +470,18 @@ export function openGlobalRouterLifecycle({ctx,store,root,models,setupBusiness,o
     inbox=await excludeAdmitted(inbox)
     if(!pending){
       const ready=[]
-      for(;;){
+      const batchGroup=event=>isLookupReply(event)?'lookup':isUserMessage(event)?'user'
+        :!prioritizeUsers&&aged(event.createdAt,now)?'aged':'internal'
+      // SQL orders aged work first, then user traffic (messages and lookup
+      // replies in arrival order). Do not pull another kind into a reply batch
+      // or skip an earlier user message to pack more lookup replies.
+      pages: for(;;){
         for(const event of inbox){
+          if(ready.length&&batchGroup(ready[0])!==batchGroup(event))break pages
           if(!outcomeAssessment||await outcomeAssessment.ready(conversationId,event))ready.push(event)
-          if(ready.length===30)break
+          if(ready.length===(isLookupReply(ready[0])?LOOKUP_REPLY_BATCH_SIZE:30))break pages
         }
-        if(!page?.next||ready.length>=30)break
+        if(!page?.next)break
         page=await query('router.inbox-page',{conversationId,priorityBefore,lane:'foreground',...page.next})
         inbox=await excludeAdmitted(page.events)
       }
@@ -483,13 +492,6 @@ export function openGlobalRouterLifecycle({ctx,store,root,models,setupBusiness,o
       inbox=await excludeAdmitted(background.events)
     }
     if(!inbox.length){if(pending)await owner.retireGlobalRouterPending(pending.id);return handledAdmitted}
-    if(!pending){
-      const users=inbox.filter(isUserMessage),internal=inbox.filter(event=>!isUserMessage(event))
-      const waited=internal.filter(event=>aged(event.createdAt,now))
-      // Self-checks never compete with foreground messages or results for
-      // either the aged slot or the ordinary slot.
-      inbox=waited.length&&!prioritizeUsers?waited:users.length?users:internal
-    }
     let batch=routerModelBatch(row,inbox)
     if(!pending&&isSelfCheck(batch[0])&&startingForeground!==foregroundEpoch)return true
     if(!pending&&acceptFreshBatch&&!acceptFreshBatch(batch[0]))return true
@@ -503,7 +505,7 @@ export function openGlobalRouterLifecycle({ctx,store,root,models,setupBusiness,o
       packet=pending
     }
     if(!pending){
-      if(batch.some(isUserMessage))prioritizeUsers=false
+      if(batch.some(isInteractive))prioritizeUsers=false
       else if(batch.some(event=>!isSelfCheck(event)&&aged(event.createdAt,now)))prioritizeUsers=true
     }
     check()
@@ -564,7 +566,7 @@ export function openGlobalRouterLifecycle({ctx,store,root,models,setupBusiness,o
           if(ranked.length>1)acceptFreshBatch=event=>{
             // The SQL heads are only hints. An outcome waiting for assessment
             // must not lend its priority to a newer event in its scope.
-            const actual={id,[isUserMessage(event)?'userAt':isSelfCheck(event)?'selfCheckAt':'internalAt']:event.createdAt}
+            const actual={id,[isUserMessage(event)?'userAt':isLookupReply(event)?'lookupAt':isSelfCheck(event)?'selfCheckAt':'internalAt']:event.createdAt}
             const selected=selectRouterConversation(ranked.map(row=>row.id===id?actual:row),now,prioritizeUsers)
             if(selected===id)return true
             checkedHeads.set(id,actual)
@@ -590,9 +592,12 @@ export function openGlobalRouterLifecycle({ctx,store,root,models,setupBusiness,o
   function yieldSelfCheck(){
     // Yield only inference, including between tool batches. Active tools
     // and their receipts drain before the next request may be interrupted.
-    if(closed||!current?.selfCheck||!current.inference||current.preempted||handle?.session.isIdle!==false)return
+    const session=handle?.session
+    // Pi's abort() also cancels foreground/overflow compaction. Keep the
+    // foreground epoch so the next self-check inference still yields.
+    if(closed||!current?.selfCheck||!current.inference||current.preempted||session?.isIdle!==false||session.isCompacting)return
     current.preempted=true
-    void Promise.resolve(handle.session.abort()).catch(error=>ctx.logger?.warn?.(error.code??'ROUTER_SELF_CHECK_PREEMPT_FAILED'))
+    void Promise.resolve(session.abort()).catch(error=>ctx.logger?.warn?.(error.code??'ROUTER_SELF_CHECK_PREEMPT_FAILED'))
   }
   function schedule(id,{foreground=false}={}){
     if(closed)return Promise.reject(fail('ROUTER_CLOSED'))

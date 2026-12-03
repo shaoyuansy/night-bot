@@ -46,7 +46,7 @@ export function createRouterReadonlyLookups({ctx,query,command,models,schedule,t
  const ordinary=jobs.createDeadlineQueue({...queueOptions,kind:'router-readonly-lookup',label:'Existing task status lookup',concurrency:Infinity,timeoutMs})
  const selfChecks=jobs.createDeadlineQueue({...queueOptions,kind:'router-self-check-review',label:'Router self-check review',concurrency:Infinity,timeoutMs:ROUTER_SELF_CHECK_TIMEOUT_MS})
  const queueFor=lookup=>lookup.selfCheckEventId?selfChecks:ordinary
- const wake=conversationId=>{void Promise.resolve().then(()=>schedule(conversationId)).catch(()=>ctx.logger.warn('ROUTER_LOOKUP_WAKE_FAILED'))}
+ const wake=(conversationId,options)=>{void Promise.resolve().then(()=>schedule(conversationId,options)).catch(()=>ctx.logger.warn('ROUTER_LOOKUP_WAKE_FAILED'))}
  const delayedSelfChecks=new Map()
  function wakeSelfCheck(conversationId,readyAt){
   if(!readyAt||readyAt<=now()){wake(conversationId);return}
@@ -125,7 +125,7 @@ export function createRouterReadonlyLookups({ctx,query,command,models,schedule,t
   const saved=await command('router.lookup.complete',{conversationId:lookup.conversationId,lookupId:lookup.id,...result,...lookup.selfCheckEventId&&selfCheckBatchMs!==undefined?{selfCheckBatchMs}:{}},'router-lookup-complete:'+lookup.id)
   if(saved.result.event&&notify&&!closed){
    if(lookup.selfCheckEventId)wakeSelfCheck(lookup.conversationId,saved.result.event.selfCheck?.readyAt)
-   else wake(lookup.conversationId)
+   else wake(lookup.conversationId,{foreground:true})
   }
  }
  async function findArrangements(lookup,signal){

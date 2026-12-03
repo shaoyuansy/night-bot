@@ -32,6 +32,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS dynamic_dependency_pair ON dynamic_dependencie
 `
 const deliverableQueueRow = `json_extract(body,'$.state')='pending'
   AND json_extract(body,'$.deliveryHold') IS NULL AND json_extract(body,'$.sharedHold') IS NULL`
+const lookupReplyQueueRow = `json_extract(body,'$.kind')='router.lookup.completed'`
 const selfCheckQueueRow = `json_extract(body,'$.kind') IN ('router.self-check','router.self-check.completed','router.external-progress.completed')`
 export const routerPendingQueueIndex = `DROP INDEX IF EXISTS dynamic_router_foreground_queue;
 DROP INDEX IF EXISTS dynamic_router_background_self_check_queue;
@@ -2315,18 +2316,19 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       return db.prepare(`WITH eligible AS (
         SELECT json_extract(body,'$.conversationId') AS id, json_extract(body,'$.createdAt') AS at,
           json_extract(body,'$.kind') IN ('source.message','operator.message') AS userMessage,
-          ${selfCheckQueueRow} AS selfCheck
+          ${lookupReplyQueueRow} AS lookupReply, ${selfCheckQueueRow} AS selfCheck
         FROM dynamic_router_inbox
         WHERE ${deliverableQueueRow} AND ${readySelfCheck} AND json_extract(body,'$.conversationId') IN (SELECT value FROM json_each(?))
       ) SELECT id, min(CASE WHEN userMessage THEN at END) AS userAt,
-        min(CASE WHEN NOT userMessage AND NOT selfCheck THEN at END) AS internalAt,
+        min(CASE WHEN lookupReply THEN at END) AS lookupAt,
+        min(CASE WHEN NOT userMessage AND NOT lookupReply AND NOT selfCheck THEN at END) AS internalAt,
           min(CASE WHEN selfCheck THEN at END) AS selfCheckAt FROM eligible GROUP BY id`).all(Date.now(),JSON.stringify(q.conversationIds))
     }
     if(q.kind==='router.inbox-page'){
       const lane=q.lane==='foreground'?` AND NOT ${selfCheckQueueRow}`:q.lane==='self-check'?` AND ${selfCheckQueueRow}`:''
       const page=db.prepare(`WITH eligible AS (
         SELECT rowid AS cursor,body,
-          CASE WHEN json_extract(body,'$.kind') IN ('source.message','operator.message') THEN 1
+          CASE WHEN json_extract(body,'$.kind') IN ('source.message','operator.message') OR ${lookupReplyQueueRow} THEN 1
             WHEN json_extract(body,'$.createdAt')<=? THEN 0 ELSE 2 END AS priority
         FROM dynamic_router_inbox
         WHERE ${deliverableQueueRow}${lane} AND ${readySelfCheck} AND json_extract(body,'$.conversationId')=?

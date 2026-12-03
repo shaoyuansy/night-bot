@@ -1499,7 +1499,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
     readTasks:readPlatformTasks,appendOutbox:prepareDirectPlatformReply,
     notify:undefined})
   const lookupTimezone=groupId=>residentStore.getGroup(groupId)?.timezone??legacy.getAgentConfig().timezone??Intl.DateTimeFormat().resolvedOptions().timeZone
-  readonlyLookups=createRouterReadonlyLookups({ctx,query,command,timezone:lookupTimezone,models:()=>roleModels('router'),selfCheckBatchMs:config.selfCheckBatchMs,schedule:groupId=>kickGroup(groupId)})
+  readonlyLookups=createRouterReadonlyLookups({ctx,query,command,timezone:lookupTimezone,models:()=>roleModels('router'),selfCheckBatchMs:config.selfCheckBatchMs,schedule:(groupId,options)=>kickGroup(groupId,config.globalRouter===true?options:undefined)})
   const dailyReviewEnabled=()=>!closed&&config.globalRouter===true&&reflection&&reflection.config?.enabled!==false
   async function listDailyCompletions({day,timezone,cutoff,after,firstReviewDay,signal}){
     if(!dailyReviewEnabled()||firstReviewDay&&day<firstReviewDay)return []

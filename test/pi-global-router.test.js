@@ -37,6 +37,56 @@ test('a self-check queue head never outranks normal work, even when much older',
  assert.equal(selectRouterConversation([oldCheck],now),'check')
 })
 
+test('lookup replies rank with user messages and preserve the aged work turn',()=>{
+ const stamp=ms=>new Date(ms).toISOString(),now=120000
+ const lookup={id:'lookup',lookupAt:stamp(115000)},correction={id:'correction',userAt:stamp(114000)}
+ const outcome={id:'outcome',internalAt:stamp(70000)}
+ assert.equal(selectRouterConversation([outcome,lookup],now),'lookup')
+ assert.equal(selectRouterConversation([lookup,correction],now),'correction')
+ outcome.internalAt=stamp(60000)
+ assert.equal(selectRouterConversation([lookup,outcome],now),'outcome')
+ assert.equal(selectRouterConversation([lookup,outcome],now,true),'lookup')
+})
+
+test('shared Router drains a short lookup-only batch before ordinary outcomes without interrupting foreground work',{timeout:nativeTestTimeout(45000)},async t=>{
+ const started=Promise.withResolvers(),release=Promise.withResolvers()
+ t.after(()=>release.resolve())
+ const batches=[]
+ let held=false
+ const h=await residentRouterHost(t,async body=>{
+  const input=requestEnvelope(body,'Router 请求：')
+  if(!input||lastCall(body)==='resident_router_settle')return {text:'Done'}
+  const events=input.events
+  if(events.some(event=>event.source?.messageId==='hold')&&!held){held=true;started.resolve();await release.promise}
+  batches.push(events.map(event=>event.source?.messageId??event.kind))
+  return settle(input)
+ },{config:{globalRouter:true},strictModelDecisions:true})
+ const message=id=>channelMessage(id,{conversationId:'lookup-room'})
+ for(let i=0;i<6;i++)await h.receive(message('ask-'+i))
+ await h.service.whenIdle()
+ const room=h.host.ctx.channels.identity(message('ask-0')).sessionId
+ const sources=(await h.query('source.list')).filter(source=>source.groupId===room)
+ batches.length=0
+ await h.receive(channelMessage('hold',{conversationId:'busy-room'}))
+ await started.promise
+ await h.store.command({id:'queue-task',kind:'task.create',args:{taskId:'queue-task',groupId:room,conversationId:room,ownerActorId:'alice',request:'Fixture work'}})
+ await h.store.command({id:'queue-task-change',kind:'task.control',args:{taskId:'queue-task',control:'paused',expectedControlRevision:1}})
+ async function enqueueReply(i){
+  const sourceId=sources.find(source=>source.messageId==='ask-'+i).sourceId
+  const {result:{lookup}}=await h.store.command({id:'lookup-submit-'+i,kind:'router.lookup.submit',args:{
+   conversationId:room,generation:1,sourceId,messageVersion:1,operationId:'lookup-'+i,taskIds:['queue-task']}})
+  await h.store.command({id:'lookup-finish-'+i,kind:'router.lookup.complete',args:{conversationId:room,lookupId:lookup.id,status:'timed-out'}})
+ }
+ for(let i=0;i<5;i++)await enqueueReply(i)
+ await h.receive(message('correction'))
+ await enqueueReply(5)
+ assert.equal(batches.length,0,'active foreground turn was not interrupted')
+ release.resolve()
+ await h.service.whenIdle()
+ const lookup='router.lookup.completed'
+ assert.deepEqual(batches,[['hold'],[lookup,lookup,lookup,lookup],[lookup],['correction'],[lookup],['task.changed']])
+})
+
 test('shared Router releases a settled dispatch without a final model call and promotes other users', {timeout:nativeTestTimeout(45000)},async t=>{
   const backgroundStarted=Promise.withResolvers(),finishBackground=Promise.withResolvers(),frontStarted=Promise.withResolvers(),finishFront=Promise.withResolvers()
   t.after(()=>{finishBackground.resolve();finishFront.resolve()})

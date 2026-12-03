@@ -1,3 +1,5 @@
+import {SettingsManager} from '@earendil-works/pi-coding-agent'
+import {setImmediate as nextTurn} from 'node:timers/promises'
 import {residentOperationId} from '../src/channels/resident-router-business.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
@@ -13,12 +15,41 @@ const input=body=>requestEnvelope(body,'Router 请求：')
 const system=body=>body.messages.filter(row=>['system','developer'].includes(row.role)).map(row=>row.content).join('\n')
 const done=body=>body.messages.at(-1)?.role==='tool'&&body.messages.findLast(row=>row.role==='assistant')?.tool_calls?.at(-1)?.function?.name==='resident_router_settle'
 
-test('real readonly lookup returns asynchronously to same Router after second message; no task execution or direct subagent send',{timeout:nativeTestTimeout(45000)},async t=>{
- const entered=Promise.withResolvers(),release=Promise.withResolvers();t.after(()=>release.resolve());let h,requested=false,lookupCalls=0,secondHandled=false,completion,lookupId
+for(const mode of ['legacy','inference','overflow'])test('real readonly lookup returns asynchronously to same Router; mode='+mode,{timeout:nativeTestTimeout(45000)},async t=>{
+ const globalRouter=mode!=='legacy',overflow=mode==='overflow'
+ if(overflow){
+  // Keep a small recent tail across Pi settings reload so the real overflow
+  // path has enough eligible committed history to summarize.
+  const inMemory=SettingsManager.inMemory
+  t.mock.method(SettingsManager,'inMemory',function(settings,...options){
+   const overrides=settings?.compaction?.modelOverrides
+   return inMemory.call(this,overrides?.['fixture/m']?{...settings,compaction:{...settings.compaction,modelOverrides:{...overrides,'fixture/m':{...overrides['fixture/m'],keepRecentTokens:200}}}}:settings,...options)
+  })
+ }
+ const compactionEvents=[]
+ const entered=Promise.withResolvers(),release=Promise.withResolvers();const checkStarted=Promise.withResolvers(),releaseCheck=Promise.withResolvers()
+ t.after(()=>{release.resolve();releaseCheck.resolve()});let checks=0,h,requested=false,lookupCalls=0,secondHandled=false,completion,lookupId
  h=await residentRouterHost(t,async body=>{
   if(requestText(body).some(text=>text.includes('NIGHT_ROUTER_TASK_LOOKUP'))){lookupCalls++;assert.match(system(body),/快照没有原始依据时，不写成已确认的门槛/);assert.deepEqual(requestTools(body),[]);assert.doesNotMatch(JSON.stringify(body),/PRIVATE_OTHER_ROOM|PRIVATE_USER_SOURCE/);entered.resolve();await release.promise;return {text:JSON.stringify({summary:'The retained task is paused; no execution was started.',limitations:[]})}}
-  if(!requestTools(body).includes('resident_router_settle'))return {text:'No work'}
+  if(!requestTools(body).includes('resident_router_settle')){
+   if(overflow){
+    assert.match(JSON.stringify(body),/NIGHT_ROLE_SUMMARY=router/u)
+    checkStarted.resolve()
+    await releaseCheck.promise
+    return {text:'Retain the existing task and its original source references.'}
+   }
+   return {text:'No work'}
+  }
   const packet=input(body);if(done(body))return {text:'Settled'}
+  if(packet.events.some(event=>event.kind==='router.self-check')){
+   if(++checks===1){
+    if(overflow)return {error:'maximum context length is 262144 tokens'}
+    checkStarted.resolve()
+    await releaseCheck.promise
+   }
+   if(overflow)assert.ok(completion,'lookup receipt gets the next inference after compaction')
+   return call('resident_router_settle',{operationId:'settle-self-check',eventIds:packet.events.map(event=>event.id)})
+  }
   const result=packet.events.find(event=>event.kind==='router.lookup.completed')
   if(result&&!completion){
    const prompt=body.messages.filter(row=>['system','developer'].includes(row.role)).map(row=>row.content).join('\n')
@@ -33,8 +64,8 @@ test('real readonly lookup returns asynchronously to same Router after second me
   }
   if(event?.source.messageId==='second')secondHandled=true
   return call('resident_router_settle',{operationId:'settle:'+packet.events.map(event=>event.id),eventIds:packet.events.map(event=>event.id)})
- })
- await h.receive(channelMessage('register'));await h.service.whenIdle()
+ },{config:{globalRouter}})
+ await h.receive(channelMessage('register',overflow?{text:'Original evidence '.repeat(500)}:{}));await h.service.whenIdle()
  const conversationId=h.host.ctx.channels.identity(channelMessage('register')).sessionId
  await h.store.command({id:'seed-existing',kind:'task.create',args:{taskId:'existing-task',groupId:conversationId,conversationId,ownerActorId:'alice',request:'Retained task'}})
  await h.store.command({id:'seed-paused',kind:'task.control',args:{taskId:'existing-task',control:'paused',expectedControlRevision:1}})
@@ -42,9 +73,37 @@ test('real readonly lookup returns asynchronously to same Router after second me
  const before=await h.query('task.get',{taskId:'existing-task'}),executions=(await h.query('execution.list')).length
  await h.receive(channelMessage('lookup',{text:'Please read the existing task status. PRIVATE_USER_SOURCE'}));await entered.promise
  await h.service.whenIdle();assert.equal(lookupCalls,1);assert.equal(h.sent.length,0)
- await h.receive(channelMessage('second',{text:'Unrelated background while the slow lookup is pending.'}));await h.service.whenIdle();assert.equal(secondHandled,true)
- assert.equal(completion,undefined);release.resolve()
- await eventually(()=>completion,'durable lookup result returned without new input');await h.service.whenIdle()
+ await h.receive(channelMessage('second',{text:overflow?'Additional evidence '.repeat(500):'Unrelated background while the slow lookup is pending.'}));await h.service.whenIdle();assert.equal(secondHandled,true)
+ const session=overflow?h.host.ctx.agents.get((await h.query('router.get',{conversationId})).activeSessionId).piSession:undefined
+ if(overflow)t.after(session.subscribe(event=>{if(event.type==='compaction_end')compactionEvents.push(event)}))
+ if(globalRouter){
+  await h.service.routerSelfCheck(Date.now())
+  await h.service.routerSelfCheck((await h.query('router.self-check.clock')).nextAt)
+  await checkStarted.promise
+ }
+ assert.equal(completion,undefined)
+ if(overflow)assert.equal(session.isCompacting,true)
+ release.resolve()
+ if(overflow){
+  await eventually(async()=> (await h.query('router.inbox',{conversationId})).some(event=>event.kind==='router.lookup.completed')||h.sent.length,
+   'lookup receipt ready while the Pi summary response is held')
+  await nextTurn()
+  assert.equal(h.sent.length,0,'lookup reply must wait for in-progress compaction')
+  assert.equal(session.isCompacting,true,'lookup must not abort in-progress compaction')
+  releaseCheck.resolve()
+ }
+ await eventually(()=>h.sent.length,'durable lookup result sent without new input')
+ releaseCheck.resolve()
+ await h.service.whenIdle()
+ if(globalRouter)assert.equal(checks,2,'the interrupted self-check resumes once')
+ if(overflow){
+  assert.equal(compactionEvents.length,1)
+  assert.equal(compactionEvents[0].reason,'overflow')
+  assert.equal(compactionEvents[0].aborted,false)
+  assert.ok(compactionEvents[0].result)
+  const journal=await h.host.ctx.sessionPersistence.readNative((await h.query('router.get',{conversationId})).activeSessionId,{requireComplete:true})
+  assert.equal(journal.entries.filter(entry=>entry.type==='compaction').length,1)
+ }
  assert.equal(completion.lookupResult.state,'completed');assert.match(completion.lookupResult.summary,/paused/);assert.equal(completion.lookupResult.snapshots,undefined);const stored=await h.query('router.action',{conversationId,operationId:(await import('../src/channels/resident-router-business.js')).residentOperationId(conversationId,'lookup-existing')});assert.equal(stored.result.lookup.result.snapshots[0].leaseEpoch,before.leaseEpoch)
  assert.equal((await h.query('task.list')).length,1);assert.equal((await h.query('execution.list')).length,executions);assert.deepEqual(await h.query('task.get',{taskId:'existing-task'}),before);assert.equal(h.sent.length,1);assert.equal(h.results.filter(row=>row.name==='resident_router_reply'&&!row.result.isError).length,1)
  const count=h.requests.length;await h.restart();await h.service.whenIdle();assert.equal(h.requests.length,count);assert.equal(lookupCalls,1)
