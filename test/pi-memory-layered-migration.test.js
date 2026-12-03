@@ -84,6 +84,42 @@ test('abrupt process exit leaves leases and journal; explicit rerun reclaims dea
  assert.equal(resumed.status,0,resumed.stderr);assert.equal(JSON.parse(resumed.stdout).status,'completed')
 })
 
+test('an owner interrupted just after atomic publication does not block explicit migration',async t=>{
+ const {root,dir}=await fixture(t),lease=join(dir,'.lock')
+ const module=new URL('../src/runtime/files.js',import.meta.url).href
+ const crash=spawnSync(process.execPath,['--input-type=module','-e',`
+  const {createRequire,syncBuiltinESMExports}=await import('node:module')
+  const files=createRequire(process.cwd()+'/test.cjs')('node:fs/promises')
+  const link=files.link
+  files.link=async (...args)=>{await link(...args);process.exit(23)}
+  syncBuiltinESMExports()
+  const {acquireLock}=await import(${JSON.stringify(module)})
+  await acquireLock(process.argv[1],{atomicOwner:true})
+ `,lease],{encoding:'utf8',timeout:15000})
+ assert.equal(crash.status,23,crash.stderr)
+ assert.equal((await lstat(lease)).nlink,2)
+ const staged=(await readdir(dir)).find(name=>name.startsWith('.write-lock-'))
+ assert.ok(staged)
+ await assert.rejects(checkMemoryMigration(root),{code:'MEMORY_MIGRATION_RUNTIME_ACTIVE_OR_UNCERTAIN'})
+ assert.equal((await lstat(lease)).nlink,2)
+ const result=await applyMemoryMigration(root)
+ assert.equal(result.status,'completed')
+ await assert.rejects(lstat(lease),{code:'ENOENT'})
+ const backup=join(root,result.receipt.backup)
+ await assert.rejects(lstat(join(backup,staged)),{code:'ENOENT'})
+ const store=new MarkdownMemoryStore(join(root,'data/memory'))
+ assert.deepEqual(await store.transaction(scope,state=>state.topics.get('preferences').entries),[entry])
+})
+
+test('explicit migration preserves an unidentifiable legacy lease',async t=>{
+ const {root,dir}=await fixture(t),lease=join(dir,'.lock')
+ await mkdir(lease)
+ await writeFile(join(lease,'.write-legacy'),'unfinished')
+ const before=await snapshot(dir)
+ await assert.rejects(applyMemoryMigration(root),{code:'NIGHT_LOCK_UNCERTAIN'})
+ assert.deepEqual(await snapshot(dir),before)
+})
+
 test('legacy maximum-length Unicode labels migrate with full identities and valid bounded filenames',async t=>{
  const {root,dir}=await fixture(t),topic='类'.repeat(80),key='记'.repeat(80),longEntry={...entry,id:'32345678-1234-1234-1234-123456789012',key}
  await writeFile(join(dir,'topics',hash(topic)+'.md'),encodeTopic(topic,18,[longEntry],scope))

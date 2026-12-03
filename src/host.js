@@ -20,6 +20,7 @@ import {portablePaths} from './runtime/portable.js'
 import {runtimePaths,prepareRuntimePaths,environmentPaths,pathInventory,inside,bundledSkillDir} from './runtime/paths.js'
 import {acquireLock,readRegular,failure} from './runtime/files.js'
 import {createPrivacy,installProcessPrivacy} from './memory/privacy.js'
+import {memoryStartupFailureFor} from './memory/service.js'
 
 const require = createRequire(import.meta.url)
 // 只能在安装独占租约内、启动任何渠道写者前调用；通用锁仍拒绝未知 owner。
@@ -282,6 +283,8 @@ export async function createHost(config, { extraPlugins = [], environmentOptions
     ]
     await ctx.loader.root.update(prepareProfileEntries(ctx,rows,ctx.baseUrl))
     await ctx.loader.await()
+    const memoryStartupFailure=memoryStartupFailureFor(paths)
+    if(memoryStartupFailure)throw memoryStartupFailure
     for(const [role,selection]of Object.entries(roleModels)){
       await ctx.nativePiProvider.official.resolve(selection)
       // Pi 1.5 defaults new sessions to medium and clamps via its public API.
@@ -329,7 +332,7 @@ export async function createHost(config, { extraPlugins = [], environmentOptions
     return { ctx, close }
   } catch (error) {
     try{await close()}
-    catch(cause){throw new AggregateError([error,cause],'Host startup and cleanup failed')}
+    catch(cause){throw new AggregateError([error,cause],memoryStartupFailureFor(paths)?.message??'Host startup and cleanup failed')}
     throw error
   }
 }

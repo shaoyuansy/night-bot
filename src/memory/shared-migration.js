@@ -84,5 +84,5 @@ export async function migrateSharedMemory(store){
   }
   await atomicWrite(join(target,'migration.json'),JSON.stringify({version:1,status:'completed',legacyOriginalsRetained:true,imported,conflicts})+'\n')
   return {imported,conflicts}
- })
+ },{atomicOwner:true})
 }

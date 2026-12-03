@@ -86,7 +86,7 @@ test('history batch overlaps unique file reads while retaining the scope lease a
     reads.push(name);peak=Math.max(peak,++active);started.resolve()
     try{await release.promise;return await read(dir,name)}finally{active--}
   }
-  const pending=store.readHistoryBatch(scope,selectors),lease=join(store.directory(scope),'.lock','owner.json')
+  const pending=store.readHistoryBatch(scope,selectors),lease=join(store.directory(scope),'.lock')
   pending.catch(started.reject)
   try{
     await started.promise

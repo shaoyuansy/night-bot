@@ -1460,3 +1460,15 @@ load supplies a new marker. No background reload or execution is performed.
 Regression coverage: `test/pi-learned-skill-history.test.js`, including the real
 Host/Pi native skill loop using a local scripted model, cross-task unrelated
 writes, current reload, true revocation and more than 50 supporting-index entries.
+
+### Shared memory startup lease
+
+`node --test test/pi-memory-lease-recovery.test.js` uses real child processes
+to interrupt owner publication, verify cross-process exclusion, and check the
+portable CLI startup error. The memory volume must support hard links in the
+same directory. A new owner is fully written before the lock name is published;
+a pre-publication exit can leave a `.write-lock-*` staging file that does not
+claim the lease and is excluded from backups. Known dead legacy owners remain
+recoverable. Legacy locks without a verifiable owner report
+`NIGHT_BOT_STARTUP_FAILED:memory:NIGHT_LOCK_UNCERTAIN` and are not deleted
+automatically.

@@ -99,7 +99,7 @@ export class MarkdownMemoryStore {
         if(raw||oldIndex||oldTopics.length||await this.file(dir,'candidates.md'))throw failure('MEMORY_LAYOUT_MIGRATION_REQUIRED')
       }
       return work(dir,meta)
-    },{onTiming}))})()
+    },{onTiming,atomicOwner:true}))})()
     this.pending.add(operation);try{return await operation}finally{this.pending.delete(operation)}
   }
   async recover(dir){

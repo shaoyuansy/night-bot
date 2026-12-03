@@ -29,6 +29,16 @@ function assertOfficialLive(actor,isLive){
   if(!isLive(actor))throw failure('MEMORY_AGENT_NOT_LIVE')
 }
 
+// Share startup failure with the owning Host even if Cordis unloads the failed service.
+const startupFailures=new WeakMap()
+export const memoryStartupFailureFor=paths=>startupFailures.get(paths)
+function memoryStartupFailure(paths,error){
+  const code=typeof error?.code==='string'&&/^[A-Z][A-Z0-9_]{0,100}$/.test(error.code)?error.code:'MEMORY_INITIALIZATION_FAILED'
+  const diagnostic=Object.assign(new Error('NIGHT_BOT_STARTUP_FAILED:memory:'+code),{code})
+  startupFailures.set(paths,diagnostic)
+  return diagnostic
+}
+
 export default class NativeMemory extends Service {
   static inject=['agents','systemPrompt','runtimePaths']
   constructor(ctx,config={}){
@@ -126,7 +136,7 @@ export default class NativeMemory extends Service {
       return messages.some((m,i)=>m!==options.messages[i])?{...options,messages}:options
   }
   async [Service.init](){
-    await this.bindingReady
+    try{await this.bindingReady}catch(error){throw memoryStartupFailure(this.host.runtimePaths,error)}
     this.installedPrevious=new InstalledSkillPrevious(this.store.directory(memoryScope({actorId:'host'})),this.host.runtimePaths,this.config.skillDirs??[])
     try{await this.installedPrevious.start()}catch{this.installedPrevious.error='EVOLUTION_SNAPSHOT_UNAVAILABLE'}
     // Capture before each authorized Host edit; watcher also covers external edits.
@@ -146,7 +156,7 @@ export default class NativeMemory extends Service {
     const prior=this.bindings.get(id),agent=this.host.agents.get(id)
     if(prior&&(prior.actorId!==validated.actorId||prior.groupId!==validated.groupId))throw failure('MEMORY_BINDING_REBIND_REQUIRED')
     if(agent?.piSession?.isStreaming)throw failure('MEMORY_BINDING_BUSY')
-    await withLock(join(this.root,'.bindings.lock'),async()=>{const saved=JSON.parse(await readRegular(join(this.root,'bindings.json'))??'{}');Object.defineProperty(saved,id,{value:validated,enumerable:true,configurable:true,writable:true});await atomicWrite(join(this.root,'bindings.json'),JSON.stringify(saved,null,2)+'\n')})
+    await withLock(join(this.root,'.bindings.lock'),async()=>{const saved=JSON.parse(await readRegular(join(this.root,'bindings.json'))??'{}');Object.defineProperty(saved,id,{value:validated,enumerable:true,configurable:true,writable:true});await atomicWrite(join(this.root,'bindings.json'),JSON.stringify(saved,null,2)+'\n')},{atomicOwner:true})
     this.bindings.set(id,validated)
     // Bindings affect only this actor's catalog; concurrent task starts must not invalidate each other.
     if(agent){this.host.get('skills')?.invalidateCache(agent);this.contexts.delete(agent)}

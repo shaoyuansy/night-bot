@@ -1,4 +1,4 @@
-import {mkdir,lstat,open,rename,unlink,readFile,rm,chmod} from 'node:fs/promises'
+import {mkdir,lstat,open,rename,unlink,readFile,rm,chmod,link} from 'node:fs/promises'
 import {join,dirname,resolve,parse} from 'node:path'
 import {randomUUID} from 'node:crypto'
 import {setTimeout as delay} from 'node:timers/promises'
@@ -50,41 +50,78 @@ async function processIdentity(pid){
   return boot+':'+stat.slice(stat.lastIndexOf(')')+2).split(' ')[19]
 }
 async function alive(owner){
-  if(!Number.isSafeInteger(owner.pid)||owner.pid<1||typeof owner.token!=='string')throw failure('NIGHT_LOCK_UNCERTAIN')
+  if(!owner||!Number.isSafeInteger(owner.pid)||owner.pid<1||typeof owner.token!=='string')throw failure('NIGHT_LOCK_UNCERTAIN')
   try{process.kill(owner.pid,0)}catch(error){if(error.code==='ESRCH')return false;return true}
   if(owner.identity)try{return await processIdentity(owner.pid)===owner.identity}catch{return true}
   return true
 }
+// The final name never exists before the complete owner record is durable.
+export const isLockStagingName=name=>/^\.write-lock-[0-9a-f-]{36}$/.test(name)
+async function publishLockOwner(path,owner){
+  const staged=join(dirname(path),'.write-lock-'+randomUUID())
+  const file=await open(staged,'wx',0o600)
+  try{
+    try{await file.writeFile(owner);await file.sync()}finally{await file.close()}
+    // link is exclusive (unlike rename); it also cannot overwrite a legacy directory.
+    await link(staged,path)
+  }finally{await unlink(staged).catch(()=>{})}
+}
+async function readLockOwner(path,atomicOwner){
+  const info=await lstat(path).catch(error=>{if(error.code!=='ENOENT')throw error})
+  if(!info)return
+  const legacy=info.isDirectory()
+  if(info.isSymbolicLink()||!legacy&&!(atomicOwner&&info.isFile()))throw failure('NIGHT_PATH_UNSAFE')
+  const text=await readRegular(legacy?join(path,'owner.json'):path).catch(error=>{if(!['ENOENT','NIGHT_PATH_CHANGED','ENOTDIR'].includes(error.code))throw error})
+  if(!text)return {legacy}
+  try{return {legacy,owner:JSON.parse(text)}}catch{throw failure('NIGHT_LOCK_UNCERTAIN')}
+}
+function removeLock(path,legacy){return legacy?rm(path,{recursive:true}):unlink(path)}
 /** Cross-process lease; a live owner is never evicted by a timeout. */
-export async function acquireLock(path,{timeoutMs=5000,onTiming}={}){
+export async function acquireLock(path,{timeoutMs=5000,onTiming,atomicOwner=false}={}){
   await privateDirectory(dirname(path));const until=Date.now()+timeoutMs,token=randomUUID()
+  const ownerText=async()=>JSON.stringify({pid:process.pid,token,identity:await processIdentity(process.pid)})
   for(;;){
     try{
-      await mkdir(path,{mode:0o700})
+      const started=onTiming&&performance.now()
       try{
-        const owner=JSON.stringify({pid:process.pid,token,identity:await processIdentity(process.pid)}),started=onTiming&&performance.now()
-        try{await atomicWrite(join(path,'owner.json'),owner)}finally{if(onTiming)onTiming('write',performance.now()-started)}
-      }
-      catch(error){await rm(path,{recursive:true,force:true});throw error}
+        if(atomicOwner)await publishLockOwner(path,await ownerText())
+        else{
+          await mkdir(path,{mode:0o700})
+          try{await atomicWrite(join(path,'owner.json'),await ownerText())}
+          catch(error){await rm(path,{recursive:true,force:true});throw error}
+        }
+      }finally{if(onTiming)onTiming('write',performance.now()-started)}
       let released=false
-      return async()=>{if(released)return;const current=JSON.parse(await readRegular(join(path,'owner.json'))??'null');if(current?.token!==token)throw failure('NIGHT_LOCK_OWNERSHIP_LOST');await rm(path,{recursive:true});released=true}
+      return async()=>{
+        if(released)return
+        const current=await readLockOwner(path,atomicOwner)
+        if(current?.owner?.token!==token)throw failure('NIGHT_LOCK_OWNERSHIP_LOST')
+        await removeLock(path,current.legacy);released=true
+      }
     }catch(error){
       if(error.code!=='EEXIST')throw error
       const started=onTiming&&performance.now()
       try{
-        const info=await lstat(path).catch(e=>{if(e.code!=='ENOENT')throw e});if(!info)continue
-        if(!info.isDirectory()||info.isSymbolicLink())throw failure('NIGHT_PATH_UNSAFE')
-        const text=await readRegular(join(path,'owner.json')).catch(e=>{if(!['ENOENT','NIGHT_PATH_CHANGED'].includes(e.code))throw e})
-        if(text){let owner;try{owner=JSON.parse(text)}catch{throw failure('NIGHT_LOCK_UNCERTAIN')}
-          if(!await alive(owner)){
-            const guard=path+'.reap';let owned=false
-            try{await mkdir(guard,{mode:0o700});owned=true;const again=JSON.parse(await readRegular(join(path,'owner.json'))??'null');if(again?.token===owner.token&&!await alive(again))await rm(path,{recursive:true})}
-            catch(e){if(e.code!=='EEXIST')throw e}finally{if(owned)await rm(guard,{recursive:true})}
-            continue
-          }
+        let current
+        try{current=await readLockOwner(path,atomicOwner)}catch(error){
+          // A legacy lock can be released and replaced by a file between stat and read.
+          if(error.code!=='NIGHT_PATH_UNSAFE'||!atomicOwner)throw error
+          const retry=await lstat(path).catch(e=>{if(e.code!=='ENOENT')throw e})
+          if(retry?.isSymbolicLink()||retry&&!retry.isFile()&&!retry.isDirectory())throw error
+          current=await readLockOwner(path,atomicOwner)
         }
-        if(Date.now()>=until)throw failure(text?'NIGHT_DATA_IN_USE':'NIGHT_LOCK_UNCERTAIN')
-        await new Promise(r=>setTimeout(r,15))
+        if(!current)continue
+        const {owner}=current
+        if(owner&&!await alive(owner)){
+          const guard=path+'.reap';let owned=false
+          try{
+            await mkdir(guard,{mode:0o700});owned=true
+            const again=await readLockOwner(path,atomicOwner)
+            if(again?.owner?.token===owner.token&&!await alive(again.owner)){await removeLock(path,again.legacy);continue}
+          }catch(e){if(e.code!=='EEXIST')throw e}finally{if(owned)await rm(guard,{recursive:true})}
+        }
+        if(Date.now()>=until)throw failure(owner?'NIGHT_DATA_IN_USE':'NIGHT_LOCK_UNCERTAIN')
+        await delay(15)
       }finally{if(onTiming)onTiming('retry',performance.now()-started)}
     }
   }
