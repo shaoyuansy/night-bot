@@ -129,13 +129,14 @@ const toolInputs = {
   resident_task_plan: {tasks: toolArray(toolObject(toolTaskFields)), dependencies: toolDependencies},
   resident_task_action: {kind: toolEnum(['supplement', 'revise', 'reopen', 'control', 'arrange']), control: toolEnum(['active', 'paused', 'cancelled']),
     text: toolString, objective: toolString, title: toolString, requirements: toolStrings, reason: toolString, sameGoal: toolBoolean, dependencies: toolDependencies},
+  resident_task_close: {reason: toolString},
   resident_dependency_evaluate: {decision: toolEnum(['satisfied', 'continue', 'wait']), evidence: toolStrings},
   resident_operator_reply: {text: toolString}, resident_router_reply: {text: toolString, replyToSource: toolBoolean}, resident_router_settle: {},
   platform_task_query: {state: toolEnum(['running', 'completed', 'all']), day: toolString, ...toolPage},
   platform_config_query: {}, platform_schedule_submit: {title: toolString, prompt: toolString, at: toolString},
   model_content_read: toolPage,
 }
-const toolStatus = toolEnum(['open', 'active', 'paused', 'cancelled', 'pending', 'running', 'completed', 'error', 'failed', 'blocked',
+const toolStatus = toolEnum(['closed','open', 'active', 'paused', 'cancelled', 'pending', 'running', 'completed', 'error', 'failed', 'blocked',
   'waiting', 'scheduled', 'accepted', 'settled', 'ready', 'done', 'unknown', 'held', 'deferred', 'queued', 'sent', 'delivered', 'ok'])
 const toolReceipt = {received: toolBoolean, accepted: toolBoolean, settled: toolBoolean, scheduled: toolBoolean, status: toolStatus}
 const toolTask = toolObject({...toolTaskFields, state: toolStatus, status: toolStatus, control: toolEnum(['active', 'paused', 'cancelled']),

@@ -1,3 +1,4 @@
+import {projectTaskClosure} from '../../../src/tasks/lifecycle-status.js'
 import {digest, fail} from './security.js'
 import {visibleText} from './session-view.js'
 import {channelIngressView} from '../../../src/channels/ingress-control.js'
@@ -57,7 +58,8 @@ function blockerViews(value) {
 // List rows do not include execution-derived board state. Preserve their recorded
 // status rather than infer that an active task is currently running.
 function webTaskState(task) {
-  const state = task.state ?? (task.status === 'completed' ? 'completed' : task.status === 'cancelled' || task.control === 'cancelled' ? 'cancelled'
+  if (task.state==='closed'||task.state==='cancelled'||projectTaskClosure(task).status==='closed')return 'closed'
+  const state = task.state ?? (task.status === 'completed' ? 'completed'
     : task.control === 'paused' ? 'paused' : task.sessionFailure?.code === 'TASK_SESSION_DRAIN_FAILED' ? 'interrupted' : 'inactive')
   return state === 'completed' && task.completion?.goalDeliveredAt ? 'delivered' : state
 }
@@ -72,12 +74,13 @@ export function taskSummaryView(task, secrets = []) {
 
 const workRoles = new Set(['development','verification','investigation','general'])
 export function taskView(task, secrets = []) {
+  task=projectTaskClosure(task)
   const work=task.metadata?.work
   const role=workRoles.has(work?.role)?work.role:undefined
   return {
     ...(role&&work.cooperative===true?{work:{role,reportsFinal:work.reportsFinal===true}}:{}),
     ...(task.durations ? {durations: task.durations} : {}),
-    ...displayFields({...task,state:webTaskState(task)}, ['taskId', 'title', 'objective', 'request', 'state', 'status', 'controlState', 'createdAt', 'updatedAt', 'archivedAt', 'requirementRevision', 'controlRevision', 'cancellationReason', 'waitingReason'], secrets),
+    ...displayFields({...task,state:webTaskState(task)}, ['taskId', 'title', 'objective', 'request', 'state', 'status', 'controlState', 'createdAt', 'updatedAt', 'archivedAt', 'requirementRevision', 'controlRevision', 'closeReason', 'closeKind', 'closedAt', 'waitingReason'], secrets),
     ...(task.milestone ? {milestone:{...pick(task.milestone,['state','waitForDelivery','deliveredAt','reachedAt']),...displayFields(task.milestone,['trigger','text'],secrets)}} : {}),
     ...(task.result ? {result: resultView(task.result, secrets)} : {}),
     ...(task.session ? {session: pick(task.session, ['role', 'sessionId', 'sessionBound', 'status'])} : {}),

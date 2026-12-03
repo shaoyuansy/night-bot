@@ -8,7 +8,7 @@ const checkedPage=({offset=0,limit=10}={})=>{
  if(!Number.isSafeInteger(offset)||offset<0||!Number.isSafeInteger(limit)||limit<1||limit>100)fail('ROUTER_CONTEXT_PAGE_INVALID')
  return {offset,limit}
 }
-const terminal=['completed','failed','cancelled']
+const terminal=['completed','failed','closed','cancelled']
 const columns=['taskId','sessionId','status','control','drained','requirementRevision','controlRevision','contextRevision','arrangementRevision','runSequence','leaseEpoch','updatedAt','archivedAt']
 const taskProjection=`json_object(${columns.map(key=>`'${key}',json_extract(t.body,'$.${key}')`).join(',')},'title',substr(json_extract(t.body,'$.title'),1,160),'pendingQuestionCount',(SELECT count(*) FROM json_each(t.body,'$.humanRequests') WHERE json_extract(value,'$.status')='waiting-reply'))`
 const refs=values=>{if(!Array.isArray(values)||values.some(value=>typeof value!=='string'||!value))fail('ROUTER_CONTEXT_REFERENCE_INVALID');return JSON.stringify([...new Set(values)])}
@@ -65,12 +65,16 @@ export function queryReplyHistory(db,{conversationId,sourceId,taskId,notificatio
 export async function conversationContext(query,conversationId,{sources=[],taskIds=[],router=false,readConcurrency=1,events=[]}={}){
  const sourceIds=new Set(sources.map(source=>source.sourceId)),tasks=new Set(taskIds)
  const quotedSources=sources.filter(source=>source.quote?.messageId),quoted=await mapIndependentReads(quotedSources,readConcurrency,source=>query('router.source-current',{conversationId,sourceId:source.sourceId}))
- const sourceQuoteLinks=[]
+ const sourceQuoteLinks=[],taskReceiptQuotes=new Map()
  for(const [index,current] of quoted.entries())if(current?.quote?.currentSourceId){sourceIds.add(current.quote.currentSourceId);if(current.quote.status==='current')sourceQuoteLinks.push({sourceId:quotedSources[index].sourceId,messageVersion:quotedSources[index].version,quoteSourceId:current.quote.currentSourceId,quoteMessageVersion:current.quote.currentMessageVersion})}
+ for(const [index,current] of quoted.entries())if(current?.quote?.taskIds?.length){
+  taskReceiptQuotes.set(quotedSources[index].sourceId,current.quote.taskIds)
+  for(const id of current.quote.taskIds)tasks.add(id)
+ }
  const links=await mapIndependentReads([...sourceIds],readConcurrency,sourceId=>query('router.source-links',{sourceId}))
  const sourceTaskLinks=[]
  for(const rows of links)for(const link of rows)if(link.conversationId===conversationId){tasks.add(link.taskId);if(sourceIds.has(link.sourceId)&&Number.isSafeInteger(link.messageVersion)&&link.messageVersion>0)sourceTaskLinks.push({sourceId:link.sourceId,messageVersion:link.messageVersion,taskId:link.taskId,relation:link.relation})}
- const exact=sources.map(source=>{const ids=[...new Set(sourceTaskLinks.filter(link=>link.sourceId===source.sourceId&&link.messageVersion===source.version||sourceQuoteLinks.some(quote=>quote.sourceId===source.sourceId&&quote.messageVersion===source.version&&quote.quoteSourceId===link.sourceId&&quote.quoteMessageVersion===link.messageVersion)).map(link=>link.taskId))];return {sourceId:source.sourceId,messageVersion:source.version,status:ids.length===1?'matched':ids.length?'ambiguous':'unmatched',taskIds:ids}})
+ const exact=sources.map(source=>{const ids=[...new Set([...(taskReceiptQuotes.get(source.sourceId)??[]),...sourceTaskLinks.filter(link=>link.sourceId===source.sourceId&&link.messageVersion===source.version||sourceQuoteLinks.some(quote=>quote.sourceId===source.sourceId&&quote.messageVersion===source.version&&quote.quoteSourceId===link.sourceId&&quote.quoteMessageVersion===link.messageVersion)).map(link=>link.taskId)])];return {sourceId:source.sourceId,messageVersion:source.version,status:ids.length===1?'matched':ids.length?'ambiguous':'unmatched',taskIds:ids}})
  const matched=[...new Set(exact.filter(row=>row.status==='matched'&&Number.isSafeInteger(row.messageVersion)).flatMap(row=>row.taskIds))]
  const taskHandoffs=router?await mapIndependentReads(matched,readConcurrency,taskId=>routerTaskContext(query,conversationId,taskId)):[]
  const completionEvents=events.filter(event=>event.kind==='task.completed'&&event.taskId&&event.taskEventId)

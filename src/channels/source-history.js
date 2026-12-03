@@ -56,7 +56,7 @@ export async function recentSourceBackground(query,conversationId,messages){
   return {...result,sources:result.sources.filter(source=>!current.has(source.messageId)).map(source=>({...source,text:source.text.slice(0,600),truncated:source.truncated||source.text.length>600,quote:source.quote?{...source.quote,text:source.quote.text?.slice(0,200)}:undefined}))}
 }
 
-export function queryCurrentSource(db,{conversationId,sourceId,includeTaskIds=false}){
+export function queryCurrentSource(db,{conversationId,sourceId,includeTaskIds=false,includeTaskQuote=false}){
   const row=db.prepare("SELECT body FROM dynamic_sources WHERE id=? AND json_extract(body,'$.groupId')=?").get(sourceId,conversationId)
   if(!row)return {status:'unavailable'}
   const source=JSON.parse(row.body)
@@ -64,6 +64,24 @@ export function queryCurrentSource(db,{conversationId,sourceId,includeTaskIds=fa
   if([source,latest].some(row=>row.authorizationRevoked||row.triageHold||row.archiveRestoreHold||row.channel==='internal'))return {status:'unavailable'}
   if(source.version!==latest.version)return {sourceId:source.sourceId,messageVersion:source.version,status:'superseded',latestSourceId:latest.sourceId,latestMessageVersion:latest.version}
   const value=conversationSource(withCurrentQuote(db,source))
+  // A reply to a Bot message may quote the transport receipt rather than an
+  // inbound source. Project the exact task reference before or after closure, never a wake.
+  if(includeTaskQuote&&!source.retracted&&value.quote?.messageId&&['current','unverified'].includes(value.quote.status)){
+    const quoted=db.prepare(`SELECT body FROM dynamic_notifications WHERE json_extract(body,'$.payload.conversationId')=?
+      AND json_extract(body,'$.receipt.messageId')=? AND json_extract(body,'$.state')='delivered' LIMIT 2`).all(conversationId,value.quote.messageId)
+    if(quoted.length===1){
+      const n=JSON.parse(quoted[0].body),p=n.payload??{}
+      const ids=[...new Set([n.taskId,p.blockedBinding?.taskId,p.completionBinding?.taskId,...(p.taskIds??[])].filter(id=>typeof id==='string'&&id))]
+      if(ids.length===1){
+        const rows=db.prepare(`SELECT t.id FROM dynamic_tasks t JOIN json_each(?) ids ON t.id=ids.value
+          WHERE coalesce((SELECT json_extract(r.body,'$.conversationId') FROM dynamic_router_work_routes r WHERE r.id=t.id),
+             json_extract(t.body,'$.groupId'))=?
+           AND json_extract(t.body,'$.archiveRestoreHold') IS NOT 1 AND json_extract(t.body,'$.archiveRestore.reviewRequired') IS NOT 1
+           ORDER BY t.id`).all(JSON.stringify(ids),conversationId)
+        if(rows.length)value.quote.taskIds=rows.map(row=>row.id)
+      }
+    }
+  }
   if(!includeTaskIds||source.retracted)return value
   const taskIds=db.prepare(`SELECT DISTINCT json_extract(body,'$.taskId') AS taskId
     FROM dynamic_source_links WHERE json_extract(body,'$.conversationId')=?

@@ -43,7 +43,7 @@ export function AgentProgress({ items, title, status }: { items: ProgressItem[];
   const remaining = items.length - completed;
   const active = items.find(item => item.status === 'in_progress');
   const running = status ? status === 'running' : !!active;
-  const stateLabel = status ? ({completed: '已完成', failed: '失败', waiting: '等待中', running: '执行中', cancelled: '已取消', queued: '排队中'}[status] || status) : running ? '执行中' : items.length && !remaining ? '已完成' : '待处理';
+  const stateLabel = status ? ({completed: '已完成', failed: '失败', waiting: '等待中', running: '执行中', closed: '已关闭', cancelled: '已取消', queued: '排队中'}[status] || status) : running ? '执行中' : items.length && !remaining ? '已完成' : '待处理';
   const label = !items.length ? '暂无待办' : remaining ? `还剩 ${remaining} 步` : '步骤已完成';
   return <section ref={container} className="execution-todos" aria-label="任务待办">
     <details open={open} className={`agent-progress pi-session-card${running ? ' is-running' : ''}`}>

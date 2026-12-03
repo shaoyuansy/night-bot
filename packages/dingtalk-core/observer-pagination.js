@@ -1,3 +1,4 @@
+import {projectTaskClosure} from '../../src/tasks/lifecycle-status.js'
 // Observer-only indexes. Historical payloads are fetched only after selecting a page.
 // Existing installations must opt into the offline index migration; GET never runs DDL.
 import { pageTaskDurations } from '../../src/tasks/observer-durations.js'
@@ -10,8 +11,8 @@ const error = code => Object.assign(new Error(code), { code })
 const executionState = (indexed, filter) => `EXISTS(SELECT 1 FROM ${indexed?'observer_execution_index e':'dynamic_executions e'} WHERE ${indexed?'e.task_id':"json_extract(e.body,'$.taskId')"}=t.id AND (${filter(indexed?'e.state':"json_extract(e.body,'$.status')",indexed?'e.drained':"json_extract(e.body,'$.drained')")}))`
 const currentExecution = field => ['requirementRevision','controlRevision','contextRevision','leaseEpoch'].map(key=>`coalesce(json_extract(t.body,'$.${field}.${key}'),0)=coalesce(json_extract(t.body,'$.${key}'),0)`).join(' AND ')
 const taskState = indexed => `CASE
+ WHEN json_extract(t.body,'$.status') IN ('closed','cancelled') OR json_extract(t.body,'$.control')='cancelled' THEN 'closed'
  WHEN json_extract(t.body,'$.status')='completed' THEN CASE WHEN json_type(t.body,'$.completion.goalDeliveredAt')='text' THEN 'delivered' ELSE 'completed' END
- WHEN json_extract(t.body,'$.status')='cancelled' OR json_extract(t.body,'$.control')='cancelled' THEN 'cancelled'
  WHEN json_extract(t.body,'$.control')='paused' THEN 'paused'
  WHEN json_extract(t.body,'$.sessionFailure.code')='TASK_SESSION_DRAIN_FAILED' OR json_extract(t.body,'$.recovering')=1 THEN 'interrupted'
  WHEN json_type(t.body,'$.interruption')='object' AND ${currentExecution('interruption')} THEN 'interrupted'
@@ -170,6 +171,7 @@ export function observerPage(db, q, instance) {
   if(q.archived!=='all'){conditions.push('i.archived=?');args.push(q.archived?1:0)}
   if(q.taskId){conditions.push('i.id=?');args.push(q.taskId)}
   if (q.state === 'not-running') conditions.push("i.state IN ('inactive','queued','paused','interrupted')")
+  else if (q.state==='closed'||q.state==='cancelled') conditions.push("i.state IN ('closed','cancelled')")
   else if (q.state) { conditions.push('i.state=?'); args.push(q.state) }
   if(q.topicId){conditions.push('EXISTS(SELECT 1 FROM observer_task_topics ref WHERE ref.task_id=i.id AND ref.topic_id=?'+(q.groupId?' AND ref.group_id=?':'')+')');args.push(q.topicId);if(q.groupId)args.push(q.groupId)}else if(q.groupId) { conditions.push('i.group_id=?'); args.push(q.groupId) }
  } else if (q.collection === 'executions') {
@@ -201,7 +203,11 @@ export function observerPage(db, q, instance) {
  const rows = db.prepare(`${prefix}SELECT ${body} AS body${q.collection === 'tasks' && !q.summary ? ',i.state AS board_state' : ''}${executionCounts} FROM ${pageFrom} ${suffix}`).all(...args,limit,offset)
  if(rows.some(row=>row.body==null))throw error('OBSERVER_PAGE_DATA_MISSING')
  const items = rows.map(row => ({...JSON.parse(row.body), ...(q.summary && q.collection === 'executions' ? {drained:!!JSON.parse(row.body).drained,recovering:!!JSON.parse(row.body).recovering} : row.board_state ? {state:row.board_state,...(row.execution_count == null ? {} : {executionCount:row.execution_count,completedExecutionCount:row.completed_count})} : {})}))
- return { items: q.collection === 'tasks' && !q.summary ? pageTaskDurations(db, pageTaskElapsed(items)) : items, total,offset,limit,revision:currentRevision,nextOffset:offset+rows.length<total?offset+rows.length:null }
+ const taskItems=q.collection==='tasks'?items.map(task=>{
+  const value=projectTaskClosure(task)
+  return value.state==='cancelled'||value.status==='closed'?{...value,state:'closed'}:value
+ }):items
+ return { items: q.collection === 'tasks' && !q.summary ? pageTaskDurations(db, pageTaskElapsed(taskItems)) : taskItems, total,offset,limit,revision:currentRevision,nextOffset:offset+rows.length<total?offset+rows.length:null }
 }
 
 export function observerGroupQuery(db,q) {

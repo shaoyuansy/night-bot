@@ -1,3 +1,4 @@
+import {projectTaskClosure,taskIsClosed} from '../../src/tasks/lifecycle-status.js'
 import {peerRoles,sameCollaboration,peerAvailable,peerMessageKey,peerProjection} from '../../src/tasks/peer-work.js'
 import {currentTaskMilestone,taskMilestoneId,taskMilestonePending,taskMilestoneView} from '../../src/tasks/milestone-notification.js'
 import {canUseReportedWorkFiles,isReportedWorkPath} from '../../src/tasks/delivery.js'
@@ -173,14 +174,14 @@ export async function openDynamicTaskStore({ dbPath, instanceId, initialize = fa
     finally { try { ownerLock?.close() } finally { livePaths.delete(pathKey) } }
   }
   const now = () => new Date().toISOString()
-  const all = (table, where = '', args = []) => db.prepare(`SELECT body FROM ${table} ${where}`).all(...args).map(row => JSON.parse(row.body))
+  const all = (table, where = '', args = []) => db.prepare(`SELECT body FROM ${table} ${where}`).all(...args).map(row => table==='dynamic_tasks'?projectTaskClosure(JSON.parse(row.body)):JSON.parse(row.body))
   const archivedTask = id => !!db.prepare('SELECT 1 FROM dynamic_archived_tasks WHERE id=?').get(id)
   const bodyRow = (table, id) => table === 'dynamic_receipts' ? readReceiptRow(db, id)
     : db.prepare(`SELECT body FROM ${table} WHERE id=?`).get(id) ?? (archiveTable(table) ? db.prepare(`SELECT body FROM ${archiveTable(table)} WHERE id=?`).get(id) : null)
   const get = (table, id, optional = false) => {
     const row = bodyRow(table, text(id, 'id'))
     if (!row && !optional) fail('DYNAMIC_NOT_FOUND', `${table}:${id}`)
-    return row ? JSON.parse(row.body) : null
+    return row ? table==='dynamic_tasks'?projectTaskClosure(JSON.parse(row.body)):JSON.parse(row.body) : null
   }
   const put = (table, value) => {
     const cold = archiveTable(table), taskId = value.taskId ?? (table === 'dynamic_tasks' ? value.id : null)
@@ -272,7 +273,7 @@ export async function openDynamicTaskStore({ dbPath, instanceId, initialize = fa
     legacy: legacy(),
   })
   const restartReopenEligible = task => {
-    if (task.status !== 'cancelled' || task.control !== 'cancelled' || !task.drained || task.archivedAt) return false
+    if (!taskIsClosed(task) || task.closeKind!=='cancelled' || task.control !== 'cancelled' || !task.drained || task.archivedAt) return false
     const executions = execs(task.taskId)
     const unresolved = ops(task.taskId).filter(operationBlocksRecovery)
     const interrupted = operation => operation.state === 'unknown' && operation.recoveryReason === 'host_restart'
@@ -925,14 +926,21 @@ export async function openDynamicTaskStore({ dbPath, instanceId, initialize = fa
         if(routerScheduling&&a.control==='active'&&(task.status!=='active'||task.control==='cancelled')){reactivated=true;task.status='active';task.requirementRevision++;task.runSequence=(task.runSequence??1)+1;task.completion=null}
         task.controlRevision++; task.control = a.control
         if (a.control === 'cancelled') {
-          if(task.status!=='cancelled'){
-            task.cancelledAt=stamp
-            if(a.reason!==undefined)task.cancellationReason=text(a.reason,'reason').trim()
+          if(!taskIsClosed({...task,control:'active'})){
+            const closeKind=a.closeKind??'cancelled'
+            if(!['cancelled','not-pursuing'].includes(closeKind)||closeKind==='not-pursuing'&&(!routerScheduling||!a.reason?.trim()))fail('DYNAMIC_ARGUMENT_INVALID','closeKind')
+            task.closedAt=stamp
+            task.closeKind=closeKind
+            if(a.reason!==undefined)task.closeReason=text(a.reason,'reason').trim()
+            if(closeKind==='cancelled'){
+              task.cancelledAt=stamp
+              if(task.closeReason!==undefined)task.cancellationReason=task.closeReason
+            }
           }
-          task.status = 'cancelled'
+          task.status = 'closed'
         }
       }
-      if(task.status!=='cancelled'&&task.control!=='cancelled'){delete task.cancelledAt;delete task.cancellationReason}
+      if(!taskIsClosed(task)){delete task.closedAt;delete task.closeKind;delete task.closeReason;delete task.cancelledAt;delete task.cancellationReason}
       if(a.currentInput!==undefined)task.currentInput=clone(a.currentInput)
       else if(['task.revise','task.reopen'].includes(kind))delete task.currentInput
       if(a.webTaskInput){
@@ -956,6 +964,7 @@ export async function openDynamicTaskStore({ dbPath, instanceId, initialize = fa
       saveTask(task)
       const reuseConversations=routerLedger.taskMutation(reactivated?'task.reopen':kind,task,{sameGoal:reactivated||a.sameGoal,previousRequirementRevision})
       wake(task.taskId, kind, { requirementRevision: task.requirementRevision, controlRevision: task.controlRevision,
+        ...kind==='task.control'&&taskIsClosed(task)?{closeKind:task.closeKind,closeReason:task.closeReason,closedAt:task.closedAt}:{},
         ...routerScheduling&&kind==='task.reopen'&&a.routerScheduleEventId?{routerScheduleEventId:a.routerScheduleEventId}:{},
         ...routerScheduling&&kind==='task.reopen'&&a.routerContinuation?{routerContinuation:a.routerContinuation,contextRevision:task.contextRevision??0}:{} }, `wake:${commandId}`)
       return changed({task,...reuseConversations.length?{reuseConversations}:{}})
@@ -2728,7 +2737,7 @@ export async function openDynamicTaskStore({ dbPath, instanceId, initialize = fa
       else fail('DYNAMIC_QUERY_UNKNOWN', q.kind)
       if (q.kind === 'task.get' && value && restartReopenEligible(value)) value = { ...value, restartRecoveryEligible: true }
       if (q.kind === 'task.get'&&value&&taskMilestonePending(value,id=>get('dynamic_notifications',id,true)))value={...value,milestoneDeliveryPending:true}
-      if (q.kind === 'task.list') value = value.map(task => ({...(restartReopenEligible(task) ? { ...task, restartRecoveryEligible: true } : task), dependenciesReady:routerLedger.dependenciesReady(task),...taskMilestonePending(task,id=>get('dynamic_notifications',id,true))?{milestoneDeliveryPending:true}:{}}))
+      if (q.kind === 'task.list') value = value.map(projectTaskClosure).map(task => ({...(restartReopenEligible(task) ? { ...task, restartRecoveryEligible: true } : task), dependenciesReady:routerLedger.dependenciesReady(task),...taskMilestonePending(task,id=>get('dynamic_notifications',id,true))?{milestoneDeliveryPending:true}:{}}))
       // 这些查询的全部嵌套值已由 SQLite 正文新解析；不再为隔离副本重复展开历史。
       if (['task.list', 'execution.list', 'source.list', 'recovery.pending'].includes(q.kind)) return value
       return clone(value)

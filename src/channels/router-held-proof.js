@@ -31,7 +31,7 @@ export function noEffectRouterPacket(native,scope){
 // accept a separately durable background review. A successful receipt is
 // not evidence that the background review, task or send itself is complete.
 const selfCheckActionReceipts=new Set(['resident_self_check_review','resident_task_action','resident_progress_follow_up','resident_external_progress_put','resident_external_progress_remove','resident_external_progress_check',
-  'resident_task_plan','resident_task_delivered','resident_dependency_evaluate','resident_router_reply','resident_router_settle'])
+  'resident_task_plan','resident_task_close','resident_task_delivered','resident_dependency_evaluate','resident_router_reply','resident_router_settle'])
 export function settledSelfCheckPacket(native,scope){
   const turn=committedRouterTurn(native,scope)
   if(!turn)return

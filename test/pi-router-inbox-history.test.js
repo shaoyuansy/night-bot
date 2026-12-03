@@ -164,7 +164,8 @@ test('Router distinguishes a cross-group receipt from body access and resolves n
  assert.equal(h.sent.length,2)
 })
 
-for(const live of [false,true])test('same-author supplement advances original Work: '+(live?'running':'stopped'), {timeout:nativeTestTimeout(65000)},async t=>{
+for(const mode of ['stopped','running','closed'])test('same-author supplement advances original Work: '+mode, {timeout:nativeTestTimeout(65000)},async t=>{
+ const live=mode==='running',closed=mode==='closed'
  const entered=Promise.withResolvers(),release=Promise.withResolvers();t.after(()=>release.resolve())
  let rounds=0, sessionId, origin, linked, firstLease
  const h=await residentRouterHost(t,async body=>{
@@ -198,7 +199,7 @@ for(const live of [false,true])test('same-author supplement advances original Wo
   const task=await h.query('task.get',{taskId:'work-a'})
   assert.equal(task.drained,!live)
   return call('resident_inbox_link_task',{operationId:'new-record',sourceId:s.sourceId,messageVersion:s.version,
-   originalSourceId:origin.sourceId,originalMessageVersion:origin.version,taskId:'work-a',relation:task.status==='completed'?'reopen':'supplement',handoff:'核对记录 R-7。',
+   originalSourceId:origin.sourceId,originalMessageVersion:origin.version,taskId:'work-a',relation:closed||task.status==='completed'?'reopen':'supplement',handoff:'核对记录 R-7。',
    expectedRequirementRevision:task.requirementRevision,expectedControlRevision:task.controlRevision,expectedContextRevision:task.contextRevision??0})
  },{config:{globalRouter:true},channelAccountKey:()=> 'test-account',strictModelDecisions:true})
  await h.receive(channelMessage('start',{conversationId:'room-a',conversationName:'发布群'}))
@@ -206,6 +207,18 @@ for(const live of [false,true])test('same-author supplement advances original Wo
  else await h.service.whenIdle()
  firstLease=(await h.query('task.get',{taskId:'work-a'})).leaseEpoch
  assert.equal(rounds,1)
+ if(closed){
+  const task=await h.query('task.get',{taskId:'work-a'})
+  const conversationId=await h.query('router.work-scope',{taskId:'work-a'})
+  const db=new DatabaseSync(h.store.info.dbPath)
+  try{
+   db.prepare(`UPDATE dynamic_tasks SET body=json_set(body,'$.status','closed','$.control','cancelled',
+     '$.closeKind','not-pursuing','$.closeReason','缺验收记录','$.controlRevision',?) WHERE id=?`)
+     .run(task.controlRevision+1,'work-a')
+  }finally{db.close()}
+  assert.equal((await h.query('task.get',{taskId:'work-a'})).status,'closed')
+  assert.ok(conversationId)
+ }
  await h.receive(channelMessage('supplement',{type:'chat',conversationId:'direct-b',text:'发布群的任务继续，验收记录是 R-7。'}))
  if(live){
   await eventually(async()=> (await h.query('task.get',{taskId:'work-a'})).contextRevision===1,'supplement committed before live inference returns')

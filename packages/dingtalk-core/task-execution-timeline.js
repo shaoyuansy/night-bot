@@ -1,3 +1,4 @@
+import {taskIsClosed} from '../../src/tasks/lifecycle-status.js'
 import { executionSessionTitle } from './session-workspaces.js'
 
 const timestamp = value => typeof value === 'string' && Number.isFinite(Date.parse(value)) ? value : null
@@ -61,8 +62,8 @@ export function projectTaskLifecycleReceipts(task, wakes, getReceipt) {
 
 export function projectTaskLifecycle(task, history = []) {
   const startedAt = timestamp(task.createdAt)
-  const terminal = task.status === 'completed' || task.status === 'cancelled' || task.control === 'cancelled'
-  const endedAt = timestamp(task.status === 'completed' ? task.completion?.at : task.cancelledAt)
+  const terminal = task.status === 'completed' || taskIsClosed(task)
+  const endedAt = timestamp(task.status === 'completed' ? task.completion?.at : task.closedAt??task.cancelledAt)
   const segments = [], events = []
   let complete = !!startedAt && positive(task.runSequence) && !history.some(item => item.invalid)
   let start = startedAt, sequence = 1, lastClosed = null
@@ -106,10 +107,10 @@ export function projectTaskElapsed(task, now = Date.now()) {
   const unknown = { complete: false, closedMs: null, activeSince: null }
   const start = timestamp(task?.createdAt)
   if (!start || !Number.isFinite(now) || Date.parse(start) > now
-    || !['active', 'completed', 'cancelled'].includes(task.status)) return unknown
-  const cancelled = task.status === 'cancelled' || task.control === 'cancelled'
+    || !(['active', 'completed'].includes(task.status)||taskIsClosed(task))) return unknown
+  const cancelled = taskIsClosed(task)
   if (task.status === 'completed' && (cancelled || task.cancelledAt != null)
-    || cancelled && task.completion != null) return unknown
+    || cancelled && task.completion != null && task.status!=='closed') return unknown
   const terminal = task.status === 'completed' || cancelled
   if (!terminal) {
     if (!['active', 'paused'].includes(task.control) || task.completion != null || task.cancelledAt != null) return unknown
@@ -117,7 +118,7 @@ export function projectTaskElapsed(task, now = Date.now()) {
   }
   if (task.status === 'completed' && (!positive(task.requirementRevision)
     || task.completion?.requirementRevision !== task.requirementRevision)) return unknown
-  const end = timestamp(cancelled ? task.cancelledAt : task.completion?.at)
+  const end = timestamp(cancelled ? task.closedAt??task.cancelledAt : task.completion?.at)
   const elapsed = end ? Date.parse(end) - Date.parse(start) : NaN
   if (!end || Date.parse(end) > now || !Number.isSafeInteger(elapsed) || elapsed < 0) return unknown
   return { complete: true, closedMs: elapsed, activeSince: null }
@@ -165,7 +166,7 @@ export function projectTaskTimeline(task, executions, wakes, lifecycle) {
   const human = { id: 'human', title: '人工介入', complete: true, segments: [], milestones: [] }
   for (const request of task.humanRequests ?? []) {
     const startedAt = timestamp(request.createdAt)
-    const active = request.status === 'waiting-reply' && task.status !== 'completed' && task.status !== 'cancelled' && task.control !== 'cancelled'
+    const active = request.status === 'waiting-reply' && task.status !== 'completed' && !taskIsClosed(task)
     const endedAt = timestamp(request.status === 'answered' ? request.answeredAt
       : request.status === 'superseded' ? request.supersededAt
         : request.status === 'cancelled' ? request.cancelledAt : request.status === 'closed' ? request.closedAt : null)

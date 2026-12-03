@@ -1,3 +1,4 @@
+import {projectTaskClosure} from '../tasks/lifecycle-status.js'
 // Model-facing projection only. Durable tasks and command receipts remain complete.
 // A summary is never evidence for dependency acceptance or a replacement for the
 // source/task version fences enforced by the host.
@@ -5,7 +6,8 @@ const pick=(value,keys)=>Object.fromEntries(keys.filter(key=>value?.[key]!==unde
 const identity=['taskId','groupId','conversationId','sessionId','ownerActorId','status','control','drained','dependenciesReady','restartRecoveryEligible','requirementRevision','controlRevision','contextRevision','arrangementRevision','runSequence','leaseEpoch','createdAt','updatedAt','archivedAt']
 export function routerTaskSummary(task){
   if(!task)return task
-  const value=pick(task,identity),truncated=[]
+  task=projectTaskClosure(task)
+  const value=pick(task,[...identity,'closeKind','closedAt']),truncated=[]
   const preview=(text,path,max=512)=>{if(typeof text!=='string')return text;if(text.length<=max)return text;truncated.push(path);return text.slice(0,max)+'…'}
   const list=(items,path,map=x=>x,limit=5)=>{if(!Array.isArray(items))return undefined;if(items.length>limit)truncated.push(path);return items.slice(0,limit).map(map)}
   for(const key of ['title','objective'])if(task[key]!==undefined)value[key]=preview(task[key],key)
@@ -16,10 +18,11 @@ export function routerTaskSummary(task){
     value.completion={...pick(task.completion,['at','goalDeliveredAt','internalSettledAt','commandId','runSequence','requirementRevision','controlRevision','contextRevision','leaseEpoch']),summary:preview(task.completion.summary,'completion.summary'),
       resultAvailable:!!task.completion.result}
   }
+  if(task.internalReviewEvidence?.length)value.internalReviewEvidence=task.internalReviewEvidence.slice(-5)
   if(task.lastDecision)value.lastDecision={...pick(task.lastDecision,['action','at','requirementRevision','controlRevision']),summary:preview(task.lastDecision.summary,'lastDecision.summary')}
   if(task.inspection)value.inspection=pick(task.inspection,['pending','reason','at','leaseEpoch','resolvedAt','resolvedOperationId','waitingSince','nextCheckAt','review'])
   if(task.technicalFailure)value.technicalFailure=pick(task.technicalFailure,['code','phase','stopReason','providerReason'])
-  if(task.cancellationReason)value.cancellationReason=preview(task.cancellationReason,'cancellationReason')
+  if(task.closeReason)value.closeReason=preview(task.closeReason,'closeReason')
   if(task.providerRecovery)value.providerRecovery={...pick(task.providerRecovery,['attempts','requirementRevision','controlRevision','nextAttemptAt','exhausted']),failure:pick(task.providerRecovery.failure,['code','kind'])}
   if(task.archiveRestore)value.archiveRestore=pick(task.archiveRestore,['reviewRequired'])
   if(task.restartRecoveryOperations){value.restartRecoveryOperations=list(task.restartRecoveryOperations,'restartRecoveryOperations');value.restartRecoveryOperationCount=task.restartRecoveryOperations.length}

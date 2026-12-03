@@ -295,7 +295,7 @@ test('Router registers a generic reader, checks it in the background, and contin
  assert.equal(h.sent.length,1)
 })
 
-test('at its deadline Router sends a fresh Work to find replacement evidence with no external reader', {timeout:nativeTestTimeout(50000)},async t=>{
+for(const recurring of [false,true])test(recurring?'Router checks real external progress each round without a separately scheduled reassessment':'at its deadline Router sends a fresh Work to find replacement evidence with no external reader', {timeout:nativeTestTimeout(50000)},async t=>{
  const parent='deliver-today',helper='find-replacement'
  let originalFinished=false,continuation,planned=false,reply,originalSource
  let verifiedDelivery=false,closedRounds=0,helperReceipt
@@ -319,7 +319,7 @@ test('at its deadline Router sends a fresh Work to find replacement evidence wit
     handoff:'Verify the latest candidate and deliver it.',deliveryAt:nextAt,nextStep:{action:'Verify the candidate',owner:'Work',expectedAt:nextAt,estimated:false}}]})}
   if(row.kind==='task.completed'&&row.taskId===parent&&row.taskEvent.result.action==='blocked'){
    originalFinished=true
-   if(!last)return call('resident_progress_follow_up',{operationId:'set-review-time',taskId:parent,taskVersion:[1,1,0],nextAt:observed,nextStep:{action:'Find replacement evidence',owner:'Router',expectedAt:observed,estimated:true,waitingFor:'The original candidate stopped'}})
+   if(!last)return call('resident_progress_follow_up',{operationId:'set-review-time',taskId:parent,taskVersion:[1,1,0],...recurring?{}:{nextAt:observed},nextStep:{action:'Find replacement evidence',owner:'Router',expectedAt:observed,estimated:true,waitingFor:'The original candidate stopped',...recurring?{waitKind:'external-progress'}:{}}})
    return settle()
   }
   if(row.kind==='router.self-check'){
@@ -339,7 +339,7 @@ test('at its deadline Router sends a fresh Work to find replacement evidence wit
     const {tasks}=JSON.parse(body.messages.at(-1).content)
     const item=tasks.find(task=>task.taskId===parent)
     assert.equal(item.deliveryAt,nextAt)
-    assert.equal(item.reassessAt,observed)
+    assert.equal(item.reassessAt,recurring?row.selfCheck.occurrenceAt:observed)
     assert.equal(item.nextStep.action,'Find replacement evidence')
     planned=true
     return call('resident_task_plan',{operationId:'reassess',selfCheck:{eventId:row.id,taskId:parent,

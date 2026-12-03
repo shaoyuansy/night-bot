@@ -799,7 +799,7 @@ for(const interrupted of [false,true])test(interrupted?'an interrupted five-task
      }
      if(!last&&event.kind==='router.self-check.completed'&&event.lookupResult.state==='completed'){
       assert.match(text,/当轮用工具安排.*按原要求反馈或交付产物/)
-      assert.match(text,/收到答复就续办，到约定时间没回就跟进/)
+      assert.match(text,/收到答复就续办；需等待时按两类规则处理/)
       assert.deepEqual(Object.keys(event.lookupResult.selfCheckDiagnostics.timings).sort(),['collect','queue','summary'])
       reported.push(event.lookupResult.snapshots.map(row=>row.taskId))
      }
@@ -807,6 +807,7 @@ for(const interrupted of [false,true])test(interrupted?'an interrupted five-task
       assert.match(text,/按任务关联性和证据量分组/)
       assert.match(text,/你是任务负责人，负责推进任务直到交付.*该开发的派开发，该测试的派测试，该验收的按标准验收/)
       assert.match(text,/能自己验证就验证，缺证据就自己补/)
+      assert.match(text,/只等指定消息.*到期前不巡检、不反复催.*仍无回复就由 Router 用 resident_task_close 关闭.*外部进展.*每轮用现有只读工具异步核查实际进展/)
       assert.match(text,/直接通知对应人员.*使用已配置且适用的通知 Skill.*不把自检回执当成内置跨会话发送工具的来源/)
       assert.match(text,/确实联系不到对应人员.*才在任务原渠道.*作为兜底.*不把原渠道回复当成已通知到人/)
       assert.match(text,/没有原渠道时记录具体卡点.*确认已发出的回执才记为已通知.*何时跟进/)

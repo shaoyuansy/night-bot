@@ -1,3 +1,4 @@
+import {taskIsClosed} from '../../src/tasks/lifecycle-status.js'
 import { createHash } from 'node:crypto'
 import { taskNotificationRecovery } from './notification-delivery.js'
 import { notificationAudience } from './group-notification.js'
@@ -48,8 +49,8 @@ async function saveStableImages(ctx, images, previousRefs = []) {
 }
 
 export function taskBoardState(task, executions = [], pendingWake = false) {
+  if (taskIsClosed(task)) return 'closed'
   if (task.status === 'completed') return 'completed'
-  if (task.status === 'cancelled' || task.control === 'cancelled') return 'cancelled'
   if (task.control === 'paused') return 'paused'
   if (task.sessionFailure?.code === 'TASK_SESSION_DRAIN_FAILED' || task.recovering || interruptionIsCurrent(task) || inspectionHoldsExecution(task)) return 'interrupted'
   if (task.drained === false || executions.some(execution => execution.status === 'running' || execution.drained === false)) return 'running'

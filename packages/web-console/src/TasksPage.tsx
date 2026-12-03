@@ -20,7 +20,7 @@ const taskListStates = {
   running: {label: '执行中', tone: 'info'},
   completed: {label: '已完成', tone: 'neutral'},
   delivered: {label: '已交付', tone: 'success'},
-  cancelled: {label: '已取消', tone: 'neutral'},
+  closed: {label: '已关闭', tone: 'neutral'},
 } as const;
 const taskListFilters = [['', '全部'], ...Object.entries(taskListStates).map(([state, {label}]) => [state, label])];
 
@@ -51,7 +51,7 @@ export function TaskList({ route }: { route: URL }) {
     <div className="task-table-wrap" tabIndex={0} role="region" aria-label="任务列表，可横向滚动">{!query.data && query.loading ? <Loading /> : !query.data && query.error ? null : !items.length ? <EmptyState title={search ? '这一页没有匹配的任务' : '暂无任务'} action={search ? <Button variant="secondary" onClick={() => { setSearch(''); navigate(`/tasks?state=${state}&offset=${offset}`); }}>清除筛选</Button> : <a className="text-link" href="#/chat">与 Bot 对话 <RiArrowRightLine size={16} /></a>} /> :
       <table className="task-table"><caption className="sr-only">任务与最近进度</caption><thead><tr><th scope="col">任务</th><th scope="col" className="task-status">状态</th><th scope="col" className="task-duration">总时长</th><th scope="col" className="task-duration">执行时长</th><th scope="col" className="task-updated">最近更新</th><th scope="col" className="task-action"><span className="sr-only">查看</span></th></tr></thead>
         <tbody>{items.map(task => {
-          const state = task.state === 'running' || task.state === 'completed' || task.state === 'delivered' || task.state === 'cancelled' ? task.state : 'not-running';
+          const state = task.state === 'running' || task.state === 'completed' || task.state === 'delivered' || task.state === 'closed' ? task.state : 'not-running';
           const {label, tone} = taskListStates[state];
           return <tr key={task.taskId}><td><div className="task-name"><span className={`task-glyph ${state}`} aria-hidden="true">{state === 'delivered' ? <RiCheckboxCircleLine size={19} /> : state === 'running' ? <RiPulseLine size={19} /> : <RiTimeLine size={19} />}</span><div><a href={`#/tasks/${encodeURIComponent(task.taskId)}`}>{task.title || task.objective || '未命名任务'}</a>{(task.objective && task.objective !== task.title || textOf(task.result)) && <p>{task.objective && task.objective !== task.title ? task.objective : textOf(task.result)}</p>}</div></div></td><td className="task-status"><Badge tone={tone}>{label}</Badge></td><td className="task-duration">{taskDurationText(task.durations?.total, task.durations?.observedAt, elapsed)}</td><td className="task-duration">{taskDurationText(task.durations?.execution, task.durations?.observedAt, elapsed)}</td><td className="task-updated"><time dateTime={task.updatedAt}>{dateTime(task.updatedAt || task.createdAt)}</time></td><td className="task-action"><a className="row-link" aria-label={`查看任务：${task.title || '未命名任务'}`} href={`#/tasks/${encodeURIComponent(task.taskId)}`}><RiArrowRightLine size={18} /></a></td></tr>;
         })}</tbody></table>}
@@ -80,7 +80,7 @@ export function TaskDetail({ id, header, drafts }: { id: string; header?: ReactN
     accepted.current = draft.accepted;
   }, [draft.accepted, query.refresh]);
   const writableSession = !query.error && task?.taskId === id && task.session?.sessionId
-    && (!task.session.role || task.session.role === 'execution') && !task.archivedAt && !['archived', 'cancelled', 'paused'].includes(task.state)
+    && (!task.session.role || task.session.role === 'execution') && !task.archivedAt && !['archived', 'closed', 'paused'].includes(task.state)
     && (!task.controlState || ['active', 'completed'].includes(task.controlState)) ? task.session.sessionId : undefined;
   return <div className={`task-workspace${rail ? '' : ' task-rail-hidden'}`}>
     <ConversationFrame label="任务执行记录">

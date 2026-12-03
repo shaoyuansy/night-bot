@@ -10,7 +10,7 @@ export const wholeToolMessage = (message?: Message): message is Message => !!mes
 const knownKeys = (value: Data, keys: string[]) => Object.keys(value).every(key => keys.includes(key));
 const optionalText = (value: unknown) => typeof value === 'string' && value.trim() ? value : undefined;
 
-export type PlanTask = {title: string; objective?: string; request?: string; submittedRequest?: string; quote?: string; requirements?: string[]; state?: string; control?: string};
+export type PlanTask = {title: string; objective?: string; request?: string; submittedRequest?: string; quote?: string; requirements?: string[]; state?: string; status?: string; control?: string};
 type PlanDependency = {condition: string; state?: string; taskTitle?: string; prerequisiteTitle?: string};
 export type ResidentPlan = {tasks: PlanTask[]; dependencies: PlanDependency[]; committed: boolean; replayed?: boolean; dispatchEligible?: boolean};
 
@@ -114,7 +114,7 @@ const values: Record<string,Record<string,string>> = {
   mode:{catalog:'索引',topic:'主题',entry:'条目'},
   scope:{'standing-instructions':'记忆',memory:'记忆',index:'索引',topic:'主题',entry:'条目',inventory:'清单'},
   operation:{remember:'保存',forget:'忘记',keep:'保留',update:'更新',delete:'删除',upsert:'保存或更新',review:'核对',query:'查询'},
-  state:{active:'已安排',running:'执行中',pending:'待执行',waiting:'等待中',completed:'已完成',blocked:'受阻',cancelled:'已取消',
+  state:{active:'已安排',running:'执行中',pending:'待执行',waiting:'等待中',completed:'已完成',blocked:'受阻',closed:'已关闭',cancelled:'已取消',
     prepared:'已冻结',sending:'发送中',unknown:'状态未知',held:'暂停发送',failed:'失败',delivered:'已送达',
     superseded:'已被替代','awaiting-readback':'等待回查',current:'当前',retracted:'已撤回',
     scheduled:'已安排',overdue:'已逾期',triggered:'已触发',expired:'已过期'},
@@ -144,6 +144,7 @@ export function residentFields(value: Data, depth=0): ResidentField[] {
   });
 }
 export function planStatusText(task: PlanTask) {
+  if (task.status==='closed'||task.state==='closed') return '已关闭';
   if (task.control === 'paused' || task.control === 'cancelled') return values.control[task.control];
   return task.state ? (Object.hasOwn(values.state,task.state) ? values.state[task.state] : task.state) : undefined;
 }

@@ -465,7 +465,7 @@ test('drain failure agrees with board state and upgrades existing active/archive
  assert.equal(taskBoardState(failed), 'interrupted');assert.equal(taskBoardState({...failed,sessionFailure:null}),'running')
  assert.deepEqual(page({collection:'tasks',state:'interrupted',summary:true}).items.map(t=>t.taskId),['failed'])
  assert.deepEqual(page({collection:'tasks',state:'running',summary:true}).items.map(t=>t.taskId),['live'])
- for(const [overrides,expected] of [[{status:'completed'},'completed'],[{control:'cancelled'},'cancelled']]){
+ for(const [overrides,expected] of [[{status:'completed'},'completed'],[{control:'cancelled'},'closed']]){
   const value={...failed,...overrides};put('tasks','failed',value);assert.equal(taskBoardState(value),expected);assert.equal(page({collection:'tasks'}).items.find(t=>t.taskId==='failed').state,expected)
  }
  put('tasks','failed',failed)

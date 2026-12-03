@@ -20,7 +20,7 @@ const transientHistory=new Set(['PI_SESSION_CHANGED','PI_SESSION_UNCOMMITTED_TAI
 const summaryErrorCodes=new Set(['AUTH','INVALID_REQUEST','RATE_LIMIT','SERVER','TIMEOUT','TRANSPORT','QUOTA','POLICY_REFUSAL','CONTEXT_WINDOW_EXCEEDED','EMPTY_RESPONSE','ABORTED','PI_AI_ERROR','ROUTER_LOOKUP_MODEL_UNAVAILABLE','ROUTER_LOOKUP_RESULT_INVALID'])
 const missingHistory='本次未读取到完整的已提交执行记录。'
 const ledgerSummary=tasks=>tasks.map(task=>{
- const state=task.status==='completed'?'已完成':task.control==='paused'?'已暂停':task.control==='cancelled'?'已取消':task.status==='active'?'尚未完成':'状态待确认'
+ const state=task.status==='completed'?'已完成':task.control==='paused'?'已暂停':(task.status==='closed'||task.control==='cancelled')?'已关闭':task.status==='active'?'尚未完成':'状态待确认'
  return `「${task.title?.slice(0,160).trim()||'该任务'}」：${state}。${task.status==='completed'&&task.result?'账本中的完成记录：'+task.result:''}`
 }).join('\n')
 function progressView(progress,{evidencePage,focused}){

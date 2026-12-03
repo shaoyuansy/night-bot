@@ -1,6 +1,6 @@
 // Presentation only: caller must enforce Router identity, unique call/result pairing,
 // committed history and final visibleText redaction (including configured secrets).
-const names = new Set(['resident_dependency_evaluate', 'resident_task_action', 'resident_task_lookup_async', 'resident_task_plan', 'resident_task_query', 'resident_web_attachment'])
+const names = new Set(['resident_dependency_evaluate', 'resident_task_action', 'resident_task_close', 'resident_task_lookup_async', 'resident_task_plan', 'resident_task_query', 'resident_web_attachment'])
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value)
 const router = identity => object(identity) && identity.taskId == null && typeof identity.sessionId === 'string' && !!identity.sessionId
   && typeof identity.conversationId === 'string' && !!identity.conversationId && Number.isSafeInteger(identity.generation) && identity.generation > 0
@@ -21,12 +21,12 @@ const fields = schema => value => {
   return result
 }
 const strings = array(text)
-const status = enumeration(['open','active','paused','cancelled','pending','running','completed','error','failed','blocked','waiting','scheduled','accepted','settled','ready','done','unknown','held','deferred','queued','sent','delivered','ok','satisfied','unavailable','timed-out','interrupted'])
+const status = enumeration(['open','active','paused','closed','cancelled','pending','running','completed','error','failed','blocked','waiting','scheduled','accepted','settled','ready','done','unknown','held','deferred','queued','sent','delivered','ok','satisfied','unavailable','timed-out','interrupted'])
 const revisions = {requirementRevision:number, controlRevision:number, contextRevision:number, arrangementRevision:number}
 const decision = fields({action:enumeration(['complete','wait','blocked']), summary:text, question:text, at:text, ...revisions})
 const dependencyFields = {id:text, taskId:text, prerequisiteTaskId:text, condition:text, state:status, ...revisions, prerequisiteRequirementRevision:number}
 const dependencies = array(fields(dependencyFields))
-const task = fields({taskId:text, title:text, objective:text, requirements:strings, handoff:text, state:status, status, control:enumeration(['active','paused','cancelled']),
+const task = fields({taskId:text, title:text, objective:text, requirements:strings, handoff:text, state:status, status, closeReason:text, closeKind:enumeration(['cancelled','not-pursuing']), closedAt:text, control:enumeration(['active','paused','cancelled']),
   drained:boolean, dependenciesReady:boolean, ...revisions, runSequence:number, lastDecision:decision,
   result:decision, completion:fields({summary:text, at:text, resultAvailable:boolean, result:decision})})
 const receipt = {accepted:boolean, received:boolean, scheduled:boolean, settled:boolean, replayed:boolean, dispatchEligible:boolean, status}
@@ -36,6 +36,7 @@ const inputSchemas = {
   resident_task_plan:{tasks:array(task), dependencies},
   resident_task_action:{taskId:text, kind:enumeration(['supplement','resume','revise','reopen','control','arrange']), handoff:text, title:text, objective:text, requirements:strings,
     control:enumeration(['active','paused','cancelled']), reason:text, sameGoal:boolean, dependencies},
+  resident_task_close:{taskId:text,reason:text},
   resident_dependency_evaluate:{dependencyId:text, decision:enumeration(['satisfied','continue','wait']), evidence:strings, ...revisions, prerequisiteRequirementRevision:number},
   resident_web_attachment:{index:number, messageVersion:number},
 }
@@ -47,6 +48,7 @@ const outputSchemas = {
   resident_task_query:query,
   resident_task_plan:{...receipt, result:fields({tasks:array(task), dependencies})},
   resident_task_action:{...receipt, task, result:fields({task, dependencies})},
+  resident_task_close:{...receipt,result:fields({task})},
   resident_dependency_evaluate:{...receipt, result:fields({dependency:fields(dependencyFields), evaluation, task})},
   resident_web_attachment:{name:value => typeof value === 'string' && !value.includes('://') ? text(value.split(/[\\/]/).at(-1)) : undefined,
     mediaType:value => typeof value === 'string' && /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/i.test(value) ? value : undefined,
