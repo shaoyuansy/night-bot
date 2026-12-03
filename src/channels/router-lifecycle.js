@@ -36,7 +36,7 @@ function buildRouterPacketViews(row,batch,legacyProgressIdentity=false){
     const body={conversationId:row.id,generation:row.generation,events:batch.map(event=>{
       // Old ledgers can still contain a progressOnly lookup marker. Preserve
       // the recorded legacy identity for recovery without using it for routing.
-      const {selfCheckScanOffset,...original}=operatorInput(event)
+      const {selfCheckScanOffset,sharedReleaseId,...original}=operatorInput(event)
       const {progressOnly,...input}=original
       return {...legacyProgressIdentity?original:input,...event.source?{source:withoutTiming(event.source)}:{}}
     })}

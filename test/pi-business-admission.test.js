@@ -124,3 +124,21 @@ test('revocation or cancellation while preflight awaits never publishes business
   assert.equal(calls,0);assert.equal(queue.status(packet.id),change==='revoke'?'pending':'cancelled')
  }
 })
+
+test('admission recovery indexes committed inputs with one journal traversal',async()=>{
+ const audit=[],entries=[]
+ for(let i=0;i<4000;i++){
+  const input={id:'input-'+i,source:{kind:'conversation-router'},content:'synthetic'}
+  const entryId='entry-'+i
+  audit.push({domain:'admission',kind:'enqueued',payload:input},{domain:'admission',kind:'admitted',payload:{id:input.id,entryId}})
+  entries.push({id:entryId,type:'custom_message',customType:'night.business-input',content:input.content,details:{packetId:input.id,source:input.source}})
+  entries.push({id:'message-'+i,type:'message'})
+ }
+ let scans=0
+ const store={kind:'pi-native',readAudit:async()=>audit,manager:{getEntries(){scans++;return entries}}}
+ const restored=await createBusinessAdmission({store,authorize:()=>true})
+ assert.equal(scans,1)
+ assert.equal(restored.status('input-3999'),'admitted')
+ entries.push({...entries[0],id:'duplicate'})
+ await assert.rejects(createBusinessAdmission({store,authorize:()=>true}),{code:'PI_BUSINESS_ADMISSION_DUPLICATE_ENTRY'})
+})

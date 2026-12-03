@@ -49,18 +49,30 @@ export async function createBusinessAdmission({store,authorize,bindInternal,auth
  for(const id of packets.keys())if(commands.has(id)&&(admitted.has(id)||cancelled.has(id)))throw fail('PI_BUSINESS_ADMISSION_ACK_INVALID')
  const serialize=action=>{const operation=tail.then(()=>{healthy();return action()});tail=operation.catch(()=>{});return operation}
  const commit=async()=>{try{await store.commit()}catch(cause){failure??=cause;throw failure}}
- const findEntry=packet=>{
-  const entries=store.manager.getEntries().filter(entry=>entry.type==='custom_message'&&entry.customType==='night.business-input'&&entry.details?.packetId===packet.id)
-  if(entries.length>1)throw fail('PI_BUSINESS_ADMISSION_DUPLICATE_ENTRY')
-  const entry=entries[0]
+ const indexInputs=()=>{
+  const byId=new Map()
+  for(const entry of store.manager.getEntries()){
+   if(entry.type!=='custom_message'||entry.customType!=='night.business-input')continue
+   const id=entry.details?.packetId
+   byId.set(id,byId.has(id)?null:entry)
+  }
+  return byId
+ }
+ const findEntry=(byId,packet)=>{
+  const entry=byId.get(packet.id)
+  if(entry===null)throw fail('PI_BUSINESS_ADMISSION_DUPLICATE_ENTRY')
   if(entry&&(!isDeepStrictEqual(entry.details,{packetId:packet.id,source:packet.source})||!isDeepStrictEqual(entry.content,packet.content)))throw fail('PI_BUSINESS_ADMISSION_ENTRY_CONFLICT')
   return entry
  }
- for(const [id,entryId]of admitted){if(findEntry(packets.get(id))?.id!==entryId)throw fail('PI_BUSINESS_ADMISSION_ACK_INVALID')}
+ if(admitted.size){
+  const byId=indexInputs()
+  for(const [id,entryId]of admitted){if(findEntry(byId,packets.get(id))?.id!==entryId)throw fail('PI_BUSINESS_ADMISSION_ACK_INVALID')}
+ }
  const acknowledge=()=>measurePhase('input-acknowledge',async()=>{
   healthy();const acknowledgements=[]
+  let byId
   for(const packet of packets.values())if(!admitted.has(packet.id)&&!cancelled.has(packet.id)){
-   const entry=findEntry(packet)
+   const entry=findEntry(byId??=indexInputs(),packet)
    if(entry){const ack={id:packet.id,entryId:entry.id};append('admitted',ack);acknowledgements.push(ack)}
   }
   await commit()

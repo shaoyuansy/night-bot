@@ -101,7 +101,7 @@ export async function createNightOfficialSession({ctx,store,resolved,agentDir,re
     if(failure)throw failure
     return result
    },
-   async resumeRouterBatch(packet,beforeStart,afterClaim,supplements=[]){
+   async resumeRouterBatch(packet,beforeStart,afterClaim,supplements=[],resumeClaim){
     const content='继续处理未完成的事项'
     const claimContent=''
     // 显式续办包含单独的 checkpoint 领取，不跨此控制边界采用旧候选。
@@ -112,8 +112,10 @@ export async function createNightOfficialSession({ctx,store,resolved,agentDir,re
     const proof=await beforeStart()
     // 在官方入口可能触发压缩前，先持久消费原失败 checkpoint；它不是业务输入或授权。
     actor.lifecycle.signal.throwIfAborted()
-    await session.sendCustomMessage({customType:'night.router-resume-claim',content:claimContent,display:false,details:proof},{triggerTurn:false})
-    await durability.commit()
+    if(!resumeClaim){
+     await session.sendCustomMessage({customType:'night.router-resume-claim',content:claimContent,display:false,details:proof},{triggerTurn:false})
+     await durability.commit()
+    }
     await afterClaim(proof)
     // 较新真实输入先耐久接纳但不启动推理，取消/延期必须早于恢复动作可见。
     for(const input of supplements){

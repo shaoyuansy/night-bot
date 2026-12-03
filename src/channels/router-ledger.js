@@ -1545,19 +1545,24 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
         const event=read('router_inbox',id)
         if(event.conversationId!==row.id||event.state!=='pending'||event.deliveryHold
           ||event.sharedHold&&event.sharedHold.sessionId!==a.sessionId)fail('ROUTER_EVENT_SCOPE')
-        if(event.sharedHold){delete event.sharedHold;write('router_inbox',event)}
+        if(event.sharedHold){delete event.sharedHold;event.sharedReleaseId=commandId;write('router_inbox',event)}
       }
       return changed({conversation:row})
     }
     if(kind==='router.shared.hold'){
       const row=conversationOf(a)
       if(row.sharedSessionId!==a.sessionId||!Array.isArray(a.eventIds)||!a.eventIds.length)fail('ROUTER_GENERATION_STALE')
+      const heldEventIds=[]
       for(const eventId of new Set(a.eventIds)){
         const event=read('router_inbox',eventId)
         if(event.conversationId!==row.id)fail('ROUTER_EVENT_SCOPE')
-        if(event.state==='pending'&&!event.sharedHold)write('router_inbox',{...event,sharedHold:{code:'ROUTER_ADMITTED_BATCH_REVIEW_REQUIRED',sessionId:a.sessionId,generation:row.generation,...a.packetId?{packetId:a.packetId}:{}}})
+        if(a.releaseIds&&((event.sharedReleaseId??null)!==a.releaseIds[eventId]))continue
+        if(event.state==='pending'&&!event.sharedHold){
+          write('router_inbox',{...event,sharedHold:{code:'ROUTER_ADMITTED_BATCH_REVIEW_REQUIRED',sessionId:a.sessionId,generation:row.generation,...a.packetId?{packetId:a.packetId}:{}}})
+          heldEventIds.push(eventId)
+        }
       }
-      return changed({conversation:row})
+      return changed({conversation:row,heldEventIds})
     }
     if (kind === 'router.ensure') {
       const id = required(a.conversationId), prior = read('conversations',id,true)

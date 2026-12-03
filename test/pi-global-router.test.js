@@ -2,7 +2,8 @@ import {routerSessionView,taskSessionView,globalRouterSessionView} from '../pack
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {execFile} from 'node:child_process'
-import {writeFile} from 'node:fs/promises'
+import {readFile,writeFile} from 'node:fs/promises'
+import {decodePiJournal} from '../src/runtime/pi-journal.js'
 import {createServer} from 'node:http'
 import {DatabaseSync} from 'node:sqlite'
 import {join} from 'node:path'
@@ -1970,4 +1971,100 @@ test('daily review uses a recorded completion even when the task was reopened be
  const entries=await h.service.listDailyCompletions({day,timezone:'UTC',cutoff,firstReviewDay:day})
  assert.deepEqual(await h.service.reviewDailyTasks(entries),[])
  assert.deepEqual(seen,[{id:old.completion.commandId,run:old.runSequence}])
+})
+
+for(const boundary of ['claim','claim with settings','turn'])test('cold Router recovery after a durable resume '+(boundary==='turn'?'turn does not replay it':boundary+' continues it once'),{timeout:nativeTestTimeout(45000)},async t=>{
+ const turnStarted=boundary==='turn'
+ let initialSteps=0,recovering=false,continued=0,holdWrites=0
+ const h=await residentRouterHost(t,body=>{
+  const input=requestEnvelope(body,'Router 请求：')
+  if(!input||lastCall(body)==='resident_router_settle')return {text:'Done'}
+  if(recovering){
+   if(input.events.some(row=>row.source?.messageId==='nb432-crash-claim'))continued++
+   return settle(input)
+  }
+  if(initialSteps++===0){
+   const original=input.events[0].source
+   return call('resident_router_reply',{operationId:'nb432-sent-once',sourceId:original.sourceId,messageVersion:original.version,text:'Synthetic delivered reply'})
+  }
+  return {text:'Stop without settlement'}
+ },{config:{globalRouter:true},wrapStore:store=>({...store,async command(action){
+  const result=await store.command(action)
+  if(recovering&&action.kind==='router.shared.hold')holdWrites++
+  return result
+ }})})
+ const msg=channelMessage('nb432-crash-claim',{text:'Synthetic pending event'})
+ await h.receive(msg);await h.service.whenIdle()
+ const conversationId=h.host.ctx.channels.identity(msg).sessionId
+ const {proposal,eventIds}=await h.service.inspectRouterBatch({conversationId})
+ assert.equal(h.sent.length,1)
+ await assert.rejects(h.service.resumeRouterBatch(proposal),{code:'ROUTER_BATCH_UNSETTLED'})
+ // The simulated crash occurred before the operator's catch re-held the batch.
+ await h.store.command({id:'nb432-probe-simulate-crash',kind:'router.shared.release',args:{conversationId,sessionId:GLOBAL_ROUTER_SESSION,eventIds,packetId:proposal.packetId}})
+ const path=h.host.ctx.sessionPersistence.path(GLOBAL_ROUTER_SESSION)
+ await h.close();await h.host.close()
+ const lines=(await readFile(path,'utf8')).trimEnd().split('\n')
+ const entries=lines.slice(1).map(line=>JSON.parse(line))
+ const boundaryType=turnStarted?'night.router-resume-turn':'night.router-resume-claim'
+ const boundaryIndex=entries.findIndex(entry=>entry.customType===boundaryType&&entry.details.packetId===proposal.packetId)
+ const cut=entries.findIndex((entry,i)=>i>boundaryIndex&&entry.customType==='night.commit')
+ assert.ok(boundaryIndex>=0&&cut>boundaryIndex)
+ const bytes=Buffer.from(lines.slice(0,cut+2).join('\n')+'\n')
+ const cold=decodePiJournal(bytes,GLOBAL_ROUTER_SESSION,{requireComplete:true})
+ assert.equal(cold.entries.filter(entry=>entry.customType==='night.router-resume-claim').length,1)
+ assert.equal(cold.entries.some(entry=>entry.customType==='night.router-resume-turn'),turnStarted)
+ await writeFile(path,bytes)
+ if(boundary==='claim with settings'){
+  const {Context}=await import('@deepseek-ai/cordis')
+  const {default:PiPersistence}=await import('../src/pi-session-persistence.js')
+  const {dirname}=await import('node:path')
+  const Authority=await import('../src/pi-authority.js')
+  const ctx=new Context()
+  try{
+   await ctx.plugin(Authority)
+   const backend=new PiPersistence(ctx,{root:dirname(path)})
+   const writer=await backend.openNative(GLOBAL_ROUTER_SESSION)
+   writer.manager.appendModelChange('fixture','fixture-model')
+   writer.manager.appendThinkingLevelChange('high')
+   await writer.close()
+   const saved=await backend.readNative(GLOBAL_ROUTER_SESSION,{requireComplete:true})
+   assert.deepEqual(saved.entries.slice(-3,-1).map(entry=>entry.type),['model_change','thinking_level_change'])
+   assert.equal(saved.entries.filter(row=>row.customType==='night.router-resume-claim').length,1)
+   assert.equal(saved.entries.filter(row=>row.customType==='night.router-resume-turn').length,0)
+  }finally{await ctx.fiber.dispose()}
+ }
+ recovering=true
+ await h.restart({restoreIdleRouters:true,waitForRouter:true});await h.service.whenIdle()
+ const [event]=await h.query('router.batch-events',{conversationId,eventIds})
+ assert.equal((await h.query('router.get',{conversationId})).sharedSessionId,GLOBAL_ROUTER_SESSION)
+ assert.equal(h.sent.length,1)
+ const journal=await h.host.ctx.sessionPersistence.readNative(GLOBAL_ROUTER_SESSION,{requireComplete:true})
+ assert.equal(journal.entries.filter(entry=>entry.customType==='night.router-resume-claim').length,1)
+ assert.equal(journal.entries.filter(entry=>entry.customType==='night.router-resume-turn').length,1)
+ if(turnStarted){
+  assert.equal(event.state,'pending')
+  assert.ok(event.sharedHold)
+  assert.equal(continued,0)
+  assert.equal(holdWrites,1)
+  return
+ }
+ assert.equal(event.state,'consumed')
+ assert.equal(continued,1)
+ assert.equal(holdWrites,0)
+ await h.restart({restoreIdleRouters:true,waitForRouter:true});await h.service.whenIdle()
+ await h.receive(channelMessage('nb432-next-after-restart',{text:'A fresh message'}));await h.service.whenIdle()
+ assert.equal(await h.query('router.inbox-count',{conversationId}),0)
+ assert.equal(h.sent.length,1)
+ assert.equal(continued,1)
+})
+
+test('global Router cold open rejects a foreign journal without rewriting it',{timeout:nativeTestTimeout(35000)},async t=>{
+ const h=await residentRouterHost(t,()=>{throw Error('foreign journal must not run')},{config:{globalRouter:true}})
+ const backend=h.host.ctx.sessionPersistence
+ const writer=await backend.createNative({version:4,id:GLOBAL_ROUTER_SESSION,createdAt:Date.now(),isSeeded:false,cwd:h.host.ctx.runtimePaths.workspaces})
+ await writer.close()
+ const path=backend.path(GLOBAL_ROUTER_SESSION),prior=await readFile(path)
+ await assert.rejects(h.service.recover({restoreIdleRouters:true}),{code:'ROUTER_NATIVE_IDENTITY_INVALID'})
+ assert.deepEqual(await readFile(path),prior)
+ assert.equal(h.requests.length,0)
 })
