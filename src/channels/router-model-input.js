@@ -34,6 +34,7 @@ export function routerModelEvent(event,{compactCompletion=false,fullSelfCheckIds
   if(event.kind==='router.lookup.completed'||event.kind==='router.self-check.completed')view.lookupResult=pick(event.lookupResult,['lookupId','sourceId','messageVersion','state','completedAt','summary','limitations','selfCheckDiagnostics','nextCursor','retryCursor'])
   if(event.kind==='router.lookup.completed'&&event.lookupResult?.state==='completed'){
     if(event.lookupResult.linkEvidence)view.lookupResult.linkEvidence=event.lookupResult.linkEvidence
+    if(event.lookupResult.history?.length)view.lookupResult.olderEvidenceTaskIds=event.lookupResult.history.map(item=>item.taskId)
     if(event.lookupResult.linkEvidenceTruncated)view.lookupResult.linkEvidenceTruncated=true
   }
   if(event.kind==='router.self-check.completed'&&event.lookupResult?.snapshots)view.lookupResult.snapshots=event.lookupResult.snapshots

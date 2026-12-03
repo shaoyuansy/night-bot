@@ -1163,12 +1163,25 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
         if(arrangement&&(a.taskIds!==undefined||a.lookupFocus!==undefined))fail('ROUTER_LOOKUP_ARGUMENT_INVALID')
         if(a.lookupFocus!==undefined&&(typeof a.lookupFocus!=='string'||!a.lookupFocus.trim()||a.lookupFocus.length>512))fail('ROUTER_LOOKUP_ARGUMENT_INVALID')
         for(const taskId of a.taskIds??[]){const task=read('tasks',required(taskId),true);if(!task||taskScope(task)!==a.conversationId)fail('ROUTER_LOOKUP_TASK_SCOPE')}
-        const duplicate=db.prepare(`SELECT 1 FROM dynamic_router_actions WHERE json_extract(body,'$.conversationId')=?
+        let historyPage
+        if(a.historyEventId!==undefined){
+          const event=read('router_inbox',required(a.historyEventId),true)
+          const prior=event?.lookupResult?.lookupId&&read('router_actions',event.lookupResult.lookupId,true)?.result?.lookup
+          const taskId=a.taskIds?.length===1?a.taskIds[0]:undefined
+          const next=prior?.result?.history?.find(item=>item.taskId===taskId)
+          const snap=prior?.result?.snapshots?.find(item=>item.taskId===taskId)
+          if(a.lookupFocus!==undefined||arrangement||!taskId||event?.kind!=='router.lookup.completed'||event.conversationId!==a.conversationId
+            ||event.state!=='pending'||event.sharedHold||event.deliveryHold||prior?.state!=='completed'||!prior.lookupFocus
+            ||prior.sourceId!==a.sourceId||prior.messageVersion!==a.messageVersion||!next||!snap||!lookupSnapshotMatches(read('tasks',taskId),snap))
+            fail('ROUTER_LOOKUP_HISTORY_SCOPE')
+          historyPage={lookupFocus:prior.lookupFocus,historyCursor:next.nextCursor}
+        }
+        const duplicate=!historyPage&&db.prepare(`SELECT 1 FROM dynamic_router_actions WHERE json_extract(body,'$.conversationId')=?
           AND json_extract(body,'$.result.lookup.sourceId')=? AND json_extract(body,'$.result.lookup.messageVersion')=? LIMIT 1`)
           .get(a.conversationId,a.sourceId,a.messageVersion)
         if(duplicate)fail('ROUTER_LOOKUP_SOURCE_ALREADY_SUBMITTED')
         const id=`router-action:${hash([a.conversationId,a.operationId])}`,acceptedAt=Date.now()
-        return changed({lookup:{id,conversationId:a.conversationId,sourceId:a.sourceId,messageVersion:a.messageVersion,taskIds:a.taskIds??[],...a.lookupFocus?{lookupFocus:a.lookupFocus.trim()}:{},...arrangement?{arrangement}:{},state:'pending',createdAt:new Date(acceptedAt).toISOString(),deadlineAt:new Date(acceptedAt+LOOKUP_TIMEOUT_MS).toISOString()}})
+        return changed({lookup:{id,conversationId:a.conversationId,sourceId:a.sourceId,messageVersion:a.messageVersion,taskIds:a.taskIds??[],...a.lookupFocus?{lookupFocus:a.lookupFocus.trim()}:{},...historyPage,...arrangement?{arrangement}:{},state:'pending',createdAt:new Date(acceptedAt).toISOString(),deadlineAt:new Date(acceptedAt+LOOKUP_TIMEOUT_MS).toISOString()}})
       })
     }
     if(kind==='router.materials.submit'){
@@ -1229,7 +1242,11 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
           ||Buffer.byteLength(JSON.stringify(a.linkEvidence))>LOOKUP_LINK_EVIDENCE_BYTES
           ||a.linkEvidence.some(item=>!item||!acceptedIds.has(item.taskId)||typeof item.entryId!=='string'||!item.entryId
             ||typeof item.toolName!=='string'||!item.toolName||typeof item.url!=='string'||!item.url.startsWith('https://'))))fail('ROUTER_LOOKUP_RESULT_INVALID')
+        if(a.history!==undefined&&(!lookup.lookupFocus||!Array.isArray(a.history)||new Set(a.history.map(item=>item?.taskId)).size!==a.history.length
+          ||a.history.some(item=>!item||!acceptedIds.has(item.taskId)||typeof item.nextCursor!=='string'||!item.nextCursor||item.nextCursor.length>300||item.nextCursor===lookup.historyCursor)))
+          fail('ROUTER_LOOKUP_RESULT_INVALID')
         if(lookup.state==='completed')lookup.result={summary:a.summary,limitations:a.limitations,snapshots:a.snapshots,
+          ...a.history?.length?{history:a.history.map(({taskId,nextCursor})=>({taskId,nextCursor}))}:{},
           ...a.linkEvidenceTruncated?{linkEvidenceTruncated:true}:{},
           ...a.linkEvidence?.length?{linkEvidence:a.linkEvidence.map(({taskId,entryId,toolName,url})=>({taskId,entryId,toolName,url}))}:{},
           ...lookup.mode==='evidence-page'?{nextCursor:a.nextCursor}:{}}
