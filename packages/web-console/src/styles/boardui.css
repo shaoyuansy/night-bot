@@ -27,6 +27,12 @@
   --board-danger-soft: #fee2e2;
   --board-info: #1d4ed8;
   --board-info-soft: #dbeafe;
+  --board-task-idle: #526074;
+  --board-task-idle-soft: #eef1f5;
+  --board-task-delivered: #5739ac;
+  --board-task-delivered-soft: #eee8fc;
+  --board-task-closed: #854f35;
+  --board-task-closed-soft: #f6e9e0;
   --board-message-user-bg: #ccdfff;
   --board-message-assistant-bg: #ffffff;
   --board-message-muted: #535c6c;
@@ -86,6 +92,12 @@
   --board-danger-soft: #451a1a;
   --board-info: #93c5fd;
   --board-info-soft: #172554;
+  --board-task-idle: #b6c1d0;
+  --board-task-idle-soft: #2b3038;
+  --board-task-delivered: #c8b5ff;
+  --board-task-delivered-soft: #33274f;
+  --board-task-closed: #e7ad8e;
+  --board-task-closed-soft: #432d24;
   --board-message-user-bg: #263b5c;
   --board-message-assistant-bg: #262626;
   --board-message-muted: #b5b5b5;

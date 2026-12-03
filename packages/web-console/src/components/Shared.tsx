@@ -1,11 +1,12 @@
 import {workRoleLabels} from './WorkOrigin';
 import {useReadFailure} from './ReadErrors';
 import {useAssistantBrand, brandGlyph} from './AssistantBrand';
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { RiTimeLine, RiArrowDownLine, RiRefreshLine, RiSearchLine, RiCloseLine, RiCheckLine, RiErrorWarningLine, RiLoader4Line, RiArrowRightSLine, RiLightbulbLine, RiFileTextLine, RiTerminalBoxLine, RiPencilLine, RiToolsLine } from '@remixicon/react';
 import { Badge, Button, EmptyState, IconButton, Spinner } from './BoardPrimitives';
+import { isTaskState, TaskStateBadge } from './TaskState';
 import { ApiError, errorText, operationErrorText, type ExecutionLive, type HistoryReader, type Message, type MessageBodyPage, type MessageSource } from '../api';
 import { dateTime, useResource } from '../hooks';
 import { executionItems, toolState, type ExecutionItem, type ToolItem } from '../execution-items';
@@ -44,9 +45,8 @@ export function Status({ value }: { value?: string }) {
   const [label, tone] = states[value ?? ''] ?? [value || '未记录', 'neutral'];
   return <Badge tone={tone}>{label}</Badge>;
 }
-export function TaskStatus({ value }: { value?: string }) {
-  return value === 'delivered' ? <Badge tone="success">已交付</Badge>
-    : value === 'completed' ? <Badge>已完成</Badge> : <Status value={value} />;
+export function TaskStatus({ value, showIcon }: { value?: string; showIcon?: boolean }) {
+  return isTaskState(value) ? <TaskStateBadge state={value} showIcon={showIcon} /> : <Status value={value} />;
 }
 export function Notice({ error, onRetry, stale = false, message, read, title, source }: { error: unknown; onRetry?: () => void; stale?: boolean; message?: string; read?: boolean; title?: string; source?: string }) {
   const grouped=useReadFailure({error,retry:onRetry,stale,message,title,source}, read ?? !!onRetry);
@@ -67,9 +67,23 @@ export function Search({ value, onChange, label = '筛选当前页' }: { value: 
     {value && <IconButton label="清除搜索" onClick={() => { onChange(''); ref.current?.focus(); }}><RiCloseLine size={16} /></IconButton>}
   </div>;
 }
-export function Pagination({ offset, total, nextOffset, onPage, loading, pageSize = 20 }: { offset: number; total: number; nextOffset?: number | null; onPage: (offset: number) => void; loading?: boolean; pageSize?: number }) {
-  return <nav className="pagination" aria-label="分页"><span>共 {total} 条{total > 0 && ` · 第 ${Math.floor(offset / pageSize) + 1} 页`}</span><div>
+function visiblePageNumbers(current: number, count: number) {
+  if (count <= 7) return Array.from({length: count}, (_, index) => index + 1);
+  const start = Math.max(2, Math.min(current - 1, count - 4));
+  const end = Math.min(count - 1, Math.max(current + 1, 5));
+  return [1, ...Array.from({length: end - start + 1}, (_, index) => start + index), count];
+}
+export function Pagination({ offset, total, nextOffset, onPage, loading, pageSize = 20, showPageNumbers = false }: { offset: number; total: number; nextOffset?: number | null; onPage: (offset: number) => void; loading?: boolean; pageSize?: number; showPageNumbers?: boolean }) {
+  const current = Math.floor(offset / pageSize) + 1;
+  const count = Math.ceil(total / pageSize);
+  const pages = showPageNumbers && count > 1 ? visiblePageNumbers(current, count) : [];
+  return <nav className={pages.length ? 'pagination pagination--numbered' : 'pagination'} aria-label="分页"><span>共 {total} 条{total > 0 && ` · 第 ${current} 页`}</span><div>
     <Button variant="secondary" disabled={!offset || loading} onClick={() => onPage(Math.max(0, offset - pageSize))}>上一页</Button>
+    {pages.map((page, index) => <Fragment key={page}>
+      {index > 0 && page - pages[index - 1] > 1 && <span className="pagination-ellipsis" aria-hidden="true">…</span>}
+      <Button variant="secondary" className="pagination-page" aria-label={`第 ${page} 页`}
+        aria-current={page === current ? 'page' : undefined} disabled={loading} onClick={() => page !== current && onPage((page - 1) * pageSize)}>{page}</Button>
+    </Fragment>)}
     <Button variant="secondary" disabled={nextOffset == null || loading} onClick={() => nextOffset != null && onPage(nextOffset)}>下一页</Button>
   </div></nav>;
 }
