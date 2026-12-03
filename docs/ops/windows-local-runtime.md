@@ -186,6 +186,21 @@ node bin/night-bot-router.js data/config/config.json dependency-recheck CONVERSA
 
 `--check` 只返回 `{digest,count}`，不写入、不调模型。核对数量后才提交；状态变化导致摘要失效时重新检查。`eventIds` 表示已入队；回查实际评估、原任务终态与必要的渠道回执。`ROUTER_DEPENDENCY_RECHECK_EMPTY` 表示当前没有可新增的复查。响应未知时先查账本，不重试提交或重发交办。
 
+### 历史完成任务复核
+
+管理 CLI 连接正在运行的本机 Host。升级不会自动发起历史复核；安装运行此版本后，触发复核无需重启。容器安装在现有容器内用其安装配置运行，不暴露管理端口，不复制 capability 或数据库。
+
+```powershell
+node bin/night-bot-router.js data/config/config.json historical-review --check
+node bin/night-bot-router.js data/config/config.json historical-review start --digest VERIFIED_DIGEST
+node bin/night-bot-router.js data/config/config.json historical-review status --digest VERIFIED_DIGEST
+node bin/night-bot-router.js data/config/config.json historical-review status --digest VERIFIED_DIGEST --task TASK_ID
+```
+
+`--check` 只读返回 `digest`、`total` 和分类计数；显式提交核过的摘要才入队，摘要过期先重新检查。该轮不会直接补发历史结果。仅有原来源和当前证据支持续办时，Router 才会恢复原任务；其新执行结果仍按原任务的正常规则处理。重复提交同一摘要不会重复派发；启动响应未知时先用原摘要查状态，不盲重试。
+
+`pending` 含在队列或等待核查的任务；`needs-attention` 表示本轮已有受保护、缺记录或未核实的项，不能报全量成功。标为 `reopened` 只说明原任务已接纳续办，实际执行和新交付需用原任务回读确认。状态只返回分类和计数，不含正文；原批次模型失败时按本页显式续办流程处理，不改 SQLite 或重放旧操作。
+
 ## 文件工具纠错与未知效果
 
 Pi 编辑出现多处匹配、找不到匹配等错误，或底层文件系统在原子锁内、目录/暂存/发布前拒绝未观察覆盖和陈旧版本时，受信适配器在实际执行排空后提供未开始写入证明，Host 保留原始工具错误并提交 `isError: true, effect: not-started` 的失败收据。底层证明绑定实际文件系统及实际失败对象，不按错误码、错误文案或调用方字段放行。任务可重新读取、补足唯一上下文并发起独立修正调用，无需人工解除未知效果；唯一匹配、权限和版本检查保持不变，原调用不自动重放。

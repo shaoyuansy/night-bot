@@ -19,7 +19,12 @@ export function followUpSettlementArgs(packetSource,args){
 export function routerModelEvent(event,{compactCompletion=false,fullSelfCheckIds=false}={}){
   const view=pick(event,['id','kind','sourceId','messageVersion','taskId','taskEventId','directRouter','suppressChannelOutcome'])
   if(event.kind==='router.follow-up')view.followUp=pick(event.wake,['occurrenceAt','sourceId','sourceVersion','actorId','instruction'])
-  if(event.selfCheck)view.selfCheck=!fullSelfCheckIds&&event.kind==='router.self-check'&&event.selfCheck.taskIds.length>200?{...event.selfCheck,taskIds:event.selfCheck.taskIds.slice(0,200),totalTasks:event.selfCheck.taskIds.length}:event.selfCheck
+  if(event.selfCheck){
+    const {historicalReview,...selfCheck}=event.selfCheck
+    if(historicalReview)selfCheck.historicalReview=true
+    view.selfCheck=!fullSelfCheckIds&&event.kind==='router.self-check'&&selfCheck.taskIds.length>200
+      ?{...selfCheck,taskIds:selfCheck.taskIds.slice(0,200),totalTasks:selfCheck.taskIds.length}:selfCheck
+  }
   if(event.externalProgress)view.externalProgress=event.externalProgress
   if(event.schedule)view.schedule=pick(event.schedule,['scheduleId','occurrenceAt','instruction','targetTaskId'])
   if(event.scheduleOriginResult)view.scheduleOriginResult=event.scheduleOriginResult

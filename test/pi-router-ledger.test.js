@@ -312,7 +312,7 @@ test('B cancellation defeats a previously prepared successful dependency evaluat
   await f.command('task.control',{taskId:'b',control:'cancelled',expectedControlRevision:1})
   await assert.rejects(f.command('router.evaluate',old),/STALE|REVISION|CANCEL|ACTIVE|DEPENDENC|VERSION/)
   const task=await f.query('task.get',{taskId:'b'})
-  assert.equal(task.control,'cancelled');assert.equal(task.status,'cancelled')
+  assert.equal(task.control,'cancelled');assert.equal(task.status,'closed');assert.equal(task.closeKind,'cancelled')
 })
 
 test('self-dependencies and cycles reject the complete plan atomically',async t=>{
@@ -502,6 +502,46 @@ test('archiving A retains its original completion event and evidence for B accep
   assert.equal(inbox.find(row=>row.eventId===event.id).taskEvent.id,event.id)
   await f.command('router.evaluate',args)
   assert.equal((await f.command('task.claim',{taskId:'b'})).result.task.taskId,'b')
+})
+
+test('historical review counts archived completions, rejects stale and foreign actions, and preserves failed lookups across reopen',async t=>{
+ const f=await fixture(t,{channel:'chat-room'}),scope={conversationId:f.conversationId,generation:f.generation}
+ await f.plan({tasks:['archived','stale','lookup'].map(taskId=>({taskId,request:'Verify '+taskId,ownerActorId:'alice',groupId:f.conversationId})),dependencies:[]})
+ for(const id of ['archived','stale','lookup'])await f.complete(id)
+ const previous=await f.query('router.historical-review.check')
+ assert.deepEqual(previous.counts,{pending:3})
+ await f.command('task.archive',{taskId:'archived',actorId:'operator'})
+ await assert.rejects(f.command('router.historical-review.start',{digest:previous.digest}),{code:'ROUTER_HISTORICAL_REVIEW_STALE'})
+ const preview=await f.query('router.historical-review.check'),{digest}=preview
+ assert.equal(preview.total,3,'completion event, archived record and current record are deduplicated')
+ assert.deepEqual(preview.counts,{held:1,pending:2})
+ await f.command('router.historical-review.start',{digest})
+ const event=(await f.query('router.inbox',{conversationId:f.conversationId})).find(row=>row.selfCheck?.historicalReview)
+ const settle=row=>f.command('router.settle',{...scope,operationId:'settle-'+row.id,eventIds:[row.id]})
+ await assert.rejects(settle(event),{code:'ROUTER_HISTORICAL_REVIEW_DECISION_REQUIRED'})
+ const other='conversation-b'
+ await f.command('router.ensure',{conversationId:other,sessionId:'other-router'})
+ await assert.rejects(f.command('router.historical-review.record',{conversationId:other,generation:1,eventId:event.id,taskId:'lookup',
+  operationId:'foreign',state:'waiting',reason:'No new acceptance.'}),{code:'ROUTER_HISTORICAL_REVIEW_ARGUMENT_INVALID'})
+ await f.command('router.self-check.page',{...scope,eventId:event.id})
+ const {result:{lookup}}=await f.command('router.lookup.submit',{...scope,selfCheckEventId:event.id,taskIds:['lookup'],operationId:'review-one'})
+ const stale=await f.query('task.get',{taskId:'stale'})
+ await f.command('task.reopen',{taskId:'stale',sameGoal:true,expectedRequirementRevision:stale.requirementRevision,expectedControlRevision:stale.controlRevision})
+ await assert.rejects(f.command('router.historical-review.record',{...scope,eventId:event.id,taskId:'stale',operationId:'old-version',
+  state:'waiting',reason:'Old evidence only.'}),{code:'ROUTER_HISTORICAL_REVIEW_STALE'})
+ await settle(event)
+ await f.reopen()
+ const inFlight=await f.query('router.historical-review.status',{digest})
+ assert.deepEqual(inFlight.counts,{held:1,pending:1,superseded:1})
+ const {result:{event:receipt}}=await f.command('router.lookup.complete',{...scope,lookupId:lookup.id,status:'timed-out',selfCheckBatchMs:0})
+ assert.equal(receipt.selfCheck.round,event.id)
+ await settle(receipt)
+ const result=await f.query('router.historical-review.status',{digest,taskId:'lookup'})
+ assert.deepEqual(result.counts,{held:1,blocked:1,superseded:1})
+ assert.equal(result.state,'needs-attention')
+ assert.deepEqual(result.task,{taskId:'lookup',state:'blocked'})
+ assert.equal((await f.query('task.get',{taskId:'lookup'})).completion.goalDeliveredAt,undefined)
+ assert.deepEqual((await f.command('router.historical-review.start',{digest})).result.scopes,[])
 })
 
 test('new authenticated control sources remain complete in a portable task archive and restore held',async t=>{
@@ -1293,7 +1333,7 @@ test('Router can record delivery from a later authenticated message bound to the
  assert.deepEqual(await f.query('notification.list'),[])
 })
 
-test('one self-check admits more than 24 candidates, including blocked and waiting work',async t=>{
+test('one self-check admits more than 24 candidates without reviewing work before its wait expires',async t=>{
  const f=await fixture(t,{channel:'im'})
  const ids=['a','b',...Array.from({length:26},(_,i)=>'extra-'+i)]
  await f.plan({tasks:ids.map(taskId=>({taskId,request:'Verify '+taskId,ownerActorId:'alice',groupId:f.conversationId}))})
@@ -1332,7 +1372,7 @@ test('one self-check admits more than 24 candidates, including blocked and waiti
  await f.command('router.self-check.tick',{now:now+3600000})
  const checks=(await f.query('router.inbox',{conversationId:f.conversationId})).filter(row=>row.kind==='router.self-check')
  assert.equal(checks.length,1)
- const [check]=checks,expected=ids.filter(id=>id!=='extra-0')
+ const [check]=checks,expected=ids.filter(id=>!['extra-0','extra-1'].includes(id))
  assert.deepEqual(new Set(check.selfCheck.taskIds),new Set(expected))
  assert.equal((await f.query('task.get',{taskId:'b'})).dependenciesReady,false)
  assert.equal((await f.query('task.get',{taskId:'extra-1'})).lastDecision.action,'wait')

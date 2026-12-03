@@ -2883,6 +2883,16 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
       void hostScheduler(()=>residentRouter.schedule(conversationId)).catch(error=>recordRouterFailure(conversationId,error))
       return receipt.result
     },
+    async historicalRouterReview({action,digest,taskId}){
+      if(closed||config.globalRouter!==true)fail('ROUTER_HISTORICAL_REVIEW_UNAVAILABLE')
+      if(hostAgents?.currentInitiator?.()!==undefined)fail('TASK_SESSION_HOST_CONTEXT_REQUIRED')
+      if(action==='check')return query('router.historical-review.check')
+      if(action==='status')return query('router.historical-review.status',{digest,taskId})
+      if(action!=='start')fail('ROUTER_HISTORICAL_REVIEW_ARGUMENT_INVALID')
+      const {result:{scopes,...status}}=await command('router.historical-review.start',{digest})
+      for(const scope of scopes)void kickGroup(scope).catch(()=>{})
+      return status
+    },
     async inspectRouterBatch(args){
       if(hostAgents?.currentInitiator?.()!==undefined)fail('TASK_SESSION_HOST_CONTEXT_REQUIRED')
       return hostScheduler(()=>residentRouter.inspectRouterBatch(args))
