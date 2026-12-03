@@ -108,7 +108,7 @@ export function openRouterLifecycle({ctx,store,root,models,setupBusiness,settle,
     const input=inputs[0],receipt=native.audit.find(item=>item.domain==='admission'&&item.kind==='admitted'&&item.payload?.id===input.details.packetId)
     if(receipt?.payload.entryId!==input.id)return false
     // 未找到回执不能证明无动作，必须核验旧进程退出后严格提交的只读轮。
-    const readonly=new Set(['resident_task_query','resident_source_query','resident_source_get','resident_reply_query','platform_task_query','platform_config_query','platform_schedule_list'])
+    const readonly=new Set(['resident_task_query','resident_source_query','resident_source_get','resident_inbox_query','resident_reply_query','platform_task_query','platform_config_query','platform_schedule_list'])
     return native.entries.slice(native.entries.indexOf(input)+1).every(entry=>{
       if(entry.type==='message'&&entry.message.role==='assistant')return entry.message.content.every(block=>block.type!=='toolCall'||readonly.has(block.name))
       if(entry.type==='message'&&entry.message.role==='toolResult')return readonly.has(entry.message.toolName)

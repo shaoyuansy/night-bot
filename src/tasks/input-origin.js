@@ -71,7 +71,9 @@ function matchesFaithfulSupplement(body,row,task,binding){
  }
  const materialKeys=new Set(['taskId','sourceId','messageId','version','actorId','resources'])
  if(body.materials!==undefined&&(!Array.isArray(body.materials)||body.materials.some(material=>!material||!seen.has(material.sourceId)||material.taskId!==binding.taskId||!['messageId','version','actorId'].every(key=>material[key]===sources.get(material.sourceId)?.[key])||!Object.keys(material).every(key=>materialKeys.has(key)))))return false
- const handoffs=new Map((task.metadata?.routerHandoffs??[]).filter(handoff=>handoff.requirementRevision===row.requirementRevision&&handoff.contextRevision<=row.contextRevision&&row.sourceRefs.includes(handoff.sourceId)).map(handoff=>[handoff.id,handoff]))
+ const handoffs=new Map((task.metadata?.routerHandoffs??[]).filter(handoff=>handoff.requirementRevision===row.requirementRevision&&handoff.contextRevision<=row.contextRevision
+  &&(row.sourceRefs.includes(handoff.sourceId)||handoff.id===row.messageId&&row.currentInput?.sourceId===handoff.sourceId
+    &&sources.get(handoff.sourceId)?.version===handoff.messageVersion)).map(handoff=>[handoff.id,handoff]))
  const supplied=new Set()
  for(const handoff of body.handoffs){
   if(!handoff||supplied.has(handoff.id)||!isDeepStrictEqual(handoff,handoffs.get(handoff.id)))return false

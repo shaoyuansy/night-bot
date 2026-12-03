@@ -186,6 +186,8 @@ export async function apply(ctx,config={},dependencies={}){
         const source=await app.tasks.store?.query({kind:'source.get',sourceId})
         ctx.channels.assertInputTarget(identity.envelope)
         const payloadHash=dingtalkInputFingerprint(identity)
+        const needsInboxProof=verifiedSender&&!retraction&&!prior.retracted&&source?.routed===true
+          &&source.actorId===identity.principal&&!source.inboxAccountKey&&prior.payloadHash===payloadHash
         const retained=()=>consumed({accepted:false,duplicate:true,processing:'processed',reason:'retained-source',channelType:type,conversationId:message.groupId})
         if(prior.retracted){
           if(source?.retracted)return consumed({accepted:false,duplicate:true,processing:'ignored',reason:'message-retracted',channelType:type,conversationId:message.groupId},{retracted:true})
@@ -195,9 +197,9 @@ export async function apply(ctx,config={},dependencies={}){
           channelInput={...channelInputFor({...message,senderOpenDingTalkId:sender,occurredAt:prior.occurredAt},prior.retraction),messageVersion:prior.version}
         }else if(preserveRecorded&&source){
           if(source.actorId!==identity.principal)throw failure('CHANNEL_MESSAGE_ID_CONFLICT')
-          return retained()
+          if(!needsInboxProof)return retained()
         }else if(prior.payloadHash===payloadHash){
-          if(source?.routed===true&&source.actorId===identity.principal)return retained()
+          if(source?.routed===true&&source.actorId===identity.principal&&!needsInboxProof)return retained()
         }else{
           if(!source&&!retraction)throw failure('DINGTALK_MESSAGE_REVISION_UNSETTLED')
           const actorId=source?.actorId??prior.actorId

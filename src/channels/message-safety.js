@@ -98,7 +98,7 @@ export function conversationQuote(value){
     ...value.text!==undefined||content!==undefined?{text:value.text??content}:{}}
 }
 export function conversationSource(value){
-  const {groupId,quote,...source}=value
+  const {groupId,quote,inboxAccountKey:_,...source}=value
   return {...source,...groupId!==undefined?{conversationId:source.conversationId??groupId}:{},
     ...quote!==undefined?{quote:conversationQuote(quote)}:{}}
 }

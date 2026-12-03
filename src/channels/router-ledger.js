@@ -10,7 +10,7 @@ import {checkArrangementRange,queryArrangementHistory} from './router-arrangemen
 import {queryTaskIndex,queryReplyHistory} from './conversation-context.js'
 import {createHash} from 'node:crypto'
 import {assessmentOperationId,reassessedReplyId,crossChannelReplyId,normalizeDeliveryDestination,blockedReplyId,completionReplyId,completionResultView,currentOutcomeBinding,isOutcomeChannelSource,isTaskOutcome,outcomeHandoffSources,outcomeOverviewRefs,outcomeSourceExcerpt,outcomeOriginId,suppressChannelOutcome} from './router-task-context.js'
-import {querySourceHistory,queryCurrentSource,sourceHistorySchema} from './source-history.js'
+import {querySourceHistory,queryCurrentSource,queryRouterInboxHistory,sourceHistorySchema} from './source-history.js'
 import {normalizeRouterHandoff,recordRouterHandoff,ROUTER_HANDOFF_POLICY} from './router-handoff.js'
 import {assertConversationReply,assertNoConversationReplySecrets} from './message-safety.js'
 
@@ -1438,6 +1438,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       const result = reduce('source.record',input,commandId)
       const source = result.result.source
       if (!source) return result
+      if(!source.inboxAccountKey&&a.inboxAccountKey){source.inboxAccountKey=a.inboxAccountKey;write('sources',source)}
       // 新消息版本要求 Router 重新判断既有安排，不把原作者变成 Router 的调度许可人。
       if(!prior)for(const row of rows('dependencies')){
         const original=read('sources',row.authorizationSourceId)
@@ -1677,6 +1678,41 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
         if(row.lateCompletionEventId)enqueueInitialDependency(row)
       }
       return changed({tasks:created,dependencies,...related?{relatedWork:related.relatedWork}:{},...peerWake?{peerWake}:{}})
+    })
+    // Router selects the original work and whether the new source is a reference
+    // or a handoff. Cross-conversation references never transfer reply authority.
+    if(kind==='router.inbox-link')return operation(a,()=>{
+      const conversation=conversationOf(a),source=sourceOf(a)
+      const task=read('tasks',required(a.taskId),true),scope=taskScope(task),origin=read('sources',required(a.originalSourceId),true)
+      const event=sourceMessageEvent(source)
+      if(conversation.sharedSessionId!==GLOBAL_ROUTER_SESSION||scope===a.conversationId
+        ||!task||!origin||!activeChannelSource(source,a.conversationId)||event?.state!=='pending'||event.sharedHold||event.deliveryHold
+        ||!activeChannelSource(origin,scope)||origin.version!==a.originalMessageVersion||!task.sourceRefs?.includes(origin.sourceId)
+        ||!sourceLinks.all(scope,origin.sourceId,origin.version).some(row=>JSON.parse(row.body).taskId===task.taskId)||origin.actorId!==a.verifiedOriginActorId||task.ownerActorId!==origin.actorId
+        ||task.archivedAt||task.archiveRestoreHold||task.archiveRestore?.reviewRequired||task.control==='cancelled'
+        ||!['reference','supplement','reopen'].includes(a.relation))fail('ROUTER_INBOX_LINK_SCOPE')
+      const existing=sourceLinks.all(a.conversationId,source.sourceId,source.version).map(row=>JSON.parse(row.body))
+      const relation='inbox-'+a.relation
+      if(existing.some(row=>row.taskId===task.taskId&&row.relation===relation))return changed({status:'already-linked',taskId:task.taskId})
+      if(a.relation==='reference'){
+        link(task,source,relation)
+        return changed({status:'linked',taskId:task.taskId,taskStatus:task.status,requirementRevision:task.requirementRevision,controlRevision:task.controlRevision,contextRevision:task.contextRevision??0,drained:task.drained===true,
+          ...task.drained&&task.completion?.result?.summary?{summary:evidenceText(task.completion.result.summary,1200)}:{}})
+      }
+      const reopening=a.relation==='reopen'
+      if(!a.handoff||reopening&&!task.drained||task.status!==(reopening?'completed':'active')||task.control!=='active'||source.resources?.length
+        ||reopening&&blockers(task.taskId).operations.length
+        ||a.expectedRequirementRevision!==task.requirementRevision||a.expectedControlRevision!==task.controlRevision
+        ||a.expectedContextRevision!==(task.contextRevision??0))fail('ROUTER_INBOX_SUPPLEMENT_STALE')
+      const text=normalizeRouterHandoff(a.handoff)
+      const result=reduce(reopening?'task.reopen':'task.supplement',{taskId:task.taskId,messageId:a.operationId,operationId:a.operationId,text,
+        ...reopening?{sameGoal:true}:{},...a.hostLiveBinding?{liveBinding:a.hostLiveBinding}:{},expectedRequirementRevision:task.requirementRevision,expectedControlRevision:task.controlRevision,routerInputPolicy:ROUTER_HANDOFF_POLICY,
+        currentInput:{id:a.operationId,text,sourceId:source.sourceId,messageVersion:source.version}},commandId,{routerScheduling:true})
+      recordRouterHandoff(result.result.task,source,a.operationId,text)
+      link(result.result.task,source,relation)
+      saveTask(result.result.task)
+      taskEvent({id:'task-changed:'+commandId,kind:'task.changed',taskId:task.taskId,operationId:a.operationId,sourceId:source.sourceId,messageVersion:source.version})
+      return changed({status:reopening?'reopened':'supplemented',taskId:task.taskId})
     })
     if (kind === 'router.task-action') return operation(a,()=>{
       if(a.assessmentRef)assertAssessmentEffect(a.assessmentRef,a.conversationId,'continue',a.action.taskId)
@@ -2022,6 +2058,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
     }
     if(q.kind==='router.assessment-input')return assessmentInput(q.conversationId,q.eventId)
     if(q.kind==='router.reply-history')return queryReplyHistory(db,q)
+    if(q.kind==='router.inbox-history')return queryRouterInboxHistory(db,q)
     if(q.kind==='router.source-history')return querySourceHistory(db,q)
     if(q.kind==='router.cross-channel-source-current')return crossChannelSourceCurrent(q.request,q.fileSelection)
     if(q.kind==='router.cross-channel-request')return crossChannelRequest(q.conversationId,q.eventId,q.destinationSourceId)

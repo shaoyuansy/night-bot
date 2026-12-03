@@ -107,8 +107,16 @@ function mapRouterPacketLookups(message,mapLookup){
 /** Durable journal and packet identity are left intact. Each inference receives
  * only the fresh active lookup results and historical callback metadata. */
 export function redactHistoricalRouterLookups(messages,isCurrent){
-  return messages.map(message=>routerPacketMessage(message)&&!isCurrent(message.details.packetId,message.details.source)
-    ?mapRouterPacketLookups(message,event=>lookupMetadata(event.lookupResult,'historical')):message)
+  let current=false
+  return messages.map(message=>{
+    if(routerPacketMessage(message)){
+      current=isCurrent(message.details.packetId,message.details.source)
+      if(!current)return mapRouterPacketLookups(message,event=>lookupMetadata(event.lookupResult,'historical'))
+    }
+    if(!current&&message.role==='toolResult'&&['resident_inbox_query','resident_inbox_link_task'].includes(message.toolName))
+      return {...message,content:[{type:'text',text:'历史收件查询结果已省略；需要时按当前来源重新核对。'}]}
+    return message
+  })
 }
 export async function refreshActiveRouterLookups(messages,isCurrent,readEvents,signal){
   return Promise.all(messages.map(async message=>{

@@ -250,7 +250,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
     if(failure)throw failure
   }
   const workScope=task=>task?.metadata?.routerOwned?query('router.work-scope',{taskId:task.taskId}):Promise.resolve(task?.groupId)
-  const targetCommandKinds=new Set(['source.record','source.record-direct','source.acceptHistory','task.create','task.reopen','task.revise','task.supplement','task.claim','task.dialogue.add','task.peer.send','task.peer.request','router.plan','router.task-action','router.materials.submit','router.operator.enqueue','router.operator.reply','router.follow-up.enqueue','router.schedule.bind','router.schedule.revoke','router.schedule.continue','notification.prepare','notification.start'])
+  const targetCommandKinds=new Set(['source.record','source.record-direct','source.acceptHistory','task.create','task.reopen','task.revise','task.supplement','task.claim','task.dialogue.add','task.peer.send','task.peer.request','router.plan','router.task-action','router.inbox-link','router.materials.submit','router.operator.enqueue','router.operator.reply','router.follow-up.enqueue','router.schedule.bind','router.schedule.revoke','router.schedule.continue','notification.prepare','notification.start'])
   const command = async (kind,args,id) => {
     if(!targetCommandKinds.has(kind))return commitCommand(kind,args,id)
     const groupId=args.groupId??args.conversationId??args.source?.groupId??args.conversation?.conversationId??args.payload?.conversationId??(args.binding?.taskId?(await query('task.get',{taskId:args.binding.taskId}))?.groupId:undefined)??taskCache.get(args.taskId)?.groupId??(args.taskId?(await query('task.get',{taskId:args.taskId}))?.groupId:undefined)??(args.notificationId?(notificationCache.get(args.notificationId)??await query('notification.get',{notificationId:args.notificationId}))?.payload?.conversationId:undefined)
@@ -1242,6 +1242,38 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
     if(materials.state==='pending'&&!closed)launchMaterialJob(materials)
     return {fetchId:materials.id,status:materials.state==='pending'?'accepted':materials.state}
   }
+  function deliverRouterSupplement(taskId,hostLiveBinding){
+    if(!hostLiveBinding)return
+    // Commit first. A live steer that loses the lease leaves the durable wake.
+    const delivery=(routerLiveDeliveries.get(taskId)??Promise.resolve()).catch(()=>{}).then(()=>hostScheduler(async()=>{
+      const current=await requireTask(taskId),live=taskSessions.liveBinding?.(taskId)
+      if(closed||live?.leaseEpoch!==hostLiveBinding.leaseEpoch||current.requirementRevision!==hostLiveBinding.requirementRevision)return
+      const sources=(await Promise.all(current.sourceRefs.map(sourceId=>query('source.get',{sourceId})))).filter(Boolean)
+      const materials=await Promise.all(sources.map(source=>materializeSource(taskId,source)))
+      if(!closed)await taskSessions.supplement({task:await taskInputWithDependencies(current),sources,materials})
+    }))
+    routerLiveDeliveries.set(taskId,delivery)
+    sourceProjections.add(delivery)
+    void delivery.catch(error=>ctx.logger?.warn?.(error.code??'ROUTER_SUPPLEMENT_DELIVERY_FAILED')).finally(()=>{
+      sourceProjections.delete(delivery)
+      if(routerLiveDeliveries.get(taskId)===delivery)routerLiveDeliveries.delete(taskId)
+    })
+  }
+  async function linkRouterInbox(args){
+    const submit=hostLiveBinding=>command('router.inbox-link',{...args,...hostLiveBinding?{hostLiveBinding}:{}},'router-inbox:'+args.operationId)
+    if(args.relation==='reference')return submit()
+    return admitTask(args.taskId,async()=>{
+      // Existing Work only. A stable source/version operation cannot dispatch twice.
+      const hostLiveBinding=args.relation==='supplement'?taskSessions.liveBinding?.(args.taskId):undefined
+      const receipt=await submit(hostLiveBinding)
+      if(['supplemented','reopened'].includes(receipt.result.status)){
+        failures.delete(args.taskId)
+        deliverRouterSupplement(args.taskId,hostLiveBinding)
+        void hostScheduler(()=>schedulePending())
+      }
+      return receipt
+    })
+  }
   async function applyDirectTaskAction(args){
     if(args.kind==='materialize'){
       // The Work claim loads its own authorized source materials; the Router only publishes the plan.
@@ -1267,23 +1299,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
       const originalLease=!task.drained&&task.leaseEpoch===receipt.result.task.leaseEpoch&&task.requirementRevision===receipt.result.task.requirementRevision&&task.controlRevision===receipt.result.task.controlRevision
       if(!(args.kind==='supplement'||args.kind==='resume'&&args.humanRequestId!==undefined)&&(!receipt.replayed||originalLease))await cancelLiveTask(task.taskId,oldTask,oldExecutions)
       if(!receipt.replayed)failures.delete(task.taskId)
-      if(args.kind==='supplement'&&hostLiveBinding){
-        // The durable supplement is committed already. Live delivery is a
-        // tracked Host job; if it cannot steer, the pending wake survives.
-        const delivery=(routerLiveDeliveries.get(task.taskId)??Promise.resolve()).catch(()=>{}).then(()=>hostScheduler(async()=>{
-          const current=await requireTask(task.taskId),live=taskSessions.liveBinding?.(task.taskId)
-          if(closed||live?.leaseEpoch!==hostLiveBinding.leaseEpoch||current.requirementRevision!==hostLiveBinding.requirementRevision)return
-          const sources=(await Promise.all(current.sourceRefs.map(sourceId=>query('source.get',{sourceId})))).filter(Boolean)
-          const materials=await Promise.all(sources.map(source=>materializeSource(task.taskId,source)))
-          if(!closed)await taskSessions.supplement({task:await taskInputWithDependencies(current),sources,materials})
-        }))
-        routerLiveDeliveries.set(task.taskId,delivery)
-        sourceProjections.add(delivery)
-        void delivery.catch(error=>ctx.logger?.warn?.(error.code??'ROUTER_SUPPLEMENT_DELIVERY_FAILED')).finally(()=>{
-          sourceProjections.delete(delivery)
-          if(routerLiveDeliveries.get(task.taskId)===delivery)routerLiveDeliveries.delete(task.taskId)
-        })
-      }
+      if(args.kind==='supplement')deliverRouterSupplement(task.taskId,hostLiveBinding)
       void hostScheduler(()=>schedulePending());return receipt
     })
   }
@@ -1871,7 +1887,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
     return registerResidentRouterTools(agentCtx,binding,{
     query,command,responsibilityFor,followUpGrantActive,...binding.global?{routerSchedules,sendCrossChannel,outcomeAssessment,externalProgress}:{},correctMessage,startLookup:args=>readonlyLookups.submit(args),
     ...binding.global?{startSelfCheck:args=>readonlyLookups.submit({...args,operationId:'self-check-review:'+hash([args.selfCheckEventId,[...args.taskIds].sort()])}),continueStandaloneSelfCheck}:{},
-    applyTaskAction:applyDirectTaskAction,submitMaterials,maintainShared:shared?routerMaintainShared:undefined,importShared:shared?importReportedWorkFile:undefined,publishShared:shared?routerPublishShared:undefined,forwardShared:(source,args,exec,validate)=>routerForwardShared(source,args,binding,exec,validate),prepareReply:(args,exec)=>{if([...platformPages.values()].some(page=>page.consumed<page.total))fail('platform_task_pages_unread');return prepareDirectReply(args,exec)},
+    applyTaskAction:applyDirectTaskAction,linkInbox:linkRouterInbox,submitMaterials,maintainShared:shared?routerMaintainShared:undefined,importShared:shared?importReportedWorkFile:undefined,publishShared:shared?routerPublishShared:undefined,forwardShared:(source,args,exec,validate)=>routerForwardShared(source,args,binding,exec,validate),prepareReply:(args,exec)=>{if([...platformPages.values()].some(page=>page.consumed<page.total))fail('platform_task_pages_unread');return prepareDirectReply(args,exec)},
     platformQuery:async(groupId,args)=>{
       const key=JSON.stringify([args.state??'all',args.day??null,args.limit??50])
       let snapshot=platformPages.get(key)
@@ -1951,7 +1967,9 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
     const args={...rawSource,sourceId:currentSourceId,version,receivedAt:previous?.receivedAt??receivedAt,channel:'im'}
     const context=ctx.get('channels').groupContext(message.groupId)
     const conversation={conversationId:message.groupId,type:message.channelType??'chat-room',channelAccountId:message.channelId??'legacy-channel',...message.channelType==='chat'?{peerId:actorId}:{}}
-    const stored=await command('source.record-direct',{source:args,conversation,routeDirect:true},`source-direct:${currentSourceId}`)
+    const inboxFact=context?.messageFacts?.[args.messageId]
+    const inboxAccountKey=inboxFact?.actorId===args.actorId&&inboxFact.version===args.version?inboxFact.inboxAccountKey:undefined
+    const stored=await command('source.record-direct',{source:args,conversation,routeDirect:true,...inboxAccountKey?{inboxAccountKey}:{}},`source-direct:${currentSourceId}`)
     if(stored.result.ignored)return {accepted:false,sourceId:currentSourceId,processing:'quarantined',reason:stored.result.reason}
     if (!previous) {
       const completedAt = new Date().toISOString()
