@@ -197,7 +197,7 @@ html, body, #root { width: 100%; min-width: 0; }
 .pagination--numbered { flex-wrap: wrap; }
 .pagination--numbered > div { flex: 0 1 auto; min-width: 0; flex-wrap: wrap; align-items: center; }
 .pagination-page { min-width: var(--board-control-height); padding-inline: 8px; font-variant-numeric: tabular-nums; }
-.pagination-page[aria-current="page"]:not(:disabled) { color: var(--board-info); background: var(--board-info-soft); border-color: var(--board-info); }
+.pagination-page[aria-current="page"]:not(:disabled) { color: var(--board-text); background: var(--board-hover); border-color: var(--board-border-strong); font-weight: 600; }
 .pagination-ellipsis { padding-inline: 3px; }
 .text-link,.back-link { display: inline-flex; align-items: center; gap: 7px; font-size: 12px; }.back-link { color: var(--board-muted); margin-bottom: 25px; }
 .detail-heading { display: flex; align-items: center; justify-content: space-between; gap: 24px; }.detail-heading > div { flex: 1; min-width: 0; }
