@@ -47,7 +47,7 @@ for(const mode of ['review','blocked','direct'])test({
    if(rounds===1){
     if(requiresReview)assert.ok(result.outcomeAssessment.review.gaps.some(gap=>gap.nextStep))
     originalSessionId=(await h.query('task.get',{taskId:'two-formats'})).sessionId
-    return call('resident_task_action',{operationId:'continue',taskId:'two-formats',kind:'reopen',sameGoal:true,sourceId:source.sourceId,messageVersion:source.messageVersion,handoff:'运行格式 B 的验收。',expectedRequirementRevision:1,expectedControlRevision:1})
+    return call('resident_task_action',{operationId:'continue',taskId:'two-formats',kind:'reopen',sameGoal:true,continuationOutcomeId:result.id,continuation:'运行格式 B 的验收。',expectedRequirementRevision:1,expectedControlRevision:1})
    }
    if(last==='resident_router_reply'){sentFinal=true;return settle(events)}
    return call('resident_router_reply',{operationId:'reply-'+result.id,sourceId:source.sourceId,messageVersion:source.messageVersion,outcomeEventId:result.taskEventId,text:finalText})
@@ -103,7 +103,7 @@ test('silent ordinary Work continues the original goal without sending a reply',
    assert.match(texts,/照常对照原目标判断是否在授权范围内续办/)
    assert.doesNotMatch(texts,/"taskOutcomeReplies":/)
    const task=await h.query('task.get',{taskId})
-   return call('resident_task_action',{operationId:'continue-silently',taskId,kind:'reopen',sameGoal:true,sourceId:original.sourceId,messageVersion:original.messageVersion,handoff:'验收格式 B，仍不向渠道发消息。',expectedRequirementRevision:task.requirementRevision,expectedControlRevision:task.controlRevision})
+   return call('resident_task_action',{operationId:'continue-silently',taskId,kind:'reopen',sameGoal:true,continuationOutcomeId:event.id,continuation:'验收格式 B，仍不向渠道发消息。',expectedRequirementRevision:task.requirementRevision,expectedControlRevision:task.controlRevision})
   }
   finalResult=event
   return settle(events,event.suppressChannelOutcome?{}:{noReplyOutcomeEventIds:[event.id]})

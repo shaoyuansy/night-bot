@@ -56,8 +56,8 @@ test('default Router creates A then B, rejects preliminary completion, reworks o
               completionEventId:event.taskEventId,prerequisiteRequirementRevision:revision,requirementRevision:b.requirementRevision,
               controlRevision:b.controlRevision,arrangementRevision:dependency.arrangementRevision,decision,evidence:[revision===1?'proof:preliminary':'proof:verified']})
           }
-          if(revision===1)return call('resident_task_action',{operationId:'rework-a',sourceId:source.sourceId,messageVersion:source.version,
-            kind:'reopen',taskId:'a-e2e',expectedRequirementRevision:a.requirementRevision,expectedControlRevision:a.controlRevision,sameGoal:true,handoff:recheckHandoff})
+          if(revision===1)return call('resident_task_action',{operationId:'rework-a',continuationOutcomeId:event.id,
+            kind:'reopen',taskId:'a-e2e',expectedRequirementRevision:a.requirementRevision,expectedControlRevision:a.controlRevision,sameGoal:true,continuation:recheckHandoff})
         }
       }
       if(body.messages.at(-1)?.role==='tool'&&h.results.at(-1)?.name==='resident_router_settle'&&!h.results.at(-1).result.isError)return {text:'Current batch disposition is committed.'}
@@ -75,7 +75,7 @@ test('default Router creates A then B, rejects preliminary completion, reworks o
   assert.equal(revised.result.task.projection,'summary');assert.equal(revised.result.task.request,undefined)
   assert.equal(a.request,aHandoff,'same-goal rework keeps the original task brief')
   const originalSource=(await h.query('source.list')).find(row=>row.messageId==='ordered-work');assert.match(originalSource.text,/First verify synthetic A/,'original user evidence remains intact')
-  const journalA=await h.host.ctx.sessionPersistence.readNative(a.sessionId,{requireComplete:true});const revisedInput=journalA.audit.filter(row=>row.domain==='admission'&&row.kind==='enqueued'&&row.payload.source.kind==='task-input').map(row=>JSON.parse(row.payload.content[0].text)).find(body=>body.task.requirementRevision===2);assert.equal(revisedInput.task.request,undefined);assert.deepEqual(revisedInput.handoffs.map(row=>row.text),[recheckHandoff])
+  const journalA=await h.host.ctx.sessionPersistence.readNative(a.sessionId,{requireComplete:true});const revisedInput=journalA.audit.filter(row=>row.domain==='admission'&&row.kind==='enqueued'&&row.payload.source.kind==='task-input').map(row=>JSON.parse(row.payload.content[0].text)).find(body=>body.task.requirementRevision===2);assert.equal(revisedInput.task.request,undefined);assert.deepEqual(revisedInput.routerContinuation.map(row=>row.text),[recheckHandoff])
   assert.equal(a.requirementRevision,2);assert.equal(a.status,'completed');assert.equal(a.sessionId,originalSession)
   assert.equal(b.status,'completed');assert.equal(b.requirementRevision,1)
   assert.deepEqual(evaluations,[{revision:1,decision:'continue'},{revision:2,decision:'satisfied'}])

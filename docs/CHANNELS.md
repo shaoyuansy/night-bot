@@ -394,6 +394,8 @@ Router 独立记录三件事：交付时间（`deliveryAt`）、按原目标重�
 
 支持精确消息读取的 Web 和钉钉渠道默认提供 `channel-message`，只读当前已接入会话中的指定消息。其他部署插件通过 `channels.registerExternalProgressReader(id, {module, options, target, concurrency})` 提供只读入口。`module` 是受信本地模块的 `file:` URL，导出 `readExternalProgress(input, options, {signal})`。输入含原会话、主体和精确对象，由模块核实访问。只返回 `{complete:true,cursor,evidence}` 或 `{complete:false}`；cursor 和证据不含凭据。没有注册模块时用到期摸底，不把渠道的普通读消息函数放回主线程。核心不绑定特定平台、仓库或 webhook。
 
+普通结果复核发现能在当前授权内继续的核查，Router 使用 `resident_task_action` 的 `reopen`、`sameGoal=true`、当前结果事件 `continuationOutcomeId` 和具体 `continuation` 交回原执行会话。旧结果或不匹配的任务不产生唤醒；交接失败不能删掉指令只重开，不把未尝试核查当成外部系统拒绝。
+
 ## 定时任务
 
 绑定任务的续办由 Router 判断：确有独立的下一步就先登记行动计划；相同的步骤沿用原记录，不随操作 ID、执行版本或入口变化。Host 在同一事务保存续办回执和唤醒，依据任务、目标与已登记步骤或实际来源证据去重；重复返回原回执（`already-continued`），不再唤醒。外部条件未变时保留等待安排，读取失败记为未核实；不是一次新派发或重复报告的理由。后续核实了新事实或确有独立可执行的步骤，Router 可以在原任务继续推进。
