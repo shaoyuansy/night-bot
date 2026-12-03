@@ -1294,7 +1294,8 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
         ...(args.kind==='arrange'?{expectedArrangementRevision:args.expectedArrangementRevision,dependencies:args.dependencies}:{})}
       if(args.replaceActiveGoalQuote!==undefined)action.replaceActiveGoalQuote=args.replaceActiveGoalQuote
       const hostLiveBinding=args.kind==='supplement'?taskSessions.liveBinding?.(task.taskId):undefined
-      const receipt=await command('router.task-action',{conversationId:args.conversationId,generation:args.generation,sourceId:source.sourceId,messageVersion:source.version,operationId:args.operationId,kind:'task.'+args.kind,action,inputSource:args.sourceId!==undefined,...(args.handoff!==undefined?{handoff:args.handoff}:{}),...(hostLiveBinding?{hostLiveBinding}:{}),...(args.sameGoal!==undefined?{sameGoal:args.sameGoal}:{}),...args.assessmentRef?{assessmentRef:args.assessmentRef}:{}},'router-action:'+args.operationId)
+      const receipt=await command('router.task-action',{conversationId:args.conversationId,generation:args.generation,sourceId:source.sourceId,messageVersion:source.version,operationId:args.operationId,kind:'task.'+args.kind,action,inputSource:args.sourceId!==undefined,...(args.handoff!==undefined?{handoff:args.handoff}:{}),...(hostLiveBinding?{hostLiveBinding}:{}),...(args.sameGoal!==undefined?{sameGoal:args.sameGoal}:{}),...args.assessmentRef?{assessmentRef:args.assessmentRef}:{},...args.continuationKey!==undefined?{continuationKey:args.continuationKey}:{},...args.continuation!==undefined?{continuation:args.continuation}:{}},'router-action:'+args.operationId)
+      if(receipt.result.status==='already-continued')return receipt
       // 重放只补排空尚未退出的原租约，不能取消后续已经合法启动的新轮次。
       const originalLease=!task.drained&&task.leaseEpoch===receipt.result.task.leaseEpoch&&task.requirementRevision===receipt.result.task.requirementRevision&&task.controlRevision===receipt.result.task.controlRevision
       if(!(args.kind==='supplement'||args.kind==='resume'&&args.humanRequestId!==undefined)&&(!receipt.replayed||originalLease))await cancelLiveTask(task.taskId,oldTask,oldExecutions)
@@ -1589,6 +1590,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
   function continueStandaloneSelfCheck(args){
     return admitTask(args.taskId,async()=>{
       const receipt=await command('router.self-check.continue',args,'router-self-check-continue:'+args.operationId)
+      if(receipt.result.status==='already-continued')return receipt
       if(!receipt.replayed)failures.delete(args.taskId)
       void hostScheduler(()=>schedulePending())
       return receipt
@@ -1761,6 +1763,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
           ||event.legacyReminderOrigin&&timer.record?.prompt!==event.schedule.instruction)fail('ROUTER_SCHEDULE_GRANT_STALE')
         return command('router.schedule.continue',args,'schedule-continue:'+hash(args))
       })
+      if(receipt.result.status==='already-continued')return receipt
       if(!receipt.replayed)failures.delete(args.taskId)
       void hostScheduler(()=>schedulePending())
       return receipt

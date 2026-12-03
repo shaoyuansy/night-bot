@@ -31,6 +31,11 @@ const nextStepRecord=value=>{
    ||value.waitKind!==undefined&&!['reply','external-progress'].includes(value.waitKind))fail('ROUTER_PROGRESS_INVALID')
  return {...value,action:value.action.trim(),owner:value.owner.trim(),expectedAt:zonedStamp(value.expectedAt)}
 }
+// A planned step survives wake/reopen and excludes scheduling metadata.
+const stepIdentity=step=>{
+ const canonical=value=>value?.normalize('NFKC').trim().replace(/\s+/gu,' ')
+ return step?hash([canonical(step.action),canonical(step.owner),canonical(step.waitingFor),step.waitKind]):null
+}
 const sameVersion=(a,b)=>Array.isArray(a)&&a.length===3&&a.every((part,i)=>part===b?.[i])
 const newState=(task,watch)=>openTask(task)&&task.ownerActorId===watch.actorId&&sameVersion(version(task),watch.taskVersion)
 const stillRelevant=(task,watch)=>openTask(task)&&task.ownerActorId===watch.actorId
@@ -69,7 +74,7 @@ export function createExternalProgressLedger({db,changed,conversationOf,taskFor,
  ON CONFLICT(id) DO UPDATE SET due=excluded.due,flight=excluded.flight,read_key=excluded.read_key,body=excluded.body`).run(w.id,w.conversationId,w.nextAt,w.flight?.id??null,group(w),JSON.stringify(w))
  const valid=w=>newState(viewTask(w.taskId,w.conversationId),w)
  const scoped=(id,scope)=>{const w=read(id);if(!w||w.conversationId!==scope)fail('ROUTER_PROGRESS_SCOPE');return w}
- const exposed=({actorId,flight,incarnation,goalKey,evidenceFlight,failureFlight,lastReadId,...w})=>({...w,checking:!!flight,current:valid({actorId,...w})})
+ const exposed=({actorId,flight,incarnation,goalKey,evidenceFlight,failureFlight,lastReadId,continuationEvidenceId,continuationEvidenceAt,continuationEvidenceLease,...w})=>({...w,checking:!!flight,current:valid({actorId,...w})})
  const namespace='router.external-progress.'
  const followUp=(task,scope)=>{
    if(!task)return
@@ -86,7 +91,7 @@ export function createExternalProgressLedger({db,changed,conversationOf,taskFor,
  const setFollowUp=(taskId,record)=>db.prepare('INSERT INTO dynamic_task_progress_followup(task_id,body) VALUES (?,?) ON CONFLICT(task_id) DO UPDATE SET body=excluded.body')
    .run(taskId,JSON.stringify(record))
  const consumed=(readId,taskId)=>!!readId&&!!db.prepare('SELECT 1 FROM dynamic_external_progress_consumed WHERE read_id=? AND task_id=?').get(readId,taskId)
- const readJob=id=>db.prepare('SELECT id,result,completed_at FROM dynamic_external_progress_read WHERE id=?').get(id)
+ const readJob=id=>db.prepare('SELECT id,read_key,result,completed_at FROM dynamic_external_progress_read WHERE id=?').get(id)
  const roundRead=db.prepare('SELECT read_id AS id FROM dynamic_external_progress_round WHERE id=?')
  const bindRound=db.prepare('INSERT INTO dynamic_external_progress_round(id,read_id) VALUES (?,?)')
  function applyReading(w,result,now){
@@ -96,6 +101,9 @@ export function createExternalProgressLedger({db,changed,conversationOf,taskFor,
    const next={...rest,lastReadId:flight.id,nextAt:ok?flight.nextAt:flight.retryAt,failures,lastCheck:{at:now,status:ok?(updated?'changed':'unchanged'):result.status}}
    const failureDue=!ok&&failures===flight.notifyFailureAfter
    if(ok)next.cursor=result.cursor
+   const continuationEvidenceId=updated?hash([group(w),result.cursor]):undefined
+   if(continuationEvidenceId&&!flight.readPredatesLease&&(flight.leaseEpoch??0)===(task.leaseEpoch??0))
+     Object.assign(next,{continuationEvidenceId,continuationEvidenceAt:now,continuationEvidenceLease:flight.leaseEpoch??0})
    save(next)
    if(updated||failureDue)return {watchId:w.id,taskId:w.taskId,revision:w.revision,incarnation:w.incarnation,readId:flight.id,
      leaseEpoch:flight.leaseEpoch??task.leaseEpoch??0,...flight.readPredatesLease?{readPredatesLease:true}:{},taskVersion:flight.taskVersion??w.taskVersion,status:next.lastCheck.status}
@@ -109,6 +117,24 @@ export function createExternalProgressLedger({db,changed,conversationOf,taskFor,
  }
  return {
   followUp,
+  continuationStep(task,scope){
+   const follow=followUp(task,scope)
+   return follow?.taskGoal===progressGoalKey(task)?follow.continuationStep??stepIdentity(follow.nextStep):null
+  },
+  observationIdentity(observation){
+   if(!observation.readId)return
+   const row=readJob(observation.readId)
+   const result=row?.result&&JSON.parse(row.result)
+   return result?.status==='complete'?hash([row.read_key,result.cursor]):observation.readId
+  },
+  continuationEvidence(task,scope){
+   const row=db.prepare(`SELECT json_extract(body,'$.continuationEvidenceId') AS id,
+      json_extract(body,'$.continuationEvidenceLease') AS leaseEpoch FROM dynamic_external_progress
+     WHERE scope=? AND json_extract(body,'$.taskId')=? AND json_extract(body,'$.goalKey')=?
+       AND json_extract(body,'$.taskVersion[2]')=? AND json_extract(body,'$.continuationEvidenceId') IS NOT NULL
+     ORDER BY json_extract(body,'$.continuationEvidenceAt') DESC,id LIMIT 1`).get(scope,task.taskId,progressGoalKey(task),task.contextRevision??0)
+   return row
+  },
   hasDueWatch(task,scope,at){
    if(!openTask(task))return false
    for(const {body} of db.prepare(`SELECT body FROM dynamic_external_progress WHERE scope=?
@@ -127,7 +153,7 @@ export function createExternalProgressLedger({db,changed,conversationOf,taskFor,
    const goal=progressGoalKey(task)
    setFollowUp(task.taskId,{conversationId:scope,taskVersion:version(task),taskGoal:goal,
      ...(nextStep||followUpAt)&&reviewEvidenceKey?{plannedEvidenceKey:reviewEvidenceKey(task,scope)}:{},
-     ...nextStep!==undefined?{nextStep:nextStepRecord(nextStep)}:{},
+     ...nextStep!==undefined?{nextStep:nextStepRecord(nextStep),continuationStep:stepIdentity(nextStep)}:{},
      ...followUpAt!==undefined?{nextAt:zonedStamp(followUpAt)}:{},
      ...deliveryAt!==undefined?{deliveryAt:zonedStamp(deliveryAt),deliveryGoal:goal,deliveryRequirement:task.requirementRevision,
        ...deliveryAtEstimated===true?{deliveryAtEstimated:true}:{}}:{}})
@@ -141,6 +167,7 @@ export function createExternalProgressLedger({db,changed,conversationOf,taskFor,
    const goal=progressGoalKey(task)
    if(saved.taskVersion[0]!==previousRequirementRevision||saved.taskGoal!==goal)return
    setFollowUp(task.taskId,{...saved,taskVersion:version(task),investigation:undefined,nextStep:undefined,
+     continuationStep:saved.continuationStep??stepIdentity(saved.nextStep),
      deliveryRequirement:saved.deliveryRequirement===previousRequirementRevision&&saved.deliveryGoal===goal?task.requirementRevision:saved.deliveryRequirement})
   },
   bindInvestigation(task,scope,{taskId,eventId,occurrenceAt}){
@@ -167,7 +194,7 @@ export function createExternalProgressLedger({db,changed,conversationOf,taskFor,
     const prior=followUp(task,a.conversationId)
     const record={...prior,conversationId:a.conversationId,taskVersion:a.taskVersion,taskGoal:progressGoalKey(task),
       ...(a.nextAt!==undefined||a.nextStep!==undefined)&&reviewEvidenceKey?{plannedEvidenceKey:reviewEvidenceKey(task,a.conversationId)}:{},
-      ...a.nextStep!==undefined?{nextStep:nextStepRecord(a.nextStep)}:{},
+      ...a.nextStep!==undefined?{nextStep:nextStepRecord(a.nextStep),continuationStep:a.nextStep?stepIdentity(a.nextStep):prior?.continuationStep}:{},
       ...(a.nextAt===undefined?{}:{nextAt:zonedStamp(a.nextAt)}),
       ...(a.deliveryAt===undefined?{}:{deliveryAt:a.deliveryAt===null?null:zonedStamp(a.deliveryAt),deliveryGoal:progressGoalKey(task),deliveryRequirement:task.requirementRevision,deliveryAtEstimated:a.deliveryAtEstimated===true})}
     setFollowUp(task.taskId,record)
@@ -185,7 +212,7 @@ export function createExternalProgressLedger({db,changed,conversationOf,taskFor,
     const watch={id,conversationId:a.conversationId,taskId:a.taskId,actorId:task.ownerActorId,key:a.key,reader:a.reader,
       target:a.target,waitingFor:a.waitingFor,goalKey:progressGoalKey(task),nextAt:stamp(a.nextAt),taskVersion:a.taskVersion,revision:(prior?.revision??0)+1,incarnation:same?prior.incarnation:commandId,
       ...(cursor===undefined?{}:{cursor}),failures:same?prior.failures:0,
-      ...(same&&prior.flight?{flight:{...prior.flight,nextAt:stamp(a.nextAt)}}:{}),...(same&&prior.lastCheck?{lastCheck:prior.lastCheck,lastReadId:prior.lastReadId}:{})}
+      ...(same&&prior.flight?{flight:{...prior.flight,nextAt:stamp(a.nextAt)}}:{}),...(same&&prior.lastCheck?{lastCheck:prior.lastCheck,lastReadId:prior.lastReadId,continuationEvidenceId:prior.continuationEvidenceId,continuationEvidenceAt:prior.continuationEvidenceAt,continuationEvidenceLease:prior.continuationEvidenceLease}:{})}
     if(!valid(watch))fail('ROUTER_PROGRESS_TASK_STALE')
     save(watch);return changed({watch:exposed(watch)})
    }
