@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {registerResidentRouterTools} from '../src/channels/resident-router-business.js'
-import {completionReplyId,outcomeReplyScope} from '../src/channels/router-task-context.js'
+import {completionReplyId,outcomeReplyScope,outcomeReplySourcePage} from '../src/channels/router-task-context.js'
 import {officialToolsFixture} from './fixtures/pi-official-tools.js'
 import {createScope} from '../src/native-scope.js'
 for(const variant of ['both-completions','only-a','explicit-mismatch','retained-mismatch','explicit-retained-mismatch'])test('attachment task B and completion binding: '+variant,async t=>{
@@ -51,4 +51,47 @@ test('closeout scope only contains current exact sources applied to that complet
  },'here',task,proof,original)
  assert.deepEqual(scope,{outcomeEventId:'done',sourceId:'original',messageVersion:1,text:original.text,updates:Object.entries(realUpdates).map(([sourceId,{version,text}])=>({sourceId,messageVersion:version,text}))})
  assert.deepEqual(reads,['reopen','cancelSend','edit','foreign','revoked'])
+})
+
+test('closeout preserves same-goal reporting constraints after repeated continuation and keeps newer wording last',async()=>{
+ const original={sourceId:'origin',version:1,text:'核查可用性。'}
+ const messages={
+  previousGoal:{sourceId:'previousGoal',version:1,text:'已替换目标的内容'},
+  notifyWhenReady:{sourceId:'notifyWhenReady',version:1,text:'准备好或确实需要我介入才说。'},
+  edited:{sourceId:'edited',version:2,text:'改动后尚未接纳'},
+  latest:{sourceId:'latest',version:1,text:'验收后先发文字，不发附件。'},
+ }
+ const rows=[[1,'previousGoal'],[2,'notifyWhenReady'],[3,'edited'],[4,'latest']]
+ const task={sourceRefs:['origin',...Object.keys(messages)],metadata:{routerReplyScopeSince:2,routerHandoffs:rows.map(([requirementRevision,sourceId])=>({requirementRevision,sourceId,messageVersion:1,contextRevision:1}))}}
+ const scope=await outcomeReplyScope(async(_kind,{conversationId,sourceId})=>({...messages[sourceId],conversationId}),'here',task,{id:'done',requirementRevision:4,contextRevision:2},original)
+ assert.deepEqual(scope.updates.map(({sourceId,text})=>[sourceId,text]),[['notifyWhenReady',messages.notifyWhenReady.text],['latest',messages.latest.text]])
+})
+
+test('long same-goal closeout is bounded, preserves chronological source references and pages older evidence',async()=>{
+ const supplemental='这是合成的任务补充。'.repeat(400)
+ const refs=Array.from({length:80},(_,i)=>({sourceId:'s-'+i,messageVersion:1,requirementRevision:i+1,contextRevision:i+1}))
+ const task={sourceRefs:refs.map(row=>row.sourceId),metadata:{routerReplyScopeSince:1,routerHandoffs:refs},contextRevision:80}
+ const outcome={id:'completion',requirementRevision:80,contextRevision:80}
+ const original={sourceId:'original',version:1,text:'首次原话'+supplemental+'仍有效的结尾'}
+ let reads=0
+ const query=async(_,{sourceId,conversationId})=>{
+  reads++
+  return {sourceId,conversationId,version:1,text:'开头'+supplemental+'结尾',retracted:sourceId==='s-20'}
+ }
+ const scope=await outcomeReplyScope(query,'same',task,outcome,original)
+ assert.equal(reads,4)
+ assert.ok(Buffer.byteLength(JSON.stringify(scope))<6500)
+ assert.equal(scope.textTruncated,true)
+ assert.match(scope.text,/仍有效的结尾$/u)
+ assert.deepEqual(scope.sourceHistory,{totalRefs:80,nextOffset:0})
+ assert.deepEqual(scope.updates.map(row=>row.sourceId),['s-0','s-77','s-78','s-79'])
+ assert.ok(scope.updates.every(row=>row.textTruncated&&Buffer.byteLength(row.text)<=1024&&!row.text.includes('�')))
+ const inspected=[]
+ let offset=0
+ do{
+   const page=await outcomeReplySourcePage(query,'same',task,outcome,original,{offset,limit:12})
+   inspected.push(...page.items.map(row=>row.sourceId))
+   offset=page.nextOffset
+ }while(offset!==null)
+ assert.deepEqual(inspected,refs.map(row=>row.sourceId).filter(id=>id!=='s-20'))
 })

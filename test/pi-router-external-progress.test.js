@@ -36,6 +36,23 @@ function ledger(t) {
  return {tasks,events,query,command,add,claim,finish,project:engine.project}
 }
 
+test('next step belongs to the current unfinished task version and is independently editable',t=>{
+ const h=ledger(t)
+ h.add('blocked')
+ const task=h.tasks.get('blocked'),taskVersion=[1,1,0]
+ const nextStep={action:'Follow up on acceptance',owner:'Router',expectedAt:nextAt,estimated:true,waitingFor:'Reviewer reply'}
+ h.command('follow-up',{taskId:'blocked',taskVersion,nextStep})
+ assert.deepEqual(h.query('timing',{taskId:'blocked'}).nextStep,nextStep)
+ task.status='completed'
+ assert.deepEqual(h.query('timing',{taskId:'blocked'}).nextStep,nextStep)
+ task.control='paused';task.controlRevision++
+ assert.equal(h.query('timing',{taskId:'blocked'}).nextStep,undefined)
+ h.command('follow-up',{taskId:'blocked',taskVersion:[1,2,0],nextStep:{...nextStep,action:'Check for reviewer reply'}})
+ assert.equal(h.query('timing',{taskId:'blocked'}).nextStep.action,'Check for reviewer reply')
+ task.completion={goalDeliveredAt:observed}
+ assert.equal(h.query('timing',{taskId:'blocked'}).nextStep,undefined)
+})
+
 test('due pages do not strand 201 ties and share only a same-access read across pages',t=>{
  const h=ledger(t)
  for(let i=0;i<201;i++)h.add('task-'+i)
@@ -281,6 +298,7 @@ test('Router registers a generic reader, checks it in the background, and contin
 test('at its deadline Router sends a fresh Work to find replacement evidence with no external reader', {timeout:nativeTestTimeout(50000)},async t=>{
  const parent='deliver-today',helper='find-replacement'
  let originalFinished=false,continuation,planned=false,reply,originalSource
+ let verifiedDelivery=false,closedRounds=0,helperReceipt
  const h=await residentRouterHost(t,body=>{
   const input=requestEnvelope(body,'Router 请求：'),last=lastCall(body)
   if(!input&&!body.tools?.some(tool=>tool.function.name==='resident_router_settle')){
@@ -298,19 +316,31 @@ test('at its deadline Router sends a fresh Work to find replacement evidence wit
   const settle=()=>call('resident_router_settle',{operationId:'settle:'+row.id,eventIds:input.events.map(row=>row.id)})
   if(row.kind==='source.message'&&!last){originalSource=row;return call('resident_task_plan',{operationId:'assign',sourceId:row.sourceId,messageVersion:row.messageVersion,
    dependencies:[],tasks:[{taskId:parent,title:'Deliver today',objective:'Deliver the verified candidate',requirements:['Verify the actual candidate'],
-    handoff:'Verify the latest candidate and deliver it.',deliveryAt:nextAt}]})}
+    handoff:'Verify the latest candidate and deliver it.',deliveryAt:nextAt,nextStep:{action:'Verify the candidate',owner:'Work',expectedAt:nextAt,estimated:false}}]})}
   if(row.kind==='task.completed'&&row.taskId===parent&&row.taskEvent.result.action==='blocked'){
    originalFinished=true
-   if(!last)return call('resident_progress_follow_up',{operationId:'set-review-time',taskId:parent,taskVersion:[1,1,0],nextAt:observed})
+   if(!last)return call('resident_progress_follow_up',{operationId:'set-review-time',taskId:parent,taskVersion:[1,1,0],nextAt:observed,nextStep:{action:'Find replacement evidence',owner:'Router',expectedAt:observed,estimated:true,waitingFor:'The original candidate stopped'}})
    return settle()
   }
   if(row.kind==='router.self-check'){
    if(!last)return call('resident_self_check_tasks',{eventId:row.id})
+   if(last==='resident_self_check_tasks'&&verifiedDelivery){
+    const {tasks}=JSON.parse(body.messages.at(-1).content)
+    const item=tasks.find(task=>task.taskId===parent)
+    if(item?.completionCommandId&&closedRounds===0){
+     return call('resident_task_delivered',{eventId:row.id,taskId:parent,completionCommandId:item.completionCommandId})
+    }
+    assert.equal(item,undefined,'subsequent lightweight rounds do not select delivered work')
+    assert.equal(tasks.some(task=>task.taskId===helper),false,'internal Work does not re-enter inspection')
+    closedRounds++
+   }
+   if(last==='resident_task_delivered'){closedRounds++;return settle()}
    if(last==='resident_self_check_tasks'&&!planned){
     const {tasks}=JSON.parse(body.messages.at(-1).content)
     const item=tasks.find(task=>task.taskId===parent)
     assert.equal(item.deliveryAt,nextAt)
     assert.equal(item.reassessAt,observed)
+    assert.equal(item.nextStep.action,'Find replacement evidence')
     planned=true
     return call('resident_task_plan',{operationId:'reassess',selfCheck:{eventId:row.id,taskId:parent,
      expectedRequirementRevision:1,expectedControlRevision:1,progressReassessment:true},dependencies:[],
@@ -322,6 +352,8 @@ test('at its deadline Router sends a fresh Work to find replacement evidence wit
   if(row.kind==='router.external-progress.completed'){
    const fresh=row.externalProgress.reassessment
    assert.equal(fresh.taskId,parent)
+   assert.equal(row.externalProgress.internalWorkTaskId,helper)
+   helperReceipt={eventId:row.id,status:'processed'}
    assert.equal(row.externalProgress.evidence.summary,'Current work moved to a replacement candidate')
    if(last==='resident_task_action')return settle()
    return call('resident_task_action',{operationId:'continue-after-discovery',taskId:parent,kind:'reopen',sameGoal:true,externalProgressEventId:row.id,
@@ -347,6 +379,20 @@ test('at its deadline Router sends a fresh Work to find replacement evidence wit
  assert.equal(continuation,'Verify and deliver the replacement candidate.')
  assert.equal((await h.query('task.get',{taskId:parent})).completion.result.summary,'Accepted the replacement and completed the original delivery')
  assert.equal(h.sent.filter(message=>message.text===reply).length,1,'only the original task is delivered')
+ const finishedHelper=await h.query('task.get',{taskId:helper})
+ assert.ok(finishedHelper.completion.internalSettledAt)
+ assert.equal(finishedHelper.completion.goalDeliveredAt,undefined)
+ assert.equal((await h.query('task.get',{taskId:parent})).completion.goalDeliveredAt,undefined)
+ assert.ok(helperReceipt)
+ verifiedDelivery=true
+ for(let i=0;i<3;i++){
+  const {nextAt:due}=await h.query('router.self-check.clock')
+  await h.service.routerSelfCheck(due)
+  await h.service.whenIdle()
+ }
+ assert.equal(closedRounds,3)
+ assert.ok((await h.query('task.get',{taskId:parent})).completion.goalDeliveredAt)
+ assert.equal(h.sent.filter(message=>message.text===reply).length,1)
 })
 
 test('bulk receipts apply in bounded chunks, yield to the foreground and recover without re-reading',async t=>{

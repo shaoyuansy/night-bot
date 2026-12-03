@@ -36,7 +36,7 @@ export const taskGoalDelivered=task=>task?.status==='completed'&&!!task.completi
 // Review is read-only; pending dependencies, replies and blocked results must be
 // visible to Router. The narrower predicate below still guards automatic wakes.
 export const selfCheckReviewCandidate=task=>(task?.control==='active'||task?.control==='paused')&&!task.archivedAt
-  &&!task.archiveRestoreHold&&!task.archiveRestore?.reviewRequired
+  &&!task.archiveRestoreHold&&!task.archiveRestore?.reviewRequired&&!task.completion?.internalSettledAt
   &&(task.status==='active'||task.status==='completed'&&!taskGoalDelivered(task))
 export const selfCheckIdleCandidate=(task,now=Date.now())=>task?.status==='active'&&task.control==='active'
   &&task.drained===true&&!task.recovering&&!task.archivedAt&&!task.archiveRestoreHold&&!task.archiveRestore?.reviewRequired

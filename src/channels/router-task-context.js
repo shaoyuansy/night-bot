@@ -1,3 +1,4 @@
+import {Buffer} from 'node:buffer'
 import {createHash} from 'node:crypto'
 import {isDeepStrictEqual} from 'node:util'
 import {inspectionVersion} from '../tasks/inspection.js'
@@ -40,24 +41,58 @@ export function currentOutcomeBinding(task,event,conversationId,scope=task?.grou
 }
 const bounded=(values,max=8)=>({items:(Array.isArray(values)?values:[]).slice(0,max),truncated:Array.isArray(values)&&values.length>max})
 const clip=(value,max=2048)=>typeof value==='string'?value.slice(0,max):''
-// The reply anchor remains stable. Its wording scope follows the exact inputs
-// that were handed to the Work for this revision, not the rewritten handoff.
-export async function outcomeReplyScope(query,conversationId,task,event,original){
- const seen=new Set([original.sourceId]),refs=[]
+// The reply anchor is stable. Compare actual messages from the same goal,
+// including supplements made before a same-goal restart.
+export function outcomeHandoffSources(task,event,originalSourceId){
+ const floor=task.metadata?.routerReplyScopeSince
+ const first=Number.isSafeInteger(floor)&&floor>0&&floor<=event.requirementRevision?floor:event.requirementRevision
+ const seen=new Set([originalSourceId]),refs=[]
  for(const row of (task.metadata?.routerHandoffs??[]).toReversed()){
-  if(row.requirementRevision!==event.requirementRevision||row.contextRevision>(event.contextRevision??task.contextRevision??0)
+  if(row.requirementRevision<first||row.requirementRevision>event.requirementRevision
+    ||row.contextRevision>(event.contextRevision??task.contextRevision??0)
     ||seen.has(row.sourceId)||!task.sourceRefs.includes(row.sourceId))continue
   seen.add(row.sourceId);refs.push(row)
  }
+ return refs.reverse()
+}
+// Bounded original excerpts; no model or Host infers which instruction wins.
+export const OUTCOME_SOURCE_PREVIEW_BYTES=1024
+export const outcomeOverviewRefs=refs=>refs.length<=8?refs:[refs[0],...refs.slice(-3)]
+export function outcomeSourceExcerpt(value,max=OUTCOME_SOURCE_PREVIEW_BYTES){
+ const bytes=Buffer.from(value)
+ if(bytes.length<=max)return {text:value}
+ const count=Math.floor((max-7)/2)
+ const left=new TextDecoder().decode(bytes.subarray(0,count),{stream:true})
+ let start=bytes.length-count
+ while((bytes[start]&0xc0)===0x80)start++
+ return {text:left+' […] '+new TextDecoder().decode(bytes.subarray(start)),textTruncated:true}
+}
+async function outcomeSourceUpdates(query,conversationId,refs,max){
  const updates=[]
- for(const ref of refs.reverse()){
+ for(const ref of refs){
   const source=await query('router.source-current',{conversationId,sourceId:ref.sourceId})
   if(source?.sourceId!==ref.sourceId||source.conversationId!==conversationId||source.version!==ref.messageVersion
     ||source.retracted||source.authorizationRevoked||source.triageHold||source.archiveRestoreHold||typeof source.text!=='string')continue
-  updates.push({sourceId:source.sourceId,messageVersion:source.version,text:source.text})
+  updates.push({sourceId:source.sourceId,messageVersion:source.version,...outcomeSourceExcerpt(source.text,max)})
  }
- return {outcomeEventId:event.id,sourceId:original.sourceId,messageVersion:original.version,text:original.text,
-  ...updates.length?{updates}:{}}
+ return updates
+}
+export async function outcomeReplyScope(query,conversationId,task,event,original,{maxPreviewBytes=OUTCOME_SOURCE_PREVIEW_BYTES}={}){
+ const refs=outcomeHandoffSources(task,event,original.sourceId),sample=outcomeOverviewRefs(refs)
+ const updates=await outcomeSourceUpdates(query,conversationId,sample,maxPreviewBytes)
+ const source=outcomeSourceExcerpt(original.text,maxPreviewBytes)
+ return {outcomeEventId:event.id,sourceId:original.sourceId,messageVersion:original.version,...source,
+  ...updates.length?{updates}:{},
+  ...sample.length<refs.length?{sourceHistory:{totalRefs:refs.length,nextOffset:0}}:{}}
+}
+export async function outcomeReplySourcePage(query,conversationId,task,event,original,{offset=0,limit=8,includeOriginal=false}={}){
+ if(!Number.isSafeInteger(offset)||offset<0||!Number.isSafeInteger(limit)||limit<1||limit>12)
+  throw Object.assign(Error('ROUTER_TASK_PAGE_INVALID'),{code:'ROUTER_TASK_PAGE_INVALID'})
+ const refs=outcomeHandoffSources(task,event,original.sourceId)
+ const next=Math.min(offset+limit,refs.length)
+ return {outcomeEventId:event.id,...includeOriginal&&offset===0?{original:{sourceId:original.sourceId,messageVersion:original.version,...outcomeSourceExcerpt(original.text)}}:{},
+  items:await outcomeSourceUpdates(query,conversationId,refs.slice(offset,next),OUTCOME_SOURCE_PREVIEW_BYTES),
+  nextOffset:next<refs.length?next:null}
 }
 
 export function completionResultView(result){
