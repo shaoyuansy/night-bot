@@ -1,10 +1,11 @@
 import {readFile,readdir} from 'node:fs/promises'
 import {builtinModules} from 'node:module'
-const manifest=JSON.parse(await readFile('package.json','utf8')),builtins=new Set(builtinModules.map(name=>name.replace(/^node:/,'')))
+const manifest=JSON.parse(await readFile('package.json','utf8')),feishuManifest=JSON.parse(await readFile('packages/feishu-channel/package.json','utf8')),builtins=new Set(builtinModules.map(name=>name.replace(/^node:/,'')))
+const roots=['src','bin','packages/dingtalk-core'].map(directory=>({directory,manifest})).concat({directory:'packages/feishu-channel',manifest:feishuManifest})
 const isDsh=value=>/^(?:npm:)?@deepseek-ai\/dsh(?:[-/@]|$)/.test(value)
 let files=0,imports=0
-async function* runtimeFiles(directory){for(const entry of await readdir(directory,{withFileTypes:true})){const path=directory+'/'+entry.name;if(entry.isDirectory())yield* runtimeFiles(path);else if(entry.isFile()&&/\.(?:js|mjs|cjs)$/.test(entry.name))yield path}}
-for(const directory of ['src','bin','packages/dingtalk-core'])for await(const path of runtimeFiles(directory)){
+async function* runtimeFiles(directory){for(const entry of await readdir(directory,{withFileTypes:true})){const path=directory+'/'+entry.name;if(entry.isDirectory()){if(entry.name!=='test')yield* runtimeFiles(path)}else if(entry.isFile()&&/\.(?:js|mjs|cjs)$/.test(entry.name))yield path}}
+for(const {directory,manifest:dependencies}of roots)for await(const path of runtimeFiles(directory)){
   files++
   const source=await readFile(path,'utf8')
   // A bounded literal-import guard; dynamic plugin rows are audited separately.
@@ -15,7 +16,7 @@ for(const directory of ['src','bin','packages/dingtalk-core'])for await(const pa
     const packageName=specifier.startsWith('@')?specifier.split('/').slice(0,2).join('/'):specifier.split('/')[0]
     if(isDsh(packageName))throw new Error(`${path}: retired DSH runtime import ${specifier}`)
     imports++
-    if(!manifest.dependencies?.[packageName])throw new Error(`${path}: runtime import ${packageName} is not a direct production dependency`)
+    if(!dependencies.dependencies?.[packageName])throw new Error(`${path}: runtime import ${packageName} is not a direct production dependency`)
   }
 }
 console.log(JSON.stringify({productionImportFiles:files,literalBareImports:imports,status:'declared-production-imports'}))
