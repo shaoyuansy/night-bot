@@ -1359,7 +1359,7 @@ test('only delivered standalone work bypasses later self-check; daily curation s
 
 test('the authenticated historical review applies each decision once, without sending old messages',{timeout:nativeTestTimeout(60000)},async t=>{
  const ids={},taskIds=[],outcomes=new Map(),workRuns=new Map()
- let lookupCount=0,attemptedSend=false
+ let lookupCount=0,attemptedSend=false,planAttempts=0
  const h=await residentRouterHost(t,async body=>{
   if(requestText(body).join('\n').includes('NIGHT_ROUTER_SELF_CHECK_REVIEW')){
    lookupCount++
@@ -1392,7 +1392,15 @@ test('the authenticated historical review applies each decision once, without se
     const task=await h.query('task.get',{taskId:ids.close})
     return call('resident_task_close',{...args,taskId:ids.close,taskVersion:[task.requirementRevision,task.controlRevision,task.contextRevision??0],reason:'The original work is no longer pursued.'})
    }
-   if(last==='resident_task_close')return call('resident_historical_review_record',{...args,taskId:ids.wait,state:'waiting',reason:'Still waiting for an external acceptance record.'})
+   if(last==='resident_task_close'||last==='resident_progress_follow_up'&&planAttempts<3){
+    const task=await h.query('task.get',{taskId:ids.wait})
+    planAttempts++
+    return call('resident_progress_follow_up',{operationId:'historical-plan-'+planAttempts,selfCheckEventId:event.id,
+      taskId:planAttempts===1?'outside-historical-selection':ids.wait,
+      taskVersion:[task.requirementRevision+(planAttempts===2?1:0),task.controlRevision,task.contextRevision??0],
+      nextStep:{action:'Check acceptance record',owner:'Router',expectedAt:'2099-01-01T00:00:00Z',estimated:true}})
+   }
+   if(last==='resident_progress_follow_up')return call('resident_historical_review_record',{...args,taskId:ids.wait,state:'waiting',reason:'Still waiting for an external acceptance record.'})
    if(last==='resident_historical_review_record')return call('resident_self_check_review',{...args,taskIds:[ids.reopen]})
    return settle(input)
   }
@@ -1431,6 +1439,14 @@ test('the authenticated historical review applies each decision once, without se
  await h.service.whenIdle()
  for(const taskId of taskIds)outcomes.set(taskId,(await read(taskId)).task.state)
  assert.deepEqual([...outcomes.values()],['marked-delivered','closed','waiting','reopened'])
+ const plans=h.results.filter(row=>row.name==='resident_progress_follow_up')
+ assert.equal(plans.length,3)
+ assert.match(JSON.stringify(plans[0].result),/ROUTER_HISTORICAL_REVIEW_SCOPE/)
+ assert.match(JSON.stringify(plans[1].result),/ROUTER_PROGRESS_TASK_STALE/)
+ const timing=await h.query('router.external-progress.timing',{conversationId:STANDALONE_SELF_CHECK_SCOPE,taskId:ids.wait})
+ assert.equal(timing.nextStep.action,'Check acceptance record')
+ assert.equal(timing.nextStep.owner,'Router')
+ assert.equal(timing.nextStep.expectedAt,'2099-01-01T00:00:00.000Z')
  assert.ok((await h.query('task.get',{taskId:ids.deliver})).completion.goalDeliveredAt)
  assert.equal((await h.query('task.get',{taskId:ids.close})).status,'closed')
  const resumed=await h.query('task.get',{taskId:ids.reopen})

@@ -212,7 +212,7 @@ export function registerResidentRouterTools(agentCtx,binding,{query,command,resp
     if(check){
       if(check.selfCheck.historicalReview){
         const availability=events.filter(event=>event.kind==='router.self-check.completed').map(selfCheckReviewAvailability)
-        return taskSettlementRule+'\n这是操作者启动的一次性历史完成任务复核。逐项查原目标、当前版本、结果和已有送达回执。初批先用 resident_self_check_tasks 读本批任务，再用 resident_task_query(detail=full,selfCheckEventId,taskId) 和 resident_reply_query 核对。需要证据就按任务关系和证据量用 resident_self_check_review 异步核查；接纳后不等，当轮只处理未委托的项。收到核查回报时继续处理对应项，确有需要才按回报工具条件拆组或翻证据页。目标已达到且应送内容已实际送达时用 resident_task_delivered；有可行的下一步才凭本轮成功核查用 resident_task_action(reopen,sameGoal=true) 续办原任务；有事实支持不再继续才用 resident_task_close。有效等待或证据不足用 resident_historical_review_record 逐项记录原因。看到旧的已发送、旧建议、已执行完成或新核查获接纳，不等于已交付。不要补发、重放、建新任务或改排期，不覆盖暂停、恢复保护或已经更新的任务。只在每项有处置或获异步接纳后用 resident_router_settle 结清。核查回报工具条件：'+JSON.stringify(availability)
+        return taskSettlementRule+'\n历史复核中确需跟进时，先用 resident_progress_follow_up(selfCheckEventId,taskId,taskVersion,nextStep) 将下一步、处理人和复查时间写入原任务，再登记等待。不要改原交付期限。\n这是操作者启动的一次性历史完成任务复核。逐项查原目标、当前版本、结果和已有送达回执。初批先用 resident_self_check_tasks 读本批任务，再用 resident_task_query(detail=full,selfCheckEventId,taskId) 和 resident_reply_query 核对。需要证据就按任务关系和证据量用 resident_self_check_review 异步核查；接纳后不等，当轮只处理未委托的项。收到核查回报时继续处理对应项，确有需要才按回报工具条件拆组或翻证据页。目标已达到且应送内容已实际送达时用 resident_task_delivered；有可行的下一步才凭本轮成功核查用 resident_task_action(reopen,sameGoal=true) 续办原任务；有事实支持不再继续才用 resident_task_close。有效等待或证据不足用 resident_historical_review_record 逐项记录原因。看到旧的已发送、旧建议、已执行完成或新核查获接纳，不等于已交付。不要补发、重放、建新任务或改排期，不覆盖暂停、恢复保护或已经更新的任务。只在每项有处置或获异步接纳后用 resident_router_settle 结清。核查回报工具条件：'+JSON.stringify(availability)
       }
       const deferredReceipts=events.filter(event=>event.kind==='router.self-check.completed'&&event.reviewedPacketIds?.length)
       const accepted=deferredReceipts.length?await query('router.self-check.accepted',{conversationId,eventIds:deferredReceipts.map(event=>event.id)}):[]
@@ -744,6 +744,9 @@ export function registerResidentRouterTools(agentCtx,binding,{query,command,resp
       if(tool.name==='resident_router_settle'){
         if(args.eventIds.some(id=>!events.some(event=>event.id===id))||args.inspectionReviews?.length||args.noTaskDispositions?.length
           ||args.sharedOutcomes?.length||args.noReplyOutcomeEventIds?.length)fail('ROUTER_HISTORICAL_REVIEW_SCOPE')
+      }else if(tool.name==='resident_progress_follow_up'){
+        if(!event?.selfCheck.historicalReview.items.some(item=>item.taskId===args.taskId&&item.state==='pending')
+          ||!args.nextStep||args.deliveryAt!==undefined||args.deliveryAtEstimated!==undefined)fail('ROUTER_HISTORICAL_REVIEW_SCOPE')
       }else if(['resident_self_check_tasks','resident_self_check_review','resident_historical_review_record','resident_task_delivered','resident_task_close','resident_task_action'].includes(tool.name)){
         if(!event||args.taskId&&!event.selfCheck.taskIds.includes(args.taskId)
           ||tool.name==='resident_task_action'&&(args.kind!=='reopen'||args.sameGoal!==true))fail('ROUTER_HISTORICAL_REVIEW_SCOPE')
