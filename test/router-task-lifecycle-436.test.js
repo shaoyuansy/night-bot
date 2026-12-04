@@ -10,7 +10,9 @@ import {routerTaskSummary} from '../src/channels/router-task-view.js'
 
 async function fixture(t){
  const root=await mkdtemp(join(tmpdir(),'night-task-lifecycle-')),dbPath=join(root,'tasks.sqlite')
- const store=await openDynamicTaskStore({dbPath,initialize:true,instanceId:'fixture-436',ownerActorId:'owner'})
+ const open=initialize=>openDynamicTaskStore({dbPath,initialize,instanceId:'fixture-436',ownerActorId:'owner'})
+ let store=await open(true)
+ const reopen=async()=>{await store.close();store=await open(false)}
  t.after(async()=>{await store.close();await rm(root,{recursive:true,force:true})})
  let seq=0
  const command=(kind,args)=>store.command({id:'fixture-436-'+(++seq),kind,args})
@@ -29,7 +31,7 @@ async function fixture(t){
   return query('router.self-check.tasks',{conversationId,eventId:event.id})
  }
  const settle=event=>command('router.settle',{...scope,operationId:'settle-'+event.id,eventIds:[event.id]})
- return {command,query,scope,task,tick,page,settle,dbPath}
+ return {command,query,scope,task,tick,page,settle,reopen,dbPath}
 }
 
 test('missing plans are reviewed once, not automatically closed; changed task information can return',async t=>{
@@ -63,7 +65,7 @@ test('a planned next step waits for its date and can be rescheduled or brought f
  assert.deepEqual((await f.page(changed)).tasks.map(task=>task.taskId),['waiting'])
 })
 
-test('only expired reply waits enter review; external waits re-enter every round despite unchanged ledger',async t=>{
+test('follow-up wakes at its recorded time across restart; unchanged external waits do not recur without a new plan',async t=>{
  const f=await fixture(t),now=Date.now(),hour=3600000,due=new Date(now+2*hour).toISOString()
  for(const [id,kind] of [['reply','reply'],['external','external-progress']]){
   await f.task(id)
@@ -71,23 +73,67 @@ test('only expired reply waits enter review; external waits re-enter every round
    nextStep:{action:'Check the acceptance record',owner:'Router',expectedAt:due,estimated:true,waitKind:kind,waitingFor:'Acceptance record'}})
  }
  await f.tick(now)
- const early=await f.tick(now+hour)
- assert.deepEqual((await f.page(early)).tasks.map(row=>row.taskId),['external'])
- await f.settle(early)
- const round=await f.tick(now+2*hour)
+ const slot=Date.parse(due)
+ assert.equal(await f.query('router.self-check.next-due',{now}),slot)
+ assert.equal(await f.tick(now+hour),undefined)
+ await f.reopen()
+ assert.equal(await f.query('router.self-check.next-due',{now:slot-1}),slot)
+ assert.deepEqual((await f.command('router.self-check.due',{now:slot-1})).result.conversations,[])
+ assert.deepEqual((await f.command('router.self-check.due',{now:slot})).result.conversations,[f.scope.conversationId])
+ const round=await f.tick(slot)
  const tasks=(await f.page(round)).tasks
  assert.deepEqual(tasks.map(row=>row.taskId).sort(),['external','reply'])
  assert.equal(tasks.find(row=>row.taskId==='external').reassessAt,due)
+ assert.deepEqual((await f.command('router.self-check.due',{now:slot+1})).result.conversations,[])
  assert.equal((await f.query('task.get',{taskId:'reply'})).status,'active','Host supplies the trigger, Router decides closure')
  await f.command('router.task-close',{...f.scope,taskId:'reply',eventId:round.id,operationId:'expired-reply',
   taskVersion:[1,1,0],reason:'到约定复核时间仍没有收到验收记录。'})
  await f.settle(round)
- const next=await f.tick(now+3*hour)
- const [external]= (await f.page(next)).tasks
- assert.deepEqual(next.selfCheck.taskIds,['external'])
- assert.equal(external.reassessAt,new Date(now+3*hour).toISOString())
+ assert.equal(await f.tick(now+3*hour),undefined)
+ assert.equal(await f.query('router.self-check.next-due',{now:now+3*hour}),null)
  assert.equal((await f.query('task.get',{taskId:'reply'})).status,'closed')
  assert.equal((await f.query('task.get',{taskId:'external'})).status,'active')
+})
+
+test('an external probe has its own wake before task reassessment without authorizing early continuation',async t=>{
+ const f=await fixture(t),now=Date.now(),hour=3600000,taskId='independent-watch'
+ const probeAt=now+60_000,reviewAt=now+2*hour,stepAt=now+3*hour,iso=time=>new Date(time).toISOString()
+ await f.task(taskId)
+ await f.command('router.external-progress.follow-up',{...f.scope,taskId,taskVersion:[1,1,0],nextAt:iso(reviewAt),
+  nextStep:{action:'Check the release report',owner:'Router',expectedAt:iso(stepAt),estimated:true,waitKind:'external-progress'}})
+ await f.command('router.external-progress.put',{...f.scope,taskId,key:'report',reader:'fixture',target:'release report',
+  waitingFor:'Published report',nextAt:iso(probeAt),taskVersion:[1,1,0],expectedRevision:0})
+ assert.equal(await f.query('router.self-check.next-due',{now}),probeAt)
+ await f.reopen()
+ assert.deepEqual((await f.command('router.self-check.due',{now:probeAt-1})).result.conversations,[])
+ assert.deepEqual((await f.command('router.self-check.due',{now:probeAt})).result.conversations,[f.scope.conversationId])
+ const probe=(await f.query('router.inbox',f.scope)).find(row=>row.selfCheck?.watchOnly)
+ assert.deepEqual((await f.page(probe)).tasks,[])
+ assert.equal((await f.query('router.external-progress.due',{...f.scope,now:iso(probeAt)})).watches[0].current,true)
+ assert.equal(await f.query('router.self-check.next-due',{now:probeAt+1}),reviewAt)
+ await f.settle(probe)
+ assert.deepEqual((await f.command('router.self-check.due',{now:probeAt+1})).result.conversations,[])
+ assert.deepEqual((await f.command('router.self-check.due',{now:reviewAt})).result.conversations,[f.scope.conversationId])
+ const review=(await f.query('router.inbox',f.scope)).find(row=>row.selfCheck?.plannedAt===iso(reviewAt))
+ assert.deepEqual((await f.page(review)).tasks.map(row=>[row.taskId,row.reassessAt,row.nextStep.expectedAt]),[[taskId,iso(reviewAt),iso(stepAt)]])
+ await f.settle(review)
+ assert.equal(await f.query('router.self-check.next-due',{now:reviewAt+1}),stepAt)
+})
+
+test('a consumed deadline with no verified review can fall back once it needs attention',async t=>{
+ const f=await fixture(t),now=Date.now(),hour=3600000,taskId='missed-review',slot=now+30_000
+ await f.task(taskId)
+ await f.command('router.external-progress.follow-up',{...f.scope,taskId,taskVersion:[1,1,0],
+  nextStep:{action:'Verify the audit output',owner:'Router',expectedAt:new Date(slot).toISOString(),estimated:true}})
+ await f.tick(now)
+ await f.command('router.self-check.due',{now:slot})
+ const event=(await f.query('router.inbox',f.scope)).find(row=>row.selfCheck?.plannedAt)
+ await f.settle(event)
+ assert.equal(await f.query('router.self-check.next-due',{now:slot+1}),null,'the precise timer cannot spin on a dispatched key')
+ const fallback=await f.tick(now+hour)
+ assert.deepEqual((await f.page(fallback)).tasks.map(row=>row.taskId),[taskId])
+ await f.settle(fallback)
+ assert.equal(await f.tick(now+2*hour),undefined)
 })
 
 test('changing a reply plan invalidates an older expiry review, even if the task version is unchanged',async t=>{
@@ -204,11 +250,9 @@ test('hourly check skips running tasks and does not forget completed work withou
  const first=await f.tick(now+hour)
  assert.deepEqual((await f.page(first)).tasks.map(row=>row.taskId),['idle','unresolved'])
  await f.settle(first)
- const second=await f.tick(now+2*hour)
- assert.deepEqual((await f.page(second)).tasks.map(row=>row.taskId),['unresolved'])
+ assert.equal(await f.tick(now+2*hour),undefined,'unchanged work has already been reviewed')
  await f.command('router.external-progress.follow-up',{...f.scope,taskId:'unresolved',taskVersion:[1,1,0],
   nextStep:{action:'Review recorded acceptance',owner:'Router',expectedAt:new Date(now+6*hour).toISOString(),estimated:true}})
- await f.settle(second)
  assert.equal(await f.tick(now+3*hour),undefined)
 })
 

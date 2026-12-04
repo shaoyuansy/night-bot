@@ -1450,34 +1450,20 @@ for(const variant of ['valid','inspection','origin','support'])test('self-check 
  assert.equal((await f.query('task.get',{taskId:'b'})).dependenciesReady,false)
 })
 
-test('hourly self-check shows recent Router activity without an open Work task',async t=>{
- const f=await fixture(t,{channel:'im'})
- const start=Date.now()
- await f.command('router.self-check.tick',{now:start-3600000})
- await f.command('router.self-check.tick',{now:start})
- const review=(await f.query('router.inbox',{conversationId:f.conversationId})).find(row=>row.kind==='router.self-check')
- assert.ok(review)
- assert.deepEqual(review.selfCheck.taskIds,[])
- const activity=await f.query('router.self-check.activity',{conversationId:f.conversationId,eventId:review.id})
- assert.ok(activity.some(row=>row.kind==='source.message'&&row.sourceId===f.sourceId))
- assert.deepEqual(await f.query('router.self-check.activity',{conversationId:'unrelated',eventId:review.id}),[])
-})
-
-test('hourly self-check reads past two full pages at the same timestamp and filters before paging',async t=>{
+test('hourly fallback does not replay ordinary inbox activity without task follow-up',async t=>{
  const f=await fixture(t,{channel:'im'}),now=Date.now()+1000
  await f.command('router.self-check.tick',{now:now-3600000})
  const db=new DatabaseSync(f.dbPath)
  const put=db.prepare('INSERT INTO dynamic_router_inbox(id,body) VALUES (?,?)')
  try{
-  const add=(id,conversationId,state='consumed',kind='source.message',at=now-2000)=>
-   put.run(id,JSON.stringify({id,eventId:id,conversationId,state,kind,createdAt:new Date(at).toISOString()}))
-  for(let i=0;i<401;i++)add('recent-'+String(i).padStart(3,'0'),i===400?'last-page':'first-pages',i%2?'consumed':'pending')
-  add('wrong-state','excluded-state','discarded')
-  add('wrong-kind','excluded-kind','consumed','router.self-check')
-  add('too-old','excluded-old','consumed','source.message',now-3600001)
+  for(let i=0;i<401;i++){
+   const id='recent-'+i
+   put.run(id,JSON.stringify({id,eventId:id,conversationId:f.conversationId,state:i%2?'consumed':'pending',
+    kind:'source.message',createdAt:new Date(now-2000).toISOString()}))
+  }
  }finally{db.close()}
- const {result}=await f.command('router.self-check.tick',{now})
- assert.deepEqual(new Set(result.conversations),new Set([f.conversationId,'first-pages','last-page']))
+ assert.deepEqual((await f.command('router.self-check.tick',{now})).result.conversations,[])
+ assert.equal((await f.query('router.inbox',{conversationId:f.conversationId})).some(row=>row.kind==='router.self-check'),false)
 })
 
 test('hourly self-check advances an existing two-hour clock without double waking',async t=>{
@@ -1491,7 +1477,7 @@ test('hourly self-check advances an existing two-hour clock without double wakin
  const due=start+3600000
  assert.equal((await f.query('router.self-check.clock')).nextAt,due)
  assert.deepEqual((await f.command('router.self-check.tick',{now:due-1})).result.conversations,[])
- assert.equal((await f.command('router.self-check.tick',{now:due})).result.conversations.length,1)
+ assert.deepEqual((await f.command('router.self-check.tick',{now:due})).result.conversations,[])
  assert.equal((await f.query('router.self-check.clock')).nextAt,due+3600000)
  assert.deepEqual((await f.command('router.self-check.tick',{now:due})).result.conversations,[])
 })
@@ -1755,7 +1741,7 @@ test('self-check overlap returns receipt members and preserves Router control of
  await assert.rejects(submit(last,['c'],'past-end','evidence-page'),/ROUTER_SELF_CHECK_SCOPE/)
 })
 
-test('delivery deadlines and independent reassessment times prioritize an hourly scan across pages',async t=>{
+test('due delivery reminders precede reassessment and the hourly fallback still spans pages',async t=>{
  const f=await fixture(t,{channel:'im'}),scope={conversationId:f.conversationId,generation:f.generation}
  const ids=Array.from({length:215},(_,i)=>'item-'+String(i).padStart(3,'0'))
  const now=Date.now(),tick=now+3600000,at=ms=>new Date(ms).toISOString()
@@ -1768,13 +1754,16 @@ test('delivery deadlines and independent reassessment times prioritize an hourly
  await follow(ids[211],{deliveryAt:null})
  await f.command('router.self-check.tick',{now})
  await f.command('router.self-check.tick',{now:tick})
- const [check]=(await f.query('router.inbox',scope)).filter(row=>row.kind==='router.self-check')
+ const checks=(await f.query('router.inbox',scope)).filter(row=>row.kind==='router.self-check')
+ const planned=checks.filter(row=>row.selfCheck.plannedAt)
+ assert.deepEqual(planned.map(row=>row.selfCheck.taskIds[0]),ids.slice(-3).reverse())
+ const urgent=(await f.query('router.self-check.tasks',{...scope,eventId:planned[0].id})).tasks[0]
+ assert.equal(urgent.deliveryAt,at(tick-100))
+ assert.equal(urgent.reassessAt,at(tick+100000))
+ const check=checks.find(row=>!row.selfCheck.plannedAt)
  const first=await f.query('router.self-check.tasks',{...scope,eventId:check.id})
  const next=await f.query('router.self-check.tasks',{...scope,eventId:check.id,offset:first.nextOffset})
- assert.deepEqual(first.tasks.slice(0,3).map(task=>task.taskId),ids.slice(-3).reverse())
- assert.equal(first.tasks[0].deliveryAt,at(tick-100))
- assert.equal(first.tasks[0].reassessAt,at(tick+100000))
- assert.equal(new Set([...first.tasks,...next.tasks].map(task=>task.taskId)).size,215)
+ assert.equal(new Set([...planned.flatMap(row=>row.selfCheck.taskIds),...first.tasks.map(row=>row.taskId),...next.tasks.map(row=>row.taskId)]).size,215)
 })
 
 for(const knownFirst of [true,false])test('known check and fresh investigation supply evidence but only one continuation; '+(knownFirst?'known first':'investigation first'),async t=>{

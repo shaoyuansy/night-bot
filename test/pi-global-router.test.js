@@ -842,7 +842,7 @@ for(const interrupted of [false,true])test(interrupted?'an interrupted five-task
       assert.match(text,/按任务关联性和证据量分组/)
       assert.match(text,/你是任务负责人，负责推进任务直到交付.*该开发的派开发，该测试的派测试，该验收的按标准验收/)
       assert.match(text,/能在当前授权内自己验证、补证或完成的，先用现有工具处理/)
-      assert.match(text,/只等指定消息.*到期前不巡检、不反复催.*仍无回复就由 Router 用 resident_task_close 关闭.*外部进展.*每轮用现有只读工具异步核查实际进展/)
+      assert.match(text,/只等指定消息.*到期前不巡检、不反复催.*仍无回复就由 Router 用 resident_task_close 关闭.*外部进展.*到约定时间用现有只读工具异步核查实际进展/)
       assert.match(text,/直接通知对应人员.*使用已配置且适用的通知 Skill.*不把自检回执当成内置跨会话发送工具的来源/)
       assert.match(text,/确实联系不到对应人员.*才在任务原渠道.*作为兜底.*不把原渠道回复当成已通知到人/)
       assert.match(text,/没有原渠道时记录具体卡点.*确认已发出的回执才记为已通知.*何时跟进/)
@@ -1378,9 +1378,10 @@ test('only delivered standalone work bypasses later self-check; daily curation s
  await h.service.whenIdle()
  assert.ok(events.at(-1).selfCheck.taskIds.includes(taskId))
  assert.ok((await h.query('task.get',{taskId})).completion.goalDeliveredAt)
+ const reviewedRounds=events.length
  await h.service.routerSelfCheck((await h.query('router.self-check.clock')).nextAt)
  await h.service.whenIdle()
- assert.ok(!events.at(-1).selfCheck.taskIds.includes(taskId))
+ assert.equal(events.length,reviewedRounds,'delivery leaves no reason to wake Router again')
  const reflection=h.host.ctx.reflection
  reflection.review=async(source,event)=>{assert.equal(await source.validate(),true);reviewed.push(event);return true}
  const cutoff=Date.now(),opt={day:new Date(cutoff).toISOString().slice(0,10),timezone:'UTC',cutoff,after:end-1,firstReviewDay:'2026-01-01'}
@@ -1531,7 +1532,7 @@ for(const shouldResume of [true,false])test('Host reports a standalone mismatch 
  assert.deepEqual(h.sent,[])
 })
 
-test('the hourly background clock wakes Router even when there are no tasks',{timeout:nativeTestTimeout(30000)},async t=>{
+test('the hourly background clock stays silent when there are no tasks',{timeout:nativeTestTimeout(30000)},async t=>{
  let seen=0
  const h=await residentRouterHost(t,body=>{
    const router=requestEnvelope(body,'Router 请求：'),last=lastCall(body)
@@ -1545,7 +1546,34 @@ test('the hourly background clock wakes Router even when there are no tasks',{ti
  await h.service.routerSelfCheck(clock.nextAt-1)
  assert.equal(seen,0)
  await h.service.routerSelfCheck(clock.nextAt)
- await import('./fixtures/resident-router-host.js').then(x=>x.eventually(()=>seen===1,'empty hourly Router wake'))
+ await h.service.whenIdle()
+ assert.equal(seen,0)
+ assert.deepEqual(h.sent,[])
+})
+
+test('Host wakes Router on a stored follow-up without an hourly tick',{timeout:nativeTestTimeout(40000)},async t=>{
+ let expected,arrived,planned=false
+ const h=await residentRouterHost(t,body=>{
+  if(taskInput(body))return call('task_result',{decision:{action:'blocked',summary:'Waiting for the requested reply',evidence:[],limitations:[]}})
+  const input=requestEnvelope(body,'Router 请求：')
+  if(!input||lastCall(body)==='resident_router_settle')return {text:'Settled'}
+  const source=input.events.find(row=>row.source)
+  if(source&&!planned){
+   planned=true
+   expected=new Date(Date.now()+4500).toISOString()
+   return call('resident_task_plan',{operationId:'timed-plan',sourceId:source.sourceId,messageVersion:1,dependencies:[],tasks:[{
+    taskId:'timed-ordinary-follow-up',title:'Follow up with reviewer',objective:'Find reviewer reply',requirements:[],
+    handoff:'Record findings without sending externally.',nextStep:{action:'Check reviewer reply',owner:'Router',expectedAt:expected,estimated:true,waitKind:'reply'}
+   }]})
+  }
+  const check=input.events.find(event=>event.kind==='router.self-check'&&event.selfCheck.taskIds.includes('timed-ordinary-follow-up'))
+  if(check&&!arrived)arrived={at:Date.now(),slot:check.selfCheck.plannedAt}
+  return settle(input)
+ },{config:{globalRouter:true}})
+ await h.receive(channelMessage('timed-wake-request'))
+ const wake=await eventually(()=>arrived,'durable follow-up scheduled without an hourly tick')
+ assert.equal(wake.slot,expected)
+ assert.ok(wake.at>=Date.parse(expected))
  await h.service.whenIdle()
  assert.deepEqual(h.sent,[])
 })
@@ -1741,6 +1769,8 @@ test('a Host inspection read failure does not suppress the hourly Router wake',{
    if(failInspection&&args.kind==='router.outcome-inspection')throw Error('Synthetic inspection failure')
    return store.query(args)
  }})})
+ await h.store.command({id:'missed-inspection-follow-up',kind:'task.create',args:{
+   taskId:'missed-inspection-follow-up',ownerActorId:'owner',request:'Check the ready artifact'}})
  await h.service.routerSelfCheck(Date.now()-60*60*1000-1000)
  failInspection=true
  await assert.rejects(h.service.recover(),/Synthetic inspection failure/)

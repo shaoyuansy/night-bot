@@ -20,7 +20,7 @@ export function routerModelEvent(event,{compactCompletion=false,fullSelfCheckIds
   const view=pick(event,['id','kind','sourceId','messageVersion','taskId','taskEventId','directRouter','suppressChannelOutcome'])
   if(event.kind==='router.follow-up')view.followUp=pick(event.wake,['occurrenceAt','sourceId','sourceVersion','actorId','instruction'])
   if(event.selfCheck){
-    const {historicalReview,...selfCheck}=event.selfCheck
+    const {historicalReview,plannedKeys,...selfCheck}=event.selfCheck
     if(historicalReview)selfCheck.historicalReview=true
     view.selfCheck=!fullSelfCheckIds&&event.kind==='router.self-check'&&selfCheck.taskIds.length>200
       ?{...selfCheck,taskIds:selfCheck.taskIds.slice(0,200),totalTasks:selfCheck.taskIds.length}:selfCheck
