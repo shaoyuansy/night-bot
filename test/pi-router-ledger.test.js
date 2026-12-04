@@ -2016,3 +2016,26 @@ test('a held historical item does not block admission of other authorized comple
  assert.equal((await f.query('task.get',{taskId:'a'})).status,'completed')
  assert.equal((await f.query('notification.list')).length,0)
 })
+
+test('post-compaction work lookup reads linked tasks, not other or terminal work',async t=>{
+ const f=await fixture(t,{channel:'chat-room'})
+ const nextStep={action:'Check the fixture evidence',owner:'operator',expectedAt:'2027-01-01T10:00:00+08:00',estimated:false}
+ await f.plan({tasks:[
+  {taskId:'a',title:'Verify A',request:'Verify the current A release',objective:'Verify the current A release',groupId:f.conversationId,ownerActorId:'alice',nextStep,followUpAt:'2027-01-01T09:00:00+08:00'},
+  {taskId:'b',title:'Produce B',request:'Produce B',groupId:f.conversationId,ownerActorId:'alice'},
+ ]})
+ const source=(await f.query('router.inbox',{conversationId:f.conversationId})).find(row=>row.sourceId===f.sourceId)
+ assert.ok(source)
+ await f.command('task.create',{taskId:'other',groupId:'different-room',conversationId:'different-room',ownerActorId:'alice',request:'Not in the current scope'})
+ const q={conversationId:f.conversationId,eventIds:[source.id]}
+ const work=await f.query('router.compacted-work',q)
+ assert.deepEqual(work.map(task=>task.taskId).sort(),['a','b'])
+ const a=work.find(task=>task.taskId==='a')
+ assert.equal(a.objective,'Verify the current A release')
+ assert.equal(a.owner,'operator')
+ assert.equal(a.nextStep,nextStep.action)
+ assert.equal(a.nextCheckAt,'2027-01-01T01:00:00.000Z')
+ assert.deepEqual(await f.query('router.compacted-work',{...q,conversationId:'different-room'}),[])
+ await f.command('task.control',{taskId:'b',control:'cancelled',expectedControlRevision:1})
+ assert.deepEqual((await f.query('router.compacted-work',q)).map(task=>task.taskId),['a'])
+})

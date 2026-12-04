@@ -17,7 +17,7 @@ import {ROUTER_TOOL_SEARCH,routerDeferredTool,routerTurnToolNames} from './pi-ro
  * No global/home resources, alternate message model or model loop is installed.
  * The application must durably admit work before calling session.prompt/steer.
  */
-export async function createNightOfficialSession({ctx,store,resolved,agentDir,registry,maxParallelToolCalls,admission,createAudit,settingsManager,context={},beforeRequest,filterContext,prepareActor,beforeStoreClose,resolveResources,deferResources=false,measurePhase=(_phase,run)=>run()}) {
+export async function createNightOfficialSession({ctx,store,resolved,agentDir,registry,maxParallelToolCalls,admission,createAudit,settingsManager,context={},beforeRequest,filterContext,compactedWorkRecall,prepareActor,beforeStoreClose,resolveResources,deferResources=false,measurePhase=(_phase,run)=>run()}) {
  if(store?.kind!=='pi-native'||!admission||typeof createAudit!=='function')throw new TypeError('Explicit native store and business admission required')
  let resumedInput
  const actorAdmission=Object.fromEntries(['enqueue','has','status','lookupPacket','pending','current'].filter(key=>typeof admission[key]==='function').map(key=>[key,admission[key].bind(admission)]))
@@ -54,7 +54,7 @@ export async function createNightOfficialSession({ctx,store,resolved,agentDir,re
   const customTools=tools.customTools.map(tool=>deferRouterTools&&routerDeferredTool(tool.name)?{...tool,exposure:'deferred',defaultActive:false}:tool)
   const names=customTools.map(tool=>tool.name)
   const sdkNames=deferRouterTools?[...names,ROUTER_TOOL_SEARCH]:names
-  const bridge=createNightOfficialContext({...context,cwd:store.header.cwd,agentDir,getActor:()=>actor,settingsManager,measurePhase,compactionRole,hasTools:()=>tools.customTools.length>0,
+  const bridge=createNightOfficialContext({...context,cwd:store.header.cwd,agentDir,getActor:()=>actor,settingsManager,measurePhase,compactionRole,compactedWorkRecall,hasTools:()=>tools.customTools.length>0,
    ...deferRouterTools?{routerToolSelection:routerTurnToolNames}:{}})
   await bridge.reloadResources()
   await measurePhase('session-sdk-create',async()=>{

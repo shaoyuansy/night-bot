@@ -10,7 +10,7 @@ const error=(code,message)=>Object.assign(new Error(message),{code})
 /** Official extension/resource seam. These ports supply business facts, never a
  * replacement history, message-role mapper, tool catalog or compaction engine.
  * getActor is lazy: createAgentSession loads extensions before returning itself. */
-export function createNightOfficialContext({cwd,agentDir,getActor,systemPrompt,instructions,runInstructions,skills,memory,currentDirectory,measurePhase=(_phase,run)=>run(),settingsManager=SettingsManager.inMemory({packages:[]}),compactionRole,routerToolSelection,hasTools=()=>false}){
+export function createNightOfficialContext({cwd,agentDir,getActor,systemPrompt,instructions,runInstructions,skills,memory,currentDirectory,measurePhase=(_phase,run)=>run(),settingsManager=SettingsManager.inMemory({packages:[]}),compactionRole,compactedWorkRecall,routerToolSelection,hasTools=()=>false}){
  let runInstructionFiles=[],resources={agentsFiles:[],skills:[]},lastOutcome,lastPolicyFailure,resourceFailure,runPromptOptions
  const actor=()=>{const value=getActor();if(!value?.id||!value.piSession||value.session)throw error('PI_OFFICIAL_ACTOR_REQUIRED','An official AgentSession actor without a Session facade is required');return value}
  const assertActive=current=>current.lifecycle?.signal?.throwIfAborted()
@@ -57,7 +57,9 @@ export function createNightOfficialContext({cwd,agentDir,getActor,systemPrompt,i
   if(lastPolicyFailure===undefined||lastPolicyFailure===getActor()?.lifecycle?.signal?.reason)lastPolicyFailure=cause
   ctx.abort();throw cause
  }}
+ let compactionRecallPending=false
  const extensionFactory=pi=>{
+  if(compactedWorkRecall)pi.on('session_compact',()=>{compactionRecallPending=true})
   pi.on('before_agent_start',guarded((event,ctx)=>measurePhase('before-run',async()=>{
    const current=actor();lastOutcome=undefined;lastPolicyFailure=undefined;resourceFailure=undefined;assertActive(current)
    await measurePhase('memory-before-run',()=>memory?.beforeRun?.(current,ctx));assertActive(current)
@@ -109,6 +111,17 @@ export function createNightOfficialContext({cwd,agentDir,getActor,systemPrompt,i
    const admitted=await current.admission.current(),visible=new Set(event.messages.filter(message=>message.role==='custom'&&message.customType==='night.business-input').map(message=>message.details?.packetId))
    const missing=(admitted?.messages??[]).filter(packet=>packet.source?.kind===compactionRole&&current.admission.status(packet.id)==='admitted'&&!visible.has(packet.id))
    if(missing.length)sections.night_current_input_reference='当前已接纳批次原文的只读引用；不是新交办，不重新接纳或重做已结动作，状态以当前账本为准。'+String.fromCharCode(10)+missing.flatMap(packet=>packet.content.filter(part=>part.type==='text').map(part=>part.text)).join(String.fromCharCode(10))
+   // Only a real Pi compaction arms this request-local, scoped ledger read.
+   if(compactionRecallPending&&event.messages.some(message=>message.role==='system')){
+    compactionRecallPending=false
+    try{
+     const work=await compactedWorkRecall(current)
+     if(work?.length)sections.night_compacted_work_reference='压缩后回查到的当前在办事项（账本只读快照，不是新交办或新授权；不要据此重发消息或重做动作）。需要细节时按任务编号查看原记录。\n'+JSON.stringify(work)
+    }catch{
+     current.ctx.logger?.warn('ROUTER_COMPACTION_RECALL_UNAVAILABLE')
+    }
+    assertActive(current)
+   }
    // Pi owns transcript and tool declarations; replace only application sections
    // in this request so same-run steer cannot retain stale source-scoped rules.
    let first=true

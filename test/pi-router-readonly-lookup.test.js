@@ -1046,3 +1046,58 @@ test('focused history reads pre-compaction receipts only from the committed bran
  assert.deepEqual(next.activities.map(row=>row.entryId),['call'])
  assert.equal(next.nextCursor,null)
 })
+
+test('native Router compaction projects an exact-scope work preview once', {timeout:nativeTestTimeout(90000)},async t=>{
+ const inMemory=SettingsManager.inMemory
+ t.mock.method(SettingsManager,'inMemory',function(settings,...options){
+  const overrides=settings?.compaction?.modelOverrides
+  return inMemory.call(this,overrides?.['fixture/m']?{...settings,compaction:{...settings.compaction,modelOverrides:{...overrides,'fixture/m':{...overrides['fixture/m'],keepRecentTokens:200}}}}:settings,...options)
+ })
+ const marker='压缩后回查到的当前在办事项'
+ let h,reads=0,compactions=0,previews=0
+ h=await residentRouterHost(t,async body=>{
+  if(!requestTools(body).includes('resident_router_settle')){
+   if(JSON.stringify(body).includes('NIGHT_ROLE_SUMMARY=router'))compactions++
+   return {text:'Retain only the known work references.'}
+  }
+  const packet=input(body),prompt=system(body)
+  if(prompt.includes(marker)){
+   previews++
+   assert.ok(packet.events.some(event=>event.kind==='router.self-check'||event.taskId==='compaction-work-local'),JSON.stringify(packet.events.map(event=>[event.kind,event.taskId])))
+   assert.match(prompt,/compaction-work-local/)
+   assert.doesNotMatch(prompt,/compaction-work-other/)
+  }
+  if(done(body))return {text:'Settled'}
+  return call('resident_router_settle',{operationId:'settle:'+packet.events.map(event=>event.id),eventIds:packet.events.map(event=>event.id)})
+ },{config:{globalRouter:true},wrapStore:store=>({...store,query(q){if(q.kind==='router.compacted-work')reads++;return store.query(q)}})})
+ for(const id of ['register','background','evidence']){
+  await h.receive(channelMessage(id,{text:(id+' synthetic context ').repeat(500)}))
+  await h.service.whenIdle()
+ }
+ assert.equal(reads,0)
+ const conversationId=h.host.ctx.channels.identity(channelMessage('register')).sessionId
+ for(const [taskId,scope] of [['compaction-work-local',conversationId],['compaction-work-other','foreign-compaction-room']]){
+  await h.store.command({id:'seed:'+taskId,kind:'task.create',args:{taskId,groupId:scope,conversationId:scope,ownerActorId:'alice',request:'Verify the known release scope'}})
+  await h.store.command({id:'pause:'+taskId,kind:'task.control',args:{taskId,control:'paused',expectedControlRevision:1}})
+ }
+ await h.service.whenIdle()
+ const before=await h.query('task.get',{taskId:'compaction-work-local'})
+ const session=h.host.ctx.agents.get((await h.query('router.get',{conversationId})).activeSessionId).piSession
+ const compactEvents=[]
+ t.after(session.subscribe(event=>{if(event.type==='compaction_end')compactEvents.push(event)}))
+ await session.compact()
+ assert.ok(compactions>=1)
+ assert.equal(compactEvents.filter(event=>event.result&&!event.aborted).length,1)
+ assert.equal(reads,0,'successful compaction must not fetch data until a scoped request')
+ await h.service.routerSelfCheck(Date.now())
+ await h.service.routerSelfCheck((await h.query('router.self-check.clock')).nextAt)
+ await h.service.whenIdle()
+ assert.equal(previews,1)
+ assert.equal(reads,1)
+ await h.receive(channelMessage('after-compaction'))
+ await h.service.whenIdle()
+ assert.equal(previews,1)
+ assert.equal(reads,1,'later normal requests must not read the preview')
+ assert.deepEqual(await h.query('task.get',{taskId:'compaction-work-local'}),before)
+ assert.equal(h.sent.length,0)
+})

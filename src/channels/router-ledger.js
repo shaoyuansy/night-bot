@@ -386,6 +386,8 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
   }
   const pendingInbox = (conversationId, deliverable) => rows('router_inbox').filter(row=>row.conversationId===conversationId&&row.state==='pending'&&(!deliverable||!row.deliveryHold&&!row.sharedHold&&(row.selfCheck?.readyAt??0)<=Date.now()))
   const sourceLinks=db.prepare("SELECT body FROM dynamic_source_links WHERE json_extract(body,'$.conversationId')=? AND json_extract(body,'$.sourceId')=? AND json_extract(body,'$.messageVersion')=?")
+  const compactedSourceLinks=db.prepare(`SELECT json_extract(body,'$.taskId') AS taskId FROM dynamic_source_links
+    WHERE json_extract(body,'$.conversationId')=? AND json_extract(body,'$.sourceId')=? AND json_extract(body,'$.messageVersion')=? LIMIT 12`)
   const heldReplies=db.prepare(`SELECT body FROM (SELECT body FROM dynamic_notifications UNION ALL SELECT body FROM dynamic_archived_notifications)
     WHERE json_extract(body,'$.payload.conversationId')=? AND json_extract(body,'$.payload.sourceId')=?
     AND coalesce(json_extract(body,'$.payload.sourceVersion'),json_extract(body,'$.payload.sourceRef.messageVersion'))=?`)
@@ -2668,6 +2670,40 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
         if(followUpSource(row.sourceId,row.version,q.conversationId,q.actorId))return {sourceId:row.sourceId,version:row.version}
       }
       return null
+    }
+    if(q.kind==='router.compacted-work'){
+      const scope=required(q.conversationId),ids=new Set(),items=[]
+      let bytes=2
+      // Resolve only trusted associations of the already admitted input. No list
+      // scan, search, or raw event, message, evidence or receipt body.
+      if(!Array.isArray(q.eventIds)||q.eventIds.length>30)fail('ROUTER_ARGUMENT_INVALID')
+      for(const id of q.eventIds){
+        const row=read('router_inbox',id,true)
+        if(row?.conversationId!==scope||row.state!=='pending')continue
+        if(row.taskId)ids.add(row.taskId)
+        if(row.schedule?.targetTaskId)ids.add(row.schedule.targetTaskId)
+        // Include only a preview of the task IDs in this already-admitted check.
+        if(row.kind==='router.self-check')for(const taskId of row.selfCheck.taskIds.slice(0,5))ids.add(taskId)
+        if(!row.sourceId)continue
+        const source=read('sources',row.sourceId,true)
+        if(!activeChannelSource(source,scope)||source.version!==row.messageVersion)continue
+        for(const {taskId} of compactedSourceLinks.iterate(scope,source.sourceId,source.version))ids.add(taskId)
+      }
+      for(const id of [...ids].slice(0,24)){
+        const task=read('tasks',id,true)
+        if(!task||taskScope(task)!==scope||taskIsClosed(task)||task.status==='delivered'||task.completion?.goalDeliveredAt||task.completion?.internalSettledAt
+          ||task.archivedAt||task.archiveRestoreHold||task.archiveRestore?.reviewRequired)continue
+        const follow=externalProgress.followUp(task,scope),step=follow?.nextStep
+        const item={taskId:task.taskId,objective:evidenceText(task.objective||task.title||task.request,120),status:task.status,control:task.control,
+          ...step?{nextStep:evidenceText(step.action,120),owner:evidenceText(step.owner,60),expectedAt:step.expectedAt}:{},
+          nextCheckAt:task.inspection?.nextCheckAt??follow?.nextAt??null,
+          ...(task.completion?.commandId&&task.completion.requirementRevision===task.requirementRevision?{completionRef:task.completion.commandId}:{})}
+        const size=Buffer.byteLength(JSON.stringify(item))+1
+        if(bytes+size>2048)break
+        items.push(item);bytes+=size
+        if(items.length===5)break
+      }
+      return items
     }
     if(q.kind==='router.arrangement-history')return queryArrangementHistory(db,q)
     if(q.kind==='router.task-index')return queryTaskIndex(db,q,{dependenciesReady,...q.includeNextStep===true?{

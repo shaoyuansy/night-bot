@@ -145,6 +145,11 @@ export function openGlobalRouterLifecycle({ctx,store,root,models,setupBusiness,o
           if(current!==turn)throw fail('ROUTER_SCOPE_REQUIRED')
           return result
         },
+        compactedWorkRecall:async actor=>{
+          const turn=await assertCurrent(actor)
+          const work=await query('router.compacted-work',{conversationId:turn.row.id,eventIds:turn.packet.source.eventIds})
+          return current===turn?work:[]
+        },
         authorizeInput:async(packet,actor)=>{
           const value=await assertCurrent(actor)
           return isDeepStrictEqual(value.packet,packet)
