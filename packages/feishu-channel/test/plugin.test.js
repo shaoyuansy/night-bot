@@ -49,24 +49,71 @@ test('disabled instances do not read credentials or touch the Host',()=>{
   assert.throws(()=>apply(harness().ctx,config,{env:{}}),{code:'FEISHU_CREDENTIALS_REQUIRED'})
 })
 
-test('websocket ingress authenticates text messages and admits rooms only when the bot is mentioned',async()=>{
+test('websocket ingress authenticates text messages and leaves room replies to the Router',async()=>{
   const {state,sdk}=fakeSdk(),received=[],h=harness(async input=>{received.push(input);return {ok:true}})
   apply(h.ctx,{...config,feishu_bot_open_id:undefined,feishu_listen:true},{sdk,env})
-  await h.emit('night/ready')
+  await h.emit('night/ready');await new Promise(resolve=>setImmediate(resolve))
   assert.equal(state.infoCalls,1);assert.deepEqual(state.infoPayload,{method:'GET',url:'/open-apis/bot/v3/info'})
   assert.equal(state.sockets.length,1);assert.ok(state.sockets[0].startOptions.eventDispatcher)
   await state.emit(messageEvent())
   assert.equal(received.length,1);assert.equal(received[0].type,'chat');assert.equal(received[0].conversationId,'oc_chat');assert.equal(received[0].senderId,'ou_sender');assert.equal(received[0].text,'hello');assert.equal(received[0].sentAt,'2026-01-01T00:00:00.000Z')
   await state.emit(messageEvent({message:{chat_type:'group',message_id:'om_unmentioned'}}))
   await state.emit(messageEvent({message:{chat_type:'group',message_id:'om_other',mentions:[{id:{open_id:'ou_other'}}]}}))
+  assert.equal(received.length,3)
+  assert.deepEqual(received[1],{type:'chat-room',channelId:'feishu-test',conversationId:'oc_chat',senderId:'ou_sender',messageId:'om_unmentioned',text:'hello',sentAt:'2026-01-01T00:00:00.000Z',mentions:[],mentionedAgent:false})
+  assert.deepEqual(received[2],{type:'chat-room',channelId:'feishu-test',conversationId:'oc_chat',senderId:'ou_sender',messageId:'om_other',text:'hello',sentAt:'2026-01-01T00:00:00.000Z',mentions:['ou_other'],mentionedAgent:false})
   await state.emit(messageEvent({message:{message_type:'post',message_id:'om_post'}}))
   await state.emit(messageEvent({sender:{sender_id:{open_id:'ou_other_bot'},sender_type:'app'},message:{message_id:'om_bot'}}))
-  assert.equal(received.length,1)
+  assert.equal(received.length,3)
   await state.emit(messageEvent({message:{chat_type:'group',message_id:'om_room',parent_id:'om_parent',mentions:[{id:{open_id:'ou_bot'}},{id:{open_id:'ou_other'}}]}}))
-  assert.equal(received.length,2)
-  assert.deepEqual(received[1],{type:'chat-room',channelId:'feishu-test',conversationId:'oc_chat',senderId:'ou_sender',messageId:'om_room',text:'hello',sentAt:'2026-01-01T00:00:00.000Z',quotedMessage:{messageId:'om_parent'},mentions:['ou_bot','ou_other'],mentionedAgent:true})
+  assert.equal(received.length,4)
+  assert.deepEqual(received[3],{type:'chat-room',channelId:'feishu-test',conversationId:'oc_chat',senderId:'ou_sender',messageId:'om_room',text:'hello',sentAt:'2026-01-01T00:00:00.000Z',quotedMessage:{messageId:'om_parent'},mentions:['ou_bot','ou_other'],mentionedAgent:true})
   await h.emit('night/stopping');await h.dispose()
   assert.deepEqual(state.sockets[0].closeOptions,{force:true});assert.equal(h.transports.size,0)
+})
+
+test('connect failure stays in channel state, never blocks startup and reconnects with backoff',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']})
+  const {state,sdk}=fakeSdk(),warnings=[],h=harness()
+  h.ctx.logger={warn:message=>warnings.push(message)}
+  sdk.Client.prototype.request=async function(){state.infoCalls++;return state.infoCalls===1?{code:99991663,msg:'tenant access token missing'}:{code:0,bot:{open_id:'ou_bot'}}}
+  apply(h.ctx,{...config,feishu_bot_open_id:undefined,feishu_listen:true},{sdk,env})
+  await h.emit('night/ready');await new Promise(resolve=>setImmediate(resolve))
+  const transport=h.transports.get('feishu-test')
+  assert.equal(state.sockets.length,0);assert.equal(h.transports.size,1)
+  assert.deepEqual(transport.status(),{state:'error',lastError:{code:'FEISHU_API_ERROR',message:'FEISHU_API_ERROR: read bot info (99991663: tenant access token missing)'}})
+  assert.equal(warnings.length,1);assert.match(warnings[0],/feishu-test unavailable: FEISHU_API_ERROR; reconnecting in 5000ms/u)
+  t.mock.timers.tick(5000);await new Promise(resolve=>setImmediate(resolve))
+  assert.equal(state.infoCalls,2);assert.equal(state.sockets.length,1);assert.deepEqual(transport.status(),{state:'ready',lastError:undefined})
+  t.mock.timers.tick(600000);assert.equal(state.sockets.length,1)
+  await h.emit('night/stopping');await h.dispose()
+  assert.deepEqual(state.sockets[0].closeOptions,{force:true});assert.equal(h.transports.size,0)
+})
+
+test('explicit platform rejections carry bound not-sent evidence while unknown outcomes stay unknown',async()=>{
+  const {state,sdk}=fakeSdk(),h=harness()
+  apply(h.ctx,{...config,feishu_writes_authorized:true},{sdk,env})
+  const transport=h.transports.get('feishu-test'),envelope={type:'chat-room',channelId:'feishu-test',conversationId:'oc_room',deliveryKey:'delivery-rejected',text:'hello'}
+  assert.equal((await transport.send(envelope,{})).messageId,'om_created')
+  const api=state.clients[0].im.message
+  api.create=async()=>({code:230002,msg:'Bot/User can NOT be out of the chat.'})
+  await assert.rejects(transport.send(envelope,{}),error=>{
+    assert.equal(error.code,'CHANNEL_SEND_REJECTED');assert.equal(error.knownNotSent,true);assert.equal(error.retryable,false);assert.equal(error.serverErrorCode,'230002')
+    assert.deepEqual(error.proof,{kind:'channel-send-rejected',origin:'feishu_api',operation:'im.message.create',platformCode:230002,platformMessage:'Bot/User can NOT be out of the chat.',httpStatus:200,conversationId:'oc_room',replyToMessageId:null,idempotencyKey:'delivery-rejected'})
+    return true
+  })
+  api.reply=async()=>{throw Object.assign(new Error('Request failed with status code 403'),{response:{status:403,data:{code:230001,msg:'App has no accessibility to this user'}}})}
+  await assert.rejects(transport.send({...envelope,replyToMessageId:'om_source'},{}),error=>{
+    assert.equal(error.code,'CHANNEL_SEND_REJECTED');assert.equal(error.proof.operation,'im.message.reply');assert.equal(error.proof.httpStatus,403)
+    assert.equal(error.proof.replyToMessageId,'om_source');return true
+  })
+  api.create=async()=>{throw Object.assign(new Error('timeout of 5000ms exceeded'),{code:'ETIMEDOUT'})}
+  await assert.rejects(transport.send(envelope,{}),error=>{assert.equal(error.code,'FEISHU_SEND_UNKNOWN');assert.equal(error.knownNotSent,undefined);assert.equal(error.proof,undefined);assert.equal(error.cause.code,'ETIMEDOUT');return true})
+  api.create=async()=>{throw Object.assign(new Error('Request failed with status code 503'),{response:{status:503,data:{code:99991663,msg:'service unavailable'}}})}
+  await assert.rejects(transport.send(envelope,{}),{code:'FEISHU_SEND_UNKNOWN'})
+  api.create=async()=>({code:11232,msg:'request timeout'})
+  await assert.rejects(transport.send(envelope,{}),{code:'FEISHU_API_ERROR'})
+  await h.dispose()
 })
 
 test('send and quoted reply preserve delivery UUID, mentions, receipts and readback scope',async()=>{
@@ -98,7 +145,7 @@ test('stop closes ingress and drains admitted receive work exactly once',async()
   const {state,sdk}=fakeSdk(),gate=Promise.withResolvers();let unregistered=0
   const h=harness(()=>gate.promise),original=h.ctx.channels.registerTransport
   h.ctx.channels.registerTransport=(id,transport)=>{const unregister=original(id,transport);return()=>{unregistered++;unregister()}}
-  apply(h.ctx,{...config,feishu_listen:true},{sdk,env});await h.emit('night/ready')
+  apply(h.ctx,{...config,feishu_listen:true},{sdk,env});await h.emit('night/ready');await new Promise(resolve=>setImmediate(resolve))
   const event=state.emit(messageEvent());await Promise.resolve()
   let stopped=false;const stopping=h.emit('night/stopping').then(()=>{stopped=true})
   await new Promise(resolve=>setImmediate(resolve));assert.equal(stopped,false);assert.deepEqual(state.sockets[0].closeOptions,{force:true})
@@ -111,7 +158,7 @@ test('stop still drains and unregisters when the websocket close rejects',async(
   const {state,sdk}=fakeSdk(),gate=Promise.withResolvers();let unregistered=0
   const h=harness(()=>gate.promise),original=h.ctx.channels.registerTransport
   h.ctx.channels.registerTransport=(id,transport)=>{const unregister=original(id,transport);return()=>{unregistered++;unregister()}}
-  apply(h.ctx,{...config,feishu_listen:true},{sdk,env});await h.emit('night/ready')
+  apply(h.ctx,{...config,feishu_listen:true},{sdk,env});await h.emit('night/ready');await new Promise(resolve=>setImmediate(resolve))
   state.sockets[0].close=async()=>{throw new Error('close failed')}
   const event=state.emit(messageEvent());await Promise.resolve()
   const stopping=h.emit('night/stopping')

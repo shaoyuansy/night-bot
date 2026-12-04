@@ -615,8 +615,8 @@
       "source": "notification-delivery.js",
       "sourceSha256": "d223788c26a533c53083e90db4bfe4364ce1ca908a584f2f0a3a4d2ac5b7c1bd",
       "status": "adapted",
-      "sha256": "ef82cdb13d06f000ce147011a2007d2c283b1ef774485bdd427a51f3dcde6795",
-      "adaptation": "本地正文校验拒发立即记录已知未发送且不可重试；历史 unknown 仅在完整原错误及许可绑定均通过时结清为 failed，保留真正未知结果只回读。 严格本地拒发仅由operator显式恢复：消费CAS、带恢复token重评估后续原冻结通知；后台扫描仍不重试，未知只回读。"
+      "sha256": "8eade4d7c2f41d5d4ce5d0196cf141da31a34a2e0b507ef52d1b8273ce346096",
+      "adaptation": "本地正文校验拒发立即记录已知未发送且不可重试；历史 unknown 仅在完整原错误及许可绑定均通过时结清为 failed，保留真正未知结果只回读。 严格本地拒发仅由operator显式恢复：消费CAS、带恢复token重评估后续原冻结通知；后台扫描仍不重试，未知只回读。 传输层渠道插件上报与原发送参数绑定的平台明确拒绝证据时，发送中与历史 unknown 均结清为 failed，该证据不授权重发；裸 knownNotSent 与超时、断线等无证据错误仍保持未知。"
     },
     {
       "source": "notification-retirement.js",

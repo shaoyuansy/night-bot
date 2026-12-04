@@ -20,6 +20,12 @@ const assertApi=(response,operation)=>{
   if(!response||response.code!==undefined&&response.code!==0)throw failure('FEISHU_API_ERROR',`${operation} (${response?.code??'no-response'}${response?.msg?`: ${response.msg}`:''})`)
   return response.data??response
 }
+// 平台以业务码或 4xx 明确拒绝时才视为未发送；超时、断线、5xx 等效果不明的情况保持未知。
+const explicitRejection=(response,httpStatus)=>Number.isInteger(response?.code)&&response.code!==0&&Number.isInteger(httpStatus)&&httpStatus<500&&!/timeout|timed out|超时/iu.test(typeof response?.msg==='string'?response.msg:'')
+const sendRejection=(response,operation,envelope,httpStatus)=>Object.assign(failure('CHANNEL_SEND_REJECTED',`${operation} (${response.code}${response.msg?`: ${String(response.msg).slice(0,512)}`:''})`),{
+  knownNotSent:true,retryable:false,origin:'feishu_api',operation,serverErrorCode:String(response.code),
+  proof:{kind:'channel-send-rejected',origin:'feishu_api',operation,platformCode:response.code,platformMessage:typeof response.msg==='string'?response.msg.slice(0,512):'',httpStatus,
+    conversationId:envelope.conversationId,...envelope.replyToMessageId?{replyToMessageId:envelope.replyToMessageId}:{replyToMessageId:null},idempotencyKey:envelope.deliveryKey}})
 const deliveryUuid=(channelId,deliveryKey)=>{
   const hex=createHash('sha256').update(JSON.stringify(['feishu',channelId,identifier(deliveryKey,'FEISHU_DELIVERY_KEY_INVALID')])).digest('hex').slice(0,32)
   return `${hex.slice(0,8)}-${hex.slice(8,12)}-${hex.slice(12,16)}-${hex.slice(16,20)}-${hex.slice(20)}`
@@ -45,7 +51,7 @@ function settings(config,env){
 export function apply(ctx,config,dependencies={}){
   if(config.enabled!==true)return
   const options=settings(config,dependencies.env??process.env),pending=new Set()
-  let sdk,client,ws,botOpenId=options.botOpenId,closed=false,stopPromise,clientPromise
+  let sdk,client,ws,botOpenId=options.botOpenId,closed=false,stopPromise,clientPromise,state='idle',lastError,reconnectTimer,reconnectAttempts=0
   const loadSdk=async()=>sdk??=dependencies.sdk??await import('@larksuiteoapi/node-sdk')
   const getClient=()=>clientPromise??=(async()=>{
     const api=await loadSdk()
@@ -70,10 +76,10 @@ export function apply(ctx,config,dependencies={}){
     const message=data?.message,sender=data?.sender
     if(message?.message_type!=='text'||!['p2p','group'].includes(message.chat_type)||sender?.sender_type!=='user')return
     const type=message.chat_type==='p2p'?'chat':'chat-room',mentions=(message.mentions??[]).map(mention=>mention.id?.open_id).filter(id=>typeof id==='string'&&id),mentionedAgent=botOpenId!==undefined&&mentions.includes(botOpenId)
-    if(type==='chat-room'&&!mentionedAgent)return
     const text=parseText(message.content,'FEISHU_MESSAGE_CONTENT_INVALID')
     if(!text.trim())return
-    await ctx.channels.receive({type,channelId:options.channelId,conversationId:identifier(message.chat_id,'FEISHU_CONVERSATION_ID_INVALID'),senderId:identifier(sender.sender_id?.open_id,'FEISHU_SENDER_ID_INVALID'),messageId:identifier(message.message_id,'FEISHU_MESSAGE_ID_INVALID'),text,...sentAt(message.create_time)?{sentAt:sentAt(message.create_time)}:{},...message.parent_id?{quotedMessage:{messageId:message.parent_id}}:{},...mentions.length?{mentions,mentionedAgent}:{}})
+    // 群文本不按 @ 过滤：是否关联任务或回复由 Router 结合 mentionedAgent 判断。
+    await ctx.channels.receive({type,channelId:options.channelId,conversationId:identifier(message.chat_id,'FEISHU_CONVERSATION_ID_INVALID'),senderId:identifier(sender.sender_id?.open_id,'FEISHU_SENDER_ID_INVALID'),messageId:identifier(message.message_id,'FEISHU_MESSAGE_ID_INVALID'),text,...sentAt(message.create_time)?{sentAt:sentAt(message.create_time)}:{},...message.parent_id?{quotedMessage:{messageId:message.parent_id}}:{},...(type==='chat-room'||mentions.length)?{mentions,mentionedAgent}:{}})
   }
   const onEvent=data=>{
     const work=receiveEvent(data);pending.add(work)
@@ -91,17 +97,41 @@ export function apply(ctx,config,dependencies={}){
     const eventDispatcher=new api.EventDispatcher({}).register({'im.message.receive_v1':onEvent})
     ws=new api.WSClient({appId:options.appId,appSecret:options.appSecret,domain:options.domain==='lark'?api.Domain.Lark:api.Domain.Feishu})
     await ws.start({eventDispatcher})
+    if(closed)await ws.close({force:true})
+  }
+  // 连通失败只记录在渠道自身状态并按退避重连，不沿 night/ready 阻断 Router、Web 和其他渠道。
+  const connect=async()=>{
+    if(!options.listen||closed)return
+    try{await start();reconnectAttempts=0;state='ready';lastError=undefined}
+    catch(error){
+      state='error';lastError={code:error?.code??'FEISHU_CONNECT_FAILED',message:String(error?.message??error).slice(0,300)}
+      if(closed)return
+      const delay=Math.min(60000,5000*2**Math.min(4,reconnectAttempts++))
+      ctx.logger?.warn?.(`Feishu channel ${options.channelId} unavailable: ${lastError.code}; reconnecting in ${delay}ms`)
+      clearTimeout(reconnectTimer)
+      reconnectTimer=setTimeout(()=>{reconnectTimer=undefined;connect().catch(()=>{})},delay)
+    }
   }
   const unregister=ctx.channels.registerTransport(options.channelId,{
     capabilities:{conversationTypes:['chat','chat-room'],quotedReplies:['chat','chat-room']},
     canSend:()=>!closed&&options.writesAuthorized,
+    status:()=>({state,lastError}),
     async send(envelope){
       requireSend()
       const api=await getClient();requireSend()
       const request={msg_type:'text',content:content(mentionedText(envelope)),uuid:deliveryUuid(options.channelId,envelope.deliveryKey)}
-      const response=envelope.replyToMessageId
-        ?await api.im.message.reply({path:{message_id:identifier(envelope.replyToMessageId,'FEISHU_MESSAGE_ID_INVALID')},data:request})
-        :await api.im.message.create({params:{receive_id_type:'chat_id'},data:{...request,receive_id:identifier(envelope.conversationId,'FEISHU_CONVERSATION_ID_INVALID')}})
+      const operation=envelope.replyToMessageId?'im.message.reply':'im.message.create'
+      let response
+      try{
+        response=envelope.replyToMessageId
+          ?await api.im.message.reply({path:{message_id:identifier(envelope.replyToMessageId,'FEISHU_MESSAGE_ID_INVALID')},data:request})
+          :await api.im.message.create({params:{receive_id_type:'chat_id'},data:{...request,receive_id:identifier(envelope.conversationId,'FEISHU_CONVERSATION_ID_INVALID')}})
+      }catch(error){
+        const status=error?.response?.status,body=error?.response?.data
+        if(explicitRejection(body,status))throw sendRejection(body,operation,envelope,status)
+        throw Object.assign(failure('FEISHU_SEND_UNKNOWN',`${operation}: ${error?.code??error?.message??'transport failure'}`),{cause:error})
+      }
+      if(explicitRejection(response,200))throw sendRejection(response,operation,envelope,200)
       const data=assertApi(response,'send message'),messageId=identifier(data.message_id,'FEISHU_SEND_RECEIPT_INVALID')
       if(data.chat_id!==undefined&&data.chat_id!==envelope.conversationId)throw failure('FEISHU_SEND_SCOPE_MISMATCH')
       return {messageId,conversationId:envelope.conversationId}
@@ -116,13 +146,13 @@ export function apply(ctx,config,dependencies={}){
     readMessage
   })
   const stop=()=>stopPromise??=(async()=>{
-    closed=true
+    closed=true;clearTimeout(reconnectTimer);reconnectTimer=undefined
     const socket=ws;ws=undefined
     const results=await Promise.allSettled([...socket?[socket.close({force:true})]:[],...pending]);unregister()
     const errors=results.filter(result=>result.status==='rejected').map(result=>result.reason)
     if(errors.length)throw new AggregateError(errors,'Feishu channel drain failed')
   })()
-  ctx.on('night/ready',start)
+  ctx.on('night/ready',()=>{connect().catch(()=>{})})
   ctx.on('night/stopping',stop)
   ctx.effect(()=>stop)
 }
