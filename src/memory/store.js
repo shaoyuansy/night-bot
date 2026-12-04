@@ -8,7 +8,7 @@ import {privateDirectory,atomicWrite,withLock,failure} from '../runtime/files.js
 import {mapIndependentReads} from '../runtime/parallel-read.js'
 import {measuredMemoryLock} from './lock-observation.js'
 import {hash,label,checkedText,checkedTextWithLimit,encodeTopic,decodeTopic,checkedMemoryContext,memoryContextText,renderRouterMemory,checkedMemoryContent,isStructuredMemory,memoryTextDigests} from './format.js'
-import {LAYOUT_VERSION,buildLayeredWrites,decodeRootIndex,decodeLegacyRootIndex,decodeCategoryIndex,renderIndex,decodeEntry,entrySourceReference,categoryPath,entryPath,sourcePath,entrySummary} from './layered-format.js'
+import {LAYOUT_VERSION,buildLayeredWrites,writeLayeredEntry,writeLayeredIndex,decodeRootIndex,decodeLegacyRootIndex,decodeCategoryIndex,renderIndex,decodeEntry,entrySourceReference,categoryPath,entryPath,sourcePath,entrySummary} from './layered-format.js'
 
 const withoutPrevious=({previous,...entry})=>entry
 const empty=()=>({version:1,revision:0,forgotten:[],seen:[]})
@@ -147,15 +147,44 @@ export class MarkdownMemoryStore {
     }
     return {meta,topics,candidates:await this.candidates(dir,scope),files,fileHashes,indexEntries:root.entries}
   }
-  async transaction(scope,work){return this.locked(scope,async(dir,meta)=>{
-    const snapshot=await this.snapshot(dir,scope,meta);let changed=false
+  // Keep the same lease, revision and redo protocol, but load only the fact
+  // being changed. Other validated index descriptors are carried forward;
+  // their Markdown and sources are validated when those facts are read.
+  async singleSnapshot(dir,scope,meta,{topic,key}){
+    const root=await this.rootIndex(dir,scope,meta),path=entryPath(topic,key)
+    const row=root.entries.find(row=>row.path===path),fileHashes=new Map(),entries=[]
+    if(row){
+      if(row.topic!==topic||row.key!==key)throw failure('MEMORY_INDEX_CHANGED')
+      entries.push(await this.entry(dir,scope,row,{includePrevious:true,fileHashes}))
+    }
+    return {meta,topics:new Map([[topic,{topic,entries}]]),candidates:await this.candidates(dir,scope),
+      files:new Set(['candidates.md',...fileHashes.keys()]),fileHashes,indexEntries:row?[row]:[],rows:root.entries}
+  }
+  singleWrites(scope,state,{topic,key}){
+    const writes=new Map(),byTopic=new Map(),path=entryPath(topic,key)
+    for(const row of state.rows){
+      if(!byTopic.has(row.topic))byTopic.set(row.topic,[])
+      if(row.path!==path)byTopic.get(row.topic).push(row)
+    }
+    const updated=state.topics.get(topic).entries[0]
+    if(updated){
+      if(!byTopic.has(topic))byTopic.set(topic,[])
+      byTopic.get(topic).push(writeLayeredEntry(writes,scope,topic,updated,state.indexEntries[0]))
+    }
+    const rows=[...byTopic].sort(([a],[b])=>a.localeCompare(b)).flatMap(([,rows])=>rows)
+    return writeLayeredIndex(writes,scope,state.meta,rows,state.candidates)
+  }
+  async transaction(scope,work){return this.runTransaction(scope,work)}
+  async runTransaction(scope,work,selection){return this.locked(scope,async(dir,meta)=>{
+    const snapshot=selection?await this.singleSnapshot(dir,scope,meta,selection):await this.snapshot(dir,scope,meta);let changed=false
     const state={...snapshot,writes:[],mark:()=>changed=true},result=await work(state)
     if(state.writes.some(row=>!Array.isArray(row)||row.length!==2||!evolutionWrite(row[0])||typeof row[1]!=='string'))throw failure('MEMORY_JOURNAL_INVALID')
     const writes=[]
     if(changed){
       state.meta.revision++;state.meta.seen=state.meta.seen.slice(-1024);state.meta.forgotten=state.meta.forgotten.slice(-2048)
       let files
-      if(scope.kind==='bot')files=buildLayeredWrites(scope,state,this.now())
+      if(selection)files=this.singleWrites(scope,state,selection)
+      else if(scope.kind==='bot')files=buildLayeredWrites(scope,state,this.now())
       else{
         files=new Map();for(const [topic,value]of state.topics)if(value.entries.length)files.set('topics/'+hash(topic)+'.md',encodeTopic(topic,state.meta.revision,value.entries,{kind:scope.kind,id:scope.id}))
         if(state.candidates.length)files.set('candidates.md',encodeTopic('candidates',state.meta.revision,state.candidates,{kind:scope.kind,id:scope.id}))
@@ -282,7 +311,7 @@ export class MarkdownMemoryStore {
     }
     checkedText(topic);checkedText(key)
     if(expiresAt!==undefined&&(!Number.isFinite(Date.parse(expiresAt))||Date.parse(expiresAt)<=this.now()||!/(Z|[+-]\d\d:\d\d)$/.test(expiresAt)))throw failure('MEMORY_EXPIRY_INVALID')
-    return this.transaction(scope,async s=>{
+    return this.runTransaction(scope,async s=>{
       await validate?.()
       if(reconciliation&&s.meta.reconciliations?.[reconciliation.id]&&s.meta.reconciliations[reconciliation.id].inputHash!==reconciliation.inputHash)throw failure('MEMORY_RECONCILIATION_CONFLICT')
       if(scopeRevision!==undefined&&s.meta.revision!==scopeRevision)throw failure('MEMORY_SCOPE_CHANGED')
@@ -316,11 +345,11 @@ export class MarkdownMemoryStore {
       if(reconciliation){s.meta.reconciliations??={};s.meta.reconciliations[reconciliation.id]={inputHash:reconciliation.inputHash,revision:entry.revision};}
       s.meta.seen.push(seen);s.mark()
       return ()=>({ok:true,entry:withoutPrevious(entry),revision:s.meta.revision,candidate})
-    })
+    },scope.kind==='bot'&&!candidate?{topic,key}:undefined)
   }
   async forget(scope,{topic,key,expectedRevision,source,validate,reconciliation,provenance}={}){
     if(!label(topic)||!label(key))throw failure('MEMORY_RECORD_INVALID')
-    return this.transaction(scope,async s=>{
+    return this.runTransaction(scope,async s=>{
       await validate?.()
       if(reconciliation&&s.meta.reconciliations?.[reconciliation.id]&&s.meta.reconciliations[reconciliation.id].inputHash!==reconciliation.inputHash)throw failure('MEMORY_RECONCILIATION_CONFLICT')
       const seen=source?.messageId?hash(source.sessionId+':'+source.messageId+':forget:'+topic+':'+key):undefined
@@ -335,6 +364,6 @@ export class MarkdownMemoryStore {
       if(seen)s.meta.seen.push(seen)
       // Even a missing entry invalidates outstanding extraction generations.
       s.mark();return ()=>({ok:true,forgotten:!!prior,revision:s.meta.revision})
-    })
+    },scope.kind==='bot'?{topic,key}:undefined)
   }
 }

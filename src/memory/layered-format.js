@@ -124,17 +124,21 @@ export function buildLayeredWrites(scope,{meta,topics,candidates,indexEntries=[]
   const writes=new Map(),rows=[],previousByPath=new Map(indexEntries.map(row=>[row.path,row]))
   for(const [topic,value]of [...topics].sort(([a],[b])=>a.localeCompare(b))){
     if(!label(topic))throw failure('MEMORY_RECORD_INVALID')
-    if(!value.entries.length)continue
-    const descriptors=[]
-    for(const entry of value.entries){
-      const encoded=encodeEntry(topic,entry,scope);writes.set(entryPath(topic,entry.key),encoded.text)
-      if(encoded.sourceText)writes.set(sourcePath(entry.id),encoded.sourceText)
-      const {id,key,revision,createdAt,updatedAt,expiresAt,provenance,origins,migration,source,instructionScope}=entry
-      const existing=previousByPath.get(entryPath(topic,key)),prior=existing?.id===id?existing:undefined
-      descriptors.push({id,key,topic,title:prior?.title??key,summary:prior?.summary??entrySummary(entry),...prior?.customSummary===true?{customSummary:true}:{},path:'entries/'+encode(key)+'.md',sha256:hash(encoded.text),revision,createdAt,updatedAt,...expiresAt?{expiresAt}:{},...entry.context?.subject?{subject:entry.context.subject}:{},...instructionScope?{instructionScope:checkedInstructionScope(instructionScope)}:{},...source?.actor?{sourceActor:source.actor}:{},...provenance?{provenance}:{},...origins?{origins}:{},...migration?{migration}:{}})
-    }
-    rows.push(...descriptors.map(row=>({...row,path:entryPath(topic,row.key)})))
+    for(const entry of value.entries)rows.push(writeLayeredEntry(writes,scope,topic,entry,previousByPath.get(entryPath(topic,entry.key))))
   }
+  return writeLayeredIndex(writes,scope,meta,rows,candidates)
+}
+
+export function writeLayeredEntry(writes,scope,topic,entry,existing){
+  const path=entryPath(topic,entry.key),encoded=encodeEntry(topic,entry,scope)
+  writes.set(path,encoded.text)
+  if(encoded.sourceText)writes.set(sourcePath(entry.id),encoded.sourceText)
+  const {id,key,revision,createdAt,updatedAt,expiresAt,provenance,origins,migration,source,instructionScope}=entry
+  const prior=existing?.id===id?existing:undefined
+  return {id,key,topic,title:prior?.title??key,summary:prior?.summary??entrySummary(entry),...prior?.customSummary===true?{customSummary:true}:{},path,sha256:hash(encoded.text),revision,createdAt,updatedAt,...expiresAt?{expiresAt}:{},...entry.context?.subject?{subject:entry.context.subject}:{},...instructionScope?{instructionScope:checkedInstructionScope(instructionScope)}:{},...source?.actor?{sourceActor:source.actor}:{},...provenance?{provenance}:{},...origins?{origins}:{},...migration?{migration}:{}}
+}
+
+export function writeLayeredIndex(writes,scope,meta,rows,candidates){
   writes.set('index.md',renderIndex(rows))
   // No duplicate titles, summaries or body text in machine transaction state.
   const entryDescriptors=rows.map(({title,summary,...row})=>row)

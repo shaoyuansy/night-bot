@@ -279,18 +279,36 @@ test('memory title, index hint and body evolve independently on one stable link'
   assert.match(index.markdown,/\[Production deployment guide\]\(.*deployment\.md\) — Original guidance/)
 })
 
-test('single-entry update and forget journal only changed files and keep unrelated records readable',async t=>{
-  const {store}=await fixture(t)
+test('single-entry update and forget read and journal only the selected fact',async t=>{
+  const reads=[]
+  const {store}=await fixture(t,{onRead:name=>reads.push(name)})
   await store.remember(scope,item('1','style','Original style'))
   await store.remember(scope,item('2','other','Unchanged memory'))
+  await store.remember(scope,{...item('other-topic','style','Unchanged other topic'),topic:'another'})
+  reads.length=0
   const dir=store.directory(scope),transactions=[]
   store.beforeApply=async()=>transactions.push(JSON.parse(await readFile(join(dir,'pending.json'),'utf8')).writes)
   await store.remember(scope,{...item('3','style','Corrected style'),expectedRevision:1})
   await store.forget(scope,{topic:'preferences',key:'style',expectedRevision:2,source:source('4')})
   const changedPath=entryPath('preferences','style')
+  assert.deepEqual(reads.filter(name=>name.includes('/entries/')), [changedPath,changedPath])
   assert.deepEqual(transactions.map(writes=>writes.filter(([name])=>name.includes('/entries/')).map(([name,text])=>[name,text===null])),[[[changedPath,false]],[[changedPath,true]]])
   const reopened=new MarkdownMemoryStore(store.root)
   const entries=(await reopened.read(scope,{topic:'preferences'})).entries
   assert.deepEqual(entries.map(entry=>entry.text),['Unchanged memory'])
   await reopened.close()
+})
+
+test('single-entry mutations verify the selected body without letting unrelated corruption block writes',async t=>{
+  const {store}=await fixture(t)
+  await store.remember(scope,item('1','selected','Selected fact'))
+  await store.remember(scope,item('2','separate','Separate fact'))
+  await writeFile(join(store.directory(scope),entryPath('preferences','separate')),'corrupt')
+  const updated=await store.remember(scope,{...item('3','selected','Updated fact'),expectedRevision:1})
+  assert.equal(updated.entry.revision,2)
+  await assert.rejects(store.forget(scope,{topic:'preferences',key:'separate'}),{code:'MEMORY_CONTENT_CHANGED'})
+  assert.equal((await store.read(scope,{topic:'preferences',key:'selected'})).entries[0].text,'Updated fact')
+  await assert.rejects(store.read(scope,{topic:'preferences',key:'separate'}),{code:'MEMORY_CONTENT_CHANGED'})
+  await store.forget(scope,{topic:'preferences',key:'selected',expectedRevision:2})
+  assert.deepEqual((await store.index(scope)).entries.map(row=>row.key),['separate'])
 })
