@@ -76,3 +76,42 @@ test('matching completed context includes effective requirements and latest inst
  assert.deepEqual(input.facts[0].requirements,['Current requirement']);assert.equal(input.facts[0].latestInstruction,'Latest scoped change');assert.doesNotMatch(JSON.stringify(input),/Obsolete scope/)
  const stale=reflectionInput({...task,requirementRevision:3},event);assert.equal(stale.facts[0].latestInstruction,undefined);assert.equal(stale.facts[0].requirements,undefined)
 })
+
+test('model search ranks the useful descriptor beyond its result limit without opening bodies',async t=>{
+ const {mkdtemp,rm}=await import('node:fs/promises'),{tmpdir}=await import('node:os'),{join}=await import('node:path')
+ const {MarkdownMemoryStore}=await import('../src/memory/store.js'),{memoryScope}=await import('../src/memory/scope.js')
+ const root=await mkdtemp(join(tmpdir(),'ranked-memory-')),reads=[],store=new MarkdownMemoryStore(root,{onRead:name=>reads.push(name)}),scope=memoryScope({actorId:'alice'})
+ t.after(async()=>{await store.close();await rm(root,{recursive:true,force:true})})
+ const remember=(topic,key,title,indexSummary)=>store.remember(scope,{topic,key,title,indexSummary,expectedRevision:0,text:'BODY_ONLY',source:{sessionId:'s',messageId:key}})
+ for(let i=0;i<21;i++)await remember('a-notes','note-'+i,'Release notes','SQL 工单 was mentioned.')
+ await remember('workflows','change-ticket','SQL 工单','Verified route and acceptance.')
+ await remember('workflows','helix','Helix','Continue from the stored receipt.')
+ const {memory,actor,tools}=fixture();memory.scope=async()=>scope;memory.store=store
+ const search=tools.get('memory_search');reads.length=0
+ const strict=await search.execute({query:'SQL 工单',limit:20,mode:'literal-index'},{agent:actor})
+ assert.equal(strict.entries.length,20);assert.ok(strict.entries.every(entry=>entry.key!=='change-ticket'))
+ const ranked=await search.execute({query:'ＳＱＬ 工单',limit:1},{agent:actor})
+ assert.equal(ranked.mode,'relevant-index');assert.equal(ranked.entries[0].key,'change-ticket');assert.doesNotMatch(JSON.stringify(ranked),/BODY_ONLY/)
+ const partial=await search.execute({query:'Helix 找回',topic:'workflows'},{agent:actor})
+ assert.deepEqual(partial.entries.map(entry=>entry.key),['helix'])
+ const missing=await search.execute({query:'not-found'},{agent:actor});assert.deepEqual(missing.entries,[])
+ assert.ok(!reads.some(name=>name.includes('/entries/')||name.startsWith('sources/')))
+ const detail=await tools.get('memory_read').execute({path:ranked.entries[0].path},{agent:actor})
+ assert.equal(detail.entries[0].text,'BODY_ONLY')
+ assert.deepEqual(reads.filter(name=>name.includes('/entries/')),['categories/workflows/entries/change-ticket.md'])
+})
+
+test('Router prompt stays small as hot experiences grow and keeps matching preference hints',async ()=>{
+ const {memory,actor,tools,calls}=fixture(),createdAt=new Date().toISOString()
+ const unrelated=Array.from({length:300},(_,i)=>({id:'note-'+i,key:'note-'+i,topic:'experience',title:'HOT_EXPERIENCE_'+i,summary:'Unrelated action detail.',path:'experience/'+i+'.md',createdAt}))
+ const pref={id:'pref',key:'pref',topic:'preferences',title:'CURRENT_PREFERENCE',summary:'Use concise text.',path:'preferences/pref.md',createdAt,subject:{kind:'actor',actor:'alice-hash'}}
+ const other={...pref,id:'other',key:'other',title:'OTHER_PREFERENCE',subject:{kind:'actor',actor:'bob-hash'}}
+ memory.store={directory:()=>'.',now:Date.now,index:async()=>({revision:1,entries:[pref,other,...unrelated]}),search:async()=>({revision:1,mode:'relevant-index',entries:[unrelated[299]]})}
+ memory.notices=new Map();memory.actorId=()=> 'actor';memory.bindRecallSources(actor,async()=>[{actor:'alice-hash',messageId:'here'}])
+ actor.piSession={sessionManager:{getEntries:()=>[{customType:'night.header',data:{header:{runtimeOwner:'conversation-router'}}}]}}
+ await memory.prepareRun(actor,[],1)
+ const prompt=memory.contexts.get(actor).prompt
+ assert.match(prompt,/CURRENT_PREFERENCE/);assert.doesNotMatch(prompt,/OTHER_PREFERENCE|HOT_EXPERIENCE_/);assert.equal(calls.length,0)
+ const result=await tools.get('memory_search').execute({query:'HOT_EXPERIENCE_299'},{agent:actor})
+ assert.equal(result.entries[0].key,'note-299')
+})

@@ -3,10 +3,11 @@
 Memory is application-owned reference data. Pi remains the authority for original
 conversation history and inference; a remembered fact never grants permission or
 overrides a current instruction. No graph, embeddings, vector database or semantic
-recall is used. Search is case-insensitive literal substring matching, with all
-whitespace-separated terms required, and at most 20 results. Default search reads
-only titles, one-line summaries and applicability descriptors. Explicit `mode:
-"fulltext"` scans bodies; it is a deliberate more expensive fallback, not semantic recall.
+recall is used. Default model search ranks short index descriptors: all clues
+matched first, with title and key matches preferred; partial matches are shown
+only if no entry covers all clues. Results are leads, not conclusions.
+Explicit literal-index requires all terms, and fulltext scans bodies. Search
+returns at most 20 results and does not read bodies or evidence by default.
 
 ## Code and runtime boundaries
 
@@ -40,8 +41,8 @@ memory/
 The root index is plain Markdown, not a JSON envelope. Each line follows
 `- [Title](relative-memory-file.md) — applicability and key conclusion` and links
 directly to an individual memory body. Headings may group entries; there is no
-intermediate category-index lookup. Every entry is available to the session index;
-this change introduces no automatic filtering, ranking or index-size truncation.
+intermediate category-index lookup. All entries are available through on-demand index tools; only applicable hot descriptors enter the prompt.
+Router only carries hot hints already matched to a current source. Ordinary knowledge and experience stay discoverable through search, independent of their temperature.
 Machine transaction descriptors remain in `scope.json`, not in the index or model
 prompt. Individual memory/source files retain their existing validated envelope
 with format/scope/revision, identity, source IDs, hashes and timestamps. Fact text
@@ -188,7 +189,7 @@ Host 核对当前 Router、未结清的已接纳批次、目标及修订。自�
 
 Writers acquire the Bot memory cross-process lease, reload current Markdown, and use
 private temporary files, fsync and atomic rename. A redo journal commits changed records, sources, the direct Markdown index,
-candidates and revision as one logical operation. Every normal reader holds the same
+candidates and revision as one logical operation. A write verifies its snapshot, then journals only changed entry/source bytes and required metadata and deletions. Every normal reader holds the same
 lease and completes a committed redo before observing its selected files. A failed post-journal write
 reports `MEMORY_COMMIT_UNCERTAIN`; the next locked access finishes recovery. Read
 current state before retrying an uncertain mutation. A live lock is never stolen
@@ -212,7 +213,9 @@ not a claim to erase original chats, backups, vendor logs, or manually copied fi
 1. At prompt preparation, read the complete plain Markdown root index plus private
    transaction descriptors, never every body or candidates file. Every link points
    directly to a specific memory, including entries after the first three of a topic.
-   There is no classification-index navigation or automatic retrieval/filtering layer.
+   There is no classification-index navigation. Router keeps only the hot
+   descriptors matched to current sources, not a catalog of hot experiences;
+   relevance ranking happens only when the model searches.
 2. `memory_index()` lists direct entry links and summaries. A topic argument narrows
    this same index; it does not open a second index file.
 3. `memory_read({path})` accepts the exact relative link target copied from the index,
@@ -231,9 +234,9 @@ policy permits it; ask/read-only file privacy remains unchanged. A raw file read
 does not get the memory service's applicability projection or revision-revocation
 metadata, so the prompt prefers `memory_read` rather than bypassing that service.
 
-`memory_search` keeps the existing literal descriptor search; use `mode:"fulltext"`
+`memory_search` ranks descriptors by default. Use `mode:"literal-index"` for strict matching or `mode:"fulltext"`
 explicitly when a detail missing from the summary matters. This change does not add
-semantic retrieval or automatic candidate selection. Expired rows are excluded from
+semantic retrieval or an automatic model lookup. Expired rows are excluded from
 ordinary recall using private expiry metadata without reading every body. Unapproved
 candidates remain separate. Index reads do not increment per-entry body-read counters.
 Skill catalog support checks use index keys, not memory bodies. Host maintenance,
@@ -247,6 +250,16 @@ This is intended for a modest Markdown library, not a large document search engi
 
 Task experience and managed learned skills are documented in [SELF-EVOLUTION](SELF-EVOLUTION.md). Forgetting an experience removes its derived learned skill and review lesson; raw task facts and Pi history remain evidence.
 
+
+## Local operation benchmark
+
+Run `node scripts/benchmark-memory.mjs 128` to measure ranked search,
+single-entry reads, competing same-revision corrections, and forgetting.
+It uses synthetic records in an isolated temporary directory and checks that
+only one competing correction commits and deleted entries stay absent after
+reopening. It reports p50 and p95 in milliseconds, not pass/fail timing
+thresholds. Results depend on storage and do not include model latency,
+channel delivery, or usage-statistics writes.
 
 ## Source, migration and observation
 

@@ -75,8 +75,8 @@ export function decodeRootIndex(text,scope,meta){
   }
   if(seen.size!==descriptors.size)throw failure('MEMORY_INDEX_CHANGED')
   if(!Number.isSafeInteger(meta.candidateCount)||meta.candidateCount<0||!Array.isArray(meta.candidateExpiries)||meta.candidateExpiries.length>meta.candidateCount||meta.candidateExpiries.some(value=>!validExpiry(value)))throw failure('MEMORY_INDEX_INVALID')
-  const topics=[]
-  for(const entry of entries){let topic=topics.find(row=>row.topic===entry.topic);if(!topic){topic={topic:entry.topic,count:0,expiries:[]};topics.push(topic)}topic.count++;if(entry.expiresAt)topic.expiries.push(entry.expiresAt)}
+  const topics=[],byTopic=new Map()
+  for(const entry of entries){let topic=byTopic.get(entry.topic);if(!topic){topic={topic:entry.topic,count:0,expiries:[]};byTopic.set(entry.topic,topic);topics.push(topic)}topic.count++;if(entry.expiresAt)topic.expiries.push(entry.expiresAt)}
   return {scope:scopeValue(scope),revision:meta.revision,entries,topics,candidateCount:meta.candidateCount,candidateExpiries:meta.candidateExpiries,markdown:renderIndex(entries)}
 }
 function splitSources(entry){
@@ -121,7 +121,7 @@ export function entrySourceReference(text){return decodeEnvelope(text,'night-bot
 /** One Markdown library. Indices are derived only from canonical records; no Web
  * catalog, database or duplicate fact body is part of the storage contract. */
 export function buildLayeredWrites(scope,{meta,topics,candidates,indexEntries=[]},now=Date.now()){
-  const writes=new Map(),rows=[]
+  const writes=new Map(),rows=[],previousByPath=new Map(indexEntries.map(row=>[row.path,row]))
   for(const [topic,value]of [...topics].sort(([a],[b])=>a.localeCompare(b))){
     if(!label(topic))throw failure('MEMORY_RECORD_INVALID')
     if(!value.entries.length)continue
@@ -130,7 +130,7 @@ export function buildLayeredWrites(scope,{meta,topics,candidates,indexEntries=[]
       const encoded=encodeEntry(topic,entry,scope);writes.set(entryPath(topic,entry.key),encoded.text)
       if(encoded.sourceText)writes.set(sourcePath(entry.id),encoded.sourceText)
       const {id,key,revision,createdAt,updatedAt,expiresAt,provenance,origins,migration,source,instructionScope}=entry
-      const prior=indexEntries.find(row=>row.id===id&&row.path===entryPath(topic,key))
+      const existing=previousByPath.get(entryPath(topic,key)),prior=existing?.id===id?existing:undefined
       descriptors.push({id,key,topic,title:prior?.title??key,summary:prior?.summary??entrySummary(entry),...prior?.customSummary===true?{customSummary:true}:{},path:'entries/'+encode(key)+'.md',sha256:hash(encoded.text),revision,createdAt,updatedAt,...expiresAt?{expiresAt}:{},...entry.context?.subject?{subject:entry.context.subject}:{},...instructionScope?{instructionScope:checkedInstructionScope(instructionScope)}:{},...source?.actor?{sourceActor:source.actor}:{},...provenance?{provenance}:{},...origins?{origins}:{},...migration?{migration}:{}})
     }
     rows.push(...descriptors.map(row=>({...row,path:entryPath(topic,row.key)})))

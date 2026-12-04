@@ -278,3 +278,19 @@ test('memory title, index hint and body evolve independently on one stable link'
   assert.doesNotMatch(disk,/Production deployment guide|Original guidance/)
   assert.match(index.markdown,/\[Production deployment guide\]\(.*deployment\.md\) — Original guidance/)
 })
+
+test('single-entry update and forget journal only changed files and keep unrelated records readable',async t=>{
+  const {store}=await fixture(t)
+  await store.remember(scope,item('1','style','Original style'))
+  await store.remember(scope,item('2','other','Unchanged memory'))
+  const dir=store.directory(scope),transactions=[]
+  store.beforeApply=async()=>transactions.push(JSON.parse(await readFile(join(dir,'pending.json'),'utf8')).writes)
+  await store.remember(scope,{...item('3','style','Corrected style'),expectedRevision:1})
+  await store.forget(scope,{topic:'preferences',key:'style',expectedRevision:2,source:source('4')})
+  const changedPath=entryPath('preferences','style')
+  assert.deepEqual(transactions.map(writes=>writes.filter(([name])=>name.includes('/entries/')).map(([name,text])=>[name,text===null])),[[[changedPath,false]],[[changedPath,true]]])
+  const reopened=new MarkdownMemoryStore(store.root)
+  const entries=(await reopened.read(scope,{topic:'preferences'})).entries
+  assert.deepEqual(entries.map(entry=>entry.text),['Unchanged memory'])
+  await reopened.close()
+})
