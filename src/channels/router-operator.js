@@ -68,7 +68,7 @@ export function createRouterOperatorHttp({auth,getTasks}){
     if(Object.keys(input).some(k=>!['command','conversationId','sourceId','messageVersion','taskId','digest'].includes(k)))throw fail('ROUTER_OPERATOR_REQUEST_INVALID')
     result=await tasks.recheckRouterDependencies(dependencyScope(input))
    }else if(input.command==='historical-close'){
-    if(Object.keys(input).some(k=>!['command','action','digest','items','reason'].includes(k)))throw fail('ROUTER_OPERATOR_REQUEST_INVALID')
+    if(Object.keys(input).some(k=>!['command','action','digest','items','reason','operatorStop'].includes(k)))throw fail('ROUTER_OPERATOR_REQUEST_INVALID')
     result=await tasks.historicalRouterClose(historicalCloseScope(input))
    }else if(input.command==='historical-review'){
     if(Object.keys(input).some(k=>!['command','action','digest','taskId','taskIds'].includes(k)))throw fail('ROUTER_OPERATOR_REQUEST_INVALID')
@@ -97,7 +97,7 @@ export async function runRouterOperatorCli(config,args,{signal,configPath}={}){
    const json=await readFile(values.proposal,'utf8')
    if(Buffer.byteLength(json)>30000)throw fail('ROUTER_OPERATOR_REQUEST_TOO_LARGE')
    try{selection=JSON.parse(json.replace(/^\uFEFF/,''))}catch{throw fail('ROUTER_HISTORICAL_CLOSE_ARGUMENT_INVALID')}
-   if(!selection||typeof selection!=='object'||Object.keys(selection).some(name=>!['items','reason'].includes(name)))throw fail('ROUTER_HISTORICAL_CLOSE_ARGUMENT_INVALID')
+   if(!selection||typeof selection!=='object'||Object.keys(selection).some(name=>!['items','reason','operatorStop'].includes(name)))throw fail('ROUTER_HISTORICAL_CLOSE_ARGUMENT_INVALID')
   }
   body={command,...historicalCloseScope({...selection,action:conversationId,digest:values.digest})}
  }else if(command==='historical-review'){
