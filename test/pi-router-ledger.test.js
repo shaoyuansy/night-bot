@@ -1881,3 +1881,33 @@ test('explicit task search previews only current on-page follow-up plans',async 
  const paged=await f.query('router.task-index',{conversationId:f.conversationId,includeNextStep:true,limit:1})
  assert.equal(paged.tasks.length,1)
 })
+
+test('Router can start with a scoped ledger summary and selectively request a single evidence page',async t=>{
+ const f=await fixture(t,{channel:'im'});await f.plan({dependencies:[]})
+ const now=Date.now(),scope={conversationId:f.conversationId,generation:f.generation}
+ await f.command('router.self-check.tick',{now})
+ await f.command('router.self-check.tick',{now:now+3600000})
+ const root=(await f.query('router.inbox',scope)).find(row=>row.kind==='router.self-check')
+ const submit=async(event,ids,mode,operationId)=>(await f.command('router.lookup.submit',{
+   ...scope,selfCheckEventId:event.id,taskIds:ids,operationId,mode})).result
+ await assert.rejects(submit(root,['a','foreign'],'summary','outside-root'),/ROUTER_SELF_CHECK_SCOPE/)
+ await assert.rejects(submit(root,['a'],'evidence-page','early-page'),/ROUTER_SELF_CHECK_SCOPE/)
+ const {lookup}=await submit(root,['a','b'],'summary','group-summary')
+ assert.equal(lookup.mode,'summary')
+ assert.deepEqual(lookup.taskIds,['a','b'])
+ const snapshots=[]
+ for(const taskId of ['a','b']){
+   const x=await f.query('task.get',{taskId})
+   const {status,requirementRevision,controlRevision}=x
+   snapshots.push({taskId,status,requirementRevision,controlRevision,contextRevision:x.contextRevision??0,runSequence:x.runSequence??0,leaseEpoch:x.leaseEpoch??0})
+ }
+ const {event}= (await f.command('router.lookup.complete',{...scope,lookupId:lookup.id,status:'completed',
+   summary:'Fixture ledger summary only',limitations:[],snapshots})).result
+ assert.equal(event.selfCheck.mode,'summary')
+ await assert.rejects(submit(event,['a','b'],'evidence-page','group-page'),/ROUTER_SELF_CHECK_SCOPE/)
+ await assert.rejects(submit(event,['other'],'evidence-page','foreign-page'),/ROUTER_SELF_CHECK_SCOPE/)
+ const {lookup:page}=await submit(event,['b'],'evidence-page','selected-page')
+ assert.deepEqual(page.taskIds,['b'])
+ assert.equal(page.cursor,undefined)
+ assert.equal((await submit(event,['b'],'evidence-page','selected-page')).lookup.id,page.id)
+})

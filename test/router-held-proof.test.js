@@ -36,3 +36,11 @@ test('a confirmed action may yield without assigning it to one receipt in the co
  journal.entries.splice(3,1)
  assert.equal(settledSelfCheckPacket(journal,scope),undefined)
 })
+
+test('read-only task candidates and receipted historical decisions do not falsely hold a yielded review',()=>{
+ const search=tool('search','resident_task_lookup_context'),decision=tool('decision','resident_historical_review_record')
+ assert.equal(noEffectRouterPacket(native(ask(search),result(search.id,search.name)),scope),'packet')
+ assert.equal(settledSelfCheckPacket(native(ask(search,decision),result(search.id,search.name),result(decision.id,decision.name)),scope),'packet')
+ assert.equal(settledSelfCheckPacket(native(ask(search,decision),result(search.id,search.name)),scope),undefined)
+ assert.equal(settledSelfCheckPacket(native(ask(search,decision),result(search.id,search.name),result(decision.id,decision.name,true)),scope),undefined)
+})
