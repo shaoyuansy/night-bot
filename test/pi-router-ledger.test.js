@@ -1865,3 +1865,19 @@ test('an old read cannot wake Work twice when a second watcher joins after the n
  await assert.rejects(cont(late,w2,'new-step-for-stale-evidence'),/CONTINUATION_SCOPE/)
  assert.deepEqual(await f.query('wake.list',{taskId:'a'}),before)
 })
+
+test('explicit task search previews only current on-page follow-up plans',async t=>{
+ const f=await fixture(t,{channel:'im'}),scope={conversationId:f.conversationId,generation:f.generation},expectedAt='2099-01-02T00:00:00.000Z'
+ await f.plan({dependencies:[]})
+ await f.complete('a')
+ const task=await f.query('task.get',{taskId:'a'})
+ await f.command('router.external-progress.follow-up',{...scope,taskId:'a',
+   taskVersion:[task.requirementRevision,task.controlRevision,task.contextRevision??0],
+   nextStep:{action:'Verify current target',owner:'Router',expectedAt,estimated:true,waitKind:'external-progress',waitingFor:'DETAIL_STAYS_IN_TASK'}})
+ const fetch=async extra=>(await f.query('router.task-index',{conversationId:f.conversationId,taskIds:['a'],...extra})).tasks.find(row=>row.taskId==='a')
+ assert.equal((await fetch({})).nextStep,undefined)
+ assert.deepEqual((await fetch({includeNextStep:true})).nextStep,{action:'Verify current target',owner:'Router',expectedAt,waitKind:'external-progress'})
+ assert.equal((await f.query('router.task-index',{conversationId:'foreign',taskIds:['a'],includeNextStep:true})).total,0)
+ const paged=await f.query('router.task-index',{conversationId:f.conversationId,includeNextStep:true,limit:1})
+ assert.equal(paged.tasks.length,1)
+})

@@ -14,7 +14,7 @@ const taskProjection=`json_object(${columns.map(key=>`'${key}',json_extract(t.bo
 const refs=values=>{if(!Array.isArray(values)||values.some(value=>typeof value!=='string'||!value))fail('ROUTER_CONTEXT_REFERENCE_INVALID');return JSON.stringify([...new Set(values)])}
 
 /** Current SQLite projections never create a second ledger. */
-export function queryTaskIndex(db,{conversationId,sourceIds=[],taskIds=[],includeRecentTerminal=false,keywords=[],ownerActorIds,...page},{dependenciesReady}={}){
+export function queryTaskIndex(db,{conversationId,sourceIds=[],taskIds=[],includeRecentTerminal=false,keywords=[],ownerActorIds,...page},{dependenciesReady,nextStepFor}={}){
  const {offset,limit}=checkedPage(page),sources=refs(sourceIds),tasks=refs(taskIds)
  let where=`coalesce((SELECT json_extract(r.body,'$.conversationId') FROM dynamic_router_work_routes r WHERE r.id=t.id),json_extract(t.body,'$.groupId'))=? AND ((json_extract(t.body,'$.archivedAt') IS NULL AND (? OR json_extract(t.body,'$.status') NOT IN (${terminal.map(()=>'?').join(',')}))) OR t.id IN (SELECT value FROM json_each(?)) OR EXISTS (SELECT 1 FROM dynamic_source_links l WHERE json_extract(l.body,'$.conversationId')=? AND json_extract(l.body,'$.taskId')=t.id AND json_extract(l.body,'$.sourceId') IN (SELECT value FROM json_each(?))))`
  const args=[conversationId,includeRecentTerminal===true?1:0,...terminal,tasks,conversationId,sources]
@@ -30,7 +30,12 @@ export function queryTaskIndex(db,{conversationId,sourceIds=[],taskIds=[],includ
  const table='(SELECT id,body FROM dynamic_tasks UNION ALL SELECT id,body FROM dynamic_archived_tasks)'
  const total=db.prepare(`SELECT count(*) AS n FROM ${table} t WHERE ${where}`).get(...args).n
  const rows=db.prepare(`SELECT ${taskProjection} AS projection FROM ${table} t WHERE ${where} ORDER BY json_extract(t.body,'$.updatedAt') DESC,t.id LIMIT ? OFFSET ?`).all(...args,limit,offset)
- return {asOf:new Date().toISOString(),tasks:rows.map(row=>{const task=JSON.parse(row.projection);return {...task,...dependenciesReady?{dependenciesReady:dependenciesReady(task)}:{},projection:'index',detailAvailable:true}}),total,hasMore:offset+rows.length<total,nextOffset:offset+rows.length}
+ return {asOf:new Date().toISOString(),tasks:rows.map(row=>{
+  const task=JSON.parse(row.projection),step=nextStepFor?.(task.taskId)
+  const nextStep=step&&{action:step.action.slice(0,160),owner:step.owner.slice(0,80),expectedAt:step.expectedAt,
+    ...step.waitKind?{waitKind:step.waitKind}:{}}
+  return {...task,...nextStep?{nextStep}:{},...dependenciesReady?{dependenciesReady:dependenciesReady(task)}:{},projection:'index',detailAvailable:true}
+ }),total,hasMore:offset+rows.length<total,nextOffset:offset+rows.length}
 }
 
 export function queryReplyHistory(db,{conversationId,sourceId,taskId,notificationId,cursor,limit=10}){

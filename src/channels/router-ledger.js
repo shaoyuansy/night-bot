@@ -2501,7 +2501,9 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       return null
     }
     if(q.kind==='router.arrangement-history')return queryArrangementHistory(db,q)
-    if(q.kind==='router.task-index')return queryTaskIndex(db,q,{dependenciesReady})
+    if(q.kind==='router.task-index')return queryTaskIndex(db,q,{dependenciesReady,...q.includeNextStep===true?{
+      nextStepFor:taskId=>externalProgress.query({kind:'router.external-progress.timing',conversationId:q.conversationId,taskId}).nextStep,
+    }:{}})
     if(q.kind==='router.lookup.history'){
       const conversationId=required(q.conversationId),limit=bounded(q.limit,20),offset=q.offset??0
       if(!Number.isSafeInteger(offset)||offset<0)fail('ROUTER_CONTEXT_PAGE_INVALID')

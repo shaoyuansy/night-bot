@@ -61,11 +61,15 @@ test('live channel status check delegates to an isolated lookup without suppleme
   const before=await h.query('task.get',{taskId})
   assert.equal(before.status,'active')
   assert.equal(before.drained,false)
-  await h.receive(channelMessage('ask',{text:'How is this going?'}))
+  await h.receive(channelMessage('ask',{text:'这个对接还能继续吗？'}))
   await eventually(()=>h.sent.some(row=>row.text===answer),'Router channels the read-only answer',t.signal)
   assert.match(progressPrompt,/resident_task_lookup_context 读本会话成功回执或分页搜索/u)
   assert.match(progressPrompt,/带准确 taskIds 调用 resident_task_lookup_async/u)
   assert.doesNotMatch(progressPrompt,/只调用resident_task_lookup_async|不亲自查询或查目录/u)
+  assert.ok(progressPrompt.includes('答原任务进展、实际卡点和能否继续'))
+  assert.ok(progressPrompt.includes('成功回执和适用 Skill'))
+  assert.ok(progressPrompt.includes('列表没看到不等于具体目标没权限'))
+  assert.ok(progressPrompt.includes('不要求对方重说或确认实现细节'))
   assert.equal(lookupCalls,1)
   assert.match(progressPrompt,/明确要求执行、requiresFullRead=false/u)
   assert.equal(h.results.some(row=>row.name==='resident_task_query'),false)
@@ -204,4 +208,39 @@ test('unlinked continuation can find and reopen the original Work, while indepen
  assert.equal((await h.query('task.get',{taskId:newId})).status,'completed')
  assert.deepEqual(await h.query('task.get',{taskId:originalId}),later)
  assert.deepEqual(work,[originalId,originalId,newId])
+})
+
+test('a related new request carries a verified prior receipt in the normal Work handoff',{timeout:nativeTestTimeout(60000)},async t=>{
+ const past='fixture-prior-ticket',current='fixture-verify-current-access'
+ const receipt='https://tickets.example.invalid/projects/data/issues/17'
+ const steps=new Map()
+ let h,receivedHandoff
+ h=await residentRouterHost(t,body=>{
+  const tools=requestTools(body),texts=requestText(body)
+  if(tools.includes('task_result')){
+   const work=texts.flatMap(text=>{try{const v=JSON.parse(text);return v.task?.taskId?[v]:[]}catch{return []}}).at(-1)
+   if(work?.task.taskId===current)receivedHandoff=texts.join('\n')
+   return {tool:'task_result',args:{decision:{action:'complete',summary:work?.task.taskId===past?'Prior ticket was submitted.':'Current project read-only check completed.',evidence:[work?.task.taskId===past?receipt:'fixture current access outcome'],limitations:[]}}}
+  }
+  if(!tools.includes('resident_router_settle'))return {text:'Idle.'}
+  const packet=requestEnvelope(body,'Router \u8bf7\u6c42\uff1a'),event=packet.events.find(e=>e.source)
+  const key=event?.source.messageId??packet.events[0].id,step=steps.get(key)??0;steps.set(key,step+1)
+  const source={sourceId:event?.sourceId,messageVersion:event?.messageVersion}
+  const plan=(taskId,title,handoff)=>({tool:'resident_task_plan',args:{...source,operationId:'plan-'+key,tasks:[{taskId,title,objective:title,handoff,requirements:[]}],dependencies:[]}})
+  if(key==='past-ticket'&&step===0)return plan(past,'Fixture ticket submission','Submit the authorized fixture ticket.')
+  if(key==='current-ticket'){
+   if(step===0)return {tool:'resident_task_lookup_context',args:{kind:'search',keywords:['Fixture ticket submission']}}
+   if(step===1){assert.ok(JSON.parse(body.messages.at(-1).content).tasks.some(task=>task.taskId===past));return {tool:'resident_task_query',args:{taskId:past,detail:'full'}}}
+   if(step===2){const result=JSON.parse(body.messages.at(-1).content);assert.ok(result.task.completion.result.evidence.includes(receipt));return plan(current,'Check current project access','Prior receipt '+past+': '+receipt+'. Locate the project and verify current access read-only; this receipt is not authorization. Do not submit a ticket or ask anyone.') }
+  }
+  if(body.messages.findLast(row=>row.role==='assistant')?.tool_calls?.at(-1)?.function?.name==='resident_router_settle')return {text:'Settled.'}
+  return {tool:'resident_router_settle',args:{operationId:'settle-'+key,eventIds:packet.events.map(e=>e.id)}}
+ },{strictModelDecisions:true})
+ await h.receive(channelMessage('past-ticket',{text:'Submit the fixture ticket.'}))
+ await eventually(async()=> (await h.query('task.get',{taskId:past}))?.completion,'previous ticket completion',t.signal)
+ await h.receive(channelMessage('current-ticket',{text:'Check access to the same project now, read-only.'}))
+ await eventually(()=>receivedHandoff,'verified reference reaches Work',t.signal)
+ assert.ok(receivedHandoff.includes(receipt))
+ assert.ok(receivedHandoff.includes('verify current access read-only'))
+ assert.equal(h.sent.length,0)
 })
