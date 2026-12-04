@@ -909,9 +909,16 @@ export async function openDynamicTaskStore({ dbPath, instanceId, initialize = fa
           || a.expectedControlRevision !== undefined && a.expectedControlRevision !== task.controlRevision) fail('DYNAMIC_TASK_REVISION_STALE')
         if (kind === 'task.reopen') {
           const unresolved = blockers(task.taskId).operations
+          // An authenticated local explicit reopen can continue the unchanged
+          // goal after a history close. It does not clear unknown effects.
+          const closedSameGoal=task.status==='closed'&&task.control==='cancelled'&&task.closeKind==='not-pursuing'
+            &&a.sameGoal===true&&a.expectedRequirementRevision===task.requirementRevision&&a.expectedControlRevision===task.controlRevision
+            &&!task.recovering&&!task.archiveRestoreHold&&!task.archiveRestore?.reviewRequired&&!!task.completion?.commandId
+            &&!task.effectReconciliations?.some(row=>row.state!=='committed')
+            &&![...(task.lastDecision?.limitations??[]),...(task.completion?.result?.limitations??[])].some(code=>['TASK_EFFECT_UNCERTAIN_NO_REPLAY','TASK_JOB_UNCERTAIN_NO_REPLAY'].includes(code))
           if (restartReopenEligible(task)) {
             task.restartRecoveryOperations = unresolved.map(operation => operation.operationId)
-          } else if (!routerScheduling && (task.status !== 'completed' || !task.drained || unresolved.length)) fail('DYNAMIC_TASK_NOT_QUIESCENT')
+          } else if (!routerScheduling && (task.status !== 'completed' && !closedSameGoal || !task.drained || unresolved.length)) fail('DYNAMIC_TASK_NOT_QUIESCENT')
           task.status = 'active'; task.control = 'active'; task.controlRevision++; task.runSequence = (task.runSequence ?? 1) + 1; task.completion = null
         } else if (!routerScheduling && (task.status === 'completed' || task.control === 'cancelled')) fail('DYNAMIC_TASK_TERMINAL')
         if(routerScheduling&&(task.status!=='active'||task.control==='cancelled')){task.status='active';task.control='active';task.controlRevision++;task.runSequence=(task.runSequence??1)+1;task.completion=null}

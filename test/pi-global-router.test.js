@@ -2553,4 +2553,18 @@ test('only the authenticated local operator can preview and apply an exact compl
  assert.equal((await h.query('task.get',{taskId})).status,'closed')
  assert.equal(requestCount,before,'operator closure invokes no model');assert.equal(modelExposed,false)
  assert.deepEqual(h.sent,[])
+ const closed=await h.query('task.get',{taskId})
+ const request={taskId,requestId:'native-reopen-same-goal-from-history',context:'Continue the same original local scope check with the new evidence.',
+   expectedRequirementRevision:closed.requirementRevision,expectedControlRevision:closed.controlRevision}
+ await assert.rejects(h.service.reopenTask({...request,requestId:'stale-closed-reopen',expectedControlRevision:closed.controlRevision-1}),/DYNAMIC_TASK_REVISION_STALE/)
+ await h.service.reopenTask(request)
+ await h.service.whenIdle()
+ const reactivated=await h.query('task.get',{taskId})
+ assert.equal(reactivated.sessionId,task.sessionId)
+ assert.equal(reactivated.objective,task.objective)
+ assert.equal(reactivated.runSequence,closed.runSequence+1)
+ assert.notEqual(reactivated.status,'closed')
+ assert.deepEqual(await cli('status','--digest',preview.digest),receipt,'close receipt remains immutable after reopen')
+ assert.deepEqual(h.sent,[])
+
 })

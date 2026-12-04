@@ -2609,7 +2609,11 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
       if(previous&&(hash(previous.requestIdentity?.request)!==hash(request)||previous.requestIdentity?.kind!==kind))fail('DYNAMIC_COMMAND_ID_CONFLICT')
       if(isTaskInput&&!previous)assertWebTaskInputTarget(current,args.sessionId)
       const directKind=isTaskInput?(current.status==='completed'?'reopen':'supplement'):kind==='task-reopen'?'reopen':kind==='task-cancel'?'control':args.progressImpact==='preserve'&&args.authorizationChange!=='changed'?'supplement':'revise'
+      const sameClosedGoal=kind==='task-reopen'&&current.status==='closed'&&current.closeKind==='not-pursuing'
+        &&args.expectedRequirementRevision===current.requirementRevision&&args.expectedControlRevision===current.controlRevision
+        &&!args.title&&!args.objective&&!args.acceptanceCriteria
       const action=previous?.requestIdentity?.action??{kind:'task.'+directKind,taskId:task.taskId,
+        ...sameClosedGoal?{sameGoal:true}:{},
         ...isTaskInput?{webTaskInput:{sourceId,actorId:config.webActorId,sessionId:args.sessionId}}:{},
         expectedRequirementRevision:args.expectedRequirementRevision??current.requirementRevision,expectedControlRevision:args.expectedControlRevision??current.controlRevision,
         text,...(directKind==='control'?{control:'cancelled',reason:text}:{}),
