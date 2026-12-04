@@ -45,13 +45,21 @@ export function routerModelEvent(event,{compactCompletion=false,fullSelfCheckIds
   if(event.kind==='router.self-check.completed'&&event.lookupResult?.snapshots)view.lookupResult.snapshots=event.lookupResult.snapshots
   if(event.kind==='router.materials.completed')Object.assign(view,pick(event,['materialsResult','materialsRequest']))
   if(event.kind==='operator.message')view.operator=pick(event.operator,['requestId','actorId','text','destination'])
+  if(event.kind==='source.retracted'){
+    view.retraction=event.retraction
+    view.retractionGuidance='原消息已撤回，不再作为当前指令或授权。按仍有效的信息判断是否需要调整后续工作；不把撤回当成新请求、自动取消任务或回滚既成操作。'
+  }
   if(event.source){
     const source=conversationSource(event.source)
+    if(source.authorizationRevoked||source.retracted){
+      delete source.text;delete source.quote;delete source.resources
+    }
     view.source=pick(source,['sourceId','conversationId','messageId','version','actorId','senderName','channel','text','quote','resources','timestamp','retracted','authorizationRevoked','triageHold','archiveRestoreHold'])
   }else Object.assign(view,pick(event,['sourceId','messageVersion']))
-  const conclusion=routerTriageConclusion(event)
+  const withdrawn=event.source?.authorizationRevoked||event.source?.retracted
+  const conclusion=withdrawn?undefined:routerTriageConclusion(event)
   if(conclusion)view.triageConclusion=conclusion
-  if(event.triageReply){
+  if(event.triageReply&&!withdrawn){
     const reply=event.triageReply
     // State must not be interpreted as a receipt: prepared/unknown is not sent.
     view.triageReply={id:reply.id,kind:reply.kind,state:reply.state,payload:{text:reply.payload?.text}}

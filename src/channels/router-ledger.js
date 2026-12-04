@@ -2069,13 +2069,25 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
         if(original.groupId===source.groupId&&original.messageId===source.messageId&&original.version<source.version){row.state='pending';delete row.evaluationId;write('dependencies',row)}
       }
       if(source.retracted){
-        for(const previous of rows('sources').filter(row=>row.groupId===source.groupId&&row.messageId===source.messageId)){
+        const versions=all('dynamic_sources',"WHERE json_extract(body,'$.groupId')=? AND json_extract(body,'$.messageId')=?",[source.groupId,source.messageId])
+        const original=versions.filter(row=>row.version<source.version&&!row.retracted).sort((x,y)=>y.version-x.version)[0]
+        for(const previous of versions){
           if(previous.actorId!==source.actorId)fail('DYNAMIC_SOURCE_CONFLICT')
           previous.authorizationRevoked=true
           if(previous.sourceId===source.sourceId){previous.routed=true;previous.routedAt??=new Date().toISOString();previous.routeReceipt={kind:'message-retracted'}}
           write('sources',previous)
         }
-        return changed({source:read('sources',source.sourceId)})
+        // A recall is a change to known evidence, never a new instruction or reply target.
+        const routerEvents=[]
+        if(!prior&&original){
+          const {retractedBy,retractedAt}=a.retraction??{}
+          routerEvents.push(enqueue(source.groupId,`retraction:${source.messageId}`,{kind:'source.retracted',suppressChannelOutcome:true,retraction:{
+            messageId:source.messageId,originalSourceId:original.sourceId,originalVersion:original.version,originalActorId:original.actorId,
+            ...typeof retractedBy==='string'&&retractedBy?{retractedBy}:{},
+            ...typeof retractedAt==='string'&&Number.isFinite(Date.parse(retractedAt))?{retractedAt}:{}
+          }}))
+        }
+        return changed({source:read('sources',source.sourceId),routerEvents})
       }
       if (source.routed) return result
       if(a.routeDirect===true)return routeSource(source)

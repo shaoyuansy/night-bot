@@ -2483,7 +2483,7 @@ export async function openDynamicTaskStore({ dbPath, instanceId, initialize = fa
     async command(command) {
       record(command); const id = text(command.id, 'id'), kind = text(command.kind, 'kind'), args = record(command.args ?? {})
       if (kind.startsWith('coordination.') || kind.startsWith('task.coordination.')) fail('INDEPENDENT_COORDINATION_RETIRED')
-      const businessArgs=kind==='source.record-direct'?Object.fromEntries(Object.entries(args).filter(([key])=>key!=='inboxAccountKey')):['router.plan','router.task-action','router.inbox-link','router.evaluate','router.settle'].includes(kind)?Object.fromEntries(Object.entries(args).filter(([key])=>!['generation','sessionId','agent','hostLiveBinding','livePrinciplesVersion'].includes(key))):args
+      const businessArgs=kind==='source.record-direct'?Object.fromEntries(Object.entries(args).filter(([key])=>!['inboxAccountKey','retraction'].includes(key))):['router.plan','router.task-action','router.inbox-link','router.evaluate','router.settle'].includes(kind)?Object.fromEntries(Object.entries(args).filter(([key])=>!['generation','sessionId','agent','hostLiveBinding','livePrinciplesVersion'].includes(key))):args
       const requestDigest = digest({ kind, args:businessArgs })
       return clone(transaction(() => {
         const previous = readReceiptRow(db, id)

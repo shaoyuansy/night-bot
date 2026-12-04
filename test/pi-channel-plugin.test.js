@@ -568,7 +568,7 @@ for(const quoteMode of ['other-recipient','explicit','default'])test('default ap
   t.diagnostic(JSON.stringify({case:'default-neutral-tools',quoteMode,disabledColdTerminalUnchanged:true,pendingTransportFailureRetained:true,taskStatus:task.status,drained:task.drained,sourceAclRejections:rejected.length+schemaRejected.size,resourceReads:resourceReads.length,visibleText:1,visibleFrozenFile:1,recipientNativeIds:sent.map(value=>value.recipientIds),literalUserVendorTextPreserved:true,realVendorExecuted:false}))
 })
 
-async function defaultDwsEcho(t,statusMode='success',{direct=false,beforeRouter}={}){
+async function defaultDwsEcho(t,statusMode='success',{direct=false,beforeRouter,contextWindow}={}){
   const raceConversationId=direct?'private':'race-room'
   const stages=new Map(),sent=[],routed=[],historyReads=[],detailReads=[],streams=new Map(),statusGate=Promise.withResolvers(),contentGate=Promise.withResolvers()
   const currentMessages=new Map(),observedVersions=new Set();let detailFailure=false
@@ -579,8 +579,8 @@ async function defaultDwsEcho(t,statusMode='success',{direct=false,beforeRouter}
     const tools=requestTools(body),triage=requestEnvelope(body,'一级分诊请求：'),handoff=requestEnvelope(body,'Router 交接请求：')
     assert.ok(!tools.includes('channel_triage_submit'))
     if(handoff)return {text:JSON.stringify({currentIntent:'Preserve exact delivery identity',unresolvedQuestions:[],referents:[],assumptions:[],evidenceRefs:handoff.requiredSourceIds.map(sourceId=>({sourceId})),cutoff:handoff.cutoff})}
-    if(!tools.includes('resident_router_reply'))return {text:'No further action'}
     const input=requestEnvelope(body,'Router 请求：')
+    if(!input||!tools.includes('resident_router_settle'))return {text:'No further action'}
     if(beforeRouter)await beforeRouter(input)
     const key=input.events.map(event=>event.id).join(','),step=stages.get(key)??0;stages.set(key,step+1)
     for(const event of input.events.filter(event=>event.source)){const key=event.source.sourceId+':'+event.source.version;if(!observedVersions.has(key)){observedVersions.add(key);routed.push(event.source.messageId)}}
@@ -588,7 +588,10 @@ async function defaultDwsEcho(t,statusMode='success',{direct=false,beforeRouter}
     if(source&&step===0)return {tool:'resident_router_reply',args:{operationId:'race-reply',sourceId:source.sourceId,messageVersion:source.version,text:'Exactly one visible reply',recipientActorIds:[]}}
     if(step===(source?1:0))return {tool:'resident_router_settle',args:{operationId:'race-settle:'+key,eventIds:input.events.map(event=>event.id)}}
     return {text:'Settled'}
-  })
+  },{hostConfig:config=>{
+    if(contextWindow)config.providers.fixture.models[0].contextWindow=contextWindow
+    return {}
+  }})
   const close=f.close,detail=error=>({message:error?.message,code:error?.code,stack:error?.stack,errors:error?.errors?.map(detail)})
   f.close=async()=>{try{await close()}catch(error){t.diagnostic(JSON.stringify({shutdown:detail(error)}));throw error}}
   const flag=(args,name)=>{const index=args.indexOf(name);return index<0?undefined:args[index+1]}
@@ -1720,32 +1723,43 @@ test('钉钉修订详情不可读时不改版本、不清暂缓记录或接收�
 })
 
 test('钉钉原生撤回生成无分诊墓碑，撤权旧来源并阻止旧正文冷恢复复活',{timeout:nativeTestTimeout(90000)},async t=>{
- const h=await defaultDwsEcho(t)
+ const events=new Map()
+ const h=await defaultDwsEcho(t,'success',{contextWindow:500000,beforeRouter:input=>{
+  for(const event of input.events.filter(event=>event.kind==='source.retracted'))events.set(event.id,{conversationId:input.conversationId,event})
+ }})
  try{
   h.release();const original={...h.raw,messageId:'recalled',text:'Original authorized request'}
   await h.receive(original);await h.app.tasks.whenIdle()
   const requests=h.f.requests.length
-  h.recall(original)
+  h.recall(original,{recaller_open_dingtalk_id:'moderator'})
   await eventually(async()=>h.channels.groupContext(h.identity.sessionId).messageFacts.recalled?.retracted&&(await h.app.tasks.store.query({kind:'source.list'})).filter(row=>row.messageId==='recalled').length===2,'撤回墓碑提交',t.signal)
   await h.app.tasks.whenIdle()
   const sources=(await h.app.tasks.store.query({kind:'source.list'})).filter(row=>row.messageId==='recalled').sort((a,b)=>a.version-b.version)
   assert.deepEqual(sources.map(row=>[row.version,row.text,row.authorizationRevoked]),[[1,original.text,true],[2,'[消息已撤回]',true]])
   assert.equal(sources[1].retracted,true);assert.equal(sources[1].routed,true)
   assert.equal((await h.app.tasks.store.query({kind:'triage.pending',conversationId:h.identity.sessionId})).length,0)
-  assert.equal(h.f.requests.length,requests);assert.equal((await h.receive(original)).reason,'message-retracted')
-  h.recall(original)
+  await eventually(()=>events.size===1, 'Router receives the native retraction', t.signal);await h.app.tasks.whenIdle()
+  assert.ok(h.f.requests.length>requests)
+  assert.equal(events.size,1)
+  const {conversationId,event}=[...events.values()][0]
+  assert.equal(conversationId,h.identity.sessionId);assert.equal(event.source,undefined);assert.equal(event.sourceId,undefined)
+  const moderator=h.channels.identity({...h.input(original),senderId:'moderator'}).principal
+  assert.deepEqual(event.retraction,{messageId:original.messageId,originalSourceId:sources[0].sourceId,originalVersion:1,originalActorId:sources[0].actorId,retractedBy:moderator,retractedAt:h.channels.groupContext(h.identity.sessionId).messageFacts.recalled.retraction.retractedAt})
+  const requestCount=h.f.requests.length
+  assert.equal((await h.receive(original)).reason,'message-retracted')
+  h.recall(original,{recaller_open_dingtalk_id:'moderator'})
   await h.receive(original)
   await h.restart([original]);await eventually(()=>h.plugin.health.healthy===true,'撤回后旧历史补拉完成',t.signal);await h.app.tasks.whenIdle()
   assert.deepEqual((await h.app.tasks.store.query({kind:'source.list'})).filter(row=>row.messageId==='recalled').sort((a,b)=>a.version-b.version),sources)
-  assert.equal(h.f.requests.length,requests);assert.equal(h.sent.length,0)
+  assert.equal(h.f.requests.length,requestCount);assert.equal(h.sent.length,0)
   const unknown={...original,messageId:'recall-before-original'};h.recall(unknown)
   await eventually(()=>h.channels.groupContext(h.identity.sessionId).messageFacts[unknown.messageId]?.retracted,'先到撤回墓碑',t.signal)
-  assert.equal((await h.receive(unknown)).reason,'message-retracted');await h.app.tasks.whenIdle();assert.equal(h.f.requests.length,requests)
+  assert.equal((await h.receive(unknown)).reason,'message-retracted');await h.app.tasks.whenIdle();assert.equal(h.f.requests.length,requestCount)
  }finally{h.release();await h.f.close()}
 })
 
 test('撤回在上下文提交后中断，原游标队列冷恢复补齐墓碑并解除已知缺项',{timeout:nativeTestTimeout(90000)},async t=>{
- const h=await defaultDwsEcho(t)
+ const h=await defaultDwsEcho(t,'success',{contextWindow:500000})
  try{
   h.release();const original={...h.raw,messageId:'recall-crash',text:'Retain original evidence'}
   await h.receive(original);await h.app.tasks.whenIdle();const requests=h.f.requests.length
@@ -1765,7 +1779,7 @@ test('撤回在上下文提交后中断，原游标队列冷恢复补齐墓碑�
   const sources=(await h.app.tasks.store.query({kind:'source.list'})).filter(row=>row.messageId===original.messageId)
   assert.equal(sources.length,2);assert.ok(sources.every(row=>row.authorizationRevoked));assert.ok(sources.some(row=>row.version===2&&row.retracted))
   const restored=JSON.parse(await readFile(h.ingressFile,'utf8'));assert.equal(restored.pendingRecalls,undefined);assert.equal(restored.deferredMessages,undefined);assert.equal(restored.firstStartedAt,pending.firstStartedAt)
-  assert.equal(h.f.requests.length,requests);assert.equal(h.sent.length,0)
+  await eventually(()=>h.f.requests.length>requests,'Router receives recovered retraction',t.signal);await h.app.tasks.whenIdle();assert.equal(h.sent.length,0)
  }finally{h.release();await h.f.close()}
 })
 
@@ -1806,7 +1820,7 @@ test('群聊和单聊订阅明确消息加撤回，严格绑定会话、原作�
 })
 
 test('撤回尚未提交时，消费旧正文不能清除原游标待完成撤回',{timeout:nativeTestTimeout(90000)},async t=>{
- const h=await defaultDwsEcho(t)
+ const h=await defaultDwsEcho(t,'success',{contextWindow:500000})
  try{
   h.release();const original={...h.raw,messageId:'recall-before-context',text:'Original source remains auditable'}
   await h.receive(original);await h.app.tasks.whenIdle();const requests=h.f.requests.length
@@ -1822,6 +1836,6 @@ test('撤回尚未提交时，消费旧正文不能清除原游标待完成撤�
   await eventually(()=>h.plugin.health.healthy===true,'旧正文未清除的撤回在冷恢复提交',t.signal);await h.app.tasks.whenIdle()
   const sources=(await h.app.tasks.store.query({kind:'source.list'})).filter(row=>row.messageId===original.messageId)
   assert.equal(sources.length,2);assert.ok(sources.every(row=>row.authorizationRevoked));assert.equal(JSON.parse(await readFile(h.ingressFile,'utf8')).pendingRecalls,undefined)
-  assert.equal(h.f.requests.length,requests);assert.equal(h.sent.length,0)
+  await eventually(()=>h.f.requests.length>requests,'Router receives recovered retraction',t.signal);await h.app.tasks.whenIdle();assert.equal(h.sent.length,0)
  }finally{h.release();await h.f.close()}
 })

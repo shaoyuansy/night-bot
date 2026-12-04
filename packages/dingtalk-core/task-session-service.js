@@ -2014,7 +2014,8 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
     const conversation={conversationId:message.groupId,type:message.channelType??'chat-room',channelAccountId:message.channelId??'legacy-channel',...message.channelType==='chat'?{peerId:actorId}:{}}
     const inboxFact=context?.messageFacts?.[args.messageId]
     const inboxAccountKey=inboxFact?.actorId===args.actorId&&inboxFact.version===args.version?inboxFact.inboxAccountKey:undefined
-    const stored=await command('source.record-direct',{source:args,conversation,routeDirect:true,...inboxAccountKey?{inboxAccountKey}:{}},`source-direct:${currentSourceId}`)
+    const retraction=args.retracted&&inboxFact?.version===version&&inboxFact.actorId===actorId?inboxFact.retraction:undefined
+    const stored=await command('source.record-direct',{source:args,conversation,routeDirect:true,...inboxAccountKey?{inboxAccountKey}:{},...retraction?{retraction}:{}},`source-direct:${currentSourceId}`)
     if(stored.result.ignored)return {accepted:false,sourceId:currentSourceId,processing:'quarantined',reason:stored.result.reason}
     if (!previous) {
       const completedAt = new Date().toISOString()

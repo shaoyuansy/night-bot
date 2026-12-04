@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import {residentRouterHost,channelMessage,requestEnvelope} from './fixtures/resident-router-host.js'
 import {nativeTestTimeout} from './fixtures/native-lifecycle.js'
 
-for(const mode of ['edit','recall-and-resend','unknown-recall','other-actor'])test('Router channel correction: '+mode,{timeout:nativeTestTimeout(30000)},async t=>{
+for(const mode of ['edit','recall','recall-and-resend','unknown-recall','other-actor'])test('Router channel correction: '+mode,{timeout:nativeTestTimeout(30000)},async t=>{
  const calls=[]
  let h,oldId,attempts=0
  h=await residentRouterHost(t,body=>{
@@ -16,11 +16,11 @@ for(const mode of ['edit','recall-and-resend','unknown-recall','other-actor'])te
   if(body.messages.at(-1)?.role!=='tool'&&(!correction||attempts===0)){
    if(!correction)return {tool:'resident_router_reply',args:{...toolArgs,operationId:'old-outbound',text:'旧数字是 9。'}}
    attempts++
-   return {tool:'resident_router_correct_message',args:{...toolArgs,...mode==='recall-and-resend'?{messageId:'visible-1'}:{notificationId:oldId},action:['unknown-recall','recall-and-resend'].includes(mode)?'recall-and-resend':'edit',text:'正确数字是 6。'}}
+   return {tool:'resident_router_correct_message',args:{...toolArgs,...mode==='recall-and-resend'?{messageId:'visible-1'}:{notificationId:oldId},action:mode==='recall'?'recall':['unknown-recall','recall-and-resend'].includes(mode)?'recall-and-resend':'edit',...mode==='recall'?{}:{text:'正确数字是 6。'}}}
   }
   if(correction&&last?.name==='resident_router_correct_message'&&attempts===1){
    attempts++
-   return {tool:'resident_router_correct_message',args:{...toolArgs,...mode==='recall-and-resend'?{messageId:'visible-1'}:{notificationId:oldId},action:['unknown-recall','recall-and-resend'].includes(mode)?'recall-and-resend':'edit',text:'正确数字是 6。'}}
+   return {tool:'resident_router_correct_message',args:{...toolArgs,...mode==='recall-and-resend'?{messageId:'visible-1'}:{notificationId:oldId},action:mode==='recall'?'recall':['unknown-recall','recall-and-resend'].includes(mode)?'recall-and-resend':'edit',...mode==='recall'?{}:{text:'正确数字是 6。'}}}
   }
   return {tool:'resident_router_settle',args:{operationId:'settle:'+event.id,eventIds:[event.id],noTaskDispositions:[{eventId:event.id,sourceQuote:source.text,outcome:correction?'context-only':'handled-inline',reason:correction?'Correction handled without a separate reply.':'Answered directly.'}]}}
  },{config:{globalRouter:true},channelIds:['resident-fixture','other-fixture'],correctionTransport:{
@@ -52,6 +52,11 @@ for(const mode of ['edit','recall-and-resend','unknown-recall','other-actor'])te
   assert.match(JSON.stringify(results[1].result),/CHANNEL_CORRECTION_RECONCILE_REQUIRED/)
  }
  if(mode==='edit')assert.ok(results.every(row=>!row.result.isError))
+ if(mode==='recall'){
+  for(const row of results)assert.deepEqual(row.result.value,{state:'recalled',notificationId:oldId})
+  assert.equal(calls[0].request.action,'recall')
+  assert.equal(calls[0].request.text,undefined)
+ }
  assert.equal(h.sent.length,different?2:1)
  if(different){
   assert.equal(h.sent.at(-1).channelId,'other-fixture');assert.equal(h.sent.at(-1).text,'正确数字是 6。')
