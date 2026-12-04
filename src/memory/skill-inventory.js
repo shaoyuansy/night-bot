@@ -42,13 +42,13 @@ export async function installedSkills(paths,extra=[],{onContent}={}){
  return {items,issues:[...new Set(issues)],complete:issues.length===0}
 }
 
-const ownedRoots=paths=>paths.mode==='portable'?botSkillRoots(paths).filter(root=>inside(paths.config,root)):[]
+export const ownedSkillRoots=paths=>paths.mode==='portable'?botSkillRoots(paths).filter(root=>inside(paths.config,root)):[]
 export async function inspectRouterSkills(paths,extra,key){
- const rows=new Map(),owned=ownedRoots(paths)
+ const rows=new Map(),owned=ownedSkillRoots(paths)
  const {items,complete}=await installedSkills(paths,extra,{onContent:(item,file)=>{
   if(key===item.name&&!containsSecret(file.text)){const parsed=parseSkillFrontmatter(file.text);if(parsed)rows.set(item.id,{body:parsed.content,description:parsed.description})}
  }})
- return {complete,items:items.filter(item=>!key||item.name===key).map(({location,...item})=>({...item,...rows.get(item.id),editable:owned.some(root=>inside(root,resolve(paths.installRoot,location)))&&item.status!=='invalid'}))}
+ return {complete,items:items.filter(item=>!key||item.name===key).map(({location,...item})=>({...item,...rows.get(item.id),...owned.some(root=>inside(root,resolve(paths.installRoot,location)))&&item.status!=='invalid'?{editable:true,filePath:'skills/'+location.split('/').map(encodeURIComponent).join('/')}:{editable:false}}))}
 }
 
 export async function maintainInstalledSkill(host,args,proof,validate){
@@ -66,7 +66,7 @@ export async function maintainInstalledSkill(host,args,proof,validate){
   const records=JSON.parse(await readRegular(receiptPath)??'{}'),known=records[operation]
   if(known?.input!==undefined&&known.input!==input)throw failure('SKILL_MAINTENANCE_OPERATION_CONFLICT')
   if(known?.result)return {...known.result,duplicate:true}
-  const roots=ownedRoots(paths)
+  const roots=ownedSkillRoots(paths)
   let selected
   await installedSkills(paths,[],{onContent:(item,file)=>{if(item.id===id&&item.status!=='invalid')selected={item,file}}})
   const target=selected?.file.path??(known&&resolve(paths.installRoot,known.location)),root=target&&roots.find(root=>inside(root,target))

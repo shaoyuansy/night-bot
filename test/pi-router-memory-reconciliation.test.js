@@ -2,7 +2,8 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {hash} from '../src/memory/format.js'
 import {nativeTestTimeout} from './fixtures/native-lifecycle.js'
-import {residentRouterHost,channelMessage,requestEnvelope,requestText,requestTools} from './fixtures/resident-router-host.js'
+import {channelMessage,requestEnvelope,requestText,requestTools} from './fixtures/resident-router-host.js'
+import {residentRouterHost} from './fixtures/router-deferred-decisions.js'
 
 const scope={kind:'bot',id:hash('bot:shared')}
 const result=body=>JSON.parse(body.messages.at(-1).content)
@@ -60,7 +61,7 @@ test('the global Router reconciles an existing memory after task verification wi
     const step=completionSteps.get(completion.id)??0
     completionSteps.set(completion.id,step+1)
     if(step===0){
-     assert.ok(tools.includes('resident_memory_review')&&tools.includes('resident_memory_reconcile'),'the production Router must expose completion-based memory maintenance')
+     assert.ok(tools.includes('tool_search'),'the production Router discovers completion-based memory maintenance')
      return {tool:'resident_memory_review',args:{taskId:completion.taskId,completionEventId:completion.taskEventId??completion.eventId,topic:'projects',key:item.key}}
     }
     if(step===1){

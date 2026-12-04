@@ -1,7 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {join} from 'node:path'
-import {residentRouterHost,channelMessage,requestEnvelope,requestText,eventually} from './fixtures/resident-router-host.js'
+import {channelMessage,requestEnvelope,requestText,eventually} from './fixtures/resident-router-host.js'
+import {residentRouterHost} from './fixtures/router-deferred-decisions.js'
 import {memoryScope} from '../src/memory/scope.js'
 import {renderLiteralMemory,hash} from '../src/memory/format.js'
 import {atomicWrite} from '../src/runtime/files.js'
@@ -47,7 +48,7 @@ test('daily review uses task evidence, not ordinary updates or successful usage,
   }else{
    const sys=body.messages.filter(m=>m.role==='system').map(m=>m.content).join('\n')
    const request=envelope.events[0]?.source?.messageId
-   if(request==='explicit-memory'){observed.push(sys);return {tool:'memory_read',args:{topic:'standing-instructions',key:'old-anchor-cold'}}}
+   if(request==='explicit-memory'){observed.push(sys);return {tool:'read',args:{path:'memory/categories/standing-instructions/entries/old-anchor-cold.md'}}}
    if(request==='explicit-skill')return {tool:'skill',args:{name:'old-test-skill'}}
   }
   return {tool:'resident_router_settle',args:{operationId:'settle-'+envelope.events[0].id,eventIds:envelope.events.map(row=>row.id)}}

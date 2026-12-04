@@ -2,7 +2,7 @@ import {projectInterruptedRouterCalls} from './pi-router-recovery-view.js'
 import {SAFE_TOOL_PARALLELISM_POLICY} from './parallel-read.js'
 import {CONTEXT_RETENTION_POLICY} from './context-retention-policy.js'
 import {roleCompactionExtension} from './pi-role-compaction.js'
-import {DefaultResourceLoader,SettingsManager,estimateTokens} from '@earendil-works/pi-coding-agent'
+import {DefaultResourceLoader,SettingsManager,estimateTokens,createToolSearchExtension} from '@earendil-works/pi-coding-agent'
 import {createPiProjectionRequest} from './pi-request-context.js'
 import {currentSkillVersionNotice,skillVersionPromptSection} from '../../packages/dingtalk-core/session-skill-refresh.js'
 
@@ -10,7 +10,7 @@ const error=(code,message)=>Object.assign(new Error(message),{code})
 /** Official extension/resource seam. These ports supply business facts, never a
  * replacement history, message-role mapper, tool catalog or compaction engine.
  * getActor is lazy: createAgentSession loads extensions before returning itself. */
-export function createNightOfficialContext({cwd,agentDir,getActor,systemPrompt,instructions,runInstructions,skills,memory,currentDirectory,measurePhase=(_phase,run)=>run(),settingsManager=SettingsManager.inMemory({packages:[]}),compactionRole,hasTools=()=>false}){
+export function createNightOfficialContext({cwd,agentDir,getActor,systemPrompt,instructions,runInstructions,skills,memory,currentDirectory,measurePhase=(_phase,run)=>run(),settingsManager=SettingsManager.inMemory({packages:[]}),compactionRole,routerToolSelection,hasTools=()=>false}){
  let runInstructionFiles=[],resources={agentsFiles:[],skills:[]},lastOutcome,lastPolicyFailure,resourceFailure,runPromptOptions
  const actor=()=>{const value=getActor();if(!value?.id||!value.piSession||value.session)throw error('PI_OFFICIAL_ACTOR_REQUIRED','An official AgentSession actor without a Session facade is required');return value}
  const assertActive=current=>current.lifecycle?.signal?.throwIfAborted()
@@ -67,6 +67,7 @@ export function createNightOfficialContext({cwd,agentDir,getActor,systemPrompt,i
    Object.assign(event.systemPromptOptions.sections,sections)
    const policy=await measurePhase('memory-prompt',()=>memory?.prompt?.(current));assertActive(current)
    if(policy)event.systemPromptOptions.sections['night_memory_index']=policy
+   if(routerToolSelection)event.systemPromptOptions.selectedTools=routerToolSelection(event.systemPromptOptions.selectedTools)
    runPromptOptions=event.systemPromptOptions
    event.systemPromptOptions.contextFiles=resources.agentsFiles
    event.systemPromptOptions.skills=resources.skills
@@ -133,7 +134,7 @@ export function createNightOfficialContext({cwd,agentDir,getActor,systemPrompt,i
   })
  }
  const roleExtension=roleCompactionExtension({role:compactionRole,getSession:()=>actor().piSession})
- const resourceLoader=new DefaultResourceLoader({cwd,agentDir,settingsManager,extensionFactories:[{name:'night-business-context',factory:extensionFactory},...roleExtension?[roleExtension]:[]],noExtensions:true,disabledBuiltinExtensions:['mcp'],noSkills:true,noPromptTemplates:true,noThemes:true,noContextFiles:true,systemPrompt:'',appendSystemPrompt:[],agentsFilesOverride:()=>({agentsFiles:resources.agentsFiles}),skillsOverride:()=>({skills:resources.skills,diagnostics:[]})})
+ const resourceLoader=new DefaultResourceLoader({cwd,agentDir,settingsManager,extensionFactories:[{name:'night-business-context',factory:extensionFactory},...roleExtension?[roleExtension]:[],...routerToolSelection?[{name:"night-router-tool-discovery",factory:createToolSearchExtension()}]:[]],noExtensions:true,disabledBuiltinExtensions:['mcp'],noSkills:true,noPromptTemplates:true,noThemes:true,noContextFiles:true,systemPrompt:'',appendSystemPrompt:[],agentsFilesOverride:()=>({agentsFiles:resources.agentsFiles}),skillsOverride:()=>({skills:resources.skills,diagnostics:[]})})
  // 首次请求尚无原生系统条目，先计入应用即将在 before_agent_start 注入的正文。
  const estimateInputPromptTokens=async()=>{
   const current=actor();await refreshResources();assertActive(current)

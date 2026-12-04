@@ -45,7 +45,7 @@ async function runHandoff(t,baseline){
     source=event.source
     const handoff=ctx?.taskHandoffs?.find(row=>row.task.taskId==='original')
     if(!handoff&&reopenStep++===0)return call('resident_task_query',{})
-    if(!handoff&&reopenStep===2)return call('memory_read',{})
+    if(!handoff&&reopenStep===2)return call('read',{path:'memory/index.md'})
     if(!handoff&&reopenStep===3)return call('resident_task_query',{taskId:'original',detail:'full'})
     if(!reopenTask){
      reopenTask=handoff?.task??JSON.parse(body.messages.at(-1).content).task

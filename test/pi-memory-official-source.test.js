@@ -97,3 +97,22 @@ test('index links read exact scoped leaves including encoded names, never arbitr
  await f.service.store.forget(scope,{topic:'经验',key:'报告 格式'})
  await assert.rejects(f.service.read(f.actor,{path:href}),{code:'MEMORY_INDEX_LINK_INVALID'})
 })
+
+
+test('Pi read removes revoked memory from subsequent requests without editing native history',async t=>{
+ const f=await fixture(t),scope=await f.service.scope(f.actor,{})
+ const {routerMemoryRead}=await import('../src/memory/router-read.js')
+ await f.service.store.remember(scope,{topic:'experience',key:'advice',text:'UNIQUE_READ_BODY',source:{sessionId:'s',messageId:'source'}})
+ const value=await routerMemoryRead(f.service).execute({path:'memory/categories/experience/entries/advice.md'},{agent:f.actor,callId:'native-read'})
+ const content=[{type:'text',text:value.text}]
+ assert.equal(value.text,'UNIQUE_READ_BODY')
+ assert.doesNotMatch(JSON.stringify(value.view),/UNIQUE_READ_BODY/)
+ f.manager.appendMessage({role:'toolResult',toolCallId:'native-read',toolName:'read',timestamp:1,isError:false,content,details:{nativeResult:{value,content}}})
+ const before=await f.service.filterRequest(request(f.manager),f.actor)
+ assert.equal(before.messages.at(-1).content[0].text,'UNIQUE_READ_BODY')
+ await f.service.store.forget(scope,{topic:'experience',key:'advice'})
+ const after=await f.service.filterRequest(request(f.manager),f.actor)
+ assert.match(after.messages.at(-1).content[0].text,/已失效/)
+ assert.doesNotMatch(after.messages.at(-1).content[0].text,/UNIQUE_READ_BODY/)
+ assert.equal(f.manager.buildSessionProjection().messages.at(-1).content[0].text,'UNIQUE_READ_BODY')
+})

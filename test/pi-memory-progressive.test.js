@@ -96,8 +96,10 @@ test('model search ranks the useful descriptor beyond its result limit without o
  assert.deepEqual(partial.entries.map(entry=>entry.key),['helix'])
  const missing=await search.execute({query:'not-found'},{agent:actor});assert.deepEqual(missing.entries,[])
  assert.ok(!reads.some(name=>name.includes('/entries/')||name.startsWith('sources/')))
+ reads.length=0
  const detail=await tools.get('memory_read').execute({path:ranked.entries[0].path},{agent:actor})
  assert.equal(detail.entries[0].text,'BODY_ONLY')
+ assert.equal(reads.filter(name=>name==='index.md').length,1,'index resolution and one body read share the same current snapshot')
  assert.deepEqual(reads.filter(name=>name.includes('/entries/')),['categories/workflows/entries/change-ticket.md'])
 })
 
@@ -114,4 +116,104 @@ test('Router prompt stays small as hot experiences grow and keeps matching prefe
  assert.match(prompt,/CURRENT_PREFERENCE/);assert.doesNotMatch(prompt,/OTHER_PREFERENCE|HOT_EXPERIENCE_/);assert.equal(calls.length,0)
  const result=await tools.get('memory_search').execute({query:'HOT_EXPERIENCE_299'},{agent:actor})
  assert.equal(result.entries[0].key,'note-299')
+})
+
+
+test('Router sees relevant shared links in the first request and does not search before opening them',async t=>{
+ const {residentRouterHost,channelMessage,requestEnvelope,requestTools,requestText,eventually}=await import('./fixtures/resident-router-host.js')
+ const {memoryScope}=await import('../src/memory/scope.js')
+ const {nativeTestTimeout}=await import('./fixtures/native-lifecycle.js')
+ const seed=[
+  ['change-ticket','数据库变更单 SQL 工单','Bytebase 挂单；DONE 不是实际执行，先回查执行回执。','CHANGE_TICKET_BODY'],
+  ['reuse-identity','编辑器验收身份和角色','复用测试账号；核对目标租户、角色和实际功能。','REUSE_IDENTITY_BODY'],
+  ['resume-result','原任务接续和送达回执','文件发送结果未知，使用原任务的回执；内部阶段不等于交付。','RESUME_RESULT_BODY']
+ ]
+ const input='请只答如何核对：数据库变更单 DONE 但只要求挂单；编辑器验收身份已能登录，本次换目标租户和角色；原任务接续，内部核查结束但文件发送结果未知。'
+ let h,firstQuestionRequests=0,initialIndexBytes
+ h=await residentRouterHost(t,async body=>{
+  if(!requestTools(body).includes('resident_router_settle'))return {text:'No work'}
+  assert.ok(requestTools(body).includes('read'));assert.ok(!requestTools(body).some(name=>name.startsWith('memory_')))
+  const envelope=requestEnvelope(body,'Router 请求：'),row=envelope.events.find(e=>e.source)
+  if(!row)return {text:'Done'}
+  const source=row.source,history=body.messages.at(-1),last=body.messages.findLast(m=>m.tool_calls)?.tool_calls?.at(-1)?.function?.name
+  if(history?.role==='tool'&&last==='resident_router_settle')return {text:'Done'}
+  if(history?.role==='tool'&&last==='resident_router_reply')return {tool:'resident_router_settle',args:{operationId:'settle-'+source.messageId,eventIds:[row.id],noTaskDispositions:[{eventId:row.id,outcome:'handled-inline',reason:'Answered directly',sourceQuote:source.text}]}}
+  if(source.text!==input){
+   assert.doesNotMatch(body.messages.filter(m=>m.role==='system').map(m=>m.content).join('\n'),/categories\/experience\/entries\/(?:change-ticket|reuse-identity|resume-result)\.md/)
+   return {tool:'resident_router_reply',args:{operationId:'plain-reply',sourceId:row.sourceId,messageVersion:row.messageVersion,text:'你好。'}}
+  }
+  firstQuestionRequests++
+  if(history?.role==='tool'&&last==='read'){
+   const texts=requestText(body).join('\n')
+   for(const [,,,marker] of seed)assert.match(texts,new RegExp(marker))
+   return {tool:'resident_router_reply',args:{operationId:'compact-reply',sourceId:row.sourceId,messageVersion:row.messageVersion,text:'分别核实真实执行、当前租户角色权限，以及原事项的实际送达。'}}
+  }
+  const system=body.messages.filter(m=>m.role==='system').map(m=>m.content).join('\n')
+  const hints=system.split('\n').filter(line=>line.includes('categories/experience/entries/'))
+  initialIndexBytes=Buffer.byteLength(hints.join('\n'))
+  assert.equal(hints.length,3)
+  assert.ok(initialIndexBytes<1200)
+  for(const [key,,,marker] of seed){
+   assert.match(system,new RegExp('categories/experience/entries/'+key+'\\.md'))
+   assert.doesNotMatch(system,new RegExp(marker))
+  }
+  return {toolBatch:seed.map(([key])=>({tool:'read',args:{path:'memory/categories/experience/entries/'+key+'.md'}}))}
+ },{strictModelDecisions:true,config:{globalRouter:true}})
+ const store=h.host.ctx.memory.store,scope=memoryScope({actorId:'system-fixture'})
+ for(const [key,title,indexSummary,text] of seed)
+  await store.remember(scope,{topic:'experience',key,title,indexSummary,text,expectedRevision:0,source:{sessionId:'fixture',messageId:key}})
+ await store.remember(scope,{topic:'experience',key:'unrelated',title:'天气晴朗',indexSummary:'周末出游。',text:'UNRELATED_BODY',expectedRevision:0,source:{sessionId:'fixture',messageId:'unrelated'}})
+ await h.receive(channelMessage('memory-first-look',{text:input}))
+ await eventually(async()=>h.sent.some(x=>x.text?.includes('当前租户角色权限')),'direct-read response',AbortSignal.timeout(nativeTestTimeout(25000)))
+ await h.service.whenIdle()
+ assert.equal(firstQuestionRequests,2,'one request to read the three entries in parallel and one to reply')
+ assert.equal(h.results.filter(x=>x.name==='memory_search').length,0)
+ assert.equal(h.results.filter(x=>x.name==='read'&&!x.result.isError).length,3)
+ t.diagnostic('First-request shared hints: '+initialIndexBytes+' bytes; 0 searches; 3 reads in one tool round.')
+ await h.receive(channelMessage('memory-unrelated',{text:'你好。'}))
+ await h.service.whenIdle()
+})
+
+test('memory read has two bounded index layers and does not open off-index files',async()=>{
+ const {routerMemoryRead}=await import('../src/memory/router-read.js')
+ const entries=Array.from({length:200},(_,i)=>({topic:'experience',key:'note-'+i,path:'categories/experience/entries/note-'+i+'.md',title:'Note '+i,summary:'Short summary.'}))
+ const queries=[],memory={
+  scope:async()=>({kind:'bot',id:'test'}),store:{index:async(_scope,args)=>{assert.equal(args.renderMarkdown,false);return {revision:2,entries,topics:[{topic:'experience',count:entries.length}]}}},
+  recallResult:async(_agent,result)=>result,
+  read:async(_agent,{path})=>{queries.push(path);assert.equal(path,entries[16].path);return {revision:2,scopeToken:'bot/test',entries:[{text:'Only the selected body.'}]}}
+ }
+ const read=routerMemoryRead(memory),exec={agent:{piSession:{model:{input:['text']}}},callId:'fixture'}
+ const root=await read.execute({path:'memory/index.md'},exec)
+ assert.match(root.text,/\(memory\/categories\/experience\/index\.md\)/)
+ assert.doesNotMatch(root.text,/entries\/|Note 0/)
+ const page=await read.execute({path:'memory/categories/experience/index.md',offset:17},exec)
+ assert.equal((page.text.match(/entries\/note-/g)??[]).length,16)
+ assert.match(page.text,/Note 16/)
+ assert.doesNotMatch(page.text,/Note 15\]|Note 32\]|Only the selected body/)
+ assert.match(page.text,/offset=33/)
+ assert.equal(queries.length,0)
+ const body=await read.execute({path:'memory/'+entries[16].path},exec)
+ assert.equal(body.text,'Only the selected body.')
+ assert.doesNotMatch(JSON.stringify(body.view),/Only the selected body/)
+ await assert.rejects(read.execute({path:'memory/categories/experience/sub/index.md'},exec),{code:'MEMORY_INDEX_LINK_INVALID'})
+ await assert.rejects(read.execute({path:'memory/../secrets/access-token'},exec),{code:'MEMORY_INDEX_LINK_INVALID'})
+ await assert.rejects(read.execute({path:'memory/categories/experience/index.md',offset:0},exec),{code:'MEMORY_INDEX_LINK_INVALID'})
+})
+
+test('a Router memory read does not wait for delayed usage bookkeeping',async t=>{
+ const {memory,actor}=fixture()
+ memory.background=new Set()
+ let flushed
+ memory.recordUsage=()=>new Promise(resolve=>{flushed=resolve})
+ t.after(()=>flushed?.())
+ const signal=AbortSignal.timeout(1000)
+ const returned=await Promise.race([
+  memory.read(actor,{path:'categories/preferences/entries/style.md'},{deferUsage:true}),
+  new Promise((_,reject)=>signal.addEventListener('abort',()=>reject(signal.reason),{once:true})),
+ ])
+ assert.equal(returned.entries[0].text,'BODY_ONLY')
+ assert.equal(memory.background.size,1)
+ flushed()
+ await memory.whenIdle()
+ assert.equal(memory.background.size,0)
 })

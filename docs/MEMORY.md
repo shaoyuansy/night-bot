@@ -228,7 +228,9 @@ not a claim to erase original chats, backups, vendor logs, or manually copied fi
    These are recorded excerpts and source references, not access to another conversation's
    original transcript. Pi remains the authority for original committed conversation history.
 
-Pi invokes the registered `memory_read` tool for normal on-demand recall. Direct
+默认统一 Router 的读取入口是 Pi 的 read，不是一组并列的 memory 查询工具。首轮只呈现少量与当前认证消息匹配的共享经验链接，不读正文，也不把索引当成事实或授权；个人偏好仍按当前主体判断。命中后直接读取那份 Markdown。没有线索才读 memory/index.md 总索引、选分类、再读对应正文。分类索引按条目分页，不套子分类；总索引中有直达链接时可以跳过分类，最多两层索引。显式设为冷的条目不在自动相关提示中出现，仍可主动翻查；自然冷却的共享经验只有匹配当前消息时才提供链接，不重新回温。来源证据仍单独按需核对。普通新增、修改走 Pi 的 write 和 edit，同步更新必要索引；有明确删除意图才按 edit 的遗忘说明撤下。后台记录使用次数，不拖住正文读取。来源与适用范围随原条目保留。
+
+Outside the unified Router, legacy callers may use the registered `memory_read` tool. Direct
 native `read` of a linked file is available only when the existing full-access file
 policy permits it; ask/read-only file privacy remains unchanged. A raw file read
 does not get the memory service's applicability projection or revision-revocation

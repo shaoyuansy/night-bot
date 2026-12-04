@@ -10,6 +10,8 @@ import {createPiOfficialTools,createOfficialToolContextDelivery} from './pi-offi
 import {createNightOfficialContext} from './pi-official-context.js'
 import {bindOfficialDurability} from './pi-official-durability.js'
 import {bindApprovalAudit} from '../native-approval.js'
+import {isGlobalRouter} from '../channels/router-identity.js'
+import {ROUTER_TOOL_SEARCH,routerDeferredTool,routerTurnToolNames} from './pi-router-tool-loadout.js'
 
 /** Assemble official SDK components with explicit application capabilities.
  * No global/home resources, alternate message model or model loop is installed.
@@ -48,10 +50,15 @@ export async function createNightOfficialSession({ctx,store,resolved,agentDir,re
   if(!resolved?.modelRuntime||!agentDir||!registry||!settingsManager)throw new TypeError('Explicit model, settings, resources and registry required')
   tools=createPiOfficialTools({registry,owner:actor,businessAudit:audit,maxParallelToolCalls})
   const compactionRole=store.header.runtimeOwner??(store.header.agentPreset==='night-bot-task'?'task':undefined)
-  const bridge=createNightOfficialContext({...context,cwd:store.header.cwd,agentDir,getActor:()=>actor,settingsManager,measurePhase,compactionRole,hasTools:()=>tools.customTools.length>0})
+  const deferRouterTools=isGlobalRouter(store.header)
+  const customTools=tools.customTools.map(tool=>deferRouterTools&&routerDeferredTool(tool.name)?{...tool,exposure:'deferred',defaultActive:false}:tool)
+  const names=customTools.map(tool=>tool.name)
+  const sdkNames=deferRouterTools?[...names,ROUTER_TOOL_SEARCH]:names
+  const bridge=createNightOfficialContext({...context,cwd:store.header.cwd,agentDir,getActor:()=>actor,settingsManager,measurePhase,compactionRole,hasTools:()=>tools.customTools.length>0,
+   ...deferRouterTools?{routerToolSelection:routerTurnToolNames}:{}})
   await bridge.reloadResources()
   await measurePhase('session-sdk-create',async()=>{
-   ;({session}=await createAgentSession({cwd:store.header.cwd,agentDir,modelRuntime:resolved.modelRuntime,model:resolved.model,thinkingLevel:resolved.thinkingLevel,settingsManager,resourceLoader:bridge.resourceLoader,sessionManager:store.manager,noTools:'builtin',tools:tools.customTools.map(tool=>tool.name),customTools:tools.customTools}))
+   ;({session}=await createAgentSession({cwd:store.header.cwd,agentDir,modelRuntime:resolved.modelRuntime,model:resolved.model,thinkingLevel:resolved.thinkingLevel,settingsManager,resourceLoader:bridge.resourceLoader,sessionManager:store.manager,noTools:'builtin',tools:sdkNames,customTools}))
   })
   actor.piSession=session
   session.agent.toolExecution='parallel'

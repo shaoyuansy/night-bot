@@ -83,7 +83,7 @@ function allowedWrite(name){
 /** All readers use the same cross-process lease and recover a committed redo
  * before observing an index. Normal recall opens only selected Markdown layers. */
 export class MarkdownMemoryStore {
-  constructor(root,{now=Date.now,beforeApply,onRead}={}){this.root=root;this.now=now;this.beforeApply=beforeApply;this.onRead=onRead;this.pending=new Set();this.closed=false}
+  constructor(root,{now=Date.now,beforeApply,onRead}={}){this.root=root;this.now=now;this.beforeApply=beforeApply;this.onRead=onRead;this.lastRoot=undefined;this.pending=new Set();this.closed=false}
   directory(scope){return memoryDirectory(this.root,scope)}
   async file(dir,name){this.onRead?.(name);return safeRead(dir,name)}
   async close(){this.closed=true;await Promise.allSettled([...this.pending])}
@@ -113,13 +113,26 @@ export class MarkdownMemoryStore {
   async rootIndex(dir,scope,meta){
     const raw=await this.file(dir,'index.md')
     if(!raw){if(meta.layoutVersion===LAYOUT_VERSION)throw failure('MEMORY_INDEX_MISSING');return {revision:meta.revision,topics:[],entries:[],markdown:renderIndex([]),candidateCount:0,candidateExpiries:[]}}
+    // Keep one small decoded catalog, never another durable index or a large raw copy.
+    const cacheable=raw.length<=8*1024*1024
+    const digest=cacheable?hash(raw):undefined,cached=this.lastRoot
+    if(cacheable&&cached?.dir===dir&&cached.revision===meta.revision&&cached.digest===digest)return cached.index
     const index=decodeRootIndex(raw,scope,meta)
     if(index.revision!==meta.revision)throw failure('MEMORY_INDEX_STALE')
+    const byPath=new Map(),byTopic=new Map()
+    for(const row of index.entries){
+      byPath.set(row.path,row)
+      const group=byTopic.get(row.topic)
+      if(group)group.push(row)
+      else byTopic.set(row.topic,[row])
+    }
+    Object.defineProperties(index,{byPath:{value:byPath},byTopic:{value:byTopic}})
+    this.lastRoot=cacheable?{dir,revision:meta.revision,digest,index}:undefined
     return index
   }
   async categoryIndex(dir,scope,root,topic){
     if(!label(topic))throw failure('MEMORY_RECORD_INVALID')
-    return {revision:root.revision,topic,entries:root.entries.filter(row=>row.topic===topic)}
+    return {revision:root.revision,topic,entries:root.byTopic?.get(topic)??[]}
   }
 
   async entry(dir,scope,row,{includeSources=true,includePrevious=false,fileHashes}={}){
@@ -208,14 +221,14 @@ export class MarkdownMemoryStore {
     }
     return structuredClone(typeof result==='function'?result():result)
   })}
-  async index(scope,{topic,includeExpired=false}={}){
+  async index(scope,{topic,includeExpired=false,renderMarkdown=true}={}){
     if(scope.kind!=='bot')return this.transaction(scope,s=>({revision:s.meta.revision,topics:[...s.topics].map(([topic,v])=>({topic,count:v.entries.filter(e=>active(e,this.now())).length})),candidateCount:s.candidates.filter(e=>active(e,this.now())).length}))
     return this.locked(scope,async(dir,meta)=>{
       const root=await this.rootIndex(dir,scope,meta),now=this.now(),unexpired=(count,expiries)=>count-expiries.filter(at=>Date.parse(at)<=now).length
       const result={revision:root.revision,topics:root.topics.map(row=>({...row,count:unexpired(row.count,row.expiries)})).filter(row=>row.count),candidateCount:unexpired(root.candidateCount,root.candidateExpiries)}
-      result.entries=root.entries.filter(entry=>(topic===undefined||entry.topic===topic)&&(includeExpired||active(entry,now)))
+      result.entries=(topic===undefined?root.entries:root.byTopic?.get(topic)??[]).filter(entry=>includeExpired||active(entry,now)).map(entry=>renderMarkdown?structuredClone(entry):{...entry})
       if(topic!==undefined){if(!label(topic))throw failure('MEMORY_RECORD_INVALID');result.topic=topic}
-      result.markdown=renderIndex(result.entries)
+      if(renderMarkdown)result.markdown=renderIndex(result.entries)
       return result
     })
   }
@@ -245,11 +258,17 @@ export class MarkdownMemoryStore {
       return {revision:root.revision,entries,facts,skillState}
     })
   }
-  async read(scope,{topic,key,candidates=false,includeSources=true,includePrevious=false}={}){
+  async read(scope,{topic,key,path,candidates=false,includeSources=true,includePrevious=false}={}){
+    if(path!==undefined&&(scope.kind!=='bot'||typeof path!=='string'||topic!==undefined||key!==undefined||candidates))throw failure('MEMORY_INDEX_LINK_INVALID')
     if(key!==undefined&&!label(key))throw failure('MEMORY_RECORD_INVALID')
     if(scope.kind!=='bot')return this.transaction(scope,s=>({revision:s.meta.revision,entries:(candidates?s.candidates:s.topics.get(topic)?.entries??[]).filter(e=>(!key||e.key===key)&&active(e,this.now())).slice(0,50).map(e=>includePrevious?e:withoutPrevious(e))}))
     return this.locked(scope,async(dir,meta)=>{
       const root=await this.rootIndex(dir,scope,meta)
+      if(path!==undefined){
+        const row=root.byPath?.get(path)
+        if(!row||!active(row,this.now()))throw failure('MEMORY_INDEX_LINK_INVALID')
+        return {revision:root.revision,entries:[await this.entry(dir,scope,row,{includeSources,includePrevious})]}
+      }
       if(candidates)return {revision:root.revision,entries:(await this.candidates(dir,scope)).filter(e=>(!topic||e.topic===topic)&&(!key||e.key===key)&&active(e,this.now())).slice(0,50).map(e=>includePrevious?e:withoutPrevious(e))}
       const category=await this.categoryIndex(dir,scope,root,topic),rows=category.entries.filter(e=>(!key||e.key===key)&&active(e,this.now())).slice(0,50),entries=[]
       for(const row of rows)entries.push(await this.entry(dir,scope,row,{includeSources,includePrevious}))

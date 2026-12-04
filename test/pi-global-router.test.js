@@ -11,7 +11,8 @@ import {fileURLToPath} from 'node:url'
 import {promisify} from 'node:util'
 import {createRouterOperatorAuth,createRouterOperatorHttp} from '../src/channels/router-operator.js'
 import {setImmediate as nextTurn} from 'node:timers/promises'
-import {residentRouterHost,channelMessage,requestEnvelope,requestText,requestTools,eventually} from './fixtures/resident-router-host.js'
+import {channelMessage,requestEnvelope,requestText,requestTools,eventually} from './fixtures/resident-router-host.js'
+import {residentRouterHost} from './fixtures/router-deferred-decisions.js'
 import {registerResidentRouterTools} from '../src/channels/resident-router-business.js'
 import {STANDALONE_SELF_CHECK_SCOPE} from '../src/channels/router-self-check.js'
 import {nativeTestTimeout} from './fixtures/native-lifecycle.js'
@@ -2434,9 +2435,9 @@ test('a natural channel request drives Work evidence and Router disposition with
    return settle(input)
   }
   if(e.source.messageId==='reuse-review-correction'){
-   if(!last)return call('memory_search',{query:'execution evidence review',topic:'projects',mode:'fulltext'})
-   if(last==='memory_search'){
-    assert.equal(receipt(body)?.entries?.find(row=>row.key===hints[0].key)?.revision,2)
+   if(!last)return call('read',{path:'memory/categories/projects/entries/'+hints[0].key+'.md'})
+   if(last==='read'){
+    assert.match(body.messages.at(-1)?.content??'',/completed execution is not a delivery/)
     return call('resident_skill_query',{key:hints[1].key})
    }
    assert.deepEqual(receipt(body)?.entries?.find(row=>row.key===hints[1].key)?.steps,[corrected])
@@ -2449,9 +2450,9 @@ test('a natural channel request drives Work evidence and Router disposition with
     tasks:[{taskId,title:'Verify fixture',objective:'Verify fixture evidence for internal use',requirements:[],handoff:'Verify fixture evidence.',workRole:'investigation',reportsFinal:true}]})
   }
   if(e.source.messageId==='start-natural-review'){
-   if(!last)return call('memory_search',{query:'execution evidence review',topic:'projects',mode:'fulltext'})
-   if(last==='memory_search'){
-    assert.ok(receipt(body)?.entries?.some(row=>row.key===hints[0].key))
+   if(!last)return call('read',{path:'memory/categories/projects/entries/'+hints[0].key+'.md'})
+   if(last==='read'){
+    assert.ok((body.messages.at(-1)?.content??'').trim())
     return call('resident_skill_query',{key:hints[1].key})
    }
    if(last==='resident_skill_query'){
