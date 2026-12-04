@@ -268,6 +268,9 @@ test('real Pi Work peers fix and verify directly; only final outcome reaches the
     if(done&&!answered.has(done.id)){
       answered.add(done.id)
       assert.equal(done.taskId,'work-verify')
+      const prompt=requestText(body).join('\n')
+      assert.match(prompt,/内部结果先交回负责原目标的工作线/)
+      assert.match(prompt,/能登录但权限不足与确实缺身份/)
       const status=requestText(body).flatMap(text=>text.split('\n')).find(line=>line.startsWith('{"asOf":')&&line.includes('"taskOutcomeQuestions"'))
       assert.deepEqual(JSON.parse(status).taskOutcomeQuestions,[{outcomeEventId:done.taskEventId,sourceId:[...origin][0],messageVersion:1,text:msg.text}])
       return call('resident_router_reply',{operationId:'final-verified',sourceId:[...origin][0],messageVersion:1,text:'验证通过。',outcomeEventId:done.taskEventId,replyPurpose:'task-update'})
@@ -324,6 +327,38 @@ test('real Pi Work peers fix and verify directly; only final outcome reaches the
  assert.ok(seen.includes('verifier reads original candidate')&&seen.includes('developer reads verification feedback')&&seen.includes('verifier reads repaired candidate'))
  assert.deepEqual(h.sent.map(row=>[row.channelId,row.text,row.replyToMessageId,row.replyToParticipantId]),[['resident-fixture','验证通过。',msg.messageId,msg.senderId]])
  assert.ok(!h.results.filter(row=>row.name.startsWith('task_peer_')).some(item=>item.sessionId===GLOBAL_ROUTER_SESSION))
+})
+
+test('a Work result marked reportsFinal need not become a channel reply before the user goal is met',{timeout:nativeTestTimeout(50000)},async t=>{
+ let planned=false,checked=false
+ const h=await residentRouterHost(t,body=>{
+  const input=requestEnvelope(body,'Router 请求：'),last=lastCall(body)
+  if(input){
+   if(last==='resident_router_settle')return {text:'Settled'}
+   const source=input.events.find(event=>event.source)
+   if(source&&!planned){
+    planned=true
+    return call('resident_task_plan',{operationId:'prepare-release',sourceId:source.sourceId,messageVersion:source.messageVersion,dependencies:[],tasks:[
+     {taskId:'release-preparation-verification',title:'Verify interface internally',objective:'Verify interface and report evidence internally',requirements:[],handoff:'Verify the interface, but the request requires readiness for release.',workRole:'verification',reportsFinal:true}
+    ]})
+   }
+   const done=input.events.find(event=>event.kind==='task.completed'&&event.taskId==='release-preparation-verification')
+   if(done&&!checked){
+    const prompt=requestText(body).join('\n')
+    assert.match(prompt,/reportsFinal 或完成回执本身不是对外通知理由/)
+    assert.match(prompt,/原目标未交付又没有需要对方处理的真实阻塞时，继续推进，不在渠道发阶段状态/)
+    checked=true
+   }
+   return settle(input)
+  }
+  if(taskInput(body)?.task.taskId==='release-preparation-verification'&&!last)return decision('Internal interface verified; release preparation is still in progress.')
+  return {text:'Idle'}
+ },{config:{globalRouter:true}})
+ await h.receive(channelMessage('release-preparation-origin',{text:'Prepare the release and advance the remaining checks.'}))
+ await h.service.whenIdle()
+ assert.equal(checked,true)
+ assert.equal((await h.query('task.get',{taskId:'release-preparation-verification'})).status,'completed')
+ assert.deepEqual(h.sent,[])
 })
 
 test('a queued peer handoff survives a cold start and runs once after both dependencies are accepted', {timeout:nativeTestTimeout(60000)},async t=>{
