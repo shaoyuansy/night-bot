@@ -2,6 +2,7 @@ import {readFile} from 'node:fs/promises'
 import {parseArgs} from 'node:util'
 import {operatorCapability} from '../runtime/operator-capability.js'
 import {runtimePaths} from '../runtime/paths.js'
+import {normalizeHistoricalClose} from './router-operator-close.js'
 
 const fail=code=>Object.assign(new Error(code),{code})
 const capability=operatorCapability({filename:'router-operator.credentials.json',prefix:'ROUTER_OPERATOR'})
@@ -24,6 +25,11 @@ function historicalReviewScope({action,digest,taskId,taskIds}){
      ||taskIds.some(id=>typeof id!=='string'||!id||id.length>256)||new Set(taskIds).size!==taskIds.length))
   throw fail('ROUTER_HISTORICAL_REVIEW_ARGUMENT_INVALID')
  return {action,...digest!==undefined?{digest}:{},...taskId!==undefined?{taskId}:{},...taskIds!==undefined?{taskIds}:{}}
+}
+function historicalCloseScope({action,digest,items,reason}){
+ if(!['check','start','status'].includes(action)||(action==='check'?digest!==undefined:typeof digest!=='string'||! /^[a-f0-9]{64}$/.test(digest))
+  ||action==='status'&&(items!==undefined||reason!==undefined))throw fail('ROUTER_HISTORICAL_CLOSE_ARGUMENT_INVALID')
+ return {action,...digest===undefined?{}:{digest},...action==='status'?{}:normalizeHistoricalClose({items,reason})}
 }
 function localRequest(request){
  if(!['127.0.0.1','::1','::ffff:127.0.0.1'].includes(request.socket?.remoteAddress)||request.headers.origin!==undefined)return false
@@ -61,6 +67,9 @@ export function createRouterOperatorHttp({auth,getTasks}){
    }else if(input.command==='dependency-recheck'){
     if(Object.keys(input).some(k=>!['command','conversationId','sourceId','messageVersion','taskId','digest'].includes(k)))throw fail('ROUTER_OPERATOR_REQUEST_INVALID')
     result=await tasks.recheckRouterDependencies(dependencyScope(input))
+   }else if(input.command==='historical-close'){
+    if(Object.keys(input).some(k=>!['command','action','digest','items','reason'].includes(k)))throw fail('ROUTER_OPERATOR_REQUEST_INVALID')
+    result=await tasks.historicalRouterClose(historicalCloseScope(input))
    }else if(input.command==='historical-review'){
     if(Object.keys(input).some(k=>!['command','action','digest','taskId','taskIds'].includes(k)))throw fail('ROUTER_OPERATOR_REQUEST_INVALID')
     result=await tasks.historicalRouterReview(historicalReviewScope(input))
@@ -80,6 +89,17 @@ export async function runRouterOperatorCli(config,args,{signal,configPath}={}){
  if(command==='dependency-recheck'){
   if(extra.length||values.proposal||!!values.check===(values.digest!==undefined)||!/^\d+$/.test(values.version??''))throw fail('ROUTER_OPERATOR_COMMAND_INVALID')
   body={command,...dependencyScope({conversationId,sourceId:values.source,messageVersion:Number(values.version),taskId:values.task,digest:values.digest})}
+ }else if(command==='historical-close'){
+  if(extra.length||['check','source','version','task','task-list'].some(name=>values[name]!==undefined)
+   ||(conversationId==='status'?values.proposal!==undefined:!values.proposal))throw fail('ROUTER_OPERATOR_COMMAND_INVALID')
+  let selection
+  if(values.proposal){
+   const json=await readFile(values.proposal,'utf8')
+   if(Buffer.byteLength(json)>30000)throw fail('ROUTER_OPERATOR_REQUEST_TOO_LARGE')
+   try{selection=JSON.parse(json.replace(/^\uFEFF/,''))}catch{throw fail('ROUTER_HISTORICAL_CLOSE_ARGUMENT_INVALID')}
+   if(!selection||typeof selection!=='object'||Object.keys(selection).some(name=>!['items','reason'].includes(name)))throw fail('ROUTER_HISTORICAL_CLOSE_ARGUMENT_INVALID')
+  }
+  body={command,...historicalCloseScope({...selection,action:conversationId,digest:values.digest})}
  }else if(command==='historical-review'){
   if(extra.length||['proposal','source','version'].some(key=>values[key]!==undefined)||values.check&&conversationId!==undefined)throw fail('ROUTER_OPERATOR_COMMAND_INVALID')
   let taskIds
@@ -111,7 +131,7 @@ export async function runRouterOperatorCli(config,args,{signal,configPath}={}){
   return result
  }catch(error){
   // 断线/取消不证明服务端未执行；不自动重试已发出的续办。
-  const mutating=body.command==='resume'||body.command==='dependency-recheck'&&body.digest||body.command==='historical-review'&&body.action==='start'
+  const mutating=body.command==='resume'||body.command==='dependency-recheck'&&body.digest||['historical-review','historical-close'].includes(body.command)&&body.action==='start'
   if(mutating&&(!response||response.ok))throw fail('ROUTER_OPERATOR_RESULT_UNKNOWN')
   throw fail(safeError(error))
  }

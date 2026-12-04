@@ -1,4 +1,5 @@
 import {taskIsClosed} from '../tasks/lifecycle-status.js'
+import {normalizeHistoricalClose} from './router-operator-close.js'
 import {createExternalProgressLedger,externalProgressSchema,progressGoalKey} from './router-external-progress.js'
 import {LOOKUP_TIMEOUT_MS,LOOKUP_LINK_EVIDENCE_BYTES} from './router-lookup-constants.js'
 import {GLOBAL_ROUTER_SCOPE,GLOBAL_ROUTER_SESSION} from './router-identity.js'
@@ -1304,6 +1305,63 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
     }
     return {digest:run.digest,startedAt:run.startedAt,total:run.total,counts,state:counts.pending?'pending':counts.blocked||counts.unavailable||counts.held||counts['already-in-review']?'needs-attention':'processed',...taskId!==undefined?{task:tasks[0]}:{}}
   }
+  const operatorCloseId=digest=>`router-operator-close:${digest}`
+  function operatorClosePlan(selection){
+    const {items,reason}=normalizeHistoricalClose(selection)
+    assertNoConversationReplySecrets(reason)
+    const ids=JSON.stringify(items.map(item=>item.taskId))
+    const pendingNotifications=new Set(),directHolds=new Set(),activeReview=new Set()
+    // Limit projections to the named tasks. Prepared notifications can still
+    // send, and an unknown one must retain its original recovery path.
+    for(const {taskId} of db.prepare(`SELECT DISTINCT task.value AS taskId FROM dynamic_notifications n
+      JOIN json_each(?) task ON task.value IN (json_extract(n.body,'$.taskId'),json_extract(n.body,'$.payload.completionBinding.taskId'),
+        json_extract(n.body,'$.payload.blockedBinding.taskId'),json_extract(n.body,'$.payload.taskDelivery.taskId'))
+      WHERE coalesce(json_extract(n.body,'$.state'),'') NOT IN ('delivered','failed','superseded')`).iterate(ids))pendingNotifications.add(taskId)
+    for(const {taskId} of db.prepare(`SELECT DISTINCT task.value AS taskId FROM dynamic_router_inbox i
+      JOIN json_each(?) task ON task.value IN (json_extract(i.body,'$.taskId'),json_extract(i.body,'$.externalProgress.reassessment.investigationTaskId'))
+      WHERE json_extract(i.body,'$.state')='pending'
+        AND (json_type(i.body,'$.sharedHold')='object' OR json_type(i.body,'$.deliveryHold')='object')
+        AND json_extract(i.body,'$.kind') NOT IN ('router.self-check','router.self-check.completed')`).iterate(ids))directHolds.add(taskId)
+    for(const {taskId} of db.prepare(`SELECT DISTINCT member.value AS taskId FROM dynamic_router_inbox i
+      JOIN json_each(i.body,'$.selfCheck.taskIds') member JOIN json_each(?) selection ON selection.value=member.value
+      WHERE json_extract(i.body,'$.state')='pending' AND json_type(i.body,'$.selfCheck.historicalReview')='object'
+        AND json_type(i.body,'$.sharedHold') IS NULL AND json_type(i.body,'$.deliveryHold') IS NULL`).iterate(ids))activeReview.add(taskId)
+    const proposals=items.map(item=>{
+      const task=read('tasks',item.taskId,true),scope=selfScope(task)
+      const {expectedRequirementRevision,expectedControlRevision,expectedContextRevision,expectedRunSequence,expectedLeaseEpoch}=item
+      let state='eligible'
+      if(!task||scope!==item.scope||task.status!=='completed'||task.control!=='active'||!task.drained||task.recovering
+        ||task.archivedAt||task.archiveRestoreHold||task.archiveRestore?.reviewRequired||task.completion?.commandId!==item.completionCommandId
+        ||task.requirementRevision!==expectedRequirementRevision||task.controlRevision!==expectedControlRevision||(task.contextRevision??0)!==expectedContextRevision
+        ||(task.runSequence??0)!==expectedRunSequence||(task.leaseEpoch??0)!==expectedLeaseEpoch)state='not-current'
+      else if(taskGoalDelivered(task))state='already-delivered'
+      else if(externalProgress.followUp(task,scope)?.nextStep?.owner||task.humanRequests?.some(req=>req.status==='waiting-reply'))state='owner-or-wait-present'
+      else if(activeReview.has(task.taskId))state='active-review'
+      else if(pendingNotifications.has(task.taskId)||directHolds.has(task.taskId)||task.effectReconciliations?.some(effect=>effect.state!=='committed')
+        ||[...(task.lastDecision?.limitations??[]),...(task.completion.result?.limitations??[])].some(code=>['TASK_EFFECT_UNCERTAIN_NO_REPLAY','TASK_JOB_UNCERTAIN_NO_REPLAY'].includes(code))
+        ||task.metadata?.routerReuse&&reuseAudiences(task.taskId).length)state='unresolved-effect'
+      else {
+        const pending=blockers(task.taskId)
+        if(pending.executions.length||pending.operations.length)state='unresolved-effect'
+        else {
+          const knownDelivery=db.prepare(`SELECT 1 FROM dynamic_notifications WHERE json_extract(body,'$.state')='delivered'
+            AND json_extract(body,'$.payload.completionBinding.taskId')=? AND json_extract(body,'$.payload.completionBinding.eventId')=? LIMIT 1`)
+            .get(task.taskId,'task-completed:'+item.completionCommandId)
+          if(knownDelivery)state='delivery-evidence-present'
+        }
+      }
+      return {...item,state}
+    })
+    return {digest:digest({operation:'verified-historical-close',reason,items:proposals}),reason,total:proposals.length,
+      counts:historicalReviewCounts(proposals),items:proposals}
+  }
+  function operatorCloseStatus(key){
+    if(typeof key!=='string'||!(/^[a-f0-9]{64}$/).test(key))fail('ROUTER_HISTORICAL_CLOSE_DIGEST_INVALID')
+    const row=read('router_upgrade_audit',operatorCloseId(key),true)
+    if(!row)fail('ROUTER_HISTORICAL_CLOSE_NOT_FOUND')
+    const {id,...result}=row
+    return result
+  }
   function selfCheckClock() {
     const clock=read('router_upgrade_audit',ROUTER_SELF_CHECK_CLOCK,true)
     // Unversioned cadence rows predate the one-hour interval.
@@ -1332,6 +1390,29 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
         }
       }
       return externalProgress.command(kind,a,commandId)
+    }
+    if(kind==='router.historical-close.start'){
+      if(typeof a.digest!=='string'||!(/^[a-f0-9]{64}$/).test(a.digest))fail('ROUTER_HISTORICAL_CLOSE_DIGEST_INVALID')
+      const {items,reason}=normalizeHistoricalClose(a),requestIdentity=digest({items,reason})
+      const id=operatorCloseId(a.digest),prior=read('router_upgrade_audit',id,true)
+      if(prior){
+        if(prior.requestIdentity!==requestIdentity)fail('ROUTER_HISTORICAL_CLOSE_STALE')
+        return changed(operatorCloseStatus(a.digest))
+      }
+      const preview=operatorClosePlan({items,reason})
+      if(preview.digest!==a.digest)fail('ROUTER_HISTORICAL_CLOSE_STALE')
+      if(preview.counts.eligible!==preview.total)fail('ROUTER_HISTORICAL_CLOSE_INELIGIBLE')
+      const closed=preview.items.map(item=>{
+        const operationId=`operator-historical-close:${hash([a.digest,item.taskId])}`
+        const {result:{task}}=reduce('task.control',{taskId:item.taskId,control:'cancelled',closeKind:'not-pursuing',reason,
+          expectedControlRevision:item.expectedControlRevision,operationId},operationId,{routerScheduling:true})
+        // No reusable outcome audience or unfinished delivery exists; the
+        // normal control wake cannot start a closed task. Preserve evidence.
+        return {...item,state:'closed',closedAt:task.closedAt,controlRevision:task.controlRevision}
+      })
+      write('router_upgrade_audit',{id,digest:a.digest,requestIdentity,reason,closedAt:new Date().toISOString(),total:closed.length,
+        counts:{closed:closed.length},items:closed})
+      return changed(operatorCloseStatus(a.digest))
     }
     if(kind==='router.historical-review.start'||kind==='router.historical-review.channel-start'){
       const source=kind==='router.historical-review.channel-start'?channelReviewSource(a,{pending:true}):undefined
@@ -2778,6 +2859,8 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
         fail('ROUTER_HISTORICAL_REVIEW_NOT_FOUND')
       return historicalReviewStatus(run)
     }
+    if(q.kind==='router.historical-close.check')return operatorClosePlan(q)
+    if(q.kind==='router.historical-close.status')return operatorCloseStatus(q.digest)
     if(q.kind==='router.historical-review.check'){
       const items=historicalReviewPlan(q.taskIds)
       return {digest:historicalReviewDigest(items,q.taskIds),total:items.length,counts:historicalReviewCounts(items)}

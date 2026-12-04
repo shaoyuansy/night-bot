@@ -2501,3 +2501,44 @@ test('a natural channel request drives Work evidence and Router disposition with
  assert.equal(correctionReused,true)
  assert.equal(h.sent.length,0)
 })
+
+
+test('only the authenticated local operator can preview and apply an exact completed close', {timeout:nativeTestTimeout(45000)},async t=>{
+ let modelExposed=false,requestCount=0
+ const h=await residentRouterHost(t,body=>{
+  requestCount++
+  if(requestTools(body).some(name=>/historical.close/.test(name)))modelExposed=true
+  const input=requestEnvelope(body,'Router 请求：')
+  if(input)return lastCall(body)==='resident_router_settle'?{text:'Done'}:settle(input)
+  if(taskInput(body)&&!lastCall(body))return decision('Local scope check finished.')
+  return {text:'Done'}
+ },{config:{globalRouter:true}})
+ const {taskId}=await h.service.createTask({requestId:'operator-exact-close',objective:'One completed case with no identifiable next owner'})
+ await h.service.whenIdle()
+ const task=await h.query('task.get',{taskId})
+ const items=[{taskId,scope:STANDALONE_SELF_CHECK_SCOPE,completionCommandId:task.completion.commandId,
+  expectedRequirementRevision:task.requirementRevision,expectedControlRevision:task.controlRevision,
+  expectedContextRevision:task.contextRevision??0,expectedRunSequence:task.runSequence??0,expectedLeaseEpoch:task.leaseEpoch??0}]
+ const reason='Reviewed the records. The next responsible person cannot be determined.'
+ const paths=h.host.ctx.runtimePaths,auth=await createRouterOperatorAuth(paths)
+ const http=createRouterOperatorHttp({auth,getTasks:()=>h.service}),server=createServer((req,res)=>void http(req,res).catch(error=>res.destroy(error)))
+ await new Promise((resolve,reject)=>server.listen(0,'127.0.0.1',resolve).once('error',reject))
+ t.after(()=>new Promise(resolve=>server.close(resolve)))
+ const configFile=join(paths.temp,'operator-verified-close.json'),selection=join(paths.temp,'operator-verified-close-selection.json')
+ await writeFile(configFile,JSON.stringify({...h.config,resident:{host:'127.0.0.1',port:server.address().port}}))
+ await writeFile(selection,JSON.stringify({items,reason}))
+ const denied=await fetch('http://127.0.0.1:'+server.address().port+'/operator/router',{
+  method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({command:'historical-close',action:'check',items,reason})})
+ assert.equal(denied.status,403);await denied.arrayBuffer()
+ const cli=async(...flags)=>JSON.parse((await promisify(execFile)(process.execPath,[
+  fileURLToPath(new URL('../bin/night-bot-router.js',import.meta.url)),configFile,'historical-close',...flags],{timeout:10000})).stdout)
+ const preview=await cli('check','--proposal',selection)
+ assert.deepEqual(preview.counts,{eligible:1});assert.equal((await h.query('task.get',{taskId})).status,'completed')
+ const before=requestCount
+ const receipt=await cli('start','--digest',preview.digest,'--proposal',selection)
+ assert.deepEqual(receipt.counts,{closed:1})
+ assert.deepEqual(await cli('status','--digest',preview.digest),receipt)
+ assert.equal((await h.query('task.get',{taskId})).status,'closed')
+ assert.equal(requestCount,before,'operator closure invokes no model');assert.equal(modelExposed,false)
+ assert.deepEqual(h.sent,[])
+})

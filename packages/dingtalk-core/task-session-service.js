@@ -2950,6 +2950,15 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
       for(const scope of scopes)void kickGroup(scope).catch(()=>{})
       return status
     },
+    async historicalRouterClose({action,digest,items,reason}){
+      if(closed||config.globalRouter!==true)fail('ROUTER_HISTORICAL_CLOSE_UNAVAILABLE')
+      if(hostAgents?.currentInitiator?.()!==undefined)fail('TASK_SESSION_HOST_CONTEXT_REQUIRED')
+      if(action==='check')return query('router.historical-close.check',{items,reason})
+      if(action==='status')return query('router.historical-close.status',{digest})
+      if(action!=='start')fail('ROUTER_HISTORICAL_CLOSE_ARGUMENT_INVALID')
+      const {result}=await command('router.historical-close.start',{digest,items,reason},'historical-close-operator:'+digest)
+      return result
+    },
     async inspectRouterBatch(args){
       if(hostAgents?.currentInitiator?.()!==undefined)fail('TASK_SESSION_HOST_CONTEXT_REQUIRED')
       return hostScheduler(()=>residentRouter.inspectRouterBatch(args))
