@@ -526,6 +526,19 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
     return task?.metadata?.internalReview===true&&outcomeBinding(task,event,row.conversationId)?task:null
   }
   const internalReviewWork=task=>task?.metadata?.internalReview===true||!!task?.metadata?.progressReassessment
+  function internalReassessmentReceipt(task,scope){
+    if(!task?.metadata?.progressReassessment||!scope||selfScope(task)!==scope||!task.completion?.commandId)return null
+    const id='router-event:'+hash([scope,'task-completed:'+task.completion.commandId])
+    const row=read('router_inbox',id,true)
+    return internalReassessment(row)?.taskId===task.taskId?row:null
+  }
+  // Legacy internal results can have a consumed receipt without the later settlement marker.
+  // Re-expose the evidence to Router without replaying the result or closing the task here.
+  const internalResultProcessed=(task,scope)=>!!task?.completion?.internalSettledAt
+    ||(()=>{
+      const row=internalReassessmentReceipt(task,scope)
+      return row?.state==='consumed'&&!row.sharedHold&&!row.deliveryHold
+    })()
   function archiveInternalReview(task,row){
     if(!task||task.completion.internalSettledAt)return
     task.completion.internalSettledAt=new Date().toISOString()
@@ -1094,7 +1107,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       if(taskGoalDelivered(task))return {taskId,state:'already-delivered'}
       const scope=selfScope(task)
       if(!scope||!task.completion?.commandId||!selfCheckReviewCandidate(task)||!task.drained||task.recovering
-        ||internalReviewWork(task)&&!task.completion.internalSettledAt)return {taskId,state:'held'}
+        ||internalReviewWork(task)&&!internalResultProcessed(task,scope))return {taskId,state:'held'}
       if(task.control==='paused')return {taskId,state:'paused'}
       const follow=externalProgress.followUp(task,scope)
       if(!waitReviewAvailable(task,follow,now))return {taskId,state:'waiting-until-due'}
@@ -2574,10 +2587,8 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
     }
     if(q.kind==='router.internal-work.receipt'){
       const task=read('tasks',required(q.taskId),true)
-      if(!task?.metadata?.progressReassessment||selfScope(task)!==q.conversationId||!task.completion?.commandId)return null
-      const id='router-event:'+hash([q.conversationId,'task-completed:'+task.completion.commandId])
-      const row=read('router_inbox',id,true)
-      return internalReassessment(row)?.taskId===task.taskId?{eventId:id,status:row.state==='consumed'?'processed':'pending'}:null
+      const row=internalReassessmentReceipt(task,q.conversationId)
+      return row?{eventId:row.id,status:row.state==='consumed'?'processed':'pending'}:null
     }
     if(q.kind==='router.self-check.tasks'){
       const check=read('router_inbox',required(q.eventId),true),offset=q.offset??check?.selfCheckScanOffset??0
@@ -2592,7 +2603,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
         }
         const follow=externalProgress.followUp(task,q.conversationId)
         if(!waitReviewAvailable(task,follow,check.selfCheck.occurrenceAt))return []
-        return [{taskId:id,title:task.title?.slice(0,160),...internalReviewWork(task)&&task.completion?.internalSettledAt?{internalResultProcessed:true}:{},...task.internalReviewEvidence?.length?{internalReviewEvidence:task.internalReviewEvidence.slice(-5)}:{},
+        return [{taskId:id,title:task.title?.slice(0,160),...internalReviewWork(task)&&internalResultProcessed(task,q.conversationId)?{internalResultProcessed:true}:{},...task.internalReviewEvidence?.length?{internalReviewEvidence:task.internalReviewEvidence.slice(-5)}:{},
           ...follow?.nextStep?{nextStep:follow.nextStep}:{},...task.drained&&task.completion?.commandId?{completionCommandId:task.completion.commandId}:{},deliveryAt:follow?.deliveryAt??null,reassessAt:follow?.nextStep?.waitKind==='external-progress'?check.selfCheck.occurrenceAt:follow?.nextAt??null,
           ...follow?.deliveryAt&&follow.deliveryAtEstimated===true?{deliveryAtEstimated:true}:{},
           reassessmentTaskId:follow?.investigation?.taskId??null,reassessmentFor:follow?.investigation?.deadline??null,

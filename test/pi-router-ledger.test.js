@@ -1911,3 +1911,45 @@ test('Router can start with a scoped ledger summary and selectively request a si
  assert.equal(page.cursor,undefined)
  assert.equal((await submit(event,['b'],'evidence-page','selected-page')).lookup.id,page.id)
 })
+
+test('legacy consumed reassessment is available to historical review without replay or auto-close',async t=>{
+ const f=await fixture(t,{channel:'im'}),scope={conversationId:f.conversationId,generation:f.generation}
+ await f.plan({dependencies:[]})
+ await f.complete('a',{result:{action:'blocked',summary:'The original task needs another check'}})
+ const now=Date.now(),nextAt=new Date(now).toISOString()
+ await f.command('router.external-progress.follow-up',{...scope,taskId:'a',taskVersion:[1,1,0],nextAt})
+ await f.command('router.self-check.tick',{now})
+ await f.command('router.self-check.tick',{now:now+3600000})
+ const check=(await f.query('router.inbox',scope)).find(row=>row.kind==='router.self-check')
+ const taskId='legacy-check'
+ await f.plan({...scope,sourceId:f.sourceId,messageVersion:1,operationId:'legacy-investigation',
+  selfCheck:{eventId:check.id,taskId:'a',expectedRequirementRevision:1,expectedControlRevision:1,progressReassessment:true},
+  tasks:[{taskId,title:'Check an internal fact',request:'Read evidence only',objective:'Read evidence only',requirements:[],workRole:'investigation',reportsFinal:false}],dependencies:[]})
+ await f.complete(taskId,{result:{action:'complete',summary:'Known fact verified',evidence:['proof:fact'],limitations:[]}})
+ const receipt=(await f.query('router.inbox',scope)).find(row=>row.externalProgress?.reassessment?.investigationTaskId===taskId)
+ const preview=()=>f.query('router.historical-review.check',{taskIds:[taskId]})
+ assert.deepEqual((await preview()).counts,{held:1},'an unconsumed result cannot be treated as received')
+ await f.command('router.settle',{...scope,operationId:'receive-legacy-work',eventIds:[receipt.id]})
+ assert.ok((await f.query('task.get',{taskId})).completion.internalSettledAt)
+ // The fixture simulates the older deployment, which did not write the settlement marker.
+ const db=new DatabaseSync(f.dbPath)
+ try{
+  db.prepare("UPDATE dynamic_tasks SET body=json_remove(body,'$.completion.internalSettledAt') WHERE id=?").run(taskId)
+  db.prepare("UPDATE dynamic_router_inbox SET body=json_set(body,'$.conversationId','other-room') WHERE id=?").run(receipt.id)
+  assert.deepEqual((await preview()).counts,{held:1},'a consumed receipt from another conversation is not proof')
+  db.prepare("UPDATE dynamic_router_inbox SET body=json_set(body,'$.conversationId',?) WHERE id=?").run(f.conversationId,receipt.id)
+ }finally{db.close()}
+ const admission=await preview()
+ assert.deepEqual(admission.counts,{pending:1})
+ await f.command('router.historical-review.start',{digest:admission.digest,taskIds:[taskId]})
+ assert.equal((await f.query('task.get',{taskId})).status,'completed','admission alone cannot close work')
+ const review=(await f.query('router.inbox',scope)).find(row=>row.selfCheck?.historicalReview?.digest===admission.digest)
+ await f.command('router.self-check.page',{...scope,eventId:review.id,offset:0})
+ const [child]=(await f.query('router.self-check.tasks',{...scope,eventId:review.id})).tasks
+ assert.equal(child.internalResultProcessed,true)
+ await f.command('router.task-close',{...scope,eventId:review.id,taskId,operationId:'close-legacy-child',
+  taskVersion:[child.requirementRevision,child.controlRevision,child.contextRevision],reason:'Internal result already received; this child has no remaining work.'})
+ assert.equal((await f.query('task.get',{taskId})).status,'closed')
+ assert.equal((await f.query('task.get',{taskId:'a'})).status,'completed','the original task is separate')
+ assert.equal((await f.query('notification.list')).length,0)
+})
