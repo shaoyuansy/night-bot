@@ -10,7 +10,7 @@ import {inspectionHoldsExecution,inspectionIsCurrent,taskWaitIdentity,MIN_WAIT_R
 import {checkArrangementRange,queryArrangementHistory} from './router-arrangement-history.js'
 import {queryTaskIndex,queryReplyHistory} from './conversation-context.js'
 import {createHash} from 'node:crypto'
-import {assessmentOperationId,reassessedReplyId,crossChannelReplyId,normalizeDeliveryDestination,blockedReplyId,completionReplyId,completionResultView,currentOutcomeBinding,isOutcomeChannelSource,isTaskOutcome,outcomeHandoffSources,outcomeOverviewRefs,outcomeSourceExcerpt,outcomeOriginId,suppressChannelOutcome} from './router-task-context.js'
+import {assessmentOperationId,reassessedReplyId,crossChannelReplyId,normalizeDeliveryDestination,blockedReplyId,completionReplyId,completionResultView,currentOutcomeBinding,isOutcomeChannelSource,isTaskOutcome,outcomeHandoffSources,outcomeOverviewRefs,outcomeSourceExcerpt,outcomeContinuationText,outcomeOriginId,suppressChannelOutcome} from './router-task-context.js'
 import {querySourceHistory,queryCurrentSource,queryRouterInboxHistory,sourceHistorySchema} from './source-history.js'
 import {normalizeRouterHandoff,recordRouterHandoff,ROUTER_HANDOFF_POLICY} from './router-handoff.js'
 import {assertConversationReply,assertNoConversationReplySecrets} from './message-safety.js'
@@ -3152,10 +3152,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
     const revisions=assessmentTaskRevisions(task)
     const previousHandoff=outcomeOverviewRefs(outcomeHandoffSources(task,event)
       .filter(ref=>ref.requirementRevision===event.requirementRevision)).findLast(validSource)
-    const continuation=task.metadata?.routerOutcomeContinuation
-    const currentContinuation=continuation?.requirementRevision===event.requirementRevision
-      &&continuation.controlRevision===event.controlRevision&&continuation.contextRevision===(event.contextRevision??task.contextRevision??0)
-    const workHandoff=currentContinuation?continuation.text:previousHandoff?.text
+    const workHandoff=outcomeContinuationText(task,event)??previousHandoff?.text
     const handoff=workHandoff?outcomeSourceExcerpt(workHandoff,4096):null
     const evidence={...handoff?{workHandoff:handoff.text,...handoff.textTruncated?{workHandoffTruncated:true}:{}}:{},eventId:event.id,kind:event.kind,taskId:task.taskId,title:task.title,objective:task.objective,
       requirements:task.requirements??[],original:{sourceId:original.sourceId,version:original.version,...outcomeSourceExcerpt(original.text)},updates,

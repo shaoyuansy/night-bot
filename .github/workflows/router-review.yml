@@ -10,6 +10,7 @@ on:
       - 'test/pi-global-router.test.js'
       - 'test/pi-router-ledger.test.js'
       - 'test/pi-router-model-input.test.js'
+      - 'test/pi-router-outcome-assessment.test.js'
       - 'test/pi-router-external-progress.test.js'
       - 'test/router-task-lifecycle-436.test.js'
       - 'test/fixtures/**'
@@ -39,3 +40,7 @@ jobs:
           node --experimental-test-module-mocks --test
           --test-name-pattern 'authenticated historical review|hourly self-check persists cadence|interrupted five-task receipt|only delivered standalone work|stored follow-up without an hourly tick|hourly background clock stays silent'
           test/pi-global-router.test.js
+      - run: >-
+          node --experimental-test-module-mocks --test
+          --test-name-pattern 'Router uses review evidence|Router reports a remaining gap|Router checks ordinary Work completion|while self-check inference is waiting'
+          test/pi-router-outcome-assessment.test.js

@@ -95,6 +95,14 @@ export async function outcomeReplySourcePage(query,conversationId,task,event,ori
   nextOffset:next<refs.length?next:null}
 }
 
+// Use the existing handoff for precisely the run just reviewed, not a second record.
+export function outcomeContinuationText(task,event){
+ const continuation=task.metadata?.routerOutcomeContinuation
+ return typeof continuation?.text==='string'&&continuation.requirementRevision===event.requirementRevision
+  &&continuation.controlRevision===event.controlRevision&&continuation.contextRevision===(event.contextRevision??task.contextRevision??0)
+  ?continuation.text:undefined
+}
+
 export function completionResultView(result){
  const value=result??{},evidence=bounded(value.evidence),limitations=bounded(value.limitations)
  const refs=evidence.items.map(item=>typeof item==='string'?clip(item,300):Object.fromEntries(['ref','path','id','summary'].filter(k=>typeof item?.[k]==='string').map(k=>[k,clip(item[k],300)])))
@@ -122,7 +130,8 @@ export async function routerTaskContext(query,conversationId,taskId,{completionE
    const notificationId=completionReplyId(conversationId,proof.id,sourceId,source.version),completionReply=await query('router.reply-history',{conversationId,notificationId,limit:1})
    sourceViews.push({sourceId,messageId:source.messageId,messageVersion:source.version,actorId:source.actorId,status:'current',completionReply:{...completionReply,notificationId,replies:completionReply.replies.filter(row=>row.notificationId===notificationId&&row.sourceId===sourceId&&row.messageVersion===source.version&&row.completionEventId===proof.id)},replyHistory:{...receipts,replies:receipts.replies.filter(row=>row.sourceId===sourceId&&row.messageVersion===source.version)}})
   }
-  value.completion={status:'current',eventId:proof.id,commandId:proof.commandId,summary:clip(task.completion.summary),summaryTruncated:typeof task.completion.summary==='string'&&task.completion.summary.length>2048,
+  const reviewHandoff=outcomeContinuationText(task,proof)
+  value.completion={...reviewHandoff?{reviewHandoff:outcomeSourceExcerpt(reviewHandoff)}:{},status:'current',eventId:proof.id,commandId:proof.commandId,summary:clip(task.completion.summary),summaryTruncated:typeof task.completion.summary==='string'&&task.completion.summary.length>2048,
    result:completionResultView(task.completion.result),sources:sourceViews,sourcesTruncated:sources.truncated,at:task.completion.at,
    evidenceStatus:'recorded-task-result-not-independent-verification'}
   value.completion.requiresFullRead=value.completion.summaryTruncated||value.completion.result.truncated||!!value.completion.result.omittedFields.length
