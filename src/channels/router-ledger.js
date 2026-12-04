@@ -1074,9 +1074,13 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
   const historicalReviewId=digest=>`router-historical-review:${digest}`
   const historicalVersion=(task,follow)=>[task.completion?.commandId,task.requirementRevision,task.controlRevision,task.contextRevision??0,
     task.runSequence,task.leaseEpoch,task.control,waitReviewVersion(follow)]
-  function historicalReviewPlan(){
+  const historicalReviewDigest=(items,selected)=>digest(selected===undefined?items:{selected:true,items})
+  function historicalReviewPlan(selected){
+    if(selected!==undefined&&(!Array.isArray(selected)||!selected.length||selected.length>100
+      ||selected.some(id=>typeof id!=='string'||!id||id.length>256)||new Set(selected).size!==selected.length))
+      fail('ROUTER_HISTORICAL_REVIEW_ARGUMENT_INVALID')
     const now=new Date().toISOString()
-    const ids=db.prepare(`SELECT json_extract(body,'$.taskId') AS id FROM dynamic_task_events WHERE json_extract(body,'$.kind')='task.completed'
+    const ids=selected?[...selected].sort().map(id=>({id})):db.prepare(`SELECT json_extract(body,'$.taskId') AS id FROM dynamic_task_events WHERE json_extract(body,'$.kind')='task.completed'
       UNION SELECT json_extract(body,'$.taskId') FROM dynamic_archived_task_events WHERE json_extract(body,'$.kind')='task.completed'
       UNION SELECT id FROM dynamic_tasks WHERE json_extract(body,'$.status')='completed' OR json_type(body,'$.completion')='object'
       UNION SELECT id FROM dynamic_archived_tasks WHERE json_extract(body,'$.status')='completed' OR json_type(body,'$.completion')='object'
@@ -1170,12 +1174,29 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
     if(kind==='router.historical-review.start'){
       if(typeof a.digest!=='string'||!(/^[a-f0-9]{64}$/).test(a.digest))fail('ROUTER_HISTORICAL_REVIEW_DIGEST_INVALID')
       const id=historicalReviewId(a.digest),prior=read('router_upgrade_audit',id,true)
-      if(prior)return changed({...historicalReviewStatus(prior),scopes:[]})
-      for(const {body} of db.prepare("SELECT body FROM dynamic_router_upgrade_audit WHERE id>='router-historical-review:' AND id<'router-historical-review;'").all()){
-        if(historicalReviewStatus(JSON.parse(body)).state==='pending')fail('ROUTER_HISTORICAL_REVIEW_ALREADY_ACTIVE')
+      if(prior){
+        if((prior.selectionDigest??null)!==(a.taskIds===undefined?null:digest([...a.taskIds].sort())))fail('ROUTER_HISTORICAL_REVIEW_STALE')
+        return changed({...historicalReviewStatus(prior),scopes:[]})
       }
-      const items=historicalReviewPlan()
-      if(digest(items)!==a.digest)fail('ROUTER_HISTORICAL_REVIEW_STALE')
+      const items=historicalReviewPlan(a.taskIds)
+      if(historicalReviewDigest(items,a.taskIds)!==a.digest)fail('ROUTER_HISTORICAL_REVIEW_STALE')
+      if(a.taskIds===undefined){
+        for(const {body} of db.prepare("SELECT body FROM dynamic_router_upgrade_audit WHERE id>='router-historical-review:' AND id<'router-historical-review;'").all()){
+          if(historicalReviewStatus(JSON.parse(body)).state==='pending')fail('ROUTER_HISTORICAL_REVIEW_ALREADY_ACTIVE')
+        }
+      }else{
+        const selected=new Set(items.filter(item=>item.state==='pending').map(item=>item.taskId))
+        const active=db.prepare(`SELECT root.body FROM dynamic_router_inbox root
+          WHERE json_extract(root.body,'$.kind')='router.self-check'
+            AND json_type(root.body,'$.selfCheck.historicalReview.items')='array'
+            AND EXISTS(SELECT 1 FROM json_each(root.body,'$.selfCheck.historicalReview.items') item
+              WHERE json_extract(item.value,'$.state')='pending')`)
+        for(const {body} of active.iterate()){
+          const root=JSON.parse(body)
+          if(root.selfCheck.historicalReview.items.some(item=>item.state==='pending'&&selected.has(item.taskId)))
+            fail('ROUTER_HISTORICAL_REVIEW_ALREADY_ACTIVE')
+        }
+      }
       const scoped=new Map(),retained=[],startedAt=new Date().toISOString(),eventIds=[]
       for(const item of items){
         if(item.state!=='pending'){retained.push(item);continue}
@@ -1190,7 +1211,8 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
           occurrenceAt:startedAt,taskIds:page.map(item=>item.taskId),historicalReview:{digest:a.digest,items:page}}})
         eventIds.push(row.id)
       }
-      const run={id,digest:a.digest,startedAt,total:items.length,retained,eventIds,counts:historicalReviewCounts(retained)}
+      const run={id,digest:a.digest,startedAt,total:items.length,retained,eventIds,counts:historicalReviewCounts(retained),
+        ...a.taskIds===undefined?{}:{selectionDigest:digest([...a.taskIds].sort())}}
       write('router_upgrade_audit',run)
       return changed({...historicalReviewStatus(run),scopes:[...scoped.keys()]})
     }
@@ -2522,8 +2544,8 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
     if(q.kind==='router.upgrade-held')return {sources:rows('sources').filter(row=>row.triageHold&&(!q.conversationId||row.groupId===q.conversationId)),audit:rows('router_upgrade_audit').filter(row=>!q.conversationId||row.conversationId===q.conversationId)}
     if(q.kind==='router.source-status')return {triage:read('triage',`triage:${q.sourceId}`,true),event:rows('router_inbox').find(row=>row.sourceId===q.sourceId)??null}
     if(q.kind==='router.historical-review.check'){
-      const items=historicalReviewPlan()
-      return {digest:digest(items),total:items.length,counts:historicalReviewCounts(items)}
+      const items=historicalReviewPlan(q.taskIds)
+      return {digest:historicalReviewDigest(items,q.taskIds),total:items.length,counts:historicalReviewCounts(items)}
     }
     if(q.kind==='router.historical-review.status'){
       const run=read('router_upgrade_audit',historicalReviewId(q.digest),true)

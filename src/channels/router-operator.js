@@ -17,10 +17,13 @@ function dependencyScope({conversationId,sourceId,messageVersion,taskId,digest})
    ||digest!==undefined&&(typeof digest!=='string'||! /^[a-f0-9]{64}$/.test(digest)))throw fail('ROUTER_DEPENDENCY_RECHECK_ARGUMENT_INVALID')
  return {conversationId,sourceId,messageVersion,taskId,...digest===undefined?{}:{digest}}
 }
-function historicalReviewScope({action,digest,taskId}){
+function historicalReviewScope({action,digest,taskId,taskIds}){
  if(!['check','start','status'].includes(action)||(action==='check'?digest!==undefined:typeof digest!=='string'||! /^[a-f0-9]{64}$/.test(digest))
-   ||taskId!==undefined&&(action!=='status'||typeof taskId!=='string'||!taskId||taskId.length>512))throw fail('ROUTER_HISTORICAL_REVIEW_ARGUMENT_INVALID')
- return {action,...digest!==undefined?{digest}:{},...taskId!==undefined?{taskId}:{}}
+   ||taskId!==undefined&&(action!=='status'||typeof taskId!=='string'||!taskId||taskId.length>512)
+   ||taskIds!==undefined&&(action==='status'||!Array.isArray(taskIds)||!taskIds.length||taskIds.length>100
+     ||taskIds.some(id=>typeof id!=='string'||!id||id.length>256)||new Set(taskIds).size!==taskIds.length))
+  throw fail('ROUTER_HISTORICAL_REVIEW_ARGUMENT_INVALID')
+ return {action,...digest!==undefined?{digest}:{},...taskId!==undefined?{taskId}:{},...taskIds!==undefined?{taskIds}:{}}
 }
 function localRequest(request){
  if(!['127.0.0.1','::1','::ffff:127.0.0.1'].includes(request.socket?.remoteAddress)||request.headers.origin!==undefined)return false
@@ -59,7 +62,7 @@ export function createRouterOperatorHttp({auth,getTasks}){
     if(Object.keys(input).some(k=>!['command','conversationId','sourceId','messageVersion','taskId','digest'].includes(k)))throw fail('ROUTER_OPERATOR_REQUEST_INVALID')
     result=await tasks.recheckRouterDependencies(dependencyScope(input))
    }else if(input.command==='historical-review'){
-    if(Object.keys(input).some(k=>!['command','action','digest','taskId'].includes(k)))throw fail('ROUTER_OPERATOR_REQUEST_INVALID')
+    if(Object.keys(input).some(k=>!['command','action','digest','taskId','taskIds'].includes(k)))throw fail('ROUTER_OPERATOR_REQUEST_INVALID')
     result=await tasks.historicalRouterReview(historicalReviewScope(input))
    }else throw fail('ROUTER_OPERATOR_REQUEST_INVALID')
    send(response,200,auth.redact(result))
@@ -70,15 +73,22 @@ export function createRouterOperatorHttp({auth,getTasks}){
 
 /** 只连接已有 Host；inspect/check 不启动 Host，不触发恢复或模型请求。 */
 export async function runRouterOperatorCli(config,args,{signal,configPath}={}){
- const {values,positionals}=parseArgs({args,options:{proposal:{type:'string'},check:{type:'boolean'},source:{type:'string'},version:{type:'string'},task:{type:'string'},digest:{type:'string'}},allowPositionals:true,strict:true})
+ const {values,positionals}=parseArgs({args,options:{proposal:{type:'string'},check:{type:'boolean'},source:{type:'string'},version:{type:'string'},task:{type:'string'},digest:{type:'string'},'task-list':{type:'string'}},allowPositionals:true,strict:true})
  const [command,conversationId,...extra]=positionals
  let body
+ if(command!=='historical-review'&&values['task-list']!==undefined)throw fail('ROUTER_OPERATOR_COMMAND_INVALID')
  if(command==='dependency-recheck'){
   if(extra.length||values.proposal||!!values.check===(values.digest!==undefined)||!/^\d+$/.test(values.version??''))throw fail('ROUTER_OPERATOR_COMMAND_INVALID')
   body={command,...dependencyScope({conversationId,sourceId:values.source,messageVersion:Number(values.version),taskId:values.task,digest:values.digest})}
  }else if(command==='historical-review'){
   if(extra.length||['proposal','source','version'].some(key=>values[key]!==undefined)||values.check&&conversationId!==undefined)throw fail('ROUTER_OPERATOR_COMMAND_INVALID')
-  body={command,...historicalReviewScope({action:values.check?'check':conversationId,digest:values.digest,taskId:values.task})}
+  let taskIds
+  if(values['task-list']!==undefined){
+   const list=await readFile(values['task-list'],'utf8')
+   if(Buffer.byteLength(list)>30000)throw fail('ROUTER_OPERATOR_REQUEST_TOO_LARGE')
+   try{taskIds=JSON.parse(list.replace(/^\uFEFF/,''))}catch{throw fail('ROUTER_HISTORICAL_REVIEW_ARGUMENT_INVALID')}
+  }
+  body={command,...historicalReviewScope({action:values.check?'check':conversationId,digest:values.digest,taskId:values.task,taskIds})}
  }else{
   if(extra.length||['source','version','task','digest'].some(key=>values[key]!==undefined)||!['inspect','resume'].includes(command)
     ||command==='inspect'&&(!conversationId||values.proposal||values.check)||command==='resume'&&(conversationId||!values.proposal))throw fail('ROUTER_OPERATOR_COMMAND_INVALID')

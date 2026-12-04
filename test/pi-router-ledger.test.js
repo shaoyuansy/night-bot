@@ -647,6 +647,36 @@ test('historical review counts archived completions, rejects stale and foreign a
  assert.deepEqual((await f.command('router.historical-review.start',{digest})).result.scopes,[])
 })
 
+test('an exact historical selection can start alongside a disjoint held run and only closes the selected task',async t=>{
+ const f=await fixture(t,{channel:'chat-room'}),scope={conversationId:f.conversationId,generation:f.generation}
+ await f.plan({tasks:['old','other','requested'].map(taskId=>({taskId,request:'Check '+taskId,ownerActorId:'alice',groupId:f.conversationId})),dependencies:[]})
+ for(const id of ['old','other','requested'])await f.complete(id)
+ const check=taskIds=>f.query('router.historical-review.check',{taskIds})
+ const all=await check(),old=await check(['old']),wanted=await check(['requested'])
+ assert.equal(all.total,3)
+ assert.deepEqual(wanted.counts,{pending:1})
+ await f.command('router.historical-review.start',{digest:old.digest,taskIds:['old']})
+ const duplicated=await check(['old','requested'])
+ await assert.rejects(f.command('router.historical-review.start',{digest:duplicated.digest,taskIds:['old','requested']}),{code:'ROUTER_HISTORICAL_REVIEW_ALREADY_ACTIVE'})
+ await assert.rejects(f.command('router.historical-review.start',{digest:wanted.digest,taskIds:['other']}),{code:'ROUTER_HISTORICAL_REVIEW_STALE'})
+ await assert.rejects(check(['old','old']),{code:'ROUTER_HISTORICAL_REVIEW_ARGUMENT_INVALID'})
+ const start={digest:wanted.digest,taskIds:['requested']}
+ await f.command('router.historical-review.start',start)
+ const inbox=await f.query('router.inbox',{conversationId:f.conversationId})
+ const event=inbox.find(row=>row.selfCheck?.historicalReview?.digest===wanted.digest)
+ assert.deepEqual(event.selfCheck.taskIds,['requested'])
+ assert.equal(event.suppressChannelOutcome,true)
+ await f.command('router.self-check.page',{...scope,eventId:event.id})
+ const current=await f.query('task.get',{taskId:'requested'})
+ await f.command('router.task-close',{...scope,eventId:event.id,taskId:'requested',operationId:'scoped-close',
+  taskVersion:[current.requirementRevision,current.controlRevision,current.contextRevision??0],reason:'No further work remains.'})
+ assert.equal((await f.query('task.get',{taskId:'requested'})).status,'closed')
+ assert.equal((await f.query('task.get',{taskId:'other'})).status,'completed')
+ assert.equal((await f.query('router.historical-review.status',{digest:old.digest})).state,'pending')
+ assert.deepEqual((await f.query('router.historical-review.status',{digest:wanted.digest})).counts,{closed:1})
+ assert.deepEqual((await f.command('router.historical-review.start',start)).result.scopes,[])
+})
+
 test('new authenticated control sources remain complete in a portable task archive and restore held',async t=>{
   const f=await fixture(t)
   await f.plan({tasks:[{taskId:'a',request:'Verify A',ownerActorId:'alice',groupId:f.conversationId}],dependencies:[]})
