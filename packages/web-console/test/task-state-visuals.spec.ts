@@ -4,7 +4,7 @@ import {FIXTURE_TOKEN} from './preview.mjs';
 const states = [
  {id:'task-history-4', state:'not-running', label:'未在执行', color:'rgb(82, 96, 116)'},
  {id:'task-research', state:'running', label:'执行中', color:'rgb(29, 78, 216)'},
- {id:'task-inventory', state:'completed', label:'已完成', color:'rgb(22, 101, 52)'},
+ {id:'task-inventory', state:'completed', label:'待跟进', color:'rgb(22, 101, 52)'},
  {id:'task-summary', state:'delivered', label:'已交付', color:'rgb(87, 57, 172)'},
  {id:'task-review', state:'closed', label:'已关闭', color:'rgb(133, 79, 53)'},
 ];

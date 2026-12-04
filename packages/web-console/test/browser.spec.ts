@@ -185,8 +185,8 @@ test('任务列表筛选、分页、详情与执行记录', async ({page}) => {
   await expect(page.locator('.task-table tbody tr')).toHaveCount(10)
   await page.getByRole('button', {name: '上一页', exact: true}).click()
   const filters = page.getByRole('navigation', {name: '任务状态'})
-  await expect(filters.getByRole('link')).toHaveText(['全部', '未在执行', '执行中', '已完成', '已交付', '已取消'])
-  await expect(page.locator('.task-table .task-status .board-badge')).toContainText(['执行中', '执行中', '未在执行', '已交付', '已取消', '已完成', '已取消', '未在执行', '未在执行', '未在执行'])
+  await expect(filters.getByRole('link')).toHaveText(['全部', '未在执行', '执行中', '待跟进', '已交付', '已关闭'])
+  await expect(page.locator('.task-table .task-status .board-badge')).toContainText(['执行中', '执行中', '未在执行', '已交付', '已关闭', '待跟进', '已关闭', '未在执行', '未在执行', '未在执行'])
   await filters.getByRole('link', {name: '未在执行', exact: true}).click()
   await expect(page.locator('.task-table .task-status .board-badge')).toHaveText(Array(4).fill('未在执行'))
   await expect(page.getByRole('navigation', {name: '分页'})).toContainText('共 4 条')
@@ -230,7 +230,7 @@ test('旧排队链接归入未在执行，任务详情保留具体状态', async
   }
 })
 
-test('已完成、已交付和已取消分别筛选，详情展示真实状态', async ({page}) => {
+test('待跟进、已交付和已关闭分别筛选，详情展示真实状态', async ({page}) => {
   await login(page)
   const states = page.getByRole('navigation', {name: '任务状态'})
   const table = page.locator('.task-table')
@@ -239,25 +239,25 @@ test('已完成、已交付和已取消分别筛选，详情展示真实状态',
     await expect(states.getByRole('link', {name: '全部', exact: true})).toHaveAttribute('aria-current', 'page')
     await expect(table.locator('tbody tr')).toHaveCount(10)
   }
-  await expect(states.getByRole('link')).toHaveText(['全部', '未在执行', '执行中', '已完成', '已交付', '已取消'])
+  await expect(states.getByRole('link')).toHaveText(['全部', '未在执行', '执行中', '待跟进', '已交付', '已关闭'])
   await states.getByRole('link', {name: '执行中', exact: true}).click()
   await expect(table.locator('.task-status .board-badge')).toHaveText(['执行中', '执行中'])
-  await states.getByRole('link', {name: '已完成', exact: true}).click()
-  await expect(table.getByText('已完成', {exact: true}).first()).toBeVisible()
-  await expect(table.getByText('已取消', {exact: true})).toHaveCount(0)
+  await states.getByRole('link', {name: '待跟进', exact: true}).click()
+  await expect(page).toHaveURL(/state=completed/); await expect(table.getByText('待跟进', {exact: true}).first()).toBeVisible()
+  await expect(table.getByText('已关闭', {exact: true})).toHaveCount(0)
   await expect(table.getByText('已交付', {exact: true})).toHaveCount(0)
   await states.getByRole('link', {name: '已交付', exact: true}).click()
   await expect(table.locator('.task-status .board-badge')).toHaveText(['已交付'])
   await table.getByRole('link', {name: '汇总团队讨论的行动项', exact: true}).click()
   await expect(page.locator('.task-summary-status')).toHaveText('已交付')
   await page.goto('/#/tasks')
-  await states.getByRole('link', {name: '已取消', exact: true}).click()
-  await expect(table.getByText('已完成', {exact: true})).toHaveCount(0)
-  await expect(table.getByText('已取消', {exact: true})).toHaveCount(2)
+  await states.getByRole('link', {name: '已关闭', exact: true}).click()
+  await expect(table.getByText('待跟进', {exact: true})).toHaveCount(0)
+  await expect(table.getByText('已关闭', {exact: true})).toHaveCount(2)
   await table.getByRole('link', {name: '审阅新版入门说明', exact: true}).click()
   await expect(page.locator('.task-facts')).toContainText('已改为审阅合并后的说明。')
   await page.goto('/#/tasks/task-history-1')
-  await expect(page.locator('.task-facts').filter({hasText:'取消原因'})).toContainText('未记录')
+  await expect(page.locator('.task-facts').filter({hasText:'关闭原因'})).toContainText('未记录')
 })
 
 test('执行上下文区分提交中和不可用，不展示空白成功状态', async ({page}) => {

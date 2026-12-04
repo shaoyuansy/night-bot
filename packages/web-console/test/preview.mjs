@@ -38,7 +38,7 @@ function sampleTasks() {
   ]
   return samples.map(([taskId, title, state, objective, age]) => ({
     taskId, title, state, objective, controlState: state === 'delivered' ? 'completed' : state === 'completed' || state === 'paused' ? state : 'active',
-    ...(taskId === 'task-review' ? {cancellationReason:'已改为审阅合并后的说明。'} : {}),
+    ...(taskId === 'task-review' ? {closeReason:'已改为审阅合并后的说明。'} : {}),
     groupId: 'room-product', createdAt: at(Number(age) + 45), updatedAt: at(Number(age)),
     session: {role: 'execution', sessionId: `fixture-pi-${taskId}`, status: state === 'running' ? 'running' : state === 'interrupted' ? 'failed' : 'idle'},
     result: ['completed','delivered'].includes(state) ? {summary: '已整理完成，结果可在执行记录中查看。此数据为本地验收样例。'} : undefined,
@@ -199,7 +199,7 @@ export async function startPreview({port = 3080, empty = false, replyDelayMs = 5
       }},
       async boardTasks(query) {
         return pageOf(tasks.filter(task => (!query.groupId || task.groupId === query.groupId) && (!query.state
-          || (query.state === 'not-running' ? ['inactive', 'queued', 'paused', 'interrupted'].includes(task.state) : task.state === query.state))), query)
+          || (query.state === 'not-running' ? ['inactive', 'queued', 'paused', 'interrupted'].includes(task.state) : query.state === 'closed' ? ['closed', 'cancelled'].includes(task.state) : task.state === query.state))), query)
       },
       listObserverGroups() {return rooms},
       async taskDetail(id) {return tasks.find(task => task.taskId === id)},

@@ -27,7 +27,7 @@ export function TaskOverview({ task }: { task: Task }) {
         <div><dt>创建时间</dt><dd><time dateTime={task.createdAt}>{dateTime(task.createdAt)}</time></dd></div>
         <div><dt>最近更新</dt><dd><time dateTime={task.updatedAt}>{dateTime(task.updatedAt)}</time></dd></div>
         {notice && <div><dt>阶段通知</dt><dd>{notice.state === 'delivered' ? '已送达' : notice.state === 'not-reached' ? '未触发' : notice.state === 'failed' ? '发送失败' : notice.state === 'superseded' ? '通知已失效' : '送达未确认'}</dd></div>}
-        {notice?.text && notice.state !== 'delivered' && <div><dt>已完成</dt><dd>{notice.text}</dd></div>}
+        {notice?.text && notice.state !== 'delivered' && <div><dt>阶段结果</dt><dd>{notice.text}</dd></div>}
         {waiting && <div><dt>后续步骤</dt><dd>通知送达后继续</dd></div>}
         {task.state === 'closed' && <div><dt>关闭原因</dt><dd>{task.closeReason || '未记录'}</dd></div>}
       </dl>
