@@ -165,7 +165,9 @@ export function routerModelBatch(row,inbox){
   const batch=[]
   let users=0
   for(const event of inbox){
-    if(batch.length&&[event.kind,batch[0].kind].some(kind=>['router.follow-up','router.self-check','router.dependency-recheck','router.reuse.result','router.schedule'].includes(kind)))break
+    const reminders=event.selfCheck?.taskReminder&&batch[0]?.selfCheck?.taskReminder
+    if(batch.length&&reminders&&batch.length>=15)break
+    if(batch.length&&!reminders&&[event.kind,batch[0].kind].some(kind=>['router.follow-up','router.self-check','router.dependency-recheck','router.reuse.result','router.schedule'].includes(kind)))break
     if(batch.length&&(event.kind==='router.external-progress.completed')!==(batch[0].kind==='router.external-progress.completed'))break
     if(batch.length&&(event.kind==='router.self-check.completed'||batch[0].kind==='router.self-check.completed')
       &&(event.kind!==batch[0].kind||!event.selfCheck?.readyAt||event.selfCheck.readyAt!==batch[0].selfCheck?.readyAt||event.selfCheck.round!==batch[0].selfCheck?.round))break

@@ -393,8 +393,8 @@ test('channel-free Router can find, update and cancel a timer without rearming a
     throw new Error('Unexpected scheduled work: '+action)
   },{config:{globalRouter:true},channelIds:[]})
 
-  await h.service.routerSelfCheck(Date.now())
-  await h.service.routerSelfCheck((await h.query('router.self-check.clock')).nextAt)
+  // Production opens the shared Router even if no channels have written to it.
+  await h.service.recover({waitForRouter:false,restoreIdleRouters:true})
   await h.service.whenIdle()
   const scheduler=h.host.ctx.schedule
   const input={title:'Future timer',prompt:'Only do the work.',every_seconds:600}

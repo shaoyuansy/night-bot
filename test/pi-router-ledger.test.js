@@ -8,13 +8,17 @@ import {openDynamicTaskStore} from '../packages/dingtalk-core/dynamic-task-store
 import {validateTaskLedger,ledgerDigest} from '../src/tasks/ledger-archive.js'
 import {initializeMemoryTaskWorkspace} from './fixtures/memory-host.js'
 
+// Explicitly seed a selected review packet for tests of the review tools.
+// The runtime task clock no longer manufactures multi-task review packets.
 async function registerRoutineDue(f,taskIds,now){
- const nextAt=new Date(now).toISOString()
- for(const taskId of taskIds){
-  const t=await f.query('task.get',{taskId})
-  await f.command('router.external-progress.follow-up',{conversationId:f.conversationId,generation:f.generation,taskId,
-    taskVersion:[t.requirementRevision,t.controlRevision,t.contextRevision??0],nextAt})
- }
+ const id='test-explicit-review:'+now+':'+taskIds.join(',')
+ const occurrenceAt=new Date(now).toISOString()
+ const db=new DatabaseSync(f.dbPath)
+ try{
+  db.prepare('INSERT INTO dynamic_router_inbox(id,body) VALUES (?,?)').run(id,JSON.stringify({id,eventId:id,
+   kind:'router.self-check',state:'pending',createdAt:occurrenceAt,conversationId:f.conversationId,
+   selfCheck:{taskIds,occurrenceAt,taskReminderReview:true}}))
+ }finally{db.close()}
 }
 
 async function fixture(t,{channel}={}) {
@@ -1421,6 +1425,7 @@ test('scheduled self-check must settle the matching pending standalone inspectio
  const old=(await f.query('router.inbox',{conversationId})).find(row=>row.kind==='task.inspection')
  assert.equal(old.state,'pending')
  const now=Date.now()
+ await registerRoutineDue({...f,conversationId},[taskId],now+3600000)
  await f.command('router.self-check.tick',{now})
  await f.command('router.self-check.tick',{now:now+3600000})
  const review=(await f.query('router.inbox',{conversationId})).findLast(row=>row.kind==='router.self-check')
@@ -1508,12 +1513,12 @@ for(const variant of ['valid','inspection','origin','support'])test('self-check 
  await f.command('router.external-progress.follow-up',{conversationId:f.conversationId,generation:f.generation,taskId:'a',
    taskVersion:[task.requirementRevision,task.controlRevision,task.contextRevision??0],
    nextStep:{action:'A different actual next step',owner:'Router',expectedAt:new Date(now).toISOString(),estimated:true}})
- await assert.rejects(f.command('router.self-check.continue',{...args,operationId:'old-audit'}),/ROUTER_SELF_CHECK_CONTINUATION_SCOPE/)
+ await assert.rejects(f.command('router.self-check.continue',{...args,operationId:'old-audit'}),/DYNAMIC_TASK_REVISION_STALE/)
  assert.equal((await f.query('task.get',{taskId:'a'})).status,'active')
  assert.equal((await f.query('task.get',{taskId:'b'})).dependenciesReady,false)
 })
 
-test('hourly fallback does not replay ordinary inbox activity without task follow-up',async t=>{
+test('minute reminder does not replay ordinary inbox activity without task follow-up',async t=>{
  const f=await fixture(t,{channel:'im'}),now=Date.now()+1000
  await f.command('router.self-check.tick',{now:now-3600000})
  const db=new DatabaseSync(f.dbPath)
@@ -1529,20 +1534,18 @@ test('hourly fallback does not replay ordinary inbox activity without task follo
  assert.equal((await f.query('router.inbox',{conversationId:f.conversationId})).some(row=>row.kind==='router.self-check'),false)
 })
 
-test('hourly self-check advances an existing two-hour clock without double waking',async t=>{
- const f=await fixture(t),start=Date.now()
- await f.command('router.self-check.tick',{now:start})
+test('minute clock aligns to minute boundary and ignores old hourly clock after restart',async t=>{
+ const f=await fixture(t),start=Math.floor(Date.now()/60000)*60000+250
  const db=new DatabaseSync(f.dbPath)
  try{
-  db.prepare("UPDATE dynamic_router_upgrade_audit SET body=json_remove(json_set(body,'$.nextAt',?),'$.intervalMs') WHERE id='router-self-check-clock-v1'").run(start+7200000)
+  db.prepare('INSERT INTO dynamic_router_upgrade_audit(id,body) VALUES (?,?)').run('router-self-check-clock-v1',
+    JSON.stringify({id:'router-self-check-clock-v1',nextAt:start+7200000}))
  }finally{db.close()}
  await f.reopen()
- const due=start+3600000
- assert.equal((await f.query('router.self-check.clock')).nextAt,due)
- assert.deepEqual((await f.command('router.self-check.tick',{now:due-1})).result.conversations,[])
- assert.deepEqual((await f.command('router.self-check.tick',{now:due})).result.conversations,[])
- assert.equal((await f.query('router.self-check.clock')).nextAt,due+3600000)
- assert.deepEqual((await f.command('router.self-check.tick',{now:due})).result.conversations,[])
+ const due=start-250+60000
+ assert.deepEqual((await f.command('router.self-check.tick',{now:start})).result,{nextAt:due,conversations:[]})
+ assert.deepEqual((await f.command('router.self-check.tick',{now:due-1})).result,{nextAt:due,conversations:[]})
+ assert.deepEqual((await f.command('router.self-check.tick',{now:due})).result,{nextAt:due+60000,conversations:[]})
 })
 
 test('Router can record delivery from a later authenticated message bound to the reviewed completion',async t=>{
@@ -1645,7 +1648,7 @@ test('one self-check admits more than 24 candidates without reviewing work befor
  assert.ok(!later.selfCheck.taskIds.includes('extra-3'))
 })
 
-test('self-check queues one catch-up for a real completion that was not reported',async t=>{
+test('task reminder clock does not replay a previously consumed completion',async t=>{
  const f=await fixture(t,{channel:'im'});await f.plan()
  const {event}=await f.complete()
  const row=(await f.query('router.inbox',{conversationId:f.conversationId})).find(x=>x.taskEventId===event.id)
@@ -1655,14 +1658,13 @@ test('self-check queues one catch-up for a real completion that was not reported
  await f.command('router.self-check.tick',{now})
  await f.command('router.self-check.tick',{now:now+3600000})
  const retry=(await f.query('router.inbox',{conversationId:f.conversationId})).find(x=>x.eventId==='self-check-outcome:'+event.id)
- assert.equal(retry?.taskEventId,event.id)
- await f.command('router.settle',{conversationId:f.conversationId,generation:f.generation,operationId:'catch-up-outcome',eventIds:[retry.id]})
+ assert.equal(retry,undefined)
  await f.command('router.self-check.tick',{now:now+7200000})
  assert.ok(!(await f.query('router.inbox',{conversationId:f.conversationId})).some(x=>x.taskEventId===event.id))
  assert.equal((await f.query('task.get',{taskId:'a'})).completion.commandId,event.commandId)
 })
 
-test('self-check follows the exact reviewed completion and queues one missed original reply',async t=>{
+test('a missed result remains diagnosable without clock-driven redelivery',async t=>{
  const f=await fixture(t,{channel:'chat-room'});await f.plan()
  const {event}=await f.complete()
  const scope={conversationId:f.conversationId,generation:f.generation}
@@ -1679,8 +1681,7 @@ test('self-check follows the exact reviewed completion and queues one missed ori
  await f.command('router.self-check.tick',{now})
  await f.command('router.self-check.tick',{now:now+3600000})
  const retried=(await inbox()).filter(row=>row.taskEventId===event.id)
- assert.deepEqual(retried.map(row=>row.eventId),['self-check-outcome:'+event.id])
- await f.command('router.settle',{...scope,operationId:'settle-catch-up',eventIds:[retried[0].id]})
+ assert.deepEqual(retried,[])
  await f.command('router.self-check.tick',{now:now+7200000})
  assert.ok(!(await inbox()).some(row=>row.taskEventId===event.id))
  assert.deepEqual(await f.query('notification.list'),[])
@@ -1806,7 +1807,7 @@ test('self-check overlap returns receipt members and preserves Router control of
  await assert.rejects(submit(last,['c'],'past-end','evidence-page'),/ROUTER_SELF_CHECK_SCOPE/)
 })
 
-test('a registered Work wait remains a routine fact even without a Router follow-up row',async t=>{
+test('an old Work wait does not manufacture a Router reminder',async t=>{
  const f=await fixture(t,{channel:'im'}),scope={conversationId:f.conversationId,generation:f.generation}
  await f.plan({dependencies:[]})
  const claim=(await f.command('task.claim',{taskId:'a'})).result
@@ -1816,9 +1817,9 @@ test('a registered Work wait remains a routine fact even without a Router follow
  await f.command('task.drained',{binding:claim.binding})
  await f.command('router.self-check.tick',{now})
  assert.deepEqual((await f.command('router.self-check.tick',{now:now+3600000})).result.conversations,[])
- assert.deepEqual((await f.command('router.self-check.tick',{now:due})).result.conversations,[scope.conversationId])
+ assert.deepEqual((await f.command('router.self-check.tick',{now:due})).result.conversations,[])
  const [check]=(await f.query('router.inbox',scope)).filter(row=>row.kind==='router.self-check')
- assert.deepEqual(check.selfCheck.taskIds,['a'])
+ assert.equal(check,undefined)
 })
 
 test('routine clock selects due plans without importing an unplanned historical backlog',async t=>{
@@ -1829,7 +1830,7 @@ test('routine clock selects due plans without importing an unplanned historical 
    ...taskId===ids[213]?{deliveryAt:at(tick+1000)}:{}})),dependencies:[]})
  const follow=(taskId,fields)=>f.command('router.external-progress.follow-up',{...scope,taskId,taskVersion:[1,1,0],...fields})
  await follow(ids[214],{deliveryAt:at(tick-100),nextAt:at(tick+100000)})
- await follow(ids[212],{nextAt:at(tick-400)})
+ await follow(ids[212],{nextStep:{action:'Check known evidence',owner:'Router',expectedAt:at(tick-400),estimated:false}})
  await follow(ids[211],{deliveryAt:at(tick-1000)})
  await follow(ids[211],{deliveryAt:null})
  await f.complete(ids[0],{result:{action:'blocked',summary:'Historical candidate; no follow-up was registered'}})
@@ -1837,15 +1838,10 @@ test('routine clock selects due plans without importing an unplanned historical 
  await f.command('router.self-check.tick',{now:tick})
  const checks=(await f.query('router.inbox',scope)).filter(row=>row.kind==='router.self-check')
  const planned=checks.filter(row=>row.selfCheck.plannedAt)
- assert.deepEqual(planned.map(row=>row.selfCheck.taskIds[0]),ids.slice(-3).reverse())
- const urgent=(await f.query('router.self-check.tasks',{...scope,eventId:planned[0].id})).tasks[0]
- assert.equal(urgent.deliveryAt,at(tick-100))
- assert.equal(urgent.reassessAt,at(tick+100000))
- const deliveryOnly=(await f.query('router.self-check.tasks',{...scope,eventId:planned[1].id})).tasks[0]
- assert.equal(deliveryOnly.deliveryAt,at(tick+1000))
- assert.equal(deliveryOnly.nextStep,undefined,'a delivery reminder does not invent a next-step plan')
- assert.equal(checks.length,planned.length,'unplanned tasks do not create a routine fallback event')
- assert.deepEqual((await f.command('router.self-check.tick',{now:tick+3600000})).result.conversations,[scope.conversationId])
+ assert.deepEqual(planned.map(row=>row.selfCheck.taskIds[0]),[ids[212]])
+ assert.equal(planned[0].selfCheck.taskReminder.expectedAt,at(tick-400))
+ assert.equal(checks.length,1)
+ assert.deepEqual((await f.command('router.self-check.tick',{now:tick+3600000})).result.conversations,[])
  assert.ok((await f.query('router.inbox',scope)).filter(row=>row.kind==='router.self-check')
    .every(row=>!row.selfCheck.taskIds.includes(ids[0])))
  const historical=await f.query('router.historical-review.check',{taskIds:[ids[0]]})
@@ -1861,7 +1857,8 @@ for(const knownFirst of [true,false])test('known check and fresh investigation s
  await f.complete('a',{result:{action:'blocked',summary:'The original candidate is waiting for verification'}})
  const now=Date.now(),at=ms=>new Date(ms).toISOString()
  const invoke=(action,fields)=>f.command('router.external-progress.'+action,{...scope,...fields})
- await invoke('follow-up',{taskId:'a',taskVersion:[1,1,0],nextAt:at(now),deliveryAt:at(now+7200000)})
+ await invoke('follow-up',{taskId:'a',taskVersion:[1,1,0],nextAt:at(now),deliveryAt:at(now+7200000),
+  nextStep:{action:'Search for the current candidate',owner:'Router',expectedAt:at(now),estimated:false}})
  const {watch}=(await invoke('put',{taskId:'a',key:'old',taskVersion:[1,1,0],reader:'fixture-reader',target:'old-candidate',
   waitingFor:'Find an acceptable candidate',nextAt:at(now),expectedRevision:0})).result
  const [flight]=(await invoke('claim',{watchIds:[watch.id],now:at(now),nextAt:at(now+7200000),retryAt:at(now+1000),notifyFailureAfter:2})).result.flights
@@ -2015,7 +2012,8 @@ test('legacy consumed reassessment is available to historical review without rep
  await f.plan({dependencies:[]})
  await f.complete('a',{result:{action:'blocked',summary:'The original task needs another check'}})
  const now=Date.now(),nextAt=new Date(now).toISOString()
- await f.command('router.external-progress.follow-up',{...scope,taskId:'a',taskVersion:[1,1,0],nextAt})
+ await f.command('router.external-progress.follow-up',{...scope,taskId:'a',taskVersion:[1,1,0],nextAt,
+  nextStep:{action:'Read evidence only',owner:'Router',expectedAt:nextAt,estimated:false}})
  await f.command('router.self-check.tick',{now})
  await f.command('router.self-check.tick',{now:now+3600000})
  const check=(await f.query('router.inbox',scope)).find(row=>row.kind==='router.self-check')

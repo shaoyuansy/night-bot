@@ -34,18 +34,23 @@ async function fixture(t){
  return {command,query,scope,task,tick,page,settle,reopen,dbPath}
 }
 
-test('unplanned tasks stay unchanged until Router registers a real follow-up',async t=>{
- const f=await fixture(t),now=Date.now(),hour=3600000
- await f.task('missing')
- await f.tick(now)
+test('missing concrete next step, owner or time cannot wake Router',async t=>{
+ const f=await fixture(t),hour=3600000,now=Math.floor(Date.now()/60000)*60000
+ const at=new Date(now).toISOString()
+ for(const id of ['never','only-date','unknown-owner','paused','closed','delivered'])await f.task(id)
+ const follow=(id,extra)=>f.command('router.external-progress.follow-up',{...f.scope,taskId:id,taskVersion:[1,1,0],...extra})
+ await follow('only-date',{nextAt:at,deliveryAt:at})
+ await follow('unknown-owner',{nextStep:{action:'Check evidence',owner:'待定',expectedAt:at,estimated:true}})
+ for(const id of ['paused','closed','delivered'])await follow(id,{nextStep:{action:'Review acceptance',owner:'Router',expectedAt:at,estimated:false}})
+ await f.command('task.control',{taskId:'paused',control:'paused',expectedControlRevision:1})
+ await f.command('task.control',{taskId:'closed',control:'cancelled',reason:'Closed fixture',expectedControlRevision:1})
+ const db=new DatabaseSync(f.dbPath)
+ try{
+  db.prepare("UPDATE dynamic_tasks SET body=json_set(body,'$.status','completed','$.completion.goalDeliveredAt',?) WHERE id='delivered'").run(at)
+ }finally{db.close()}
+ assert.equal(await f.tick(now),undefined)
  assert.equal(await f.tick(now+hour),undefined)
- assert.equal((await f.query('task.get',{taskId:'missing'})).status,'active')
- await f.command('router.external-progress.follow-up',{...f.scope,taskId:'missing',taskVersion:[1,1,0],
-  nextAt:new Date(now+2*hour).toISOString()})
- const planned=await f.tick(now+2*hour)
- assert.deepEqual((await f.page(planned)).tasks.map(row=>row.taskId),['missing'])
- await f.settle(planned)
- assert.equal(await f.tick(now+3*hour),undefined)
+ assert.equal((await f.query('task.get',{taskId:'never'})).status,'active')
 })
 
 test('a planned next step waits for its date and can be rescheduled or brought forward by new information',async t=>{
@@ -63,86 +68,58 @@ test('a planned next step waits for its date and can be rescheduled or brought f
  assert.equal(await f.tick(now+4*hour),undefined,'an invalidated plan is not a new routine to-do')
 })
 
-test('follow-up wakes at its recorded time across restart; unchanged external waits do not recur without a new plan',async t=>{
- const f=await fixture(t),now=Date.now(),hour=3600000,due=new Date(now+2*hour).toISOString()
- for(const [id,kind] of [['reply','reply'],['external','external-progress']]){
-  await f.task(id)
-  await f.command('router.external-progress.follow-up',{...f.scope,taskId:id,taskVersion:[1,1,0],
-   nextStep:{action:'Check the acceptance record',owner:'Router',expectedAt:due,estimated:true,waitKind:kind,waitingFor:'Acceptance record'}})
- }
- await f.tick(now)
- const slot=Date.parse(due)
- assert.equal(await f.query('router.self-check.next-due',{now}),slot)
- assert.equal(await f.tick(now+hour),undefined)
+test('minute tick does not wake early; durable per-plan receipt suppresses overlap/restart, and changing owner and action gives a new reminder',async t=>{
+ const f=await fixture(t),slot=(Math.floor(Date.now()/60000)+2)*60000,due=new Date(slot).toISOString()
+ await f.task('reply')
+ const plan=(action,owner,expectedAt)=>f.command('router.external-progress.follow-up',{...f.scope,
+   taskId:'reply',taskVersion:[1,1,0],nextStep:{action,owner,expectedAt,estimated:false,waitKind:'reply'}})
+ await plan('Check acceptance','Li',due)
+ assert.equal(await f.tick(slot-1),undefined)
+ const ticks=await Promise.all([f.command('router.self-check.tick',{now:slot}),f.command('router.self-check.tick',{now:slot})])
+ assert.equal(ticks.filter(turn=>turn.result.conversations.length===1).length,1)
+ const [event]=(await f.query('router.inbox',f.scope)).filter(row=>row.selfCheck?.taskReminder)
+ assert.deepEqual(event.selfCheck.taskReminder,{title:'Synthetic task',action:'Check acceptance',owner:'Li',
+  expectedAt:due,version:[1,1,0],original:{sourceId:'source',messageVersion:1,actorId:'alice'}})
  await f.reopen()
- assert.equal(await f.query('router.self-check.next-due',{now:slot-1}),slot)
- assert.deepEqual((await f.command('router.self-check.due',{now:slot-1})).result.conversations,[])
- assert.deepEqual((await f.command('router.self-check.due',{now:slot})).result.conversations,[f.scope.conversationId])
- const round=await f.tick(slot)
- const tasks=(await f.page(round)).tasks
- assert.deepEqual(tasks.map(row=>row.taskId).sort(),['external','reply'])
- assert.equal(tasks.find(row=>row.taskId==='external').reassessAt,due)
- assert.deepEqual((await f.command('router.self-check.due',{now:slot+1})).result.conversations,[])
- assert.equal((await f.query('task.get',{taskId:'reply'})).status,'active','Host supplies the trigger, Router decides closure')
- await f.command('router.task-close',{...f.scope,taskId:'reply',eventId:round.id,operationId:'expired-reply',
-  taskVersion:[1,1,0],reason:'到约定复核时间仍没有收到验收记录。'})
- await f.settle(round)
- assert.equal(await f.tick(now+3*hour),undefined)
- assert.equal(await f.query('router.self-check.next-due',{now:now+3*hour}),null)
- assert.equal((await f.query('task.get',{taskId:'reply'})).status,'closed')
- assert.equal((await f.query('task.get',{taskId:'external'})).status,'active')
+ assert.deepEqual((await f.command('router.self-check.tick',{now:slot+60000})).result.conversations,[])
+ assert.equal((await f.query('task.get',{taskId:'reply'})).status,'active')
+ await plan('Check acceptance','Zhang',due)
+ const second=await f.tick(slot+120000)
+ assert.equal(second.selfCheck.taskReminder.owner,'Zhang')
+ const [obsolete]=await f.query('router.batch-events',{...f.scope,eventIds:[event.id]})
+ assert.equal(obsolete.selfCheck.taskReminderStale,true)
+ await f.settle(event);await f.settle(second)
+ await plan('Check correction','Zhang',due)
+ const third=await f.tick(slot+180000)
+ assert.equal(third.selfCheck.taskReminder.action,'Check correction')
+ await f.settle(third)
+ await plan('Check acceptance','Li',due)
+ assert.equal(await f.tick(slot+240000),undefined,'returning to identical already delivered reminder does not wake again')
+ assert.equal(await f.tick(slot+3600000),undefined)
 })
 
-test('an external probe has its own wake before task reassessment without authorizing early continuation',async t=>{
- const f=await fixture(t),now=Date.now(),hour=3600000,taskId='independent-watch'
- const probeAt=now+60_000,reviewAt=now+2*hour,stepAt=now+3*hour,iso=time=>new Date(time).toISOString()
+test('external progress receipt and calendar deadlines do not start an early patrol',async t=>{
+ const f=await fixture(t),now=Math.floor(Date.now()/60000)*60000,taskId='independent-watch'
+ const probeAt=now+60_000,reviewAt=now+120_000,stepAt=now+180_000,iso=time=>new Date(time).toISOString()
  await f.task(taskId)
- await f.command('router.external-progress.follow-up',{...f.scope,taskId,taskVersion:[1,1,0],nextAt:iso(reviewAt),
+ await f.command('router.external-progress.follow-up',{...f.scope,taskId,taskVersion:[1,1,0],deliveryAt:iso(probeAt),nextAt:iso(reviewAt),
   nextStep:{action:'Check the release report',owner:'Router',expectedAt:iso(stepAt),estimated:true,waitKind:'external-progress'}})
  await f.command('router.external-progress.put',{...f.scope,taskId,key:'report',reader:'fixture',target:'release report',
   waitingFor:'Published report',nextAt:iso(probeAt),taskVersion:[1,1,0],expectedRevision:0})
- assert.equal(await f.query('router.self-check.next-due',{now}),probeAt)
- await f.reopen()
- assert.deepEqual((await f.command('router.self-check.due',{now:probeAt-1})).result.conversations,[])
- assert.deepEqual((await f.command('router.self-check.due',{now:probeAt})).result.conversations,[f.scope.conversationId])
- const probe=(await f.query('router.inbox',f.scope)).find(row=>row.selfCheck?.watchOnly)
- assert.deepEqual((await f.page(probe)).tasks,[])
- assert.equal((await f.query('router.external-progress.due',{...f.scope,now:iso(probeAt)})).watches[0].current,true)
- assert.equal(await f.query('router.self-check.next-due',{now:probeAt+1}),reviewAt)
- await f.settle(probe)
- assert.deepEqual((await f.command('router.self-check.due',{now:probeAt+1})).result.conversations,[])
- assert.deepEqual((await f.command('router.self-check.due',{now:reviewAt})).result.conversations,[f.scope.conversationId])
- const review=(await f.query('router.inbox',f.scope)).find(row=>row.selfCheck?.plannedAt===iso(reviewAt))
- assert.deepEqual((await f.page(review)).tasks.map(row=>[row.taskId,row.reassessAt,row.nextStep.expectedAt]),[[taskId,iso(reviewAt),iso(stepAt)]])
- await f.settle(review)
- assert.equal(await f.query('router.self-check.next-due',{now:reviewAt+1}),stepAt)
-})
-
-test('a consumed deadline with no verified review can fall back once it needs attention',async t=>{
- const f=await fixture(t),now=Date.now(),hour=3600000,taskId='missed-review',slot=now+30_000
- await f.task(taskId)
- await f.command('router.external-progress.follow-up',{...f.scope,taskId,taskVersion:[1,1,0],
-  nextStep:{action:'Verify the audit output',owner:'Router',expectedAt:new Date(slot).toISOString(),estimated:true}})
- await f.tick(now)
- await f.command('router.self-check.due',{now:slot})
- const event=(await f.query('router.inbox',f.scope)).find(row=>row.selfCheck?.plannedAt)
- await f.settle(event)
- assert.equal(await f.query('router.self-check.next-due',{now:slot+1}),null,'the precise timer cannot spin on a dispatched key')
- const fallback=await f.tick(now+hour)
- assert.deepEqual((await f.page(fallback)).tasks.map(row=>row.taskId),[taskId])
- await f.settle(fallback)
- assert.equal(await f.tick(now+2*hour),undefined)
+ assert.equal(await f.tick(probeAt),undefined)
+ assert.equal((await f.query('router.external-progress.due',{...f.scope,now:iso(probeAt)})).watches[0].current,true,'Router can still query the external watch independently')
+ assert.equal(await f.tick(reviewAt),undefined)
+ assert.equal((await f.tick(stepAt)).selfCheck.taskReminder.expectedAt,iso(stepAt))
 })
 
 test('a held planned deadline stays on its original review event until explicitly released',async t=>{
- const f=await fixture(t),now=Date.now(),hour=3600000,taskId='held-review',slot=now+30_000
+ const f=await fixture(t),now=Date.now(),hour=3600000,taskId='held-review',slot=now+60_000
  const {GLOBAL_ROUTER_SESSION:sessionId}=await import('../src/channels/router-identity.js')
  await f.task(taskId)
  await f.command('router.external-progress.follow-up',{...f.scope,taskId,taskVersion:[1,1,0],
   nextStep:{action:'Review the given result',owner:'Router',expectedAt:new Date(slot).toISOString(),estimated:true}})
  await f.tick(now)
- await f.command('router.self-check.due',{now:slot})
- const event=(await f.query('router.inbox',f.scope)).find(row=>row.selfCheck?.plannedAt)
+ const event=await f.tick(slot)
  await f.command('router.shared.adopt',{...f.scope,sessionId,expectedId:'router',expectedGeneration:f.scope.generation,eventIds:[]})
  const attempt={...f.scope,sessionId,eventIds:[event.id]}
  await f.command('router.shared.hold',{...attempt,packetId:'admitted-before-crash'})
@@ -186,51 +163,37 @@ test('changing a reply plan invalidates an older expiry review, even if the task
  assert.equal(closed.result.task.status,'closed')
 })
 
-test('a delivery deadline brings a task into review before a later next step',async t=>{
- const f=await fixture(t),now=Date.now(),hour=3600000,deliveryAt=new Date(now+2*hour).toISOString()
- await f.task('urgent')
- await f.command('router.external-progress.follow-up',{...f.scope,taskId:'urgent',taskVersion:[1,1,0],deliveryAt,
-  nextStep:{action:'Check acceptance',owner:'Router',expectedAt:new Date(now+4*hour).toISOString(),estimated:true}})
- await f.tick(now)
- for(const at of [now+hour,now+2*hour]){
-  const round=await f.tick(at)
-  assert.deepEqual((await f.page(round)).tasks.map(row=>[row.taskId,row.deliveryAt]),[['urgent',deliveryAt]])
-  await f.settle(round)
- }
- assert.equal(await f.tick(now+3*hour),undefined,'unchanged overdue work is not presented each hour')
- const next=await f.tick(now+4*hour)
- assert.deepEqual(next.selfCheck.taskIds,['urgent'],'the next step has an independent deadline')
-})
-
-test('a timed-out delegated review remains eligible, unlike a successful or inline review',async t=>{
- const f=await fixture(t),now=Date.now(),hour=3600000
- for(const id of ['inline','success','timeout']){
-  await f.task(id)
-  await f.command('router.external-progress.follow-up',{...f.scope,taskId:id,taskVersion:[1,1,0],nextAt:new Date(now+hour).toISOString()})
- }
- await f.tick(now)
- const round=await f.tick(now+hour)
- await f.page(round)
- const submit=async id=>(await f.command('router.lookup.submit',{...f.scope,selfCheckEventId:round.id,taskIds:[id],operationId:'review-'+id})).result.lookup.id
- const timeout=await submit('timeout'),success=await submit('success')
- await f.settle(round)
- const receipt=async (lookupId,status,rest={})=>(await f.command('router.lookup.complete',{conversationId:f.scope.conversationId,
-  lookupId,status,selfCheckBatchMs:0,...rest})).result.event
- await f.settle(await receipt(timeout,'timed-out'))
- const current=await f.query('task.get',{taskId:'success'})
- const snapshot=Object.fromEntries(['taskId','requirementRevision','controlRevision','status','runSequence','leaseEpoch','contextRevision']
-  .map(field=>[field,current[field]??0]))
- const done=await receipt(success,'completed',{summary:'Checked the current record.',limitations:[],snapshots:[snapshot]})
- assert.equal(done.lookupResult.state,'completed')
- await f.settle(done)
- const next=await f.tick(now+2*hour)
- assert.deepEqual((await f.page(next)).tasks.map(row=>row.taskId),['timeout'])
+test('migration consumes the previous clock and old automatic inbox events only',async t=>{
+ const f=await fixture(t),minute=60000,now=Math.floor(Date.now()/minute)*minute
+ const db=new DatabaseSync(f.dbPath)
+ const rows=[
+  {kind:'router.self-check',eventId:'old-hourly',selfCheck:{taskIds:[],activitySince:new Date(now-minute).toISOString()},sharedHold:{code:'legacy'}},
+  {kind:'router.self-check',eventId:'old-probe',selfCheck:{taskIds:[],watchOnly:true}},
+  {kind:'router.self-check.completed',eventId:'old-receipt',selfCheck:{taskIds:[]}},
+  {kind:'task.completed',eventId:'self-check-outcome:retry',taskId:'old-task',trackOutcome:true},
+  {kind:'router.self-check',eventId:'operator-manual',selfCheck:{taskIds:[],historicalReview:{digest:'manual'}}},
+  {kind:'router.external-progress.completed',eventId:'explicit-external-receipt'},
+  {kind:'router.schedule',eventId:'scheduled-by-user',schedule:{scheduleId:'daily'}},
+  {kind:'source.message',eventId:'ordinary-message',sourceId:'source',messageVersion:1}
+ ]
+ try{
+  const put=db.prepare('INSERT INTO dynamic_router_inbox(id,body) VALUES (?,?)')
+  for(const row of rows)put.run(row.eventId,JSON.stringify({id:row.eventId,conversationId:f.scope.conversationId,state:'pending',createdAt:new Date(now).toISOString(),...row}))
+  db.prepare('INSERT INTO dynamic_router_upgrade_audit(id,body) VALUES (?,?)').run('router-self-check-clock-v1',JSON.stringify({id:'router-self-check-clock-v1',nextAt:now+3600000,intervalMs:3600000}))
+ }finally{db.close()}
+ await f.reopen()
+ const {result}=await f.command('router.self-check.tick',{now})
+ assert.deepEqual(result,{nextAt:now+minute,conversations:[]})
+ const pending=await f.query('router.inbox',f.scope)
+ assert.deepEqual(pending.map(row=>row.eventId).sort(),rows.slice(3).map(row=>row.eventId).sort())
+ const retired=await f.query('router.batch-events',{...f.scope,eventIds:rows.slice(0,3).map(row=>row.eventId)})
+ for(const event of retired){assert.equal(event.state,'consumed');assert.equal(event.retiredBy,'router-task-reminder-cutover-v1')}
 })
 
 test('Router closure is explicit, scoped and versioned; legacy cancellation stays readable without rewriting the record',async t=>{
  const f=await fixture(t),now=Date.now(),hour=3600000
  await f.task('close')
- await f.command('router.external-progress.follow-up',{...f.scope,taskId:'close',taskVersion:[1,1,0],nextAt:new Date(now+hour).toISOString()})
+ await f.command('router.external-progress.follow-up',{...f.scope,taskId:'close',taskVersion:[1,1,0],nextStep:{action:'Verify no open work',owner:'Router',expectedAt:new Date(now+hour).toISOString(),estimated:true}})
  await f.task('old')
  await f.command('task.control',{taskId:'old',control:'cancelled',reason:'User cancelled',expectedControlRevision:1})
  const db=new DatabaseSync(f.dbPath)
@@ -262,7 +225,7 @@ test('Router closure is explicit, scoped and versioned; legacy cancellation stay
  finally{verify.close()}
 })
 
-test('hourly follow-up skips running tasks and leaves unclassified completions to historical review',async t=>{
+test('due-task reminders skip running tasks and leaves unclassified completions to historical review',async t=>{
  const f=await fixture(t),now=Date.now(),hour=3600000
  for(const id of ['running','idle','unresolved'])await f.task(id)
  const db=new DatabaseSync(f.dbPath)
@@ -271,7 +234,7 @@ test('hourly follow-up skips running tasks and leaves unclassified completions t
   db.prepare("UPDATE dynamic_tasks SET body=json_set(body,'$.status','completed','$.completion',json_object('commandId','result')) WHERE id='unresolved'").run()
  }finally{db.close()}
  for(const id of ['running','idle'])await f.command('router.external-progress.follow-up',{...f.scope,taskId:id,
-  taskVersion:[1,1,0],nextAt:new Date(now+hour).toISOString()})
+  taskVersion:[1,1,0],nextStep:{action:'Check acceptance',owner:'Router',expectedAt:new Date(now+hour).toISOString(),estimated:true}})
  await f.tick(now)
  const first=await f.tick(now+hour)
  assert.deepEqual((await f.page(first)).tasks.map(row=>row.taskId),['idle'])
@@ -364,7 +327,7 @@ test('Router closes an internal investigation with its actual result without clo
 })
 
 test('Router fills the person from existing task information and closes a case with no such basis',{timeout:40000},async t=>{
- const {residentRouterHost,channelMessage,requestEnvelope,requestTools}=await import('./fixtures/resident-router-host.js')
+ const {residentRouterHost,channelMessage,requestEnvelope,requestTools,eventually}=await import('./fixtures/resident-router-host.js')
  let stage=new Map(),identified,unidentified
  const h=await residentRouterHost(t,body=>{
   const packet=requestEnvelope(body,'Router 请求：')
@@ -378,15 +341,19 @@ test('Router fills the person from existing task information and closes a case w
   if(step===1){
    const {tasks}=JSON.parse(body.messages.at(-1).content)
    if(!tasks.length)return settle()
-   ;[identified,unidentified]=['identified','unidentified'].map(id=>tasks.find(item=>item.taskId===id))
+   const current=tasks[0]
+   if(current.taskId==='unidentified'){
+    unidentified=current
+    return {tool:'resident_task_close',args:{eventId:row.id,taskId:unidentified.taskId,
+     taskVersion:[unidentified.requirementRevision,unidentified.controlRevision,unidentified.contextRevision],
+     reason:'当前任务记录没有可以确认的执行人，也没有能由现有角色继续的动作。'}}
+   }
+   identified=current
    assert.match(identified.title,/Li Chen/)
    return {tool:'resident_progress_follow_up',args:{operationId:'plan-identified',taskId:identified.taskId,
     taskVersion:[identified.requirementRevision,identified.controlRevision,identified.contextRevision],
     nextStep:{action:'Check the existing acceptance evidence',owner:'Li Chen',expectedAt:reviewAt,estimated:true}}}
   }
-  if(step===2&&unidentified)return {tool:'resident_task_close',args:{eventId:row.id,taskId:unidentified.taskId,
-   taskVersion:[unidentified.requirementRevision,unidentified.controlRevision,unidentified.contextRevision],
-   reason:'当前任务记录没有可以确认的执行人，也没有能由现有角色继续的动作。'}}
   return step<=3?settle():{text:'Done'}
  },{config:{globalRouter:true},strictModelDecisions:true})
  const message=channelMessage('seed',{text:'已登记的验收人 Li Chen，可据原任务信息安排后续。'})
@@ -400,14 +367,21 @@ test('Router fills the person from existing task information and closes a case w
  const reviewAt=new Date(nextAt+interval).toISOString()
  for(const [taskId,title] of [['identified','Acceptance by Li Chen'],['unidentified','Undocumented legacy target']]){
   await cmd(taskId,'task.create',{taskId,title,request:title,groupId:conversationId,conversationId,sourceRefs:[source.sourceId],ownerActorId:source.actorId})
-  // Hold the synthetic worker so platform-specific workspace setup cannot race this review.
-  await cmd('pause-'+taskId,'task.control',{taskId,control:'paused',expectedControlRevision:1})
   const task=await h.query('task.get',{taskId})
   assert.equal(task.drained,true)
   await cmd('due-'+taskId,'router.external-progress.follow-up',{
-   conversationId,taskId,taskVersion:[task.requirementRevision,task.controlRevision,task.contextRevision??0],nextAt:new Date(nextAt).toISOString()})
+   conversationId,taskId,taskVersion:[task.requirementRevision,task.controlRevision,task.contextRevision??0],
+   nextStep:{action:'Review whether an acceptance owner exists',owner:'Router',expectedAt:new Date(nextAt+(taskId==='identified'?0:60000)).toISOString(),estimated:false}})
  }
+ // These are existing idle tasks, not new Work for the scheduler to claim.
+ const db=new DatabaseSync(join(h.host.ctx.runtimePaths.state,'tasks.sqlite'))
+ try{db.prepare("DELETE FROM dynamic_wakes WHERE json_extract(body,'$.taskId') IN ('identified','unidentified')").run()}
+ finally{db.close()}
  await h.service.routerSelfCheck(nextAt)
+ await eventually(()=>identified,'first task reminder is handled')
+ await h.service.whenIdle()
+ await h.service.routerSelfCheck(nextAt+60_000)
+ await eventually(()=>unidentified,'second task reminder is handled')
  await h.service.whenIdle()
  assert.ok(identified&&unidentified)
  const next=await h.query('router.external-progress.timing',{conversationId,taskId:'identified'})

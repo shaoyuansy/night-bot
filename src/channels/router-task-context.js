@@ -20,7 +20,7 @@ export const suppressChannelOutcome=task=>!!task.webTaskOutcome
  ||Number.isInteger(task.webTaskOutcome.leaseEpoch)&&task.webTaskOutcome.leaseEpoch===task.leaseEpoch)
  ||task.supplements?.some(row=>row.suppressChannelOutcome===true
  &&row.contextRevision===task.contextRevision&&row.requirementRevision===task.requirementRevision)===true
-export const outcomeOriginId=task=>task?.metadata?.authorizationSourceId??task?.sourceRefs?.[0]
+export const outcomeOriginId=task=>task?.metadata?.authorizationSourceId??task?.metadata?.work?.sourceId??task?.sourceRefs?.[0]
 export const isOutcomeChannelSource=(source,conversationId)=>source?.groupId===conversationId&&['im','chat','chat-room'].includes(source.channel)&&source.routed===true
 export function currentOutcomeBinding(task,event,conversationId,scope=task?.groupId){
  if(!isTaskOutcome(event)||!task||event.taskId!==task.taskId||scope!==conversationId||task.archivedAt||task.archiveRestoreHold||task.archiveRestore?.reviewRequired

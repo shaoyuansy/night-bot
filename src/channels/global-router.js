@@ -460,6 +460,11 @@ export function openGlobalRouterLifecycle({ctx,store,root,models,setupBusiness,o
       const eligible=[]
       for(const event of events){
         if(await settleFinishedDependency(row,event)){handledAdmitted=true;continue}
+        if(event.selfCheck?.taskReminderStale&&!packetOf.has(event.id)){
+          await command('router.settle',{conversationId:row.id,generation:row.generation,
+            eventIds:[event.id],operationId:'settle-stale-task-reminder:'+event.id})
+          handledAdmitted=true;continue
+        }
         if(event.dependencyReviewState!=='waiting')eligible.push(event)
       }
       const admitted=eligible.filter(event=>packetOf.has(event.id)&&!event.reviewedPacketIds?.includes(packetOf.get(event.id)))

@@ -22,7 +22,7 @@ test('homepage is accessible, responsive and links to the real quick start', asy
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('Night Bot')
   await expect(page.getByRole('heading', { name: /复盘任务，.*完成自进化。/ })).toBeVisible()
   await expect(page.getByText('示例', { exact: true })).toBeVisible()
-  await expect(page.getByRole('region', { name: /复盘任务，.*完成自进化。/ })).toContainText('每小时自检')
+  await expect(page.getByRole('region', { name: /复盘任务，.*完成自进化。/ })).toContainText('到期后，Bot 会提醒 Router 跟进')
   await expect(page.getByRole('heading', { name: '搭建自己的 Night Bot' })).toBeVisible()
   await expect(page.getByRole('region', { name: '为什么用 Night Bot？' }).locator('dt')).toHaveCount(3)
   const comparison = page.getByRole('table', { name: '和其他工具怎么选？' })

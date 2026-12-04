@@ -183,7 +183,8 @@ test('Router registers a generic reader, checks it in the background, and contin
   if(row.kind==='source.message'&&!source){
     source=row.source
     return call('resident_task_plan',{operationId:'prepare',sourceId:source.sourceId,messageVersion:source.version,dependencies:[],
-      tasks:tasks.map(taskId=>({taskId,title:taskId,objective:'Verify '+taskId,requirements:[],handoff:'Check only the authorized fixture.',deliveryAt:fixtureDelivery,followUpAt:fixtureReview}))})
+      tasks:tasks.map(taskId=>({taskId,title:taskId,objective:'Verify '+taskId,requirements:[],handoff:'Check only the authorized fixture.',deliveryAt:fixtureDelivery,followUpAt:fixtureReview,
+        ...taskId===tasks[0]?{nextStep:{action:'Check agreed external candidate',owner:'Router',expectedAt:new Date(Date.now()-1000).toISOString(),estimated:false}}:{}}))})
   }
   if(row.kind==='source.message'&&row.source.messageId==='another-user-message'){
     if(last==='resident_router_reply')return settle()
@@ -398,7 +399,7 @@ for(const recurring of [false,true])test(recurring?'Router checks real external 
   await h.service.routerSelfCheck(due)
   await h.service.whenIdle()
  }
- assert.equal(closedRounds,0,'settled delivery did not wake Router on later hourly rounds')
+ assert.equal(closedRounds,0,'settled delivery did not wake Router on later minute ticks')
  assert.ok((await h.query('task.get',{taskId:parent})).completion.goalDeliveredAt)
  assert.equal(h.sent.filter(message=>message.text===reply).length,1)
 })

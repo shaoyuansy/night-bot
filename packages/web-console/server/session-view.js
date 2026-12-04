@@ -676,7 +676,8 @@ async function projectEntries(snapshot, identity, secrets, calls = new Map(), re
             && isDeepStrictEqual(source.eventIds,input.events.map(event=>event.id))) {
             for (const [n,event] of input.events.entries()) {
               const label={
-                'router.self-check':'定时自检','router.self-check.completed':'自检结果已返回',
+                'router.self-check':event.selfCheck?.taskReminder?'任务到期提醒':event.selfCheck?.historicalReview?'历史任务复核':'定时自检',
+                'router.self-check.completed':event.selfCheck?.taskReminderReview?'到期核查结果已返回':'自检结果已返回',
                 'task.peer.request':'执行会话请求协作成员','router.follow-up':'定时跟进','task.inspection':'Host 任务巡检',
               }[event.kind]
               if(typeof label==='string')add(entry,'router-trigger-'+index+'-'+n,'user',label,{kind:'router-trigger'},message)

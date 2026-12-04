@@ -51,7 +51,7 @@ import {collectRouterDay} from '../../src/work-log/router-evidence.js'
 import {curateDailyKnowledge} from '../../src/work-log/knowledge-curation.js'
 import {workLogSecrets} from '../../src/work-log/redaction.js'
 import {taskDayEvents} from '../../src/work-log/task-evidence.js'
-import {ROUTER_SELF_CHECK_INTERVAL,selfCheckTaskScope} from '../../src/channels/router-self-check.js'
+import {ROUTER_TASK_REMINDER_INTERVAL,selfCheckTaskScope} from '../../src/channels/router-self-check.js'
 import {GLOBAL_ROUTER_SCOPE,GLOBAL_ROUTER_SESSION,openGlobalRouterLifecycle} from '../../src/channels/global-router.js'
 import {openRouterLifecycle} from '../../src/channels/router-lifecycle.js'
 import {registerResidentRouterTools,residentOperationId} from '../../src/channels/resident-router-business.js'
@@ -221,11 +221,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
   const reflection=ctx.get?.('reflection')
   let dailyMaintenanceFlight,dailyTasksReviewFlight,dailyKnowledgeFlight
   const dailyKnowledgeShutdown=new AbortController()
-  let nextSelfCheckAt=0,selfCheckFlight,plannedSelfCheckFlight,plannedSelfCheckTimer,plannedSelfCheckDirty=false
-  const plannedSelfCheckChanges=new Set(['router.plan','router.settle','router.task-action','router.task-close','router.task-delivered',
-    'router.schedule.continue','router.self-check.continue','router.external-progress.follow-up','router.external-progress.put',
-    'router.external-progress.remove','router.external-progress.claim','router.external-progress.finish','task.control','task.reopen',
-    'task.revise','task.supplement','task.claim','task.wait','task.complete','task.drained'])
+  let nextSelfCheckAt=0,selfCheckFlight,taskReminderTimer
   const stopReflection=config.globalRouter===true?undefined:reflection?.attachStore(store,{ownerActorId:config.ownerActorId,responsibilityFor,onReview:archives?(taskId,report)=>archives.recordReview(taskId,report):undefined,model:{provider:config.provider,model:config.model,...config.reasoningEffort?{reasoningEffort:config.reasoningEffort}:{}}})
 
   if (residentStore.retireIndependentCoordination)
@@ -315,8 +311,6 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
       receipt={...receipt,result:{...receipt.result,...(receipt.result?.task?{task:await query('task.get',{taskId:receipt.result.task.taskId})}:{}),
         ...(receipt.result?.tasks?{tasks:await Promise.all(receipt.result.tasks.map(task=>query('task.get',{taskId:task.taskId})))}:{})}}
     }
-    if(!receipt.replayed&&plannedSelfCheckChanges.has(kind)
-      &&(kind!=='router.settle'||settledEvents.some(event=>event.kind==='router.self-check'||event.kind==='router.self-check.completed')))refreshPlannedSelfCheck()
     if(kind==='router.plan'&&receipt.result?.peerWake&&!receipt.replayed)dispatchPeer(receipt.result.peerWake)
     if(kind==='router.settle'&&!receipt.replayed)for(const taskId of receipt.result?.peerDecisionTaskIds??[])
       void hostScheduler(()=>kickTask(taskId)).catch(()=>{})
@@ -1609,43 +1603,11 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
       return receipt
     })
   }
-  function refreshPlannedSelfCheck(){
-    if(closed||config.globalRouter!==true)return
-    plannedSelfCheckDirty=true
-    if(plannedSelfCheckFlight)return
-    clearTimeout(plannedSelfCheckTimer)
-    // Never wait for the timer query/admission on an ingress or Work response.
-    plannedSelfCheckFlight=Promise.resolve().then(()=>hostScheduler(async()=>{
-      while(!closed&&plannedSelfCheckDirty){
-        plannedSelfCheckDirty=false
-        const now=Date.now()
-        let nextAt=await query('router.self-check.next-due',{now})
-        if(closed)return
-        if(nextAt!==null&&nextAt<=now){
-          const {result}=await command('router.self-check.due',{now})
-          nextAt=result.nextAt
-          if(closed)return
-          for(const id of result.conversations)void kickGroup(id).catch(error=>recordRouterFailure(id,error))
-        }
-        if(!plannedSelfCheckDirty&&nextAt!==null)
-          plannedSelfCheckTimer=setTimeout(refreshPlannedSelfCheck,Math.min(2**31-1,Math.max(1,nextAt-Date.now()))).unref()
-      }
-    })).catch(error=>{
-      ctx.logger?.warn?.(error.code??'ROUTER_SELF_CHECK_TIMER_FAILED')
-      if(!closed)plannedSelfCheckTimer=setTimeout(refreshPlannedSelfCheck,5000).unref()
-    }).finally(()=>{
-      plannedSelfCheckFlight=undefined
-      if(plannedSelfCheckDirty)refreshPlannedSelfCheck()
-    })
-  }
   function routerSelfCheck(now=Date.now()){
     if(closed||config.globalRouter!==true||now<nextSelfCheckAt)return Promise.resolve()
     return selfCheckFlight??=(async()=>{
-      const prev=await query('router.self-check.clock')
-      if(closed)return
-      if(prev?.nextAt>now){nextSelfCheckAt=prev.nextAt;return}
-      const result=(await command('router.self-check.tick',{now},'router-self-check:'+String(prev?.nextAt??now))).result
-      nextSelfCheckAt=result.nextAt??now+ROUTER_SELF_CHECK_INTERVAL
+      const result=(await command('router.self-check.tick',{now})).result
+      nextSelfCheckAt=result.nextAt??now+ROUTER_TASK_REMINDER_INTERVAL
       for(const id of result.conversations)void kickGroup(id).catch(()=>{})
     })().finally(()=>{selfCheckFlight=undefined})
   }
@@ -2517,13 +2479,8 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
   }
   async function recover({waitForRouter=true,restoreIdleRouters=false}={}) {
     if (closed) return { failures: [] }
-    // Inspection must keep recording incidents while a previous recovery waits
-    // on a busy Router. Its cadence guard is claimed before the first await.
-    // Periodic Router wake and Host mismatch inspection are independent:
-    // a failed inspection must not suppress a due background wake.
-    const periodicWake=!restoreIdleRouters?routerSelfCheck().catch(error=>ctx.logger?.warn?.(error.code??'ROUTER_SELF_CHECK_FAILED')):undefined
+    // Technical recovery is independent of the task reminder clock.
     await inspectTasks()
-    if(periodicWake)await periodicWake
     if (recovering) return recovering
     if(config.globalRouter!==true)ctx.get?.('reflection')?.scan()
     return recovering = (async () => {
@@ -2585,11 +2542,16 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
           failures.delete(outbound.outboundId)
         }catch(error){failures.set(outbound.outboundId,{id:outbound.outboundId,code:error.code??error.message})}
       }
+      if(restoreIdleRouters&&config.globalRouter===true)await command('router.task-reminder.retire-patrol',{},'router-task-reminder-cutover-v1')
       await readonlyLookups.recover()
       for(const event of await query('router.schedule.origin.pending'))queueScheduleOrigin(event.id)
       await residentRouter.recover({wait:waitForRouter,restoreIdleRouters})
-      if(restoreIdleRouters)await routerSelfCheck()
-      refreshPlannedSelfCheck()
+      if(restoreIdleRouters&&config.globalRouter===true){
+        taskReminderTimer??=setInterval(()=>{
+          void routerSelfCheck().catch(error=>ctx.logger?.warn?.(error.code??'ROUTER_TASK_REMINDER_FAILED'))
+        },ROUTER_TASK_REMINDER_INTERVAL).unref()
+        void routerSelfCheck().catch(error=>ctx.logger?.warn?.(error.code??'ROUTER_TASK_REMINDER_FAILED'))
+      }
       await syncRouterFailures()
 
 
@@ -3187,7 +3149,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
     },
     close() {return closingService??=(async()=>{
       closed = true
-      clearTimeout(plannedSelfCheckTimer)
+      clearInterval(taskReminderTimer)
       const errors=[]
       const attempt=async action=>{try{await action()}catch(error){errors.push(error)}}
       await attempt(()=>stopReflection?.())
@@ -3196,7 +3158,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
       await attempt(()=>detachRouterSchedule?.())
       await attempt(()=>detachIngress?.())
       dailyKnowledgeShutdown.abort()
-      await attempt(()=>Promise.allSettled([dailyMaintenanceFlight,dailyTasksReviewFlight,dailyKnowledgeFlight,selfCheckFlight,plannedSelfCheckFlight].filter(Boolean)))
+      await attempt(()=>Promise.allSettled([dailyMaintenanceFlight,dailyTasksReviewFlight,dailyKnowledgeFlight,selfCheckFlight].filter(Boolean)))
       await attempt(()=>reflection?.whenIdle())
       materialShutdown.abort()
       await attempt(()=>Promise.allSettled(materialJobs.values()))

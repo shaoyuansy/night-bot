@@ -38,6 +38,100 @@ test('a self-check queue head never outranks normal work, even when much older',
  assert.equal(selectRouterConversation([oldCheck],now),'check')
 })
 
+function retireSyntheticWorkWake(h,taskId){
+ // These fixtures represent already idle Work, not a fresh task assignment.
+ const db=new DatabaseSync(join(h.host.ctx.runtimePaths.state,'tasks.sqlite'))
+ try{db.prepare("DELETE FROM dynamic_wakes WHERE json_extract(body,'$.taskId')=?").run(taskId)}finally{db.close()}
+}
+
+test('minute task reminder in the actual scheduler reaches one Router and yields to fresh user input',{timeout:nativeTestTimeout(45000)},async t=>{
+ const foreground=Promise.withResolvers(),release=Promise.withResolvers()
+ t.after(()=>release.resolve())
+ const seen=[]
+ const requests=[]
+ const h=await residentRouterHost(t,async body=>{
+  const input=requestEnvelope(body,'Router 请求：')
+  if(!input||lastCall(body)==='resident_router_settle')return {text:'Done'}
+  const e=input.events[0]
+  if(e.source?.messageId==='busy'){
+   foreground.resolve()
+   await release.promise
+  }
+  if(e.selfCheck?.taskReminder)requests.push(e.selfCheck.taskReminder)
+  seen.push(e.source?.messageId??e.kind)
+  return settle(input)
+ },{config:{globalRouter:true},strictModelDecisions:true})
+ const seed=channelMessage('reminder-source',{conversationId:'reminder-room'})
+ await h.receive(seed)
+ await h.service.whenIdle()
+ const scope=h.host.ctx.channels.identity(seed).sessionId
+ const source=(await h.query('source.list')).find(row=>row.messageId==='reminder-source')
+ await h.store.command({id:'reminder-work',kind:'task.create',args:{taskId:'reminder-work',groupId:scope,
+  conversationId:scope,ownerActorId:source.actorId,sourceRefs:[source.sourceId],request:'Check due acceptance'}})
+ retireSyntheticWorkWake(h,'reminder-work')
+ await h.service.routerSelfCheck(Date.now())
+ const {nextAt}=await h.query('router.self-check.clock')
+ await scheduleFixtureReview(h,['reminder-work'],nextAt)
+ await h.receive(channelMessage('busy',{conversationId:'busy-room'}))
+ await foreground.promise
+ await h.service.routerSelfCheck(nextAt-1)
+ assert.equal((await h.query('router.inbox',{conversationId:scope})).some(row=>row.selfCheck?.taskReminder),false)
+ await h.service.routerSelfCheck(nextAt)
+ await h.receive(channelMessage('correction',{conversationId:'reminder-room'}))
+ release.resolve()
+ await h.service.whenIdle()
+ assert.deepEqual(seen.slice(-3),['busy','correction','router.self-check'])
+ assert.equal(requests.length,1)
+ assert.equal(requests[0].expectedAt,new Date(nextAt).toISOString())
+ assert.deepEqual(requests[0].original,{sourceId:source.sourceId,messageVersion:source.version,actorId:source.actorId})
+ await h.service.routerSelfCheck(nextAt+60_000)
+ await h.service.whenIdle()
+ assert.equal(requests.length,1)
+ assert.equal(h.sent.length,0)
+})
+
+test('a due no-progress reply returns to initiator A after B supplements, not next-step owner C',{timeout:nativeTestTimeout(45000)},async t=>{
+ const reply='已核实，本次验收记录还没更新。我会再次核对。'
+ let seen
+ const h=await residentRouterHost(t,body=>{
+  const input=requestEnvelope(body,'Router 请求：')
+  if(!input||lastCall(body)==='resident_router_settle')return {text:'Done'}
+  const event=input.events[0],plan=event.selfCheck?.taskReminder
+  if(!plan||lastCall(body)==='resident_router_reply')return settle(input)
+  seen=plan
+  assert.match(requestText(body).join('\n'),/核实仍无进展时.*通知原发起人/)
+  return call('resident_router_reply',{operationId:'notify-initiator-only',replyPurpose:'task-update',replyToSource:true,
+    selfCheckEventId:event.id,sourceId:plan.original.sourceId,messageVersion:plan.original.messageVersion,
+    recipientActorIds:[plan.original.actorId],text:reply})
+ },{config:{globalRouter:true},strictModelDecisions:true,transportCapabilities:{quotedReplies:['chat-room']}})
+ const a=channelMessage('original-a',{senderId:'alice'}),b=channelMessage('supplement-b',{senderId:'bob'})
+ await h.receive(a);await h.service.whenIdle()
+ const conversationId=h.host.ctx.channels.identity(a).sessionId
+ const origin=(await h.query('source.list')).find(source=>source.messageId===a.messageId)
+ const taskId='initiator-identity'
+ const act=(id,kind,args)=>h.store.command({id,kind,args})
+ await act('assign-id','task.create',{taskId,request:'Verify acceptance record',conversationId,groupId:conversationId,
+  ownerActorId:origin.actorId,sourceRefs:[origin.sourceId],metadata:{authorizationSourceId:origin.sourceId}})
+ retireSyntheticWorkWake(h,taskId)
+ await h.receive(b);await h.service.whenIdle()
+ const support=(await h.query('source.list')).find(source=>source.messageId===b.messageId)
+ await act('supplement-id','task.supplement',{taskId,messageId:b.messageId,text:'Additional context',expectedRequirementRevision:1,
+  expectedControlRevision:1,sourceRefs:[origin.sourceId,support.sourceId]})
+ retireSyntheticWorkWake(h,taskId)
+ const task=await h.query('task.get',{taskId})
+ await h.service.routerSelfCheck(Date.now())
+ const {nextAt}=await h.query('router.self-check.clock')
+ await act('follow-up-id','router.external-progress.follow-up',{conversationId,taskId,
+  taskVersion:[task.requirementRevision,task.controlRevision,task.contextRevision],
+  nextStep:{action:'Verify the acceptance record',owner:'Carol',expectedAt:new Date(nextAt).toISOString(),estimated:false},
+  collaborators:[{name:'Bob',actorId:support.actorId,responsibility:'Supply latest acceptance record'}]})
+ await h.service.routerSelfCheck(nextAt);await h.service.whenIdle()
+ assert.deepEqual(seen?.original,{sourceId:origin.sourceId,messageVersion:1,actorId:origin.actorId})
+ assert.equal(seen.owner,'Carol')
+ assert.deepEqual(seen.collaborators,[{name:'Bob',actorId:support.actorId,responsibility:'Supply latest acceptance record'}])
+ assert.deepEqual(h.sent.map(row=>[row.text,row.replyToMessageId,row.replyToParticipantId]),[[reply,a.messageId,a.senderId]])
+})
+
 test('lookup replies rank with user messages and preserve the aged work turn',()=>{
  const stamp=ms=>new Date(ms).toISOString(),now=120000
  const lookup={id:'lookup',lookupAt:stamp(115000)},correction={id:'correction',userAt:stamp(114000)}
@@ -1554,7 +1648,7 @@ for(const shouldResume of [true,false])test('Host reports a standalone mismatch 
  assert.deepEqual(h.sent,[])
 })
 
-test('the hourly background clock stays silent when there are no tasks',{timeout:nativeTestTimeout(30000)},async t=>{
+test('the minute reminder clock stays silent when there are no tasks',{timeout:nativeTestTimeout(30000)},async t=>{
  let seen=0
  const h=await residentRouterHost(t,body=>{
    const router=requestEnvelope(body,'Router 请求：'),last=lastCall(body)
@@ -1573,7 +1667,7 @@ test('the hourly background clock stays silent when there are no tasks',{timeout
  assert.deepEqual(h.sent,[])
 })
 
-test('Host wakes Router on a stored follow-up without an hourly tick',{timeout:nativeTestTimeout(40000)},async t=>{
+test('Host wakes Router on a stored follow-up at the next minute tick',{timeout:nativeTestTimeout(40000)},async t=>{
  let expected,arrived,planned=false
  const h=await residentRouterHost(t,body=>{
   if(taskInput(body))return call('task_result',{decision:{action:'blocked',summary:'Waiting for the requested reply',evidence:[],limitations:[]}})
@@ -1593,9 +1687,13 @@ test('Host wakes Router on a stored follow-up without an hourly tick',{timeout:n
   return settle(input)
  },{config:{globalRouter:true}})
  await h.receive(channelMessage('timed-wake-request'))
- const wake=await eventually(()=>arrived,'durable follow-up scheduled without an hourly tick')
+ await h.service.whenIdle()
+ const {nextAt}=await h.query('router.self-check.clock')
+ await h.service.routerSelfCheck(Math.max(nextAt,Date.parse(expected)))
+ await h.service.whenIdle()
+ const wake=await eventually(()=>arrived,'due follow-up scheduled by the minute tick')
  assert.equal(wake.slot,expected)
- assert.ok(wake.at>=Date.parse(expected))
+ assert.ok(Date.parse(wake.slot)<=Math.max(nextAt,Date.parse(expected)))
  await h.service.whenIdle()
  assert.deepEqual(h.sent,[])
 })

@@ -1,8 +1,8 @@
 export const ROUTER_SELF_CHECK_TIMEOUT_MS=60*60*1000
-export const ROUTER_SELF_CHECK_INTERVAL=60*60*1000
+export const ROUTER_TASK_REMINDER_INTERVAL=60_000
 export const ROUTER_SELF_CHECK_BATCH_MS=30_000
 export const ROUTER_SELF_CHECK_PAGE_SIZE=200
-export const ROUTER_SELF_CHECK_CLOCK='router-self-check-clock-v1'
+export const ROUTER_SELF_CHECK_CLOCK='router-task-reminder-clock-v1'
 // A Host-only routing bucket, not a channel or a task's reply destination.
 export const STANDALONE_SELF_CHECK_SCOPE='night-bot-self-check-standalone'
 export const selfCheckTaskScope=task=>!task?undefined:task.groupId&&task.conversationId?task.groupId:
