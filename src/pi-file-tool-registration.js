@@ -6,6 +6,7 @@ import {symbols} from '@deepseek-ai/cordis'
 
 const registrations=new WeakMap()
 const fail=code=>Object.assign(new Error(code),{code})
+export const isSharedMemoryPath=path=>typeof path==='string'&&path.startsWith('memory/')
 const imageMetadata=block=>{const bytes=Buffer.from(block.data,'base64');return {mimeType:block.mimeType,bytes:bytes.byteLength,sha256:createHash('sha256').update(bytes).digest('hex')}}
 function metadata(value){
  if(Array.isArray(value))return value.map(metadata)
@@ -24,21 +25,21 @@ export async function preflightPiFileMutation(exec,definition){
  const port=definition&&registrations.get(definition)
  if(!port)return
  if(exec.agent!==port.actor||exec.name!==definition.name||port.registry.get(exec.name,exec.agent)!==definition)throw fail('PI_FILE_DEFINITION_REQUIRED')
- if(!['write','edit'].includes(exec.name))return
+ if(!['write','edit'].includes(exec.name)||port.memoryTool&&isSharedMemoryPath(exec.arguments.path))return
  await port.bundle.preflightMutation(port.native,exec.arguments,exec.signal,exec)
 }
 
 /** 仅精确注册且已排空的调用可以证明未开始文件写入。 */
 export function isPiFileMutationNotStarted(exec,definition){
  const port=definition&&registrations.get(definition)
- return !!port&&exec.agent===port.actor&&exec.name===definition.name&&port.registry.get(exec.name,exec.agent)===definition&&port.bundle.isMutationNotStarted(port.native,exec)
+ return !!port&&exec.agent===port.actor&&exec.name===definition.name&&port.registry.get(exec.name,exec.agent)===definition&&(port.memoryNotStarted.has(exec)||port.bundle.isMutationNotStarted(port.native,exec))
 }
 
 /** Register Pi implementations inside the existing business tool pipeline.
  * Factory-owned budgets and awaited scope close are mandatory integration
  * capabilities. Registration alone does not claim a complete Host migration.
  */
-export function registerPiFileTools({ctx,actor,sourceConfig,services,imageBudget,transportBudget,timeoutMs,onlyMissing=false,readOnly=false}={}){
+export function registerPiFileTools({ctx,actor,sourceConfig,services,imageBudget,transportBudget,timeoutMs,onlyMissing=false,readOnly=false,memoryTools=[]}={}){
  const original=value=>value?.[symbols.original]??value
  if(!ctx||scopeOf(ctx)!==actor||original(ctx.get('agents'))!==original(actor.ctx?.get('agents')))throw fail('PI_FILE_ACTOR_SCOPE_REQUIRED')
  if(typeof imageBudget?.accept!=='function'||typeof transportBudget?.accept!=='function')throw fail('PI_FILE_FACTORY_BUDGETS_REQUIRED')
@@ -54,7 +55,8 @@ export function registerPiFileTools({ctx,actor,sourceConfig,services,imageBudget
   // JSON schema representation is the enumerable JSON value; capture that
   // official schema once before the strict business registry admission.
   const parameters=JSON.parse(JSON.stringify(native.parameters))
-  const definition={name:native.name,description:native.description,parameters,
+  const memoryTool=memoryTools.find(tool=>tool.name===native.name),memoryNotStarted=new WeakSet()
+  const definition={name:native.name,description:native.description+(memoryTool?' '+memoryTool.description:''),parameters,
    ...timeoutMs===undefined?{}:{timeoutMs},
    isConcurrencySafe:()=>!['write','edit'].includes(native.name),
    prepareExecution:async(_args,exec)=>preflightPiFileMutation(exec,definition),
@@ -63,6 +65,12 @@ export function registerPiFileTools({ctx,actor,sourceConfig,services,imageBudget
    async execute(args,exec){
     const identity=registry.executionIdentity(exec)
     if(exec.agent!==actor||identity?.owner!==actor.id||identity.name!==native.name||identity.callId!==exec.callId||args!==exec.arguments||registry.get(native.name,actor)!==definition)throw fail('PI_FILE_NATIVE_EXECUTION_REQUIRED')
+    if(memoryTool&&isSharedMemoryPath(args.path)){
+     try{
+      const value=await memoryTool.execute(args,exec),result={...value,images:[]}
+      return reportedToolEffect(value)==='confirmed'?reportToolEffect(result,'confirmed'):result
+     }catch(error){if(reportedToolEffect(error)==='not-executed')memoryNotStarted.add(exec);throw error}
+    }
     await preflightPiFileMutation(exec,definition)
     let result
     try{result=await bundle.executeRegistered(native,args,exec)}catch(error){
@@ -74,7 +82,7 @@ export function registerPiFileTools({ctx,actor,sourceConfig,services,imageBudget
     return reportedToolEffect(result)==='confirmed'?reportToolEffect(value,'confirmed'):value
    },
   }
-  registrations.set(definition,{actor,registry,bundle,native})
+  registrations.set(definition,{actor,registry,bundle,native,memoryTool,memoryNotStarted})
   registry.register(definition);definitions.push(definition)
  }
  return Object.freeze({definitions:Object.freeze(definitions),tools:bundle.tools,sourceConfig:bundle.sourceConfig,sourceConfigComparison:bundle.sourceConfigComparison,capabilities:Object.freeze({...bundle.capabilities,registered:true,ready:false,actorScopedRegistration:true,requiresFactoryBudgetOwnership:true,readyForHost:false}),close:()=>bundle.close()})

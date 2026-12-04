@@ -1,5 +1,7 @@
 import {preloadPiProtocols} from './pi-provider-catalog.js'
 import {registerPiFileTools} from './pi-file-tool-registration.js'
+import {routerMemoryRead} from './memory/router-read.js'
+import {routerMemoryMutations} from './memory/router-write.js'
 import {createPiFileToolBudgets} from './runtime/pi-file-tool-budgets.js'
 import PiSessionNames from './pi-session-names.js'
 import {join,resolve} from 'node:path'
@@ -39,7 +41,7 @@ export async function apply(ctx,config={}){
    }else await presets.mount(actorCtx,wanted)
    await actorCtx.get('permissionPresets').pinInitialPermission(actor)
   },
-  prepareTools(actorCtx,actor){
+  prepareTools(actorCtx,actor,{workMemory}={}){
    // 分诊与Router不持有业务文件能力；作用域内新注册的工具不受继承mask过滤。
    if(['channel-triage','conversation-router'].includes(actor.metadata.runtimeOwner))return
    const presets=actorCtx.get('agentPresets')
@@ -47,7 +49,9 @@ export async function apply(ctx,config={}){
    if(!presets.serviceFor(actor,'fs'))return
    const services=Object.fromEntries(['fs','workingDirectory','sandboxPolicy','approval','attachments'].map(name=>[name,presets.serviceFor(actor,name)??actorCtx.get(name)]))
    const budgets=createPiFileToolBudgets({actor,maxBatchTransportBytes:config.fileTools?.maxTransportBytes??33554432})
-   const files=registerPiFileTools({ctx:actorCtx,actor,services,sourceConfig:config.fileTools,onlyMissing:true,readOnly:isTaskSubagent(actor),...budgets})
+   const memory=workMemory&&actor.metadata.agentPreset==='night-bot-task'&&!isTaskSubagent(actor)&&actorCtx.get('memory')
+   const memoryTools=memory?[routerMemoryRead(memory),...routerMemoryMutations(memory,(args,exec)=>memory.maintainWorkMemory(exec,args,()=>workMemory(exec)),{sharedOnly:true})]:[]
+   const files=registerPiFileTools({ctx:actorCtx,actor,services,sourceConfig:config.fileTools,onlyMissing:true,readOnly:isTaskSubagent(actor),memoryTools,...budgets})
    actorCtx.effect(()=>async()=>{await files.close();budgets.close()},'official Pi file capability ownership')
   },
   validatePreparedActor(actor){

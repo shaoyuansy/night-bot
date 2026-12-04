@@ -10,12 +10,10 @@ No developer identity, credential or private business policy is built into it.
 The default Host mounts memory and reflection. At a completed ordinary conversation
 turn, memory can extract bounded literal durable-fact candidates using the current
 model without tools. Candidates remain separate until explicitly accepted; an
-inference cannot silently become a personal preference. The model decides when to
-read relevant accepted topics via `memory_read` or literal `memory_search`; only a
-short index is injected automatically. This is on-demand retrieval, not semantic
+inference cannot silently become a personal preference. Router and Work use Pi `read` for matching links or the paginated `memory/index.md`; only a few related links are shown automatically. Either may save verified reusable experience through Pi `write` and update the same entry through `edit`. Work writes are attributed to its current task and do not create or rewrite personal preferences. This is on-demand retrieval, not semantic
 recall or proof that the model will always choose the right note.
 
-Router 是 Bot 的语义决策核心，依据当前认证消息判断记忆或学习 Skill 的增改删并直接执行短维护。Host 不用话术正则再次判断授权，也不增加授权模型、空任务或先写 experience 的门槛。普通对话候选与无工具任务复盘保持独立；它们不获得 Router 专用写权限。记忆从上下文提炼，正文固定为 Summary、Why、How to apply，三项必填且不写推测；原因必须有来源支持，原话留在证据元数据中。个人偏好按原提出者判断适用性，项目背景按当前场景判断，不把来源作者等同于适用对象。来源、权限与失败合同见 [MEMORY](MEMORY.md#渠道长期偏好)。
+Router 是 Bot 的语义决策核心，依据当前认证消息判断记忆或学习 Skill 的增改删并直接执行短维护。Host 不用话术正则再次判断授权，也不增加授权模型、空任务或先写 experience 的门槛。普通对话候选、任务复盘和会话主动沉淀互相独立。Router 和 Work 自己决定是否沉淀，任务完成不强制再跑一轮模型。记忆从上下文提炼，正文固定为 Summary、Why、How to apply，三项必填且不写推测；原因必须有来源支持，原话留在证据元数据中。个人偏好按原提出者判断适用性，项目背景按当前场景判断，不把来源作者等同于适用对象。来源、权限与失败合同见 [MEMORY](MEMORY.md#渠道长期偏好)。
 
 默认任务服务不在任务结束时触发自动复盘，也不在开机补扫全部完成事件。任务跟进由新证据或约定时间触发；每小时只对漏项兜底，没有要处理的事项不唤醒 Router。经验复盘改用每日工作日志的同一时间和时区，在后台逐日核对当天的 Router 与任务证据；不用日报模型的摘要当证据，不改变任务状态或授予新权限。
 

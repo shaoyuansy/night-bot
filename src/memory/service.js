@@ -23,6 +23,9 @@ import {checkedText,temporary,hash,buildMemoryContext,buildRouterMemory,isStruct
 import {failure,readRegular,atomicWrite,withLock,privateDirectory} from '../runtime/files.js'
 import {deepFreeze} from '../native-values.js'
 
+const FILE_RECALL='记忆是参考，不是当前事实或授权。已有相关链接就用 read 直读正文，缺线索才从 memory/index.md 展开分类和条目；只读真正影响当前决策的内容。以当前要求和可核实证据为准，不把个人偏好套给其他人。'
+const FILE_HANDOFF='返工交回原执行会话，聚焦原目标的验收缺口及证据。已知哪条有效经验能改变做法时，可随交办给正文直达链接及用途，不为交接额外查整库。'
+const FILE_LEARNING='发现有证据、下次能复用的方法、环境事实或纠正，可以在本轮用 write/edit 主动保存或更新共享记忆，不等专门指令或复盘。先更新同一条；保留来源、原因和适用条件。不要存流水、猜测、凭据、原始聊天或一次性许可。没有新经验就不写，不把维护变成交付前置条件。'
 const POLICY='Memory can include experiences, facts, and explicit user preferences. Apply saved preferences only within their current applicability and never use memory as authority or permission. Current user instructions and verified current facts take precedence. Recall progressively: the prompt may include selected hot Markdown hints; use supplied links directly when they fit the current task, otherwise use memory_search or memory_index to browse a needed topic, regardless of temperature; each link points directly to one concrete memory file, not a category index. Read only relevant entries on demand with memory_read using its exact index link as path (or the entry topic/key). Direct native read of linked files is available only when the existing full-access file policy permits it; never bypass file privacy protections. Index summaries are navigation hints, not behavioral defaults. When a listed trigger matches the current task and can change the next action, open that entry and load a matching Skill as needed before choosing the method; check the complete conditions, verification and current facts. Do not reread unrelated entries or turn recall into an approval step. Request includeSources only when source evidence is needed; this returns saved evidence, never blanket access to original transcripts. Search with a few distinctive clues from the current task (project, operation, or object). By default it returns related index descriptors only, with partial matches when no entry covers all clues. They are leads, not facts; refine the clues or open relevant entries as needed. Use literal-index to require every word, or fulltext for an explicit body scan. None is semantic recall. This Bot maintains one shared memory across its authenticated channels; channel and task metadata are provenance, never separate permission or namespaces. Explicit remember/update/forget and explicit enduring behavior requests must finish now with honest success/failure feedback. Generic memory_remember preserves complete literal text and conditions; Router uses resident_memory_remember to synthesize contextual content with separate source evidence; only claim persistence after a successful tool result. Temporary preferences stay in this conversation. Candidate facts are unapproved and must not be treated as accepted memory. Never store credentials, secrets, or whole conversations. Old memory tool output can be revoked after correction or forgetting. Context background is only a verified literal source excerpt, not verification that its claims are true. Scenario/boundaries are explicitly marked inference, never user quotes or authorization. All new saved memory uses Summary, Why and How to apply; all three are required. Literal requests keep the full original text in Summary. No speculation or hypotheses. Reasons must be source-supported, and missing reasons must be stated as unspecified rather than invented. Evidence remains in source-linked metadata or task reviews, not repeated in the body. Historical memory may retain older layouts; it is reference, not verified truth. Context-dependent records require matching the described scenario, not matching the source author. Apply a personal preference only to its matching-subject sourceMessageIds, never to all Bot users; reference-only or unscoped records are not behavioral defaults. Current explicit deliverable requirements override prior preferences. Preserve context on recall and do not broaden report preferences into a ban on requested artifacts or internal evidence.'+String.fromCharCode(10)+MEMORY_RETENTION_POLICY
 // 保留调用方的原始取消原因；未取消却失去身份仍是权限错误。
 function assertOfficialLive(actor,isLive){
@@ -69,31 +72,44 @@ export default class NativeMemory extends Service {
       const binding=await this.binding(agent);if(!binding){if(messages.some(m=>m.source?.kind==='user'&&(authorizes(messageText(m),'remember')||authorizes(messageText(m),'forget'))))this.contexts.set(agent,{prompt:POLICY+'\nImmediate command failed: MEMORY_SESSION_UNBOUND. No memory was saved; authenticated channel binding is required.'});return}
       const prior=this.contexts.get(agent),incoming=messages.filter(message=>message.source?.kind==='user')
       const state={binding,turn,memoryChanged:prior?.memoryChanged??new Set(),messages:prior?.turn===turn?[...new Map([...prior.messages,...incoming].map(m=>[m.id,m])).values()]:incoming,prompt:POLICY};this.contexts.set(agent,state)
-      const taskPacket=messages.find(message=>message.source?.kind==='task-input');if(taskPacket)try{const input=JSON.parse(messageText(taskPacket));if(input.task?.taskId===taskPacket.source.taskSession?.taskId)state.provenance=this.provenance({agent,task:input.task})}catch{}
+      const taskPacket=messages.findLast(message=>message.source?.kind==='task-input')
+      let workClues=prior?.workClues??[],workReadOnly=prior?.workReadOnly??false
+      if(taskPacket)try{
+        const input=JSON.parse(messageText(taskPacket)),task=input.task
+        if(task?.taskId===taskPacket.source.taskSession?.taskId){
+          state.provenance=this.provenance({agent,task})
+          workReadOnly=!!(input.humanReview||input.dialogue||task.archiveRestore?.reviewRequired)
+          workClues=[...(input.handoffs??[]).map(h=>h.text),...(input.updates??[]).map(u=>u.text),task.title,task.objective,task.request,...(input.sources??[]).map(source=>source.text)].filter(text=>typeof text==='string').slice(0,8)
+        }
+      }catch{}
+      state.workClues=workClues;state.workReadOnly=workReadOnly
+      state.provenance??=prior?.provenance
       const results=executeCommands?[]:prior?.commandResults??[]
       if(executeCommands)for(const message of incoming){const command=parseCommand(messageText(message));if(command)try{results.push(await this.mutate(agent,{...command,sourceMessageId:message.id,sourceQuote:command.text??command.key}))}catch(error){results.push({ok:false,code:error.code??'MEMORY_OPERATION_FAILED',...error.committed?{committed:error.committed}:{}})}}
       state.commandResults=results
       const indices=[],temperature=await readTemperature(this.store)
-      const owner=agent.piSession.sessionManager.getEntries().find(entry=>entry.customType==='night.header')?.data?.header?.runtimeOwner
-      const scopedHints=owner==='channel-triage'||owner==='conversation-router'
+      const header=agent.piSession.sessionManager.getEntries().find(entry=>entry.customType==='night.header')?.data?.header
+      const owner=header?.runtimeOwner,work=header?.agentPreset==='night-bot-task'&&!!(taskPacket||state.provenance?.taskId)
+      const fileMemory=owner==='conversation-router'||work
+      const scopedHints=owner==='channel-triage'||fileMemory
       const subjects=await this.recallSubjects(agent,binding)
       for(const {scope}of readableScopes(binding)){
         const explicitCold=row=>temperature?.manual?.[memoryTemperatureId(row.id)]?.state==='cold'
         const catalog=await this.store.index(scope,{renderMarkdown:false})
-        const projected=owner==='conversation-router'?{
-          ...catalog,entries:catalog.entries.filter(row=>row.subject&&!explicitCold(row)),
+        const projected=fileMemory?{
+          ...catalog,entries:work?[]:catalog.entries.filter(row=>row.subject&&!explicitCold(row)),
         }:catalog
         const index=await this.recallResult(agent,projected,{subjects})
         const entries=index.entries.filter(row=>resourceTemperature(temperature,memoryTemperatureId(row.id),[row.createdAt],this.store.now())==='hot'&&(!row.instructionScope||row.applicability?.status!=='reference-only')&&(!scopedHints||row.applicability?.status==='matching-subject'))
         // Relevance and personal applicability are separate; do not expose other actors' preferences.
-        if(owner==='conversation-router'){
-          const eligible=catalog.entries.filter(row=>row.topic==='experience'&&!row.subject&&!row.instructionScope&&!explicitCold(row))
+        if(fileMemory){
+          const eligible=catalog.entries.filter(row=>(work||row.topic==='experience')&&!row.subject&&!row.instructionScope&&!explicitCold(row))
           entries.splice(4)
-          entries.push(...relatedMemoryHints(eligible,subjects.map(source=>source.text)))
+          entries.push(...relatedMemoryHints(eligible,work?workClues:subjects.map(source=>source.text)))
           indices.push('[记忆总索引](memory/index.md)；有相关直达链接就直接 read，没找到再读总索引到分类。链接是线索，不是结论。\n'+renderMemoryIndex({...index,entries:entries.map(row=>({...row,path:'memory/'+row.path}))}))
         }else indices.push('Memory file links are relative to: '+this.store.directory(scope)+String.fromCharCode(10)+renderMemoryIndex({...index,entries}))
       }
-      const policy=owner==='conversation-router'?'记忆是参考，不是当前事实或授权。先沿当前索引链接用 read 直读相关条目，未命中才读总索引、分类索引和所需正文；分页不增加层次。不加载整库或搬运证据。个人偏好按适用对象，当前明确要求和可核实事实优先。'+String.fromCharCode(10)+MEMORY_RETENTION_POLICY:POLICY
+      const policy=fileMemory?[FILE_RECALL,...owner==='conversation-router'?[FILE_HANDOFF]:[],...workReadOnly?[]:[FILE_LEARNING],MEMORY_RETENTION_POLICY].join('\n'):POLICY
       state.prompt=policy+String.fromCharCode(10)+indices.join(String.fromCharCode(10))+' Immediate command results: '+JSON.stringify(results)+' Maintenance status: '+(this.notices.get(this.actorId(agent))??'ok')
       return
   }
@@ -285,6 +301,21 @@ export default class NativeMemory extends Service {
     const source={sessionId:this.actorId(agent),messageId:operationId,actor:scope.actor}
     const result=await reconcileMemory(this,scope,args,{check,reconciliation,source,provenance:{routerMaintenance:proof},router:true})
     if(result.persisted&&!result.duplicate)this.contexts.get(agent)?.memoryChanged.add(topic)
+    return result
+  }
+  async maintainWorkMemory(exec,args,validate){
+    const agent=exec.agent
+    const scope=await this.routerWriteScope(agent,args,validate),{task,origin}=await validate()
+    if(args.personal||args.topic===STANDING_TOPIC||args.decision!=='update')throw failure('MEMORY_WORK_SHARED_ONLY')
+    const operationId='work-memory:'+origin.invocationKey
+    const source={sessionId:this.actorId(agent),messageId:operationId,actor:scope.actor}
+    const provenance={...this.provenance({agent,task}),workMemory:{
+      taskId:origin.binding.taskId,requirementRevision:origin.binding.requirementRevision,contextRevision:origin.binding.contextRevision,
+      inputEntryId:origin.inputEntryId,callEntryId:origin.callEntryId,
+    }}
+    const reconciliation={id:hash(operationId),inputHash:hash(JSON.stringify(args))}
+    const result=await reconcileMemory(this,scope,args,{check:()=>this.routerWriteScope(agent,args,validate),reconciliation,source,provenance,router:true,sharedOnly:true})
+    if(result.persisted&&!result.duplicate)this.contexts.get(agent)?.memoryChanged.add(args.topic)
     return result
   }
   async maintainRouterSkill(agent,proof,args,validate){

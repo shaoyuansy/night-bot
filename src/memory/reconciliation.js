@@ -24,13 +24,14 @@ export async function reconcileCompletion(memory,agent,proof,args,validate){
  return reconcileMemory(memory,scope,args,{check,reconciliation,source,provenance})
 }
 
-export async function reconcileMemory(memory,scope,args,{check,reconciliation,source,provenance,router=false}){
+export async function reconcileMemory(memory,scope,args,{check,reconciliation,source,provenance,router=false,sharedOnly=false}){
  if(!['keep','update','delete'].includes(args.decision)||!Number.isSafeInteger(args.expectedRevision)||args.expectedRevision<(router&&args.decision==='update'&&args.content?0:1))throw failure('MEMORY_RECONCILIATION_INVALID')
  const editingIndex=args.title!==undefined||args.indexSummary!==undefined
  if((editingIndex||args.content!==undefined)&&args.decision!=='update'||args.decision==='update'&&!editingIndex&&args.content===undefined)throw failure('MEMORY_RECONCILIATION_INVALID')
  const receipt=await memory.store.reconciliationReceipt(scope,reconciliation.id)
  if(receipt&&receipt.inputHash!==reconciliation.inputHash)throw failure('MEMORY_RECONCILIATION_CONFLICT')
  const prior=(await memory.store.read(scope,{topic:args.topic,key:args.key,includeSources:true})).entries[0]
+ if(sharedOnly&&(prior?.instructionScope||prior?.context?.subject?.kind==='actor'))throw failure('MEMORY_WORK_SHARED_ONLY')
  if(!prior&&!receipt&&args.expectedRevision!==0)throw failure('MEMORY_NOT_FOUND')
  if(!receipt&&(prior?.revision??0)!==args.expectedRevision)throw failure('MEMORY_REVISION_CONFLICT')
  // Keep is a semantic decision retained in the official Pi tool journal, not a

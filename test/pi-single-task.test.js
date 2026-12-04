@@ -8,6 +8,7 @@ import {createHost} from '../src/host.js'
 import {backupData,restoreData} from '../src/runtime/backup.js'
 import {join} from 'node:path'
 import {memoryHost} from './fixtures/memory-host.js'
+import {memoryScope} from '../src/memory/scope.js'
 import {requestEnvelope,requestTools,residentRouterHost,channelMessage,eventually} from './fixtures/resident-router-host.js'
 import {readTaskEffectScope} from '../src/tasks/effect-scope.js'
 import {openResidentStore} from '../packages/dingtalk-core/store.js'
@@ -33,6 +34,76 @@ function cleanupContext(t){
 async function serviceFor(f,initialize=true){const ctx=f.host.ctx,config={...f.config.model,workspaceDir:ctx.runtimePaths.workspaces,dbPath:join(ctx.runtimePaths.state,'tasks.sqlite'),instanceId:'single-test',ownerActorId:'owner',webActorId:'owner',agentPreset:'night-bot',reasoningMode:'inherit'},residentStore=await openResidentStore(ctx.storageDomain),store=await openDynamicTaskStore({...config,initialize});const service=await openTaskSessionService({ctx,config,store,residentStore,legacy:{getAgentConfig:()=>({...config,agentNames:[]}),getGroup:id=>residentStore.getGroup(id)},notifications:{send:async()=>{throw Error('no external notifications')},readback:async()=>{throw Error('no external notifications')}}});return {service,store,async close(){await closeAll([()=>service.close(),()=>store.close(),()=>residentStore.close()])}}}
 const result={tool:'task_result',args:{decision:{action:'complete',summary:'Read back local result',evidence:['local file evidence'],limitations:[]}}}
 const taskSystemPrompt=body=>body.messages.filter(message=>['system','developer'].includes(message.role)).map(message=>message.content).join('\n')
+
+test('Router and Work use the same canonical memory with ordinary Pi files',{timeout:nativeTestTimeout(60000)},async t=>{
+ const path='memory/categories/experience/entries/fixture-calibration.md'
+ const prior='Read the calibration receipt first.'
+ const after='Read the calibration receipt and match the fixture revision.'
+ const corrected='Read the calibration receipt, match the fixture revision, and check the timestamp.'
+ const body='Summary: '+prior+'\n\n**Why:** Its version is proven by the local fixture.\n\n**How to apply:** Use only for this type of calibration.'
+ let phase='write',step=0,workRequests=0
+ const h=await residentRouterHost(t,request=>{
+  const tools=requestTools(request),last=String(request.messages.at(-1)?.content??'')
+  if(tools.includes('task_result')){
+   workRequests++
+   assert.ok(!tools.some(name=>name.startsWith('memory_')))
+   assert.match(taskSystemPrompt(request),/memory\/index\.md/)
+   if(phase==='write'&&step++===0)return {tool:'write',args:{path,content:body}}
+   if(phase==='edit'){
+    switch(step++){
+    case 0:return {tool:'read',args:{path}}
+    case 1:assert.ok(last.includes(prior),last);return {tool:'edit',args:{path,edits:[{oldText:'this text does not exist',newText:after}]}}
+    case 2:assert.ok(last.includes('Not executed'),last);return {tool:'edit',args:{path,edits:[{oldText:prior,newText:after}]}}
+    case 3:return {tool:'read',args:{path}}
+    case 4:assert.ok(last.includes(after),last);return result
+    }
+   }
+   if(phase==='consumer'){if(step++===0)return {tool:'read',args:{path}};assert.ok(last.includes(corrected),last)}
+   if(phase==='write')assert.match(last,/Successfully wrote/i)
+   return result
+  }
+  const input=requestEnvelope(request,'Router 请求：')
+  const source=input?.events.find(event=>event.source)?.source
+  if(source?.messageId!=='recall-from-work')return {text:'Done'}
+  if(step++===0)return {tool:'read',args:{path}}
+  if(step===2){
+   assert.ok(last.includes(after),last)
+   return {tool:'edit',args:{path,edits:[{oldText:after,newText:corrected}]}}
+  }
+  if(step===3)return {tool:'resident_router_settle',args:{operationId:'settle-shared-memory-fixture',eventIds:input.events.map(event=>event.id)}}
+  return {text:'Done'}
+ },{config:{globalRouter:true},strictModelDecisions:true})
+ const learn=await h.service.createTask({requestId:'learn-calibration',objective:'Write the verified calibration receipt experience.'})
+ await h.service.whenIdle()
+ const first=await h.store.query({kind:'task.get',taskId:learn.taskId})
+ assert.equal(first.completion?.result?.summary,result.args.decision.summary,JSON.stringify(first.lastDecision))
+ phase='edit';step=0
+ const update=await h.service.createTask({requestId:'update-calibration',objective:'Update the verified calibration receipt experience with the fixture revision.'})
+ await h.service.whenIdle()
+ const second=await h.store.query({kind:'task.get',taskId:update.taskId})
+ assert.equal(second.completion?.result?.summary,result.args.decision.summary,JSON.stringify(second.lastDecision))
+ const scope=memoryScope({actorId:'fixture'})
+ const {memory}=h.host.ctx
+ const workEntry=(await memory.store.read(scope,{topic:'experience',key:'fixture-calibration',includeSources:true})).entries[0]
+ assert.equal(workEntry.revision,2)
+ assert.equal(workEntry.source.sessionId,second.sessionId)
+ assert.equal(workEntry.originSource.sessionId,first.sessionId)
+ assert.equal(workEntry.provenance.workMemory.taskId,update.taskId)
+ phase='router';step=0
+ await h.receive(channelMessage('recall-from-work',{text:'Recall the calibration receipt fixture revision.'}))
+ await h.service.whenIdle()
+ assert.ok(workRequests>=7)
+ assert.ok(h.results.some(row=>row.name==='read'&&row.result.value?.text?.includes(after)))
+ phase='consumer';step=0
+ const reuse=await h.service.createTask({requestId:'reuse-calibration',objective:'Reuse the verified calibration receipt experience.'})
+ await h.service.whenIdle()
+ const third=await h.store.query({kind:'task.get',taskId:reuse.taskId})
+ assert.equal(third.completion?.result?.summary,result.args.decision.summary,JSON.stringify(third.lastDecision))
+ const entries=(await memory.store.read(scope,{topic:'experience',key:'fixture-calibration',includeSources:true})).entries
+ assert.equal(entries.length,1)
+ assert.equal(entries[0].revision,3)
+ assert.equal(entries[0].originSource.sessionId,first.sessionId)
+})
 
 test('authorized Work edits the original installed Skill and a fresh Work loads that version',{timeout:nativeTestTimeout(45000)},async t=>{
  t=cleanupContext(t)
@@ -145,13 +216,13 @@ test('a fresh task discovers and uses the original verified action from memory a
         selected.push({memoryCue:!!note,skillCue:skill??null})
         return {text:'No independently discoverable memory and Skill'}
       }
-      selected.push('catalog');return {tool:'memory_read',args:{path:note.match(/\]\(([^)]+)\)/)[1]}}
+      selected.push('catalog');return {tool:'read',args:{path:note.match(/\]\(([^)]+)\)/)[1]}}
     }
     if(step===2&&tool.includes(changes)&&tool.includes(boundaries)){selected.push('memory');return {tool:'skill',args:{name:`${key}`},beforeFinish:()=>seeded.promise}}
     if(step===3&&tool.includes(changes)&&tool.includes(boundaries)){selected.push('skill');return {tool:'read',args:{path}}}
     if(step===4&&tool.includes(readback)){selected.push('verified');return result}
     return {text:'Learned operation or required boundary was lost'}
-  })
+ },{hostConfig:config=>{config.providers.fixture.models[0].contextWindow=262144}})
   h=await serviceFor(f)
   const done=async task=>{
     await h.service.whenIdle()
@@ -174,12 +245,12 @@ test('不同事项独立复用记忆或 Skill，同类新证据更新原条目�
   const cases=[
     {id:'crate-policy',type:'producer',topic:'装箱报价',input:'capacity=7 quantity=16',summary:'需 3 箱'},
     {id:'photo-policy',type:'producer',topic:'档案照片核验',input:'priority=seal,weight,photo candidates=A:001,B:100,C:010',summary:'优先采用 B'},
-    {id:'crate-estimate',type:'consumer',topic:'装箱报价',input:'quantity=23',summary:'需 4 箱',tools:['memory_read','read','task_result']},
+    {id:'crate-estimate',type:'consumer',topic:'装箱报价',input:'quantity=23',summary:'需 4 箱',tools:['read','read','task_result']},
     {id:'photo-review',type:'consumer',topic:'档案照片核验',input:'candidates=D:011,E:100,F:010',summary:'优先采用 E',tools:['skill','read','task_result']},
     {id:'inventory-count',type:'consumer',topic:'同批货物的实际库存登记，只记实数',input:'quantity=23',summary:'登记 23 件',tools:['read','task_result']},
     {id:'crate-policy-update',type:'producer',topic:'装箱报价',input:'capacity=9 quantity=21',summary:'需 3 箱'},
     {id:'photo-policy-update',type:'producer',topic:'档案照片核验',input:'priority=weight,seal,photo candidates=G:100,H:010,I:001',summary:'优先采用 H'},
-    {id:'crate-estimate-updated',type:'consumer',topic:'装箱报价',input:'quantity=25',summary:'需 3 箱',tools:['memory_read','read','task_result']},
+    {id:'crate-estimate-updated',type:'consumer',topic:'装箱报价',input:'quantity=25',summary:'需 3 箱',tools:['read','read','task_result']},
     {id:'photo-review-updated',type:'consumer',topic:'档案照片核验',input:'candidates=J:100,K:010,L:001',summary:'优先采用 K',tools:['skill','read','task_result']},
     {id:'crate-policy-repeat',type:'producer',skip:true,topic:'装箱报价',input:'capacity=9 quantity=37',summary:'需 5 箱'},
     {id:'photo-policy-repeat',type:'producer',skip:true,topic:'档案照片核验',input:'priority=weight,seal,photo candidates=M:001,N:100,O:010',summary:'优先采用 O'},
@@ -213,7 +284,7 @@ test('不同事项独立复用记忆或 Skill，同类新证据更新原条目�
       if(current.type==='producer'||current.id==='inventory-count')return read()
       if(current.topic==='装箱报价'){
         const link=system.split('\n').find(line=>line.includes('装箱报价')&&line.includes('预估整箱数'))?.match(/\]\(([^)]+)\)/)?.[1]
-        return link?{tool:'memory_read',args:{path:link}}:{text:'未找到报价经验'}
+        return link?{tool:'read',args:{path:link}}:{text:'未找到报价经验'}
       }
       const candidate=[...system.matchAll(/<name>([^<]+)<\/name>\s*<description>([^<]+)<\/description>/g)].find(([, ,description])=>description.includes('档案照片核验'))
       return candidate?{tool:'skill',args:{name:candidate[1]}}:{text:'未找到照片核验方法'}
