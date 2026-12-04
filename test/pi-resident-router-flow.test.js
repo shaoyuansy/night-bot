@@ -1174,6 +1174,7 @@ test('Router directly maintains memory and learned skills with cold persistence,
     if(item.code){assert.equal(result.ok,false,item.id);assert.equal(result.code,item.code,item.id)}
     else if(item.query){assert.equal(result.revision,item.revision,item.id);assert.equal(result.entries.length,item.id==='skill-query'?1:0);if(result.entries.length)assert.deepEqual(result.entries[0].steps,skill.steps)}
     else{assert.equal(result.ok,true,item.id);assert.equal(result.persisted,true,item.id);if(item.revision!==undefined)assert.equal(item.tool==='resident_memory_remember'?result.entry.revision:result.revision,item.revision,item.id)}
+    if(item.id==='memory-conflict'){assert.equal(result.executionEffect,'not-executed');assert.match(result.next,/Read the current entry/)}
     if(item.id==='memory-delete')assert.deepEqual((await h.host.ctx.memory.store.read(scope,{topic:'preferences',key})).entries,[])
     if(item.id==='skill-create'){
       assert.deepEqual((await h.host.ctx.memory.store.read(scope,{topic:'experience'})).entries,[],'Skill does not require artificial experience records')

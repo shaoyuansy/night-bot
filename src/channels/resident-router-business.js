@@ -3,6 +3,7 @@ import {GLOBAL_ROUTER_SCOPE,residentOperationId} from './router-identity.js'
 import {externalProgressTools,nextStepParameters} from './router-external-progress.js'
 import {routerSelfCheckTools,selfCheckEvent,selfCheckReviewAvailability,selfCheckTaskScope,STANDALONE_SELF_CHECK_SCOPE} from './router-self-check.js'
 import {milestoneParameters} from '../tasks/milestone-notification.js'
+import {memoryToolFailure,memoryToolResult} from '../memory/tool-feedback.js'
 import {routerPreexecutionFailure} from '../runtime/router-preexecution-proof.js'
 import {disjointRouterFileCall,unresolvedRouterCalls} from '../runtime/pi-router-recovery-view.js'
 import {mapIndependentReads} from '../runtime/parallel-read.js'
@@ -86,7 +87,7 @@ export function registerResidentRouterTools(agentCtx,binding,{query,command,resp
   const maintenance=(run,legacy)=>async(args,exec)=>{
     try{
       if((args.content||args.installedId)&&sourceArgs(args))fail('ROUTER_MAINTENANCE_INVALID')
-      if(legacy&&sourceArgs(args))return await legacy(args,exec)
+      if(legacy&&sourceArgs(args))return memoryToolResult(await legacy(args,exec))
       if(typeof args.operationId!=='string'||!args.operationId.trim()||args.operationId.length>256)fail('ROUTER_MAINTENANCE_OPERATION_REQUIRED')
       const eligible=async()=>{
         const events=[]
@@ -110,8 +111,8 @@ export function registerResidentRouterTools(agentCtx,binding,{query,command,resp
       }
       await validate()
       const proof={conversationId,generation,sessionId:binding.sessionId,events}
-      return await run(exec.agent,proof,{...args,operationId:residentOperationId(conversationId,args.operationId)},validate,exec)
-    }catch(error){exec.signal.throwIfAborted();return {ok:false,code:error.code??'ROUTER_MAINTENANCE_FAILED',...error.committed?{committed:true}:{}}}
+      return memoryToolResult(await run(exec.agent,proof,{...args,operationId:residentOperationId(conversationId,args.operationId)},validate,exec))
+    }catch(error){exec.signal.throwIfAborted();return memoryToolFailure(error,{fallback:'ROUTER_MAINTENANCE_FAILED'})}
   }
   async function freshChannelRequest(args,exec,code='ROUTER_CURRENT_FILE_REQUEST_REQUIRED'){
     const original=await learningSource(args,exec)

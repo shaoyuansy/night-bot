@@ -1,3 +1,4 @@
+import {reportToolEffect,reportedToolEffect} from './runtime/tool-effect-feedback.js'
 import {createPiFileTools} from './pi-file-tools.js'
 import {scopeOf} from './native-scope.js'
 import {createHash} from 'node:crypto'
@@ -63,9 +64,14 @@ export function registerPiFileTools({ctx,actor,sourceConfig,services,imageBudget
     const identity=registry.executionIdentity(exec)
     if(exec.agent!==actor||identity?.owner!==actor.id||identity.name!==native.name||identity.callId!==exec.callId||args!==exec.arguments||registry.get(native.name,actor)!==definition)throw fail('PI_FILE_NATIVE_EXECUTION_REQUIRED')
     await preflightPiFileMutation(exec,definition)
-    const result=await bundle.executeRegistered(native,args,exec)
+    let result
+    try{result=await bundle.executeRegistered(native,args,exec)}catch(error){
+     if(bundle.isMutationNotStarted(native,exec)&&error instanceof Error)throw reportToolEffect(error,'not-executed')
+     throw error
+    }
     contents.set(exec,result.content)
-    return {text:result.content.filter(block=>block.type==='text').map(block=>block.text).join('\n'),images:result.content.filter(block=>block.type==='image').map(imageMetadata),...result.details===undefined?{}:{details:metadata(result.details)},...result.structuredContent===undefined?{}:{structuredContent:metadata(result.structuredContent)}}
+    const value={text:result.content.filter(block=>block.type==='text').map(block=>block.text).join('\n'),images:result.content.filter(block=>block.type==='image').map(imageMetadata),...result.details===undefined?{}:{details:metadata(result.details)},...result.structuredContent===undefined?{}:{structuredContent:metadata(result.structuredContent)}}
+    return reportedToolEffect(result)==='confirmed'?reportToolEffect(value,'confirmed'):value
    },
   }
   registrations.set(definition,{actor,registry,bundle,native})

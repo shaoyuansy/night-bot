@@ -1,3 +1,4 @@
+import {reportToolEffect} from './runtime/tool-effect-feedback.js'
 import {AgentSession,createReadTool,createWriteTool,createEditTool} from '@earendil-works/pi-coding-agent'
 import {compile} from '@earendil-works/pi-schema'
 import {randomUUID} from 'node:crypto'
@@ -176,8 +177,8 @@ export function createPiFileTools({ctx,actor,sourceConfig={},services={},imageBu
     }
     const accepted=await acceptResult(kind,callId,rendered,control)
     if(imageRef&&actor.piSession.model!==readModel)throw fail('PI_FILE_MODEL_CHANGED')
-    observe(target,outcome?.version??snapshot.version,exec);return accepted
-   }catch(cause){if(outcome)throw Object.assign(fail('PI_FILE_EFFECT_COMMITTED_RESULT_FAILED','File mutation committed but result delivery failed: '+cause.message),{cause,committed:true,externalEffectsPossible:true});throw cause}
+    observe(target,outcome?.version??snapshot.version,exec);return outcome?reportToolEffect(accepted,'confirmed'):accepted
+   }catch(cause){if(outcome)throw reportToolEffect(Object.assign(fail('PI_FILE_EFFECT_COMMITTED_RESULT_FAILED','File mutation committed but result delivery failed: '+cause.message),{cause,committed:true,externalEffectsPossible:true}),'confirmed');throw cause}
   })}
  }
  const windowParameters=schema(windowSchema,'read_window')

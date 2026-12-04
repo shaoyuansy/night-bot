@@ -1,3 +1,4 @@
+import {toolEffectText} from './runtime/tool-effect-feedback.js'
 import {defineTool,parameterSchemaSpecToJsonSchema,CodeRunFailedError,TOOL_RUNTIME_SCHEDULER} from './native-tool-protocol.js'
 import {nativeEscalationTargets as ESCALATION_TARGETS,approveNativeSandbox as approveEscalation,validateNativeEscalation as validateEscalationArgs} from './native-sandbox-approval.js'
 import {snapshotJsonValue,deepFreeze} from './native-values.js'
@@ -51,7 +52,7 @@ function dispatchLane(registry,exec,controller,maxParallel){
       for(const context of result.additionalContexts??[])exec.deferContext(context)
       if(result.concludesTurn)exec.concludeTurn()
       const work=audit(head.input,result,head.logged).catch(error=>{auditFailures.push(error);controller.abort(error);wake()}).finally(()=>logs.delete(work));logs.add(work)
-      if(result.isError)head.reject(new Error(result.error.message));else head.resolve(result.value)
+      if(result.isError)head.reject(new Error(toolEffectText(registry.executionEffect(result),result.error.message)));else head.resolve(result.value)
      }catch(error){head.reject(error)}finally{if(head.mode==='exclusive')exclusive=false}
      while(logs.size>maxParallel)await Promise.race(logs)
      continue

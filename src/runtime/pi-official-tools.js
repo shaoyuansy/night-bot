@@ -1,3 +1,4 @@
+import {toolEffectText,toolEffectContent} from './tool-effect-feedback.js'
 import {recordRouterNotStarted} from './router-preexecution-proof.js'
 import {setPiLiveToolValidation,withdrawPiLiveTool} from './pi-live-output.js'
 import {createHash} from 'node:crypto'
@@ -49,7 +50,7 @@ class ToolLeases {
  close(){this.closed=true;for(const ticket of this.queue.splice(0)){ticket.signal.removeEventListener('abort',ticket.abort);ticket.reject(stopped('Tool resource admission closed'))}this.pump();return this.drain()}
 }
 
-const resultFor=message=>({isError:true,content:[{type:'text',text:message}],details:{businessAdmission:'closed'}})
+const resultFor=message=>({isError:true,content:[{type:'text',text:toolEffectText('not-executed',message)}],details:{businessAdmission:'closed',executionEffect:'not-executed'}})
 const contextActors=new WeakMap()
 /** A factory capability using only the official context-only message API.
  * The actor/session pointer, not a string id, binds the destination. */
@@ -92,20 +93,24 @@ export function createPiOfficialTools({registry,owner,businessAudit,maxParallelT
   ...outputSchema===undefined?{}:{outputSchema},
   // Official Pi invokes this before its permissive coercion pass. Preserve the
   // captured raw JSON type contract and never default or coerce model inputs.
-  prepareArguments(input){const args=snapshotJsonValue(input);const issues=args===undefined?['arguments must be lossless JSON']:validateJsonSchemaValue(schema.parameters,args,'');if(issues.length){const error=new ToolArgsError(issues);recordRouterNotStarted(owner,{toolName:schema.name,args:input,content:[{type:'text',text:error.message}],stage:'schema-validation'});throw error;}return deepFreeze(args)},
+  prepareArguments(input){const args=snapshotJsonValue(input);const issues=args===undefined?['arguments must be lossless JSON']:validateJsonSchemaValue(schema.parameters,args,'');if(issues.length){const error=new ToolArgsError(issues);error.message=toolEffectText('not-executed',error.message,'Correct the arguments and call again if still needed.');recordRouterNotStarted(owner,{toolName:schema.name,args:input,content:[{type:'text',text:error.message}],stage:'schema-validation'});throw error;}return deepFreeze(args)},
   executionMode:'parallel',replay:'never',
   async execute(callId,args,signal,onUpdate){
    const operation=async()=>{
    const combined=signal?AbortSignal.any([signal,lifetime.signal]):lifetime.signal
    if(concluded||fenced||!businessAudit.isLive())return resultFor('Tool effect admission closed for this business turn')
-   let release
+   let release,result,executionEffect='not-executed'
    try{
     release=await leases.acquire(()=>registry.executionMode({name:schema.name,agent:owner,arguments:args}).kind,combined)
     if(concluded||fenced||!businessAudit.isLive())return resultFor('Tool effect admission closed for this business turn')
     // All durable effect receipts must settle inside this awaited pipeline. An
     // unawaited SDK event/result observer is not a receipt or an admission proof.
-    const result=await registry.execute({agent:owner,name:schema.name,callId,arguments:args,signal:combined,businessAudit,onPartialValidator:check=>setPiLiveToolValidation(owner,callId,check),onPartialWithdraw:()=>withdrawPiLiveTool(owner,callId),onPartial:async result=>{if(combined.aborted||concluded||fenced||!businessAudit.isLive())return;await onUpdate?.(result)}})
-    if(registry.isProvenRouterNotStarted?.(result,owner,callId,schema.name,args)){recordRouterNotStarted(owner,{toolName:schema.name,callId,args,content:result.content,stage:'router-guard'});await businessAudit.flush()}
+    executionEffect='unknown'
+    result=await registry.execute({agent:owner,name:schema.name,callId,arguments:args,signal:combined,businessAudit,onPartialValidator:check=>setPiLiveToolValidation(owner,callId,check),onPartialWithdraw:()=>withdrawPiLiveTool(owner,callId),onPartial:async result=>{if(combined.aborted||concluded||fenced||!businessAudit.isLive())return;await onUpdate?.(result)}})
+    executionEffect=registry.executionEffect(result)??'unknown'
+    const routerNotStarted=registry.isProvenRouterNotStarted?.(result,owner,callId,schema.name,args)
+    const next=routerNotStarted?'The earlier attempt is unresolved. Inspect its receipt without replaying.':undefined
+    if(routerNotStarted){recordRouterNotStarted(owner,{toolName:schema.name,callId,args,content:toolEffectContent(executionEffect,result.content,next),stage:'router-guard'});await businessAudit.flush()}
     if(result.concludesTurn)concluded=true
     if(result.additionalContexts?.length){
      try{
@@ -122,10 +127,16 @@ export function createPiOfficialTools({registry,owner,businessAudit,maxParallelT
      }catch(cause){
       fenced??=cause
       try{contextDelivery?.fence(cause)}catch{}
-      return{isError:true,content:[{type:'text',text:'Tool supplemental context delivery failed: '+cause.message}],details:{nativeResult:diagnosticResult(result),contextDeliveryError:{message:cause.message,...cause.code?{code:cause.code}:{}}}}
+      return{isError:true,content:[{type:'text',text:toolEffectText(executionEffect,'Tool supplemental context delivery failed: '+cause.message)}],details:{nativeResult:diagnosticResult(result),executionEffect,contextDeliveryError:{message:cause.message,...cause.code?{code:cause.code}:{}}}}
      }
     }
-    return{content:await officialContent(result.content,registry.ctx,combined),details:{nativeResult:diagnosticResult(result)},isError:result.isError===true,...result.isError?{}:{structuredContent:result.value},...result.concludesTurn?{terminate:true}:{}}
+    const content=await officialContent(result.content,registry.ctx,combined)
+    return{content:result.isError?toolEffectContent(executionEffect,content,next):content,details:{nativeResult:diagnosticResult(result),...executionEffect==='unknown'&&!result.isError?{}:{executionEffect}},isError:result.isError===true,...result.isError?{}:{structuredContent:result.value},...result.concludesTurn?{terminate:true}:{}}
+   }catch(error){
+    // Pi still owns failure handling. Keep the original reason and distinguish
+    // transport/admission failure from what the tool may have done.
+    if(error instanceof Error){const feedback=new Error(toolEffectText(executionEffect,error.message),{cause:error});feedback.name=error.name;if(typeof error.code==='string')feedback.code=error.code;throw feedback}
+    throw new Error(toolEffectText(executionEffect,String(error)),{cause:error})
    }finally{release?.()}
    }
    const agents=registry.ctx.get('agents')

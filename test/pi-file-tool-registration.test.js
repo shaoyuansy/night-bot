@@ -105,7 +105,7 @@ test('scoped registration close aborts and joins accepted result accounting befo
  const running=f.start();await entered.promise;let closed=false;const closing=f.registration.close().then(()=>closed=true)
  await waitAbort(signal);await new Promise(resolve=>setImmediate(resolve));assert.equal(closed,false);assert.equal(exited,false);assert.equal(f.f.requests.length,1)
  release.resolve();await closing;await running;await f.handle.whenIdle();assert.equal(closed,true);assert.equal(exited,true);assert.equal(await readFile(join(f.root,'closing.txt'),'utf8'),'committed once')
- const result=(await f.history()).find(e=>e.type==='message'&&e.message.role==='toolResult').message;assert.equal(result.isError,true);assert.match(result.content[0].text,/committed but result delivery failed/)
+ const result=(await f.history()).find(e=>e.type==='message'&&e.message.role==='toolResult').message;assert.equal(result.isError,true);assert.match(result.content[0].text,/^Execution confirmed:.*committed but result delivery failed/);assert.equal(result.details.executionEffect,'confirmed')
 })
 
 test('actual SDK image content is projected once from the real exec while business values contain metadata only',{timeout:15000},async t=>{

@@ -1,5 +1,7 @@
 import {renderIndex} from './layered-format.js'
 import {memoryContextParameters} from './format.js'
+import {reportToolEffect} from '../runtime/tool-effect-feedback.js'
+import {memoryToolFailure} from './tool-feedback.js'
 import {defineTool} from '../native-tool-protocol.js'
 // Model-facing index text is Markdown; the canonical tool value retains its
 // revision/scope in Pi's private nativeResult details for revocation.
@@ -26,8 +28,8 @@ export function apply(ctx){
     ['memory_promote','Accept a specific unapproved candidate only after a current explicit human confirmation naming its key.',{...selectors,...topicKey,...source},(agent,args)=>ctx.memory.mutate(agent,{...args,action:'promote'})],
   ]
   for(const [name,description,parameters,run]of definitions)ctx.tools.register(defineTool({name,description,parameters,output:{schema:{type:'object',additionalProperties:true},render:(_args,value)=>[{type:'text',text:typeof value?.markdown==='string'&&value.kind==='night-memory-result'&&['root-index','filtered-index'].includes(value.stage)?value.markdown:JSON.stringify(value)}]},async execute(args,exec){
-    if(!exec.agent)return {ok:false,code:'MEMORY_AGENT_REQUIRED'}
-    try{const result=await run(exec.agent,args);if(result?.entry&&Number.isSafeInteger(result.revision)){const scope=await ctx.memory.scope(exec.agent,args);return {...result,kind:'night-memory-result',scopeToken:scope.kind+'/'+scope.id}}return result}catch(error){return {ok:false,code:error.code??'MEMORY_OPERATION_FAILED',...error.committed?{committed:error.committed}:{}}}
+    if(!exec.agent)return reportToolEffect({ok:false,code:'MEMORY_AGENT_REQUIRED',executionEffect:'not-executed'},'not-executed')
+    try{const result=await run(exec.agent,args);if(result?.entry&&Number.isSafeInteger(result.revision)){const scope=await ctx.memory.scope(exec.agent,args);return {...result,kind:'night-memory-result',scopeToken:scope.kind+'/'+scope.id}}return result}catch(error){return memoryToolFailure(error,{mutation:['memory_remember','memory_forget','memory_promote'].includes(name)})}
   }}))
 }
 

@@ -1,6 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {setTimeout as delay} from 'node:timers/promises'
+import {reportToolEffect} from '../src/runtime/tool-effect-feedback.js'
+import {apply as registerMemoryTools} from '../src/memory/tools.js'
 import {definition,officialToolsFixture as fixture} from './fixtures/pi-official-tools.js'
 
 test('official SDK customTools use strict inputs, native isError and structured values with awaited receipts',async t=>{
@@ -12,7 +14,7 @@ test('official SDK customTools use strict inputs, native isError and structured 
   businessAudit.flush=async()=>{if(release){entered.resolve();await barrier.promise}}
  })
  await h.run([{id:'typed-invalid',name:'typed',args:{n:'2'}}]);assert.equal(effects,0)
- assert.equal(h.session.messages.find(message=>message.role==='toolResult'&&message.toolCallId==='typed-invalid').isError,true)
+ const invalid=h.session.messages.find(message=>message.role==='toolResult'&&message.toolCallId==='typed-invalid');assert.equal(invalid.isError,true);assert.match(invalid.content[0].text,/^Not executed:.*invalid arguments.*Correct the arguments/i)
  release=true;const pending=h.run([{id:'typed-valid',name:'typed',args:{n:2}}]);await entered.promise;assert.equal(effects,0);barrier.resolve();await pending
  assert.equal(effects,1);assert.ok(h.receipts.includes('typed-valid'))
  const good=h.results.find(result=>result.toolCallId==='typed-valid');assert.deepEqual(good.result.structuredContent,{n:2});assert.equal(good.result.details.nativeResult.isError,false)
@@ -63,8 +65,8 @@ test('a factory-fenced receipt failure blocks same-batch later effects and ends 
  h.businessAudit.flush=async()=>{if(++flushes===2){const error=new Error('business receipt commit uncertain');h.adapter.fence(error);throw error}}
  await h.run([{name:'first',id:'uncertain-first'},{name:'later',id:'must-not-start'}])
  assert.equal(effects,1);assert.equal(later,0);assert.equal(h.requests.length,1)
- assert.equal(h.results.find(result=>result.toolCallId==='uncertain-first').isError,true)
- assert.equal(h.results.find(result=>result.toolCallId==='must-not-start').isError,true)
+ const uncertain=h.results.find(result=>result.toolCallId==='uncertain-first');assert.equal(uncertain.isError,true);assert.match(uncertain.result.content[0].text,/^Effect unknown: Error: business receipt commit uncertain/)
+ const unstarted=h.results.find(result=>result.toolCallId==='must-not-start');assert.equal(unstarted.isError,true);assert.match(unstarted.result.content[0].text,/^Not executed:/)
  assert.equal(h.receipts.includes('uncertain-first'),false)
  assert.deepEqual(h.adapter.finishTurn(),{action:'end'})
 })
@@ -85,4 +87,51 @@ test('trusted after-body conclusion reaches official finishTurn for both success
   assert.equal(result.result.isError,bad)
   assert.deepEqual(h.adapter.finishTurn(),{action:'end'})
  }
+})
+
+test('model sees one actionable error, without replaying or changing the successful result',async t=>{
+ let attempts=0,accepted=0
+ const h=await fixture(t,({ctx})=>{
+  ctx.tools.register(definition('preflight',async()=>{attempts++;return{}},{prepareExecution(){throw new Error('source is no longer current')}}))
+  ctx.tools.register(definition('partial_write',async()=>{attempts++;throw Object.assign(new Error('target response lost'),{committed:false,executionEffect:'not-executed'})}))
+  ctx.tools.register(definition('accepted',async()=>{accepted++;return{receipt:'original-receipt'}}))
+ })
+ await h.run([{id:'rejected-before-body',name:'preflight'},{id:'lost',name:'partial_write'},{id:'accepted',name:'accepted'}])
+ assert.equal(attempts,1);assert.equal(accepted,1)
+ const results=h.requests.at(-1).filter(message=>message.role==='toolResult')
+ const byId=id=>results.find(message=>message.toolCallId===id)
+ assert.deepEqual(byId('rejected-before-body').content,[{type:'text',text:'Not executed: Error: source is no longer current'}])
+ assert.match(byId('lost').content[0].text,/^Effect unknown: Error: target response lost.*Check the existing result.*do not replay blindly/)
+ assert.deepEqual(byId('accepted').content,[{type:'text',text:'{"receipt":"original-receipt"}'}])
+ assert.equal(h.results.find(entry=>entry.toolCallId==='accepted').result.details.executionEffect,undefined,'an unclassified return must not assert a confirmed external effect')
+})
+
+test('memory version conflict asks for current entry without losing the structured domain response',async t=>{
+ const h=await fixture(t,({ctx})=>{
+  ctx.provide('memory',{mutate:async(_agent,args)=>{const code=args.key==='old'?'MEMORY_REVISION_CONFLICT':'MEMORY_COMMIT_UNCERTAIN';throw Object.assign(new Error(code),{code,...args.key==='old'?{}:{committed:'uncertain'}})}})
+  registerMemoryTools(ctx)
+ })
+ await h.run([{id:'stale-memory',name:'memory_forget',args:{topic:'experience',key:'old',sourceMessageId:'source',sourceQuote:'old',expectedRevision:2}}])
+ const result=h.results.find(entry=>entry.toolCallId==='stale-memory').result
+ assert.equal(result.isError,false,'a domain rejection is not a Pi transport error')
+ assert.equal(result.details.executionEffect,'not-executed')
+ assert.equal(result.structuredContent.code,'MEMORY_REVISION_CONFLICT')
+ assert.deepEqual(JSON.parse(result.content[0].text),result.structuredContent)
+ assert.match(result.structuredContent.next,/memory_read/)
+ await h.run([{id:'memory-unknown',name:'memory_forget',args:{topic:'experience',key:'pending',sourceMessageId:'source',sourceQuote:'pending'}}])
+ const unknown=h.results.find(entry=>entry.toolCallId==='memory-unknown').result.structuredContent
+ assert.equal(unknown.committed,'uncertain');assert.equal(unknown.executionEffect,'unknown');assert.match(unknown.next,/do not replay blindly/)
+})
+
+test('confirmed effect survives failure to render a finished tool result',async t=>{
+ let writes=0
+ const h=await fixture(t,({ctx})=>{
+  ctx.tools.register(definition('lost_response',async()=>{writes++;return reportToolEffect({receipt:'durable'},'confirmed')},
+   {output:{schema:{type:'object'},render(){throw new Error('response encoding failed')}}}))
+ })
+ await h.run([{id:'durable-response-lost',name:'lost_response'}])
+ assert.equal(writes,1)
+ const result=h.requests.at(-1).find(message=>message.role==='toolResult'&&message.toolCallId==='durable-response-lost')
+ assert.equal(result.isError,true)
+ assert.match(result.content[0].text,/^Execution confirmed:.*response encoding failed.*do not repeat/)
 })
