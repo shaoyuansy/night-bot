@@ -1318,7 +1318,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
   }
   const operatorCloseId=digest=>`router-operator-close:${digest}`
   function operatorClosePlan(selection){
-    const {items,reason}=normalizeHistoricalClose(selection)
+    const {items,reason,operatorStop}=normalizeHistoricalClose(selection)
     assertNoConversationReplySecrets(reason)
     const ids=JSON.stringify(items.map(item=>item.taskId))
     const pendingNotifications=new Set(),directHolds=new Set(),activeReview=new Set()
@@ -1346,7 +1346,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
         ||task.requirementRevision!==expectedRequirementRevision||task.controlRevision!==expectedControlRevision||(task.contextRevision??0)!==expectedContextRevision
         ||(task.runSequence??0)!==expectedRunSequence||(task.leaseEpoch??0)!==expectedLeaseEpoch)state='not-current'
       else if(taskGoalDelivered(task))state='already-delivered'
-      else if(externalProgress.followUp(task,scope)?.nextStep?.owner||task.humanRequests?.some(req=>req.status==='waiting-reply'))state='owner-or-wait-present'
+      else if(!operatorStop&&(externalProgress.followUp(task,scope)?.nextStep?.owner||task.humanRequests?.some(req=>req.status==='waiting-reply')))state='owner-or-wait-present'
       else if(activeReview.has(task.taskId))state='active-review'
       else if(pendingNotifications.has(task.taskId)||directHolds.has(task.taskId)||task.effectReconciliations?.some(effect=>effect.state!=='committed')
         ||[...(task.lastDecision?.limitations??[]),...(task.completion.result?.limitations??[])].some(code=>['TASK_EFFECT_UNCERTAIN_NO_REPLAY','TASK_JOB_UNCERTAIN_NO_REPLAY'].includes(code))
@@ -1358,12 +1358,12 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
           const knownDelivery=db.prepare(`SELECT 1 FROM dynamic_notifications WHERE json_extract(body,'$.state')='delivered'
             AND json_extract(body,'$.payload.completionBinding.taskId')=? AND json_extract(body,'$.payload.completionBinding.eventId')=? LIMIT 1`)
             .get(task.taskId,'task-completed:'+item.completionCommandId)
-          if(knownDelivery)state='delivery-evidence-present'
+          if(knownDelivery&&!operatorStop)state='delivery-evidence-present'
         }
       }
       return {...item,state}
     })
-    return {digest:digest({operation:'verified-historical-close',reason,items:proposals}),reason,total:proposals.length,
+    return {digest:digest({operation:'verified-historical-close',reason,items:proposals,...operatorStop?{operatorStop}:{}}),reason,...operatorStop?{operatorStop}:{},total:proposals.length,
       counts:historicalReviewCounts(proposals),items:proposals}
   }
   function operatorCloseStatus(key){
@@ -1404,13 +1404,13 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
     }
     if(kind==='router.historical-close.start'){
       if(typeof a.digest!=='string'||!(/^[a-f0-9]{64}$/).test(a.digest))fail('ROUTER_HISTORICAL_CLOSE_DIGEST_INVALID')
-      const {items,reason}=normalizeHistoricalClose(a),requestIdentity=digest({items,reason})
+      const {items,reason,operatorStop}=normalizeHistoricalClose(a),requestIdentity=digest({items,reason,...operatorStop?{operatorStop}:{}})
       const id=operatorCloseId(a.digest),prior=read('router_upgrade_audit',id,true)
       if(prior){
         if(prior.requestIdentity!==requestIdentity)fail('ROUTER_HISTORICAL_CLOSE_STALE')
         return changed(operatorCloseStatus(a.digest))
       }
-      const preview=operatorClosePlan({items,reason})
+      const preview=operatorClosePlan({items,reason,operatorStop})
       if(preview.digest!==a.digest)fail('ROUTER_HISTORICAL_CLOSE_STALE')
       if(preview.counts.eligible!==preview.total)fail('ROUTER_HISTORICAL_CLOSE_INELIGIBLE')
       const closed=preview.items.map(item=>{
@@ -1421,7 +1421,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
         // normal control wake cannot start a closed task. Preserve evidence.
         return {...item,state:'closed',closedAt:task.closedAt,controlRevision:task.controlRevision}
       })
-      write('router_upgrade_audit',{id,digest:a.digest,requestIdentity,reason,closedAt:new Date().toISOString(),total:closed.length,
+      write('router_upgrade_audit',{id,digest:a.digest,requestIdentity,reason,...operatorStop?{operatorStop}:{},closedAt:new Date().toISOString(),total:closed.length,
         counts:{closed:closed.length},items:closed})
       return changed(operatorCloseStatus(a.digest))
     }

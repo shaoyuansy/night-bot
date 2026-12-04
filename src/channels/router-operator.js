@@ -26,10 +26,10 @@ function historicalReviewScope({action,digest,taskId,taskIds}){
   throw fail('ROUTER_HISTORICAL_REVIEW_ARGUMENT_INVALID')
  return {action,...digest!==undefined?{digest}:{},...taskId!==undefined?{taskId}:{},...taskIds!==undefined?{taskIds}:{}}
 }
-function historicalCloseScope({action,digest,items,reason}){
+function historicalCloseScope({action,digest,items,reason,operatorStop}){
  if(!['check','start','status'].includes(action)||(action==='check'?digest!==undefined:typeof digest!=='string'||! /^[a-f0-9]{64}$/.test(digest))
-  ||action==='status'&&(items!==undefined||reason!==undefined))throw fail('ROUTER_HISTORICAL_CLOSE_ARGUMENT_INVALID')
- return {action,...digest===undefined?{}:{digest},...action==='status'?{}:normalizeHistoricalClose({items,reason})}
+  ||action==='status'&&(items!==undefined||reason!==undefined||operatorStop!==undefined))throw fail('ROUTER_HISTORICAL_CLOSE_ARGUMENT_INVALID')
+ return {action,...digest===undefined?{}:{digest},...action==='status'?{}:normalizeHistoricalClose({items,reason,operatorStop})}
 }
 function localRequest(request){
  if(!['127.0.0.1','::1','::ffff:127.0.0.1'].includes(request.socket?.remoteAddress)||request.headers.origin!==undefined)return false

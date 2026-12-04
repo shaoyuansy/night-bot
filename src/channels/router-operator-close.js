@@ -6,11 +6,11 @@ const key=(value,name)=>typeof value[name]==='string'&&value[name].trim()===valu
 // Existing local operator capability only. The caller verifies from the
 // original record that there is no identifiable next owner; Host validates
 // the exact snapshot and never selects tasks based on a missing field.
-export function normalizeHistoricalClose({items,reason}={}){
- if(!Array.isArray(items)||!items.length||items.length>40||typeof reason!=='string'||!reason.trim()||reason.length>1024
+export function normalizeHistoricalClose({items,reason,operatorStop}={}){
+ if((operatorStop!==undefined&&operatorStop!==true)||!Array.isArray(items)||!items.length||items.length>40||typeof reason!=='string'||!reason.trim()||reason.length>1024
   ||items.some(item=>!item||typeof item!=='object'||Array.isArray(item)||Object.keys(item).length!==identity.length+revisions.length
    ||identity.some(name=>!key(item,name))||revisions.some(name=>!Number.isSafeInteger(item[name])||item[name]<0))
   ||new Set(items.map(item=>item.taskId)).size!==items.length)fail('ROUTER_HISTORICAL_CLOSE_ARGUMENT_INVALID')
- return {reason:reason.trim(),items:items.map(item=>Object.fromEntries([...identity,...revisions].map(name=>[name,item[name]])))
+ return {reason:reason.trim(),...operatorStop?{operatorStop}:{},items:items.map(item=>Object.fromEntries([...identity,...revisions].map(name=>[name,item[name]])))
   .sort((a,b)=>a.taskId<b.taskId?-1:a.taskId>b.taskId?1:0)}
 }
