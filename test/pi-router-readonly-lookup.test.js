@@ -756,7 +756,7 @@ test('single oversized self-check can review ledger first then paginate committe
   objective:'核'.repeat(512),lastDecision:{summary:'查'.repeat(512)},completion:{summary:'结'.repeat(512)}}
  const source={id:'start',type:'custom_message',customType:'night.business-input',details:{source:{kind:'task-input',taskSession:binding}}}
  const tail=Array.from({length:2},(_,i)=>({id:'output-'+i,type:'message',message:{role:'toolResult',content:[{type:'text',text:i===1?'1'+String.fromCharCode(0).repeat(1198)+'🙂验收未通过':'0'+String.fromCharCode(0).repeat(1199)}]}}))
- let historyReads=0,unavailableReason
+ let historyReads=0,unavailableReason,modelErrors=[]
  const persistence={stat:async()=>unavailableReason!=='missing-journal',readNative:async()=>{
   historyReads++
   if(unavailableReason==='uncommitted-tail')throw Object.assign(Error('fixture journal is still committing'),{code:'PI_SESSION_UNCOMMITTED_TAIL'})
@@ -766,6 +766,7 @@ test('single oversized self-check can review ledger first then paginate committe
   if(!system(body).includes('NIGHT_ROUTER_SELF_CHECK_REVIEW'))return {text:'No work'}
   const input=JSON.parse(body.messages.findLast(row=>row.role==='user').content)
   sent.push({mode:input.evidenceMode,progress:input.tasks[0].progress})
+  if(modelErrors.length)return {errorStatus:modelErrors.shift(),error:'fixture summary gateway error'}
   return {text:'{"summary":"Reviewed the bounded fixture input.","limitations":[]}'}
  })
  const base=h.host.ctx
@@ -815,6 +816,24 @@ test('single oversized self-check can review ledger first then paginate committe
  assert.deepEqual(await worker.submit({operationId:'overlap',conversationId:'room'}),
   {status:'overlapping',acceptedTaskIds:[],overlappingTaskIds:[taskId],readOnly:true})
  assert.equal(sent.length,4)
+ const readsBeforeRetry=historyReads
+ modelErrors=[504]
+ const retried=await submit('summary-timeout-once',{mode:'evidence-page',cursor:page.nextCursor})
+ assert.equal(retried.status,'completed')
+ assert.equal(retried.nextCursor,resumed.nextCursor)
+ assert.deepEqual(sent[4],sent[5],'both summary attempts receive the same page and offset')
+ assert.equal(historyReads,readsBeforeRetry+1,'a retry never reads the evidence again')
+ modelErrors=[504,504]
+ const persistent=await submit('summary-timeout-twice',{mode:'evidence-page',cursor:page.nextCursor})
+ assert.equal(persistent.status,'failed')
+ assert.equal(persistent.selfCheckDiagnostics.stage,'summary')
+ assert.equal(persistent.selfCheckDiagnostics.code,'TIMEOUT')
+ assert.equal(sent.length,8,'the same job retries at most once')
+ assert.equal(historyReads,readsBeforeRetry+2)
+ modelErrors=[403]
+ const denied=await submit('summary-permission-failure',{mode:'evidence-page',cursor:page.nextCursor})
+ assert.equal(denied.status,'failed')
+ assert.equal(sent.length,9,'non-timeout errors are not retried')
  await worker.close()
 })
 
