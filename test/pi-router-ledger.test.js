@@ -638,6 +638,13 @@ test('historical review counts archived completions, rejects stale and foreign a
  assert.deepEqual(inFlight.counts,{held:1,pending:1,superseded:1})
  const {result:{event:receipt}}=await f.command('router.lookup.complete',{...scope,lookupId:lookup.id,status:'timed-out',selfCheckBatchMs:0})
  assert.equal(receipt.selfCheck.round,event.id)
+ const unchanged=await f.query('task.get',{taskId:'lookup'})
+ const version=[unchanged.requirementRevision,unchanged.controlRevision,unchanged.contextRevision??0]
+ await assert.rejects(f.command('router.external-progress.follow-up',{...scope,selfCheckEventId:receipt.id,
+  operationId:'failed-lookup-cannot-store-plan',taskId:'lookup',taskVersion:version,
+  nextStep:{action:'Check current evidence',owner:'Router',expectedAt:'2099-01-01T00:00:00Z',estimated:true,waitKind:'external-progress'}}),
+ {code:'ROUTER_HISTORICAL_REVIEW_EVIDENCE_REQUIRED'})
+ assert.equal((await f.query('router.external-progress.timing',{...scope,taskId:'lookup'})).nextStep,undefined)
  await settle(receipt)
  const result=await f.query('router.historical-review.status',{digest,taskId:'lookup'})
  assert.deepEqual(result.counts,{held:1,blocked:1,superseded:1})

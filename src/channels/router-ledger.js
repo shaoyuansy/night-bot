@@ -1314,8 +1314,22 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
     if(kind.startsWith('router.external-progress.')){
       if(kind==='router.external-progress.follow-up'&&a.selfCheckEventId){
         const event=read('router_inbox',a.selfCheckEventId,true)
-        if(historicalRoot(event)?.selfCheck?.historicalReview?.channelReview)
-          historicalReviewItem(event,read('tasks',required(a.taskId),true))
+        if(event?.selfCheck?.historicalReview){
+          const task=read('tasks',required(a.taskId),true)
+          const historical=historicalReviewItem(event,task)
+          if(event.kind==='router.self-check.completed'&&(event.lookupResult?.state!=='completed'
+            ||!event.lookupResult.snapshots?.some(snap=>snap.taskId===task.taskId&&lookupSnapshotMatches(task,snap))))
+            fail('ROUTER_HISTORICAL_REVIEW_EVIDENCE_REQUIRED')
+          if(a.deliveryAt!==undefined||a.deliveryAtEstimated!==undefined||!a.nextStep)fail('ROUTER_HISTORICAL_REVIEW_SCOPE')
+          // A recorded plan changes the historical wait snapshot. Save its
+          // disposition in the same transaction rather than asking Router to
+          // record waiting again against the now stale snapshot.
+          const due=Date.parse(a.nextStep.expectedAt)
+          if(Number.isFinite(due)&&due<=Date.now())fail('ROUTER_HISTORICAL_REVIEW_FUTURE_TIME_REQUIRED')
+          const saved=externalProgress.command(kind,a,commandId)
+          commitHistoricalDecision(historical,'waiting')
+          return changed({...saved.result,historicalDisposition:'waiting'})
+        }
       }
       return externalProgress.command(kind,a,commandId)
     }
