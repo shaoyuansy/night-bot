@@ -8,6 +8,7 @@ on:
       - 'src/channels/**'
       - 'packages/dingtalk-core/**'
       - 'test/pi-global-router.test.js'
+      - 'test/pi-router-native-steer.test.js'
       - 'test/pi-router-ledger.test.js'
       - 'test/pi-router-model-input.test.js'
       - 'test/pi-router-outcome-assessment.test.js'
@@ -35,7 +36,7 @@ jobs:
       - run: npm install --global pnpm@11.25.0
       - run: pnpm install --frozen-lockfile
       - run: pnpm check
-      - run: node --experimental-test-module-mocks --test test/pi-router-ledger.test.js test/pi-router-model-input.test.js test/router-task-lifecycle-436.test.js test/pi-router-external-progress.test.js
+      - run: node --experimental-test-module-mocks --test test/pi-router-ledger.test.js test/pi-router-model-input.test.js test/router-task-lifecycle-436.test.js test/pi-router-external-progress.test.js test/pi-router-native-steer.test.js
       - run: >-
           node --experimental-test-module-mocks --test
           --test-name-pattern 'authenticated historical review|hourly self-check persists cadence|interrupted five-task receipt|only delivered standalone work|stored follow-up without an hourly tick|hourly background clock stays silent'

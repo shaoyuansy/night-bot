@@ -25,6 +25,7 @@ export async function createBusinessAdmission({store,authorize,bindInternal,auth
  if(store?.kind!=='pi-native'||typeof authorize!=='function')throw new TypeError('Native store and explicit admission authority required')
  const packets=new Map(),admitted=new Map(),inflight=new Set(),internalPackets=new Set(),cancelled=new Set()
  let tail=Promise.resolve(),failure,paused=false,pauseReason,current,closed=false,taskFinished=false
+ const currentSteers=new Set()
  const healthy=()=>{if(failure)throw failure;if(closed)throw fail('PI_BUSINESS_ADMISSION_CLOSED')}
  const append=(kind,payload)=>store.appendAudit({version:1,domain:'admission',kind,payload})
  function restore(receipt){
@@ -76,7 +77,10 @@ export async function createBusinessAdmission({store,authorize,bindInternal,auth
    if(entry){const ack={id:packet.id,entryId:entry.id};append('admitted',ack);acknowledgements.push(ack)}
   }
   await commit()
-  for(const ack of acknowledgements)admitted.set(ack.id,ack.entryId)
+  for(const ack of acknowledgements){
+   admitted.set(ack.id,ack.entryId)
+   if(currentSteers.delete(ack.id))current.messages.push(packets.get(ack.id))
+  }
  })
  async function enqueue(input,internal=false){
    const packet=deepFreeze(packetSchema.parse(snapshotJsonValue(input)))
@@ -142,7 +146,7 @@ export async function createBusinessAdmission({store,authorize,bindInternal,auth
     append('cancelled',{id,reason});await commit();cancelled.add(id)
    })
   },
-  async deliver(session,id,{deliverAs='steer',beforeDeliver,onlyWhileStreaming=false}={}){
+  async deliver(session,id,{deliverAs='steer',beforeDeliver,onlyWhileStreaming=false,appendToCurrent=false}={}){
    healthy();if(taskFinished&&internalPackets.has(id)&&packets.get(id)?.source.kind==='job-completion')return {id,retired:true};if(paused)throw pauseReason??fail('PI_BUSINESS_ADMISSION_PAUSED')
    if(!['steer','followUp'].includes(deliverAs))throw fail('PI_BUSINESS_ADMISSION_MODE_INVALID')
    const packet=packets.get(id);if(!packet)throw fail('PI_BUSINESS_ADMISSION_MISSING')
@@ -164,12 +168,14 @@ export async function createBusinessAdmission({store,authorize,bindInternal,auth
     if(cancelled.has(id))throw fail('PI_BUSINESS_INPUT_CANCELLED')
     const command=!internalPackets.has(id)?skillCommand(packet):undefined
     if(onlyWhileStreaming&&!session.isStreaming)return {id,deferred:true}
-    if(!onlyWhileStreaming)current={id,messages:[structuredClone(packet)]}
+    if(!onlyWhileStreaming){currentSteers.clear();current={id,messages:[structuredClone(packet)]}}
+    if(appendToCurrent&&(!onlyWhileStreaming||!current||command))throw fail('PI_BUSINESS_ADMISSION_MODE_INVALID')
     if(command){
      if(typeof authorizeSkillCommand!=='function')throw fail('PI_SKILL_COMMAND_DENIED')
      commands.bindSession(session)
      return await commands.deliver(packet,command,{deliverAs})
     }
+    if(appendToCurrent)currentSteers.add(id)
     await session.sendCustomMessage({customType:'night.business-input',content:packet.content,display:false,details:{packetId:id,source:packet.source}},{triggerTurn:true,deliverAs})
     await serialize(acknowledge)
     return {id,duplicate:false,admitted:admitted.has(id)}

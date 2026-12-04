@@ -4,7 +4,7 @@ import {isDeepStrictEqual} from 'node:util'
 import {sessionWorkspace} from '../../packages/dingtalk-core/session-workspaces.js'
 import {pendingBusinessInputs} from '../runtime/pi-business-inputs.js'
 import {independentlyVerifiedRouterFileEffect} from '../runtime/pi-router-recovery-view.js'
-import {routerModelBatch,routerModelEvent,redactHistoricalRouterLookups,refreshActiveRouterLookups} from './router-model-input.js'
+import {routerModelBatch,ROUTER_MODEL_USER_BATCH_SIZE,routerModelEvent,redactHistoricalRouterLookups,refreshActiveRouterLookups} from './router-model-input.js'
 import {routerPacketViews,sameRouterPacket} from './router-lifecycle.js'
 import {sourceStageTiming} from './source-stage-timing.js'
 import {scopeOf} from '../native-scope.js'
@@ -63,7 +63,7 @@ export function scopedRouterMessages(messages,conversationId,webOnly,packetId){
     return visible&&(message.role==='assistant'||message.role==='toolResult'
       ||message.role==='custom'&&['night.tool-context','night.router-resume-turn'].includes(message.customType))
   })
-  return redactHistoricalRouterLookups(scoped,id=>typeof id==='string'&&id===packetId)
+  return redactHistoricalRouterLookups(scoped,id=>typeof id==='string'&&(Array.isArray(packetId)?packetId.includes(id):id===packetId))
 }
 
 // Existing Router tools continue to use a fixed conversation and generation
@@ -139,8 +139,9 @@ export function openGlobalRouterLifecycle({ctx,store,root,models,setupBusiness,o
         filterContext:async(messages,signal)=>{
           const turn=current
           if(!turn)throw fail('ROUTER_SCOPE_REQUIRED')
-          const scoped=scopedRouterMessages(messages,turn.row.id,turn.packet.source.webOnly===true,turn.packet.id)
-          const result=await refreshActiveRouterLookups(scoped,(id,source)=>id===turn.packet.id&&source.conversationId===turn.row.id,
+          const active=turn.inputs?.map(input=>input.packet.id)??[turn.packet.id]
+          const scoped=scopedRouterMessages(messages,turn.row.id,turn.packet.source.webOnly===true,active)
+          const result=await refreshActiveRouterLookups(scoped,(id,source)=>active.includes(id)&&source.conversationId===turn.row.id,
             (conversationId,eventIds)=>query('router.batch-events',{conversationId,eventIds}),signal)
           if(current!==turn)throw fail('ROUTER_SCOPE_REQUIRED')
           return result
@@ -152,7 +153,7 @@ export function openGlobalRouterLifecycle({ctx,store,root,models,setupBusiness,o
         },
         authorizeInput:async(packet,actor)=>{
           const value=await assertCurrent(actor)
-          return isDeepStrictEqual(value.packet,packet)
+          return isDeepStrictEqual(value.packet,packet)||value.inputs?.some(input=>isDeepStrictEqual(input.packet,packet))===true
         },
         beforeRequest:async actor=>{
           const turn=await assertCurrent(actor)
@@ -162,6 +163,8 @@ export function openGlobalRouterLifecycle({ctx,store,root,models,setupBusiness,o
             turn.inference=true
             if(turn.foregroundEpoch!==foregroundEpoch)yieldSelfCheck()
           }
+          // The SDK request guard runs after the input's durable admission.
+          kickSteer(turn)
         },
         setup:async agentCtx=>{
           await agentCtx.get('agentPresets').mount(agentCtx,agentPreset)
@@ -210,6 +213,7 @@ export function openGlobalRouterLifecycle({ctx,store,root,models,setupBusiness,o
   function bindTurn(owner,row,packet,batch,epoch){
     const binding={conversationId:row.id,generation:row.generation,sessionId:GLOBAL_ROUTER_SESSION,global:true}
     const turn={row,packet,binding,selfCheck:backgroundBatch(batch),foregroundEpoch:epoch,inference:true}
+    binding.hasQueuedSteer=()=>turn.offeringSteer||turn.inputs?.slice(1).some(input=>owner.agent.admission.status(input.packet.id)!=='admitted')
     current=turn
     const stop=turn.selfCheck?owner.session.subscribe(event=>{
       if(event.type==='tool_execution_start')turn.inference=false
@@ -515,16 +519,34 @@ export function openGlobalRouterLifecycle({ctx,store,root,models,setupBusiness,o
     }
     check()
     const {turn,unbind}=bindTurn(owner,row,packet,batch,startingForeground)
-    const observed=sourceStageTiming({recordStage,stage:'router',sessionId:GLOBAL_ROUTER_SESSION,requestId:packet.id,groupId:conversationId,attempt:0,onError:error=>ctx.logger?.warn?.(error.code??error.message)})
-    const stop=observed.observe(owner.session)
-    observed.start(batch.filter(event=>event.sourceId).map(event=>({sourceId:event.sourceId,messageId:event.source?.messageId,version:event.messageVersion})),new Date().toISOString())
+    turn.inputs=[{packet,batch,observation:observeInput(owner,conversationId,packet,batch)}]
+    turn.steerable=!packet.source.webOnly&&batch.every(event=>event.kind==='source.message')
+    turn.steerEpoch=startingForeground
+    turn.steerBacklog=inbox.length>batch.length
+    turn.priorAdmissions=packetOf
     let error
     try{await owner.enqueue(packet);check();await owner.deliver(packet.id);await owner.whenIdle()}catch(cause){error=cause}
     finally{
-      try{await owner.whenIdle();await observed.finish()}catch{await observed.finishIfSettled()}
-      finally{stop();unbind()}
+      turn.finishing=true
+      try{
+        await turn.steering
+        await owner.whenIdle()
+        for(const {observation} of turn.inputs)await observation.observed.finish()
+      }catch{for(const {observation} of turn.inputs)await observation.observed.finishIfSettled()}
+      finally{
+        // A turn may end before Pi reads its queued steer. Keep the durable
+        // packet for normal delivery and remove only its ephemeral copy.
+        if(!owner.session.isStreaming&&turn.inputs.slice(1).some(input=>owner.agent.admission.status(input.packet.id)==='pending'))owner.session.agent.clearSteeringQueue()
+        for(const {observation} of turn.inputs)observation.stop()
+        unbind()
+      }
     }
     check()
+    for(const {packet,batch} of turn.inputs.slice(1)){
+      if(owner.agent.admission.status(packet.id)!=='admitted')continue // the durable outbox will deliver it normally
+      const unresolved=(await query('router.batch-events',{conversationId,eventIds:batch.map(event=>event.id)})).filter(event=>event.state==='pending')
+      if(unresolved.length){await holdEvents(conversationId,packet.id,unresolved);errors.set(conversationId,fail('ROUTER_ADMITTED_BATCH_REVIEW_REQUIRED'))}
+    }
     const unreconciled=(await query('router.batch-events',{conversationId,eventIds:batch.map(event=>event.id)})).filter(event=>event.state==='pending')
     if(unreconciled.length){
       if((turn.preempted||turn.selfCheck&&unreconciled.length<batch.length)&&owner.agent.admission.status(packet.id)==='admitted'){
@@ -551,6 +573,57 @@ export function openGlobalRouterLifecycle({ctx,store,root,models,setupBusiness,o
     }
     if(error)ctx.logger?.warn?.(error.code??'GLOBAL_ROUTER_TURN_FAILED')
     return true
+  }
+
+  function observeInput(owner,conversationId,packet,batch){
+    const observed=sourceStageTiming({recordStage,stage:'router',sessionId:GLOBAL_ROUTER_SESSION,requestId:packet.id,groupId:conversationId,attempt:0,onError:error=>ctx.logger?.warn?.(error.code??error.message)})
+    const stop=observed.observe(owner.session)
+    observed.start(batch.filter(event=>event.sourceId).map(event=>({sourceId:event.sourceId,messageId:event.source?.messageId,version:event.messageVersion})),new Date().toISOString())
+    return {observed,stop}
+  }
+
+  // One native steer can wait for Pi at a time. More arrivals remain in
+  // the existing inbox and are grouped once Pi acknowledges that input.
+  function kickSteer(turn){
+    if(!turn?.steerable||turn.finishing||turn.steering||closed||!handle?.session.isStreaming||
+      (!turn.steerBacklog&&turn.steerEpoch===foregroundEpoch)||handle.agent.admission.status(turn.inputs.at(-1).packet.id)!=='admitted')return
+    const epoch=foregroundEpoch
+    turn.steerBacklog=false
+    const operation=Promise.resolve().then(async()=>{
+      const conversationId=turn.row.id
+      const seen=new Set(turn.inputs.flatMap(input=>input.packet.source.eventIds))
+      const messages=[]
+      let cursor
+      pages: do{
+        const page=await query('router.inbox-page',{conversationId,lane:'foreground',...cursor})
+        if(current!==turn||turn.finishing||closed||!handle.session.isStreaming)return
+        for(const event of page.events){
+          if(seen.has(event.id))continue
+          if(event.kind!=='source.message'||event.deliveryHold||turn.priorAdmissions.has(event.id)&&!event.reviewedPacketIds?.includes(turn.priorAdmissions.get(event.id)))break pages
+          messages.push(event)
+          // Read one past the model's batch cap so old backlog cannot depend
+          // on a new arrival. Earlier admitted items can span inbox pages.
+          if(messages.length>ROUTER_MODEL_USER_BATCH_SIZE)break pages
+        }
+        cursor=page.next
+      }while(cursor)
+      if(!messages.length||current!==turn||turn.finishing||closed||!handle.session.isStreaming)return
+      const batch=routerModelBatch(turn.row,messages)
+      const packet=freshRouterPacket(routerPacketViews(turn.row,batch)[0],id=>handle.agent.admission.status(id))
+      if(packet.source.webOnly)return
+      turn.steerBacklog=batch.length<messages.length
+      const worker=handle
+      turn.offeringSteer=true
+      turn.inputs.push({packet,batch,observation:observeInput(worker,conversationId,packet,batch)})
+      try{
+        await worker.enqueue(packet)
+        if(!turn.finishing)await worker.deliver(packet.id,{deliverAs:'steer',onlyWhileStreaming:true,appendToCurrent:true})
+      }finally{turn.offeringSteer=false}
+    }).catch(error=>ctx.logger?.warn?.(error.code??'ROUTER_STEER_FAILED')).finally(()=>{
+      turn.steerEpoch=epoch;turn.steering=undefined
+      if(current===turn)kickSteer(turn)
+    })
+    turn.steering=operation
   }
 
   function pump(){
@@ -606,7 +679,7 @@ export function openGlobalRouterLifecycle({ctx,store,root,models,setupBusiness,o
   }
   function schedule(id,{foreground=false}={}){
     if(closed)return Promise.reject(fail('ROUTER_CLOSED'))
-    if(foreground){foregroundEpoch++;yieldSelfCheck()}
+    if(foreground){foregroundEpoch++;yieldSelfCheck();if(current?.row.id===id)kickSteer(current)}
     if(requests.has(id)){
       const job=requests.get(id);if(job.running)job.dirty=true
       return job.promise

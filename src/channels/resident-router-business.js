@@ -68,19 +68,21 @@ export function registerResidentRouterTools(agentCtx,binding,{query,command,resp
     if(!scheduling&&!await query('router.source-latest',{conversationId,sourceId,messageVersion}))fail('ROUTER_SOURCE_STALE')
     return value
   }
+  const packetEvents=async packets=>{
+    const ids=[...new Set(packets.filter(packet=>packet.source?.kind==='conversation-router'&&packet.source.conversationId===conversationId&&packet.source.generation===generation).flatMap(packet=>packet.source.eventIds))]
+    // Several Pi inputs can belong to one active run. Keep the ledger's
+    // per-query batch limit without dropping any already-admitted sources.
+    const pages=[]
+    for(let offset=0;offset<ids.length;offset+=30)pages.push(query('router.batch-events',{conversationId,eventIds:ids.slice(offset,offset+30)}))
+    return (await Promise.all(pages)).flat()
+  }
   const learningSource=async(args,exec)=>{
     const original=await source(args.sourceId,args.messageVersion)
     if(original.retracted||original.authorizationRevoked||original.triageHold||original.archiveRestoreHold)fail('ROUTER_SOURCE_STALE')
-    const admitted=await exec.agent.admission.current()
-    const eventIds=new Set((admitted?.messages??[]).filter(packet=>packet.source?.kind==='conversation-router'&&packet.source.conversationId===conversationId&&packet.source.generation===generation).flatMap(packet=>packet.source.eventIds))
-    const inbox=eventIds.size?await query('router.batch-events',{conversationId,eventIds:[...eventIds]}):[]
-    if(!inbox.some(event=>eventIds.has(event.id)&&event.sourceId===original.sourceId&&event.messageVersion===original.version))fail('MEMORY_CURRENT_SOURCE_REQUIRED')
+    const inbox=await packetEvents((await exec.agent.admission.current())?.messages??[])
+    if(!inbox.some(event=>event.sourceId===original.sourceId&&event.messageVersion===original.version))fail('MEMORY_CURRENT_SOURCE_REQUIRED')
     await current(exec)
     return original
-  }
-  const packetEvents=async packets=>{
-    const ids=new Set(packets.filter(packet=>packet.source?.kind==='conversation-router'&&packet.source.conversationId===conversationId&&packet.source.generation===generation).flatMap(packet=>packet.source.eventIds))
-    return ids.size?query('router.batch-events',{conversationId,eventIds:[...ids]}):[]
   }
   const currentEvents=async actor=>(await packetEvents((await actor.admission.current())?.messages??[])).filter(event=>event.state==='pending'&&!event.sharedHold)
   const sourceArgs=args=>['sourceId','messageVersion','sourceQuote'].some(field=>args[field]!==undefined)
@@ -1019,7 +1021,7 @@ export function registerResidentRouterTools(agentCtx,binding,{query,command,resp
       const receipt=await execute(args,exec)
       // Only conclude after settlement succeeds for every admitted source.
       // A partial or rejected settlement still has a live conversation turn.
-      exec.concludeTurn()
+      if(!binding.hasQueuedSteer?.())exec.concludeTurn()
       return receipt
     }
     const receipt=await execute(args,exec)
@@ -1042,7 +1044,7 @@ export function registerResidentRouterTools(agentCtx,binding,{query,command,resp
             operationId:residentOperationId(conversationId,'direct-answer:'+event.id+':'+notice.id),
             noTaskDispositions:[{eventId:event.id,outcome:'handled-inline',sourceQuote:original.text,
               reason:'Router supplied a final direct answer',notificationId:notice.id}]})
-          exec.concludeTurn()
+          if(!binding.hasQueuedSteer?.())exec.concludeTurn()
           return {...receipt,sourceProcessed:true}
         }catch(error){
           // The outbox already accepted this reply. Do not invite another send.
