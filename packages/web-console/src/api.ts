@@ -24,6 +24,7 @@ export interface Task {
   taskId: string; title?: string; objective?: string; state: string; controlState?: string; archivedAt?: string;
   createdAt?: string; updatedAt?: string; result?: unknown; closeReason?: string; closeKind?: string; closedAt?: string;
   work?: {role:WorkRole; reportsFinal:boolean};
+  pendingFollowUp?: boolean;
   durations?: { total: TaskDuration; execution: TaskDuration; observedAt: string };
   session?: { sessionId?: string; role?: string; status?: string };
   timeline?: { task?: TimelineTrack; executions?: TimelineTrack[]; human?: TimelineTrack; version?: number }; blockers?: TaskBlocker[];

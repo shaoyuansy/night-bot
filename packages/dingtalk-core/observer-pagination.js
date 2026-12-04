@@ -1,4 +1,5 @@
 import {projectTaskClosure} from '../../src/tasks/lifecycle-status.js'
+import {STANDALONE_SELF_CHECK_SCOPE} from '../../src/channels/router-self-check.js'
 // Observer-only indexes. Historical payloads are fetched only after selecting a page.
 // Existing installations must opt into the offline index migration; GET never runs DDL.
 import { pageTaskDurations } from '../../src/tasks/observer-durations.js'
@@ -155,6 +156,44 @@ export function installObserverPagination(db, { migrate = false } = {}) {
  } catch (cause) {db.exec('ROLLBACK TO observer_pagination_migration; RELEASE observer_pagination_migration');throw cause}
 }
 
+// Use the Router's current plan without writing a second lifecycle state. The
+// count and page use the same predicate; ordinary pages only project selected IDs.
+function pendingTaskFollowUp(db) {
+ if(!tableExists(db,'dynamic_task_progress_followup'))return '0'
+ const field=name=>"json_extract(t.body,'$."+name+"')"
+ const plan=name=>"json_extract(f.body,'$."+name+"')"
+ const scope=tableExists(db,'dynamic_router_work_routes')
+  ? "CASE WHEN "+field('metadata.routerOwned')+"=1 THEN (SELECT json_extract(route.body,'$.conversationId') FROM dynamic_router_work_routes route WHERE route.id=t.id) ELSE coalesce("+field('conversationId')+","+field('groupId')+") END"
+  : 'coalesce('+field('conversationId')+','+field('groupId')+')'
+ const standalone="CASE WHEN "+field('conversationId')+" IS NULL AND "+field('groupId')+" IS NULL THEN '"+STANDALONE_SELF_CHECK_SCOPE+"' WHEN "+field('conversationId')+" IS NOT NULL AND "+field('groupId')+" IS NOT NULL THEN "+field('groupId')+" END"
+ const reviewed=tableExists(db,'dynamic_task_routine_review')?"coalesce((SELECT reviewed_at FROM dynamic_task_routine_review review WHERE review.task_id=i.id),'')":"''"
+ const activeWatch=tableExists(db,'dynamic_external_progress') ? `EXISTS(SELECT 1 FROM dynamic_external_progress w
+   WHERE w.scope=${plan('conversationId')} AND json_extract(w.body,'$.taskId')=t.id
+    AND json_extract(w.body,'$.conversationId')=w.scope AND json_extract(w.body,'$.actorId')=${field('ownerActorId')}
+    AND json_extract(w.body,'$.taskVersion[0]')=${field('requirementRevision')}
+    AND json_extract(w.body,'$.taskVersion[1]')=${field('controlRevision')}
+    AND json_extract(w.body,'$.taskVersion[2]')=coalesce(${field('contextRevision')},0))` : '0'
+ return `(i.archived=0 AND i.state IN ('inactive','queued','interrupted','completed')
+  AND EXISTS(SELECT 1 FROM dynamic_task_progress_followup f JOIN dynamic_tasks t ON t.id=f.task_id
+   WHERE f.task_id=i.id AND ${field('control')}='active' AND ${field('drained')}=1 AND ${field('recovering')} IS NOT 1
+    AND ${field('archiveRestoreHold')} IS NOT 1 AND ${field('archiveRestore.reviewRequired')} IS NOT 1
+    AND ${field('metadata.internalReview')} IS NOT 1 AND ${field('metadata.progressReassessment')} IS NULL
+    AND ${field('completion.goalDeliveredAt')} IS NULL AND ${field('completion.internalSettledAt')} IS NULL
+    AND ${plan('conversationId')}=coalesce(${scope},${standalone})
+    AND json_array_length(f.body,'$.taskVersion')=3
+    AND ${plan('taskVersion[0]')}=${field('requirementRevision')}
+    AND ${plan('taskVersion[1]')}=${field('controlRevision')}
+    AND ${plan('taskVersion[2]')}=coalesce(${field('contextRevision')},0)
+    AND json_type(f.body,'$.nextStep.action')='text' AND length(trim(${plan('nextStep.action')})) BETWEEN 1 AND 700
+    AND json_type(f.body,'$.nextStep.owner')='text' AND length(trim(${plan('nextStep.owner')})) BETWEEN 1 AND 200
+    AND json_type(f.body,'$.nextStep.estimated') IN ('true','false')
+    AND (${plan('nextStep.waitKind')} IS NULL OR ${plan('nextStep.waitKind')} IN ('reply','external-progress'))
+    AND json_type(f.body,'$.nextStep.expectedAt')='text' AND julianday(${plan('nextStep.expectedAt')}) IS NOT NULL
+    AND (${plan('nextStep.expectedAt')} > ${reviewed} OR
+      (${plan('nextStep.waitKind')} IS NOT 'reply' AND json_type(f.body,'$.nextAt')='text' AND julianday(${plan('nextAt')}) IS NOT NULL AND ${plan('nextAt')} > ${reviewed})
+      OR (${plan('nextStep.waitKind')}='external-progress' AND ${activeWatch}))))`
+}
+
 export function observerPage(db, q, instance) {
  const { offset = 0, limit = 20, revision } = q
  if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 100) throw error('OBSERVER_PAGE_INVALID')
@@ -162,7 +201,7 @@ export function observerPage(db, q, instance) {
  const currentRevision = `${instance}:${db.prepare('SELECT total_changes() AS n').get().n}`
  if (revision && revision !== currentRevision) throw error('OBSERVER_PAGE_STALE')
  const args = [], conditions = []
- let from, order, body
+ let from, order, body, pendingFollowUp = '0'
  const taskArchive=tableExists(db,'dynamic_archived_tasks'), executionArchive=tableExists(db,'dynamic_archived_executions')
  const taskBody=taskArchive?'coalesce(d.body,a.body)':'d.body', executionBody=executionArchive?'coalesce(d.body,a.body)':'d.body'
  if (q.collection === 'tasks') {
@@ -170,7 +209,9 @@ export function observerPage(db, q, instance) {
   if (q.summary) body = `json_object('taskId',i.id,'title',json_extract(${taskBody},'$.title'),'state',i.state,'archivedAt',json_extract(${taskBody},'$.archivedAt'),'updatedAt',i.sort_key)`
   if(q.archived!=='all'){conditions.push('i.archived=?');args.push(q.archived?1:0)}
   if(q.taskId){conditions.push('i.id=?');args.push(q.taskId)}
-  if (q.state === 'not-running') conditions.push("i.state IN ('inactive','queued','paused','interrupted')")
+  if (!q.summary || q.state === 'follow-up') pendingFollowUp = pendingTaskFollowUp(db)
+  if (q.state === 'follow-up') conditions.push(pendingFollowUp)
+  else if (q.state === 'not-running') conditions.push("i.state IN ('inactive','queued','paused','interrupted')")
   else if (q.state==='closed'||q.state==='cancelled') conditions.push("i.state IN ('closed','cancelled')")
   else if (q.state) { conditions.push('i.state=?'); args.push(q.state) }
   if(q.topicId){conditions.push('EXISTS(SELECT 1 FROM observer_task_topics ref WHERE ref.task_id=i.id AND ref.topic_id=?'+(q.groupId?' AND ref.group_id=?':'')+')');args.push(q.topicId);if(q.groupId)args.push(q.groupId)}else if(q.groupId) { conditions.push('i.group_id=?'); args.push(q.groupId) }
@@ -200,9 +241,9 @@ export function observerPage(db, q, instance) {
  // Historical cards have no execution panel. Mixed task pages only count sessions for unarchived rows.
  const executionCounts = q.collection === 'tasks' && !q.summary && q.archived !== true
   ? ",CASE WHEN i.archived=0 THEN (SELECT count(*) FROM observer_execution_index e WHERE e.task_id=i.id) END AS execution_count,CASE WHEN i.archived=0 THEN (SELECT count(*) FROM observer_execution_index e WHERE e.task_id=i.id AND e.state IN ('succeeded','completed')) END AS completed_count" : ''
- const rows = db.prepare(`${prefix}SELECT ${body} AS body${q.collection === 'tasks' && !q.summary ? ',i.state AS board_state' : ''}${executionCounts} FROM ${pageFrom} ${suffix}`).all(...args,limit,offset)
+ const rows = db.prepare(`${prefix}SELECT ${body} AS body${q.collection === 'tasks' && !q.summary ? ',i.state AS board_state,' + (q.state==='follow-up' ? '1' : pendingFollowUp) + ' AS pending_follow_up' : ''}${executionCounts} FROM ${pageFrom} ${suffix}`).all(...args,limit,offset)
  if(rows.some(row=>row.body==null))throw error('OBSERVER_PAGE_DATA_MISSING')
- const items = rows.map(row => ({...JSON.parse(row.body), ...(q.summary && q.collection === 'executions' ? {drained:!!JSON.parse(row.body).drained,recovering:!!JSON.parse(row.body).recovering} : row.board_state ? {state:row.board_state,...(row.execution_count == null ? {} : {executionCount:row.execution_count,completedExecutionCount:row.completed_count})} : {})}))
+ const items = rows.map(row => ({...JSON.parse(row.body), ...(q.summary && q.collection === 'executions' ? {drained:!!JSON.parse(row.body).drained,recovering:!!JSON.parse(row.body).recovering} : row.board_state ? {state:row.board_state,...(row.pending_follow_up ? {pendingFollowUp:true} : {}),...(row.execution_count == null ? {} : {executionCount:row.execution_count,completedExecutionCount:row.completed_count})} : {})}))
  const taskItems=q.collection==='tasks'?items.map(task=>{
   const value=projectTaskClosure(task)
   return value.state==='cancelled'||value.status==='closed'?{...value,state:'closed'}:value

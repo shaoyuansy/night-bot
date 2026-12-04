@@ -1,6 +1,8 @@
 import {join} from 'node:path'
 import {memoryHost,scriptedSkillGeneration} from './memory-host.js'
 import {nativeTestTimeout} from './native-lifecycle.js'
+import {GLOBAL_ROUTER_SESSION} from '../../src/channels/router-identity.js'
+import {STANDALONE_SELF_CHECK_SCOPE} from '../../src/channels/router-self-check.js'
 import {openResidentStore} from '../../packages/dingtalk-core/store.js'
 import {openDynamicTaskStore} from '../../packages/dingtalk-core/dynamic-task-store.js'
 import {openTaskSessionService} from '../../packages/dingtalk-core/task-session-service.js'
@@ -88,4 +90,17 @@ export async function residentRouterHost(t, decide, options = {}) {
     query:(kind,args={})=>opened.store.query({kind,...args}),
     async restart(options,updates){await close();if(updates)Object.assign(config,updates);await f.close();await f.boot();await open();await opened.service.recover(options)},
   }
+}
+
+// Put actual follow-up facts in the existing ledger rather than depending on
+// the retired unplanned-task sweep to manufacture a review event.
+export async function scheduleFixtureReview(h,taskIds,at) {
+ const nextAt=new Date(at).toISOString()
+ for(const taskId of taskIds){
+  const t=await h.query('task.get',{taskId})
+  const conversationId=await h.query('router.work-scope',{taskId})??t.groupId??STANDALONE_SELF_CHECK_SCOPE
+  await h.store.command({id:'ensure-fixture-review:'+conversationId,kind:'router.ensure',args:{conversationId,sessionId:GLOBAL_ROUTER_SESSION}})
+  await h.store.command({id:'fixture-review:'+taskId+':'+nextAt,kind:'router.external-progress.follow-up',
+   args:{conversationId,taskId,taskVersion:[t.requirementRevision,t.controlRevision,t.contextRevision??0],nextAt}})
+ }
 }

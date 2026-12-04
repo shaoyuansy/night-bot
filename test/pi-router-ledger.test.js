@@ -8,6 +8,15 @@ import {openDynamicTaskStore} from '../packages/dingtalk-core/dynamic-task-store
 import {validateTaskLedger,ledgerDigest} from '../src/tasks/ledger-archive.js'
 import {initializeMemoryTaskWorkspace} from './fixtures/memory-host.js'
 
+async function registerRoutineDue(f,taskIds,now){
+ const nextAt=new Date(now).toISOString()
+ for(const taskId of taskIds){
+  const t=await f.query('task.get',{taskId})
+  await f.command('router.external-progress.follow-up',{conversationId:f.conversationId,generation:f.generation,taskId,
+    taskVersion:[t.requirementRevision,t.controlRevision,t.contextRevision??0],nextAt})
+ }
+}
+
 async function fixture(t,{channel}={}) {
   const root=await mkdtemp(join(tmpdir(),'night-router-ledger-'))
   const config={dbPath:join(root,'tasks.sqlite'),initialize:true,instanceId:'router-ledger',ownerActorId:'operator',webActorId:'operator'}
@@ -253,12 +262,15 @@ test('a late dependency receives the original silent completion exactly once',as
   const work=(taskId,reportsFinal)=>({taskId,request:`Check ${taskId}`,workRole:'general',reportsFinal})
   await f.plan({tasks:[work('a',false),work('reporter',true)],dependencies:[]})
   const {event}=await f.complete()
+  const originalReceipt=(await f.query('router.inbox',{conversationId:f.conversationId})).find(row=>row.taskEventId===event.id)
+  assert.equal(originalReceipt.suppressChannelOutcome,true)
+  await f.command('router.settle',{conversationId:f.conversationId,generation:f.generation,operationId:'review-prerequisite-result',eventIds:[originalReceipt.id]})
   const inbox=()=>f.query('router.inbox',{conversationId:f.conversationId})
   assert.ok(!(await inbox()).some(row=>row.taskEventId===event.id))
   const plan={operationId:'later',tasks:[{taskId:'b',request:'Use the checked evidence'}],dependencies:[{taskId:'b',prerequisiteTaskId:'a',condition:'Use the recorded proof'}]}
   await f.plan(plan)
   const [review]= (await inbox()).filter(row=>row.kind==='router.dependency-recheck')
-  assert.ok(review,'a completion suppressed before the dependency existed still needs an evaluation')
+  assert.ok(review,'a silent completion already reviewed before the dependency existed still needs an evaluation')
   assert.equal(review.dependencyRecheck.completionEventId,event.id)
   assert.equal(review.dependencyRecheck.condition,'Use the recorded proof')
   assert.equal((await f.query('router.evaluations',{taskId:'b'})).length,0)
@@ -279,6 +291,9 @@ test('late dependency pairs two independently authorized owners without widening
   const work=(taskId,reportsFinal)=>({taskId,request:'Work '+taskId,workRole:'general',reportsFinal})
   await f.plan({tasks:[work('a',false),work('reporter',true)],dependencies:[]})
   const {event}=await f.complete()
+  const originalReceipt=(await f.query('router.inbox',{conversationId:f.conversationId})).find(row=>row.taskEventId===event.id)
+  assert.equal(originalReceipt.suppressChannelOutcome,true)
+  await f.command('router.settle',{conversationId:f.conversationId,generation:f.generation,operationId:'review-prerequisite-result',eventIds:[originalReceipt.id]})
   const sourceId='source-b'
   await f.command('source.record-direct',{routeDirect:true,source:{sourceId,groupId:f.conversationId,messageId:'new-order',actorId:'bob',version:1,
     channel:'chat-room',text:'Use A when ready'},conversation:{conversationId:f.conversationId}})
@@ -360,6 +375,11 @@ test('operator preview recovers a formerly missed evaluation without replaying a
   const work=(taskId,reportsFinal)=>({taskId,request:`Check ${taskId}`,workRole:'general',reportsFinal})
   await f.plan({tasks:[work('a',false),work('reporter',true)],dependencies:[]})
   const {event}=await f.complete()
+  const originalReceipt=(await f.query('router.inbox',{conversationId:f.conversationId})).find(row=>row.taskEventId===event.id)
+  assert.equal(originalReceipt.suppressChannelOutcome,true)
+  // Legacy silent completion had no Router receipt at all.
+  const originalDb=new DatabaseSync(f.dbPath)
+  try{originalDb.prepare('DELETE FROM dynamic_router_inbox WHERE id=?').run(originalReceipt.id)}finally{originalDb.close()}
   await f.plan({operationId:'late-plan',tasks:[{taskId:'b',request:'Use A'}],dependencies:[{taskId:'b',prerequisiteTaskId:'a',condition:'Use proof'}]})
   const inbox=()=>f.query('router.inbox',{conversationId:f.conversationId})
   const initial=await inbox(),arrival=initial.find(row=>row.sourceId===f.sourceId),review=initial.find(row=>row.kind==='router.dependency-recheck')
@@ -1410,6 +1430,7 @@ for(const variant of ['valid','inspection','origin','support'])test('self-check 
  const now=Date.now()
  await f.command('router.self-check.tick',{now})
  async function review(at){
+  await registerRoutineDue(f,['a','b'],at)
   await f.command('router.self-check.tick',{now:at})
   const review=(await f.query('router.inbox',{conversationId:f.conversationId})).findLast(row=>row.kind==='router.self-check')
   assert.deepEqual(new Set(review.selfCheck.taskIds),new Set(['a','b']))
@@ -1452,7 +1473,7 @@ for(const variant of ['valid','inspection','origin','support'])test('self-check 
  await f.command('router.external-progress.follow-up',{conversationId:f.conversationId,generation:f.generation,taskId:'a',
    taskVersion:[task.requirementRevision,task.controlRevision,task.contextRevision??0],
    nextStep:{action:'A different actual next step',owner:'Router',expectedAt:new Date(now).toISOString(),estimated:true}})
- await assert.rejects(f.command('router.self-check.continue',{...args,operationId:'old-audit'}),/REVISION_STALE/)
+ await assert.rejects(f.command('router.self-check.continue',{...args,operationId:'old-audit'}),/ROUTER_SELF_CHECK_CONTINUATION_SCOPE/)
  assert.equal((await f.query('task.get',{taskId:'a'})).status,'active')
  assert.equal((await f.query('task.get',{taskId:'b'})).dependenciesReady,false)
 })
@@ -1548,11 +1569,13 @@ test('one self-check admits more than 24 candidates without reviewing work befor
  assert.equal((await f.query('task.get',{taskId:pausedId})).control,'paused')
  assert.ok((await f.query('task.get',{taskId:interruptedId})).interruption)
  const now=Date.now()
+ const expected=ids.filter(id=>!['extra-0','extra-1',pausedId].includes(id))
+ await registerRoutineDue(f,expected,now+3600000)
  await f.command('router.self-check.tick',{now})
  await f.command('router.self-check.tick',{now:now+3600000})
  const checks=(await f.query('router.inbox',{conversationId:f.conversationId})).filter(row=>row.kind==='router.self-check')
  assert.equal(checks.length,1)
- const [check]=checks,expected=ids.filter(id=>!['extra-0','extra-1'].includes(id))
+ const [check]=checks
  assert.deepEqual(new Set(check.selfCheck.taskIds),new Set(expected))
  assert.equal((await f.query('task.get',{taskId:'b'})).dependenciesReady,false)
  assert.equal((await f.query('task.get',{taskId:'extra-1'})).lastDecision.action,'wait')
@@ -1570,11 +1593,8 @@ test('one self-check admits more than 24 candidates without reviewing work befor
  await assert.rejects(f.command('router.self-check.continue',{conversationId:f.conversationId,generation:f.generation,
    eventId:event.id,taskId:'b',kind:'resume',operationId:'must-not-start-waiting-task',expectedRequirementRevision:b.requirementRevision,
    expectedControlRevision:b.controlRevision}),/NOT_QUIESCENT/)
- for(const taskId of [pausedId,interruptedId,'extra-6'])assert.ok(check.selfCheck.taskIds.includes(taskId))
- const paused=snapshots.find(row=>row.taskId===pausedId)
- await assert.rejects(f.command('router.self-check.continue',{conversationId:f.conversationId,generation:f.generation,
-   eventId:event.id,taskId:pausedId,kind:'resume',operationId:'must-not-resume-user-pause',
-   expectedRequirementRevision:paused.requirementRevision,expectedControlRevision:paused.controlRevision}),/NOT_QUIESCENT/)
+ for(const taskId of [interruptedId,'extra-6'])assert.ok(check.selfCheck.taskIds.includes(taskId))
+ assert.ok(!check.selfCheck.taskIds.includes(pausedId),'an unplanned user pause is not a routine to-do')
  const c=snapshots.find(row=>row.taskId==='extra-2')
  const reopened=await f.command('router.self-check.continue',{conversationId:f.conversationId,generation:f.generation,
    eventId:event.id,taskId:c.taskId,kind:'reopen',sameGoal:true,operationId:'continue-unfinished-goal',
@@ -1583,6 +1603,7 @@ test('one self-check admits more than 24 candidates without reviewing work befor
  assert.equal(reopened.result.task.completion,null)
  await assert.rejects(mark(c.taskId,event.id,'stale-after-reopen'),/DELIVERY_STALE/)
  assert.ok((await mark('extra-3',event.id,'confirmed-by-review')).result.task.completion.goalDeliveredAt)
+ await registerRoutineDue(f,[c.taskId],now+7200000)
  await f.command('router.self-check.tick',{now:now+7200000})
  const later=(await f.query('router.inbox',{conversationId:f.conversationId})).filter(row=>row.kind==='router.self-check').at(-1)
  assert.ok(later.selfCheck.taskIds.includes(c.taskId))
@@ -1682,6 +1703,7 @@ test('three Work sessions need current team evidence before closing, and a resol
 test('oversized self-check authorizes only smaller subsets after its original event settles',async t=>{
  const f=await fixture(t,{channel:'im'});await f.plan()
  const now=Date.now(), identity={conversationId:f.conversationId,generation:f.generation}
+ await registerRoutineDue(f,['a','b'],now+3600000)
  await f.command('router.self-check.tick',{now})
  await f.command('router.self-check.tick',{now:now+3600000})
  const check=(await f.query('router.inbox',identity)).find(row=>row.kind==='router.self-check')
@@ -1703,6 +1725,7 @@ test('self-check overlap returns receipt members and preserves Router control of
  const f=await fixture(t,{channel:'im'})
  await f.plan({dependencies:[],tasks:['a','b','c'].map(taskId=>({taskId,request:'Verify '+taskId,ownerActorId:'alice',groupId:f.conversationId}))})
  const now=Date.now(),identity={conversationId:f.conversationId,generation:f.generation}
+ await registerRoutineDue(f,['a','b','c'],now+3600000)
  await f.command('router.self-check.tick',{now})
  await f.command('router.self-check.tick',{now:now+3600000})
  const check=(await f.query('router.inbox',identity)).find(row=>row.kind==='router.self-check')
@@ -1748,7 +1771,22 @@ test('self-check overlap returns receipt members and preserves Router control of
  await assert.rejects(submit(last,['c'],'past-end','evidence-page'),/ROUTER_SELF_CHECK_SCOPE/)
 })
 
-test('due delivery reminders precede reassessment and the hourly fallback still spans pages',async t=>{
+test('a registered Work wait remains a routine fact even without a Router follow-up row',async t=>{
+ const f=await fixture(t,{channel:'im'}),scope={conversationId:f.conversationId,generation:f.generation}
+ await f.plan({dependencies:[]})
+ const claim=(await f.command('task.claim',{taskId:'a'})).result
+ const now=Date.now(),due=now+7200000,summary='Wait until the evidence is available'
+ await f.command('task.wait',{binding:claim.binding,action:'wait',summary,decision:{action:'wait',summary,until:new Date(due).toISOString()}})
+ await f.command('wake.ack',{binding:claim.binding,wakeIds:claim.wakeIds})
+ await f.command('task.drained',{binding:claim.binding})
+ await f.command('router.self-check.tick',{now})
+ assert.deepEqual((await f.command('router.self-check.tick',{now:now+3600000})).result.conversations,[])
+ assert.deepEqual((await f.command('router.self-check.tick',{now:due})).result.conversations,[scope.conversationId])
+ const [check]=(await f.query('router.inbox',scope)).filter(row=>row.kind==='router.self-check')
+ assert.deepEqual(check.selfCheck.taskIds,['a'])
+})
+
+test('routine clock selects due plans without importing an unplanned historical backlog',async t=>{
  const f=await fixture(t,{channel:'im'}),scope={conversationId:f.conversationId,generation:f.generation}
  const ids=Array.from({length:215},(_,i)=>'item-'+String(i).padStart(3,'0'))
  const now=Date.now(),tick=now+3600000,at=ms=>new Date(ms).toISOString()
@@ -1759,6 +1797,7 @@ test('due delivery reminders precede reassessment and the hourly fallback still 
  await follow(ids[212],{nextAt:at(tick-400)})
  await follow(ids[211],{deliveryAt:at(tick-1000)})
  await follow(ids[211],{deliveryAt:null})
+ await f.complete(ids[0],{result:{action:'blocked',summary:'Historical candidate; no follow-up was registered'}})
  await f.command('router.self-check.tick',{now})
  await f.command('router.self-check.tick',{now:tick})
  const checks=(await f.query('router.inbox',scope)).filter(row=>row.kind==='router.self-check')
@@ -1767,10 +1806,18 @@ test('due delivery reminders precede reassessment and the hourly fallback still 
  const urgent=(await f.query('router.self-check.tasks',{...scope,eventId:planned[0].id})).tasks[0]
  assert.equal(urgent.deliveryAt,at(tick-100))
  assert.equal(urgent.reassessAt,at(tick+100000))
- const check=checks.find(row=>!row.selfCheck.plannedAt)
- const first=await f.query('router.self-check.tasks',{...scope,eventId:check.id})
- const next=await f.query('router.self-check.tasks',{...scope,eventId:check.id,offset:first.nextOffset})
- assert.equal(new Set([...planned.flatMap(row=>row.selfCheck.taskIds),...first.tasks.map(row=>row.taskId),...next.tasks.map(row=>row.taskId)]).size,215)
+ const deliveryOnly=(await f.query('router.self-check.tasks',{...scope,eventId:planned[1].id})).tasks[0]
+ assert.equal(deliveryOnly.deliveryAt,at(tick+1000))
+ assert.equal(deliveryOnly.nextStep,undefined,'a delivery reminder does not invent a next-step plan')
+ assert.equal(checks.length,planned.length,'unplanned tasks do not create a routine fallback event')
+ assert.deepEqual((await f.command('router.self-check.tick',{now:tick+3600000})).result.conversations,[scope.conversationId])
+ assert.ok((await f.query('router.inbox',scope)).filter(row=>row.kind==='router.self-check')
+   .every(row=>!row.selfCheck.taskIds.includes(ids[0])))
+ const historical=await f.query('router.historical-review.check',{taskIds:[ids[0]]})
+ assert.deepEqual(historical.counts,{pending:1})
+ await f.command('router.historical-review.start',{digest:historical.digest,taskIds:[ids[0]]})
+ const manual=(await f.query('router.inbox',scope)).find(row=>row.selfCheck?.historicalReview?.digest===historical.digest)
+ assert.deepEqual(manual.selfCheck.taskIds,[ids[0]])
 })
 
 for(const knownFirst of [true,false])test('known check and fresh investigation supply evidence but only one continuation; '+(knownFirst?'known first':'investigation first'),async t=>{
@@ -1881,6 +1928,7 @@ test('explicit task search previews only current on-page follow-up plans',async 
 test('Router can start with a scoped ledger summary and selectively request a single evidence page',async t=>{
  const f=await fixture(t,{channel:'im'});await f.plan({dependencies:[]})
  const now=Date.now(),scope={conversationId:f.conversationId,generation:f.generation}
+ await registerRoutineDue(f,['a','b'],now+3600000)
  await f.command('router.self-check.tick',{now})
  await f.command('router.self-check.tick',{now:now+3600000})
  const root=(await f.query('router.inbox',scope)).find(row=>row.kind==='router.self-check')
@@ -1906,6 +1954,25 @@ test('Router can start with a scoped ledger summary and selectively request a si
  assert.deepEqual(page.taskIds,['b'])
  assert.equal(page.cursor,undefined)
  assert.equal((await submit(event,['b'],'evidence-page','selected-page')).lookup.id,page.id)
+})
+
+test('silent team completion reaches Router for explicit disposition without a notification',async t=>{
+ const f=await fixture(t,{channel:'im'}),scope={conversationId:f.conversationId,generation:f.generation}
+ await f.plan({tasks:[
+  {taskId:'a',request:'Own original goal',workRole:'development',reportsFinal:true},
+  {taskId:'b',request:'Verify a separate part',workRole:'verification',reportsFinal:false},
+ ],dependencies:[]})
+ await f.complete('b')
+ const receipt=(await f.query('router.inbox',scope)).find(row=>row.kind==='task.completed'&&row.taskId==='b')
+ assert.equal(receipt?.suppressChannelOutcome,true)
+ const task=await f.query('task.get',{taskId:'b'})
+ assert.equal(task.status,'completed','the Host must not decide the disposition')
+ await f.command('router.task-close',{...scope,eventId:receipt.id,taskId:'b',operationId:'close-silent-member',
+  taskVersion:[task.requirementRevision,task.controlRevision,task.contextRevision??0],reason:'Verification accepted and recorded. This member has no remaining work.'})
+ await f.command('router.settle',{...scope,eventIds:[receipt.id],operationId:'settle-silent-member'})
+ assert.equal((await f.query('task.get',{taskId:'b'})).status,'closed')
+ assert.notEqual((await f.query('task.get',{taskId:'a'})).status,'closed')
+ assert.equal((await f.query('notification.list')).length,0)
 })
 
 test('legacy consumed reassessment is available to historical review without replay or auto-close',async t=>{

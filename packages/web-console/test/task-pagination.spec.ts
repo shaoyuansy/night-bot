@@ -37,20 +37,21 @@ test('task list requests ten rows per backend page and restores page navigation'
 });
 
 test('numbered task pages keep the status filter and use the backend offset', async ({page}) => {
- await page.goto('/#/tasks?state=completed');
+ await page.goto('/#/tasks?state=follow-up');
  await page.getByLabel('访问令牌',{exact:true}).fill(FIXTURE_TOKEN);
  await page.getByRole('button',{name:'连接工作空间',exact:true}).click();
  const pagination = page.getByRole('navigation', {name:'分页'});
  await expect(pagination.getByRole('button', {name:'第 1 页'})).toHaveAttribute('aria-current','page');
  const response = page.waitForResponse(response => {
   const url = new URL(response.url());
-  return url.pathname === '/api/tasks' && url.searchParams.get('state') === 'completed' && url.searchParams.get('offset') === '10' && response.ok();
+  return url.pathname === '/api/tasks' && url.searchParams.get('state') === 'follow-up' && url.searchParams.get('offset') === '10' && response.ok();
  });
  await pagination.getByRole('button', {name:'第 2 页'}).click();
  await response;
  await expect(pagination.getByRole('button', {name:'第 2 页'})).toHaveAttribute('aria-current','page');
  await expect(page.getByRole('navigation', {name:'任务状态'}).getByRole('link', {name:'待跟进'})).toHaveAttribute('aria-current','page');
- await expect(page.locator('.task-table tbody tr')).toHaveCount(4);
+ await expect(page.locator('.task-table tbody tr')).toHaveCount(3);
+ await expect(page.locator('.task-table .task-status .board-badge')).toHaveText(['待跟进', '待跟进', '待跟进']);
  await page.reload();
  await expect(pagination.getByRole('button', {name:'第 2 页'})).toHaveAttribute('aria-current','page');
 });

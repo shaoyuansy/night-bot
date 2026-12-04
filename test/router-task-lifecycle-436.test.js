@@ -34,19 +34,18 @@ async function fixture(t){
  return {command,query,scope,task,tick,page,settle,reopen,dbPath}
 }
 
-test('missing plans are reviewed once, not automatically closed; changed task information can return',async t=>{
+test('unplanned tasks stay unchanged until Router registers a real follow-up',async t=>{
  const f=await fixture(t),now=Date.now(),hour=3600000
  await f.task('missing')
  await f.tick(now)
- const first=await f.tick(now+hour)
- assert.deepEqual((await f.page(first)).tasks.map(row=>row.taskId),['missing'])
- await f.settle(first)
+ assert.equal(await f.tick(now+hour),undefined)
  assert.equal((await f.query('task.get',{taskId:'missing'})).status,'active')
- assert.equal(await f.tick(now+2*hour),undefined)
- await f.command('task.control',{taskId:'missing',control:'paused',expectedControlRevision:1})
- const changed=await f.tick(now+3*hour)
- assert.deepEqual((await f.page(changed)).tasks.map(row=>row.taskId),['missing'])
- await f.settle(changed)
+ await f.command('router.external-progress.follow-up',{...f.scope,taskId:'missing',taskVersion:[1,1,0],
+  nextAt:new Date(now+2*hour).toISOString()})
+ const planned=await f.tick(now+2*hour)
+ assert.deepEqual((await f.page(planned)).tasks.map(row=>row.taskId),['missing'])
+ await f.settle(planned)
+ assert.equal(await f.tick(now+3*hour),undefined)
 })
 
 test('a planned next step waits for its date and can be rescheduled or brought forward by new information',async t=>{
@@ -61,8 +60,7 @@ test('a planned next step waits for its date and can be rescheduled or brought f
  await f.settle(dueEvent)
  assert.equal(await f.tick(now+3*hour),undefined)
  await f.command('task.control',{taskId:'waiting',control:'paused',expectedControlRevision:1})
- const changed=await f.tick(now+4*hour)
- assert.deepEqual((await f.page(changed)).tasks.map(task=>task.taskId),['waiting'])
+ assert.equal(await f.tick(now+4*hour),undefined,'an invalidated plan is not a new routine to-do')
 })
 
 test('follow-up wakes at its recorded time across restart; unchanged external waits do not recur without a new plan',async t=>{
@@ -136,6 +134,28 @@ test('a consumed deadline with no verified review can fall back once it needs at
  assert.equal(await f.tick(now+2*hour),undefined)
 })
 
+test('a held planned deadline stays on its original review event until explicitly released',async t=>{
+ const f=await fixture(t),now=Date.now(),hour=3600000,taskId='held-review',slot=now+30_000
+ const {GLOBAL_ROUTER_SESSION:sessionId}=await import('../src/channels/router-identity.js')
+ await f.task(taskId)
+ await f.command('router.external-progress.follow-up',{...f.scope,taskId,taskVersion:[1,1,0],
+  nextStep:{action:'Review the given result',owner:'Router',expectedAt:new Date(slot).toISOString(),estimated:true}})
+ await f.tick(now)
+ await f.command('router.self-check.due',{now:slot})
+ const event=(await f.query('router.inbox',f.scope)).find(row=>row.selfCheck?.plannedAt)
+ await f.command('router.shared.adopt',{...f.scope,sessionId,expectedId:'router',expectedGeneration:f.scope.generation,eventIds:[]})
+ const attempt={...f.scope,sessionId,eventIds:[event.id]}
+ await f.command('router.shared.hold',{...attempt,packetId:'admitted-before-crash'})
+ const later=await f.command('router.self-check.tick',{now:now+hour})
+ assert.deepEqual(later.result.conversations,[])
+ const [held]=await f.query('router.batch-events',{...f.scope,eventIds:[event.id]})
+ assert.equal(held.state,'pending');assert.equal(held.sharedHold.code,'ROUTER_ADMITTED_BATCH_REVIEW_REQUIRED')
+ await f.command('router.shared.release',attempt)
+ assert.deepEqual((await f.page(event)).tasks.map(row=>row.taskId),[taskId])
+ await f.settle(event)
+ assert.equal(await f.tick(now+2*hour),undefined)
+})
+
 test('changing a reply plan invalidates an older expiry review, even if the task version is unchanged',async t=>{
  const f=await fixture(t),now=Date.now(),hour=3600000,taskId='rescheduled-reply'
  await f.task(taskId)
@@ -184,7 +204,10 @@ test('a delivery deadline brings a task into review before a later next step',as
 
 test('a timed-out delegated review remains eligible, unlike a successful or inline review',async t=>{
  const f=await fixture(t),now=Date.now(),hour=3600000
- for(const id of ['inline','success','timeout'])await f.task(id)
+ for(const id of ['inline','success','timeout']){
+  await f.task(id)
+  await f.command('router.external-progress.follow-up',{...f.scope,taskId:id,taskVersion:[1,1,0],nextAt:new Date(now+hour).toISOString()})
+ }
  await f.tick(now)
  const round=await f.tick(now+hour)
  await f.page(round)
@@ -207,6 +230,7 @@ test('a timed-out delegated review remains eligible, unlike a successful or inli
 test('Router closure is explicit, scoped and versioned; legacy cancellation stays readable without rewriting the record',async t=>{
  const f=await fixture(t),now=Date.now(),hour=3600000
  await f.task('close')
+ await f.command('router.external-progress.follow-up',{...f.scope,taskId:'close',taskVersion:[1,1,0],nextAt:new Date(now+hour).toISOString()})
  await f.task('old')
  await f.command('task.control',{taskId:'old',control:'cancelled',reason:'User cancelled',expectedControlRevision:1})
  const db=new DatabaseSync(f.dbPath)
@@ -238,7 +262,7 @@ test('Router closure is explicit, scoped and versioned; legacy cancellation stay
  finally{verify.close()}
 })
 
-test('hourly check skips running tasks and does not forget completed work without a follow-up plan',async t=>{
+test('hourly follow-up skips running tasks and leaves unclassified completions to historical review',async t=>{
  const f=await fixture(t),now=Date.now(),hour=3600000
  for(const id of ['running','idle','unresolved'])await f.task(id)
  const db=new DatabaseSync(f.dbPath)
@@ -246,14 +270,19 @@ test('hourly check skips running tasks and does not forget completed work withou
   db.prepare("UPDATE dynamic_tasks SET body=json_set(body,'$.drained',json('false')) WHERE id='running'").run()
   db.prepare("UPDATE dynamic_tasks SET body=json_set(body,'$.status','completed','$.completion',json_object('commandId','result')) WHERE id='unresolved'").run()
  }finally{db.close()}
+ for(const id of ['running','idle'])await f.command('router.external-progress.follow-up',{...f.scope,taskId:id,
+  taskVersion:[1,1,0],nextAt:new Date(now+hour).toISOString()})
  await f.tick(now)
  const first=await f.tick(now+hour)
- assert.deepEqual((await f.page(first)).tasks.map(row=>row.taskId),['idle','unresolved'])
+ assert.deepEqual((await f.page(first)).tasks.map(row=>row.taskId),['idle'])
  await f.settle(first)
- assert.equal(await f.tick(now+2*hour),undefined,'unchanged work has already been reviewed')
+ assert.equal(await f.tick(now+2*hour),undefined,'an unplanned historical completion does not re-enter routine follow-up')
+ assert.deepEqual((await f.query('router.historical-review.check',{taskIds:['unresolved']})).counts,{pending:1})
+ const due=new Date(now+4*hour).toISOString()
  await f.command('router.external-progress.follow-up',{...f.scope,taskId:'unresolved',taskVersion:[1,1,0],
-  nextStep:{action:'Review recorded acceptance',owner:'Router',expectedAt:new Date(now+6*hour).toISOString(),estimated:true}})
+  nextStep:{action:'Review recorded acceptance',owner:'Router',expectedAt:due,estimated:true}})
  assert.equal(await f.tick(now+3*hour),undefined)
+ assert.deepEqual((await f.page(await f.tick(now+4*hour))).tasks.map(row=>row.taskId),['unresolved'])
 })
 
 test('Router closes an internal investigation with its actual result without closing or delivering the parent',{timeout:40000},async t=>{
@@ -309,9 +338,11 @@ test('Router closes an internal investigation with its actual result without clo
  const seed=Date.now()
  await command('tick-seed','router.self-check.tick',{now:seed})
  await command('tick-review','router.self-check.tick',{now:seed+3600000})
- const round=(await h.query('router.inbox',{conversationId})).find(row=>row.kind==='router.self-check')
- assert.ok(round.selfCheck.taskIds.includes('explicit'))
- assert.ok(round.selfCheck.taskIds.includes('internal'),'a processed receipt is not an actual closure')
+ assert.ok(!(await h.query('router.inbox',{conversationId})).some(row=>row.kind==='router.self-check'))
+ const {digest}=await h.query('router.historical-review.check',{taskIds:['internal']})
+ await command('historical-internal','router.historical-review.start',{taskIds:['internal'],digest})
+ const round=(await h.query('router.inbox',{conversationId})).find(row=>row.selfCheck?.historicalReview?.digest===digest)
+ assert.deepEqual(round.selfCheck.taskIds,['internal'],'processed receipt is not actual closure, but not a routine to-do')
  await command('probe-page','router.self-check.page',{conversationId,generation:1,eventId:round.id,offset:0})
  const [old]=(await h.query('router.self-check.tasks',{conversationId,eventId:round.id})).tasks.filter(row=>row.taskId==='internal')
  assert.equal(old.internalResultProcessed,true)
@@ -363,13 +394,20 @@ test('Router fills the person from existing task information and closes a case w
  const conversationId=h.host.ctx.channels.identity(message).sessionId
  const source=(await h.query('source.list')).find(row=>row.messageId==='seed')
  const cmd=(id,kind,args)=>h.store.command({id,kind,args})
+ const seed=Date.now(),interval=3600000
+ await h.service.routerSelfCheck(seed)
+ const {nextAt}=await h.query('router.self-check.clock')
+ const reviewAt=new Date(nextAt+interval).toISOString()
  for(const [taskId,title] of [['identified','Acceptance by Li Chen'],['unidentified','Undocumented legacy target']]){
   await cmd(taskId,'task.create',{taskId,title,request:title,groupId:conversationId,conversationId,sourceRefs:[source.sourceId],ownerActorId:source.actorId})
+  // Hold the synthetic worker so platform-specific workspace setup cannot race this review.
   await cmd('pause-'+taskId,'task.control',{taskId,control:'paused',expectedControlRevision:1})
+  const task=await h.query('task.get',{taskId})
+  assert.equal(task.drained,true)
+  await cmd('due-'+taskId,'router.external-progress.follow-up',{
+   conversationId,taskId,taskVersion:[task.requirementRevision,task.controlRevision,task.contextRevision??0],nextAt:new Date(nextAt).toISOString()})
  }
- const seed=Date.now(),interval=3600000,reviewAt=new Date(seed+2*interval).toISOString()
- await h.service.routerSelfCheck(seed)
- await h.service.routerSelfCheck(seed+interval)
+ await h.service.routerSelfCheck(nextAt)
  await h.service.whenIdle()
  assert.ok(identified&&unidentified)
  const next=await h.query('router.external-progress.timing',{conversationId,taskId:'identified'})

@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {createRouterOutcomeAssessment} from '../src/channels/router-outcome-assessment.js'
-import {residentRouterHost,channelMessage,requestEnvelope,requestText,requestTools,eventually} from './fixtures/resident-router-host.js'
+import {residentRouterHost,channelMessage,requestEnvelope,requestText,requestTools,eventually,scheduleFixtureReview} from './fixtures/resident-router-host.js'
 import {nativeTestTimeout} from './fixtures/native-lifecycle.js'
 
 const call=(tool,args)=>({tool,args})
@@ -270,7 +270,9 @@ test('a Work result can send its reply without background review while self-chec
   return task?.status==='completed'&&task.drained===true
  },'the independent task is ready to review')
  await h.service.routerSelfCheck(Date.now())
- await h.service.routerSelfCheck((await h.query('router.self-check.clock')).nextAt)
+ const due=(await h.query('router.self-check.clock')).nextAt
+ await scheduleFixtureReview(h,['audit-work'],due)
+ await h.service.routerSelfCheck(due)
  await checkEntered.promise
  finishWork.resolve()
  try{await eventually(()=>h.sent.some(row=>row.text===sentText),'checked Work result delivered before self-check')}

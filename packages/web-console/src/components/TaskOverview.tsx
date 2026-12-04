@@ -4,6 +4,7 @@ import { dateTime } from '../hooks';
 import { taskDurationText } from '../task-duration';
 import { Badge } from './BoardPrimitives';
 import { Markdown, TaskStatus } from './Shared';
+import { taskPageState } from './TaskState';
 import { workRoleLabels } from './WorkOrigin';
 
 const ObjectiveMarkdown = memo(Markdown);
@@ -14,9 +15,9 @@ export function TaskOverview({ task }: { task: Task }) {
   const waiting=notice?.waitForDelivery && notice.state!=='delivered' && notice.state!=='not-reached' && task.controlState==='active';
   return <>
     <section className="detail-section task-summary-card">
-      <div className="task-summary-status">{waiting ? <Badge tone="warning">等待通知送达</Badge> : task.state === 'queued' ? <Badge>待调度</Badge>
+      <div className="task-summary-status">{waiting ? <Badge tone="warning">等待通知送达</Badge> : task.pendingFollowUp ? <TaskStatus value="follow-up" showIcon /> : task.state === 'queued' ? <Badge>待调度</Badge>
         : task.state === 'interrupted' ? <Badge tone="warning">中断待核实</Badge>
-        : <TaskStatus value={task.state === 'inactive' ? 'not-running' : task.state} showIcon />}</div>
+        : <TaskStatus value={taskPageState(task.state === 'inactive' ? 'not-running' : task.state)} showIcon />}</div>
       <h2 className="task-info-title">{task.title || '未命名任务'}</h2>
       <dl className="task-duration-grid">
         <div><dt>总时长</dt><dd>{taskDurationText(task.durations?.total, task.durations?.observedAt, 0)}</dd></div>

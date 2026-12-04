@@ -759,10 +759,10 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
           observations:[],internalWork:{taskId:task.taskId,completionEventId:event.id},reassessment:review,evidence:result}})
       }
       // 普通等待只保留审计；已排空的技术失败复用自己的巡检事件回报。
+      // reportsFinal=false 只抑制对外回报。内部结果也须送 Router 判定如何结清。
       const inspectionReport=event.kind==='task.blocked'&&event.resultSource!=='pi-task-result'&&(task.technicalFailure||task.sessionFailure
         ||task.lastDecision?.limitations?.some(code=>['TASK_SESSION_NO_SUBMISSION','TASK_EFFECT_UNCERTAIN_NO_REPLAY','TASK_JOB_UNCERTAIN_NO_REPLAY'].includes(code)))
-      if(event.kind==='task.waiting'||inspectionReport||event.kind==='task.completed'&&task.metadata?.work?.reportsFinal===false&&!task.metadata?.internalReview
-        &&!rows('dependencies').some(dependency=>dependency.prerequisiteTaskId===task.taskId))return
+      if(event.kind==='task.waiting'||inspectionReport)return
       return enqueue(conversationId,event.id,{kind:event.kind,taskId:task.taskId,taskEventId:event.id,...outcome?{trackOutcome:true}:{},...outcomePolicy})
     }
   }
@@ -1020,6 +1020,12 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       &&plannedReviewTimes(task,follow,'').includes(slot)
   }
   function routineReviewDue(task,scope,at,follow){
+    // Unclassified completions belong to explicit historical review. A live
+    // inspection is a fresh task signal; its existence is not a closure decision.
+    // A committed delivery deadline is itself a clock fact, not a next-step plan.
+    const registered=!!(follow?.nextStep||follow?.nextAt||follow?.deliveryAt
+      ||task.status==='active'&&(task.inspection?.nextCheckAt||task.lastDecision?.decision?.until))
+    if(!registered&&!task.inspection?.pending)return false
     const reviewed=lastRoutineReview(task.taskId)
     const times=plannedReviewTimes(task,follow,reviewed?.reviewed_at??'')
     const due=times.findLast(time=>time<=at)
@@ -1030,7 +1036,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
     if(follow?.nextStep?.waitKind)return false
     const evidenceKey=routineReviewKey(task,scope)
     if(reviewed?reviewed.evidence_key!==evidenceKey:follow?.plannedEvidenceKey&&follow.plannedEvidenceKey!==evidenceKey)return true
-    return !reviewed&&(!times.length||!!task.inspection?.pending)
+    return !reviewed&&!!task.inspection?.pending
   }
   // Schedule from the canonical follow-up ledger, not a second task plan.
   // Only a wake identity and timestamp go into the ordinary self-check inbox.
@@ -1149,6 +1155,11 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
          THEN json_extract(f.body,'$.nextStep.expectedAt') END AS nextStepAt
        FROM dynamic_tasks LEFT JOIN dynamic_task_progress_followup f ON f.task_id=dynamic_tasks.id WHERE ${selfCheckWorkCandidate.replaceAll('body','dynamic_tasks.body')}
        AND (json_extract(dynamic_tasks.body,'$.status')<>'active' OR ${path('drained')} IS NOT 0)
+       AND (${path('inspection.pending')}=1
+         OR (${path('status')}='active' AND (${path('inspection.nextCheckAt')} IS NOT NULL OR ${path('lastDecision.decision.until')} IS NOT NULL))
+         OR json_extract(f.body,'$.deliveryAt') IS NOT NULL
+         OR json_extract(f.body,'$.nextAt') IS NOT NULL
+         OR json_extract(f.body,'$.nextStep.expectedAt') IS NOT NULL)
        AND ((${path('metadata.internalReview')} IS NOT 1 AND ${path('metadata.progressReassessment')} IS NULL)
          OR (${path('status')}='completed' AND ${path('completion.internalSettledAt')} IS NOT NULL))
        AND json_extract(dynamic_tasks.body,'$.archiveRestoreHold') IS NOT 1 AND json_extract(dynamic_tasks.body,'$.archiveRestore.reviewRequired') IS NOT 1
