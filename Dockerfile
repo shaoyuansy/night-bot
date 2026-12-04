@@ -95,7 +95,7 @@ COPY packages/web-console/server ./packages/web-console/server
 COPY packages/web-console/src/edit-diff.ts ./packages/web-console/src/edit-diff.ts
 COPY packages/web-console/licenses ./packages/web-console/licenses
 COPY --from=build /opt/night-bot/packages/web-console/dist ./packages/web-console/dist
-COPY scripts/docker-entrypoint.sh ./scripts/docker-entrypoint.sh
+COPY scripts/docker-entrypoint.sh scripts/migrate-memory.mjs scripts/migrate-knowledge-to-memory.mjs ./scripts/
 RUN mkdir -p data/temp && chown node:node data data/temp && chmod 0700 data data/temp
 ENV NODE_ENV=production \
     HOME=/opt/night-bot/data/secrets/dws-system \

@@ -1,13 +1,13 @@
 import {lstat,readdir,unlink,open} from 'node:fs/promises'
 import {resolve,join,dirname} from 'node:path'
 import {hash} from './format.js'
-import {readLegacySnapshot,readV3Snapshot} from './store.js'
-import {buildLayeredWrites,decodeRootIndex,LAYOUT_VERSION} from './layered-format.js'
+import {readLegacySnapshot,readV3Snapshot,readV4Snapshot} from './store.js'
+import {buildLayeredWrites,decodeRootIndex,decodeCategoryMarkdown,LAYOUT_VERSION} from './layered-format.js'
 import {atomicWrite,readRegular,acquireLock,failure,isLockStagingName} from '../runtime/files.js'
 
 const scope={kind:'bot',id:hash('bot:shared')}
 const journalName='layout-migration.pending.json',receiptName='layout-migration.json'
-const known=new Set(['topics','scope.json','index.md','candidates.md','usage.json','skill-usage.sqlite','skill-usage.sqlite-wal','skill-usage.sqlite-shm','skill-usage.sqlite-journal','evolution','installed-previous.json','migration.json','.lock',journalName,receiptName,'categories','sources'])
+const known=new Set(['topics','scope.json','index.md','candidates.md','usage.json','skill-usage.sqlite','skill-usage.sqlite-wal','skill-usage.sqlite-shm','skill-usage.sqlite-journal','evolution','installed-previous.json','migration.json','.lock',journalName,receiptName,'categories','sources','materials'])
 const stat=path=>lstat(path).catch(error=>{if(error.code!=='ENOENT')throw error})
 const fail=code=>{throw failure('MEMORY_MIGRATION_'+code)}
 async function safePath(path){
@@ -19,7 +19,7 @@ async function safePath(path){
 async function tree(directory,prefix='',{skipRootLease=false}={}){
   const files=new Map();if(!await safePath(directory))return files
   for(const name of (await readdir(directory)).sort()){
-    if(isLockStagingName(name)||skipRootLease&&name==='.lock')continue
+    if(isLockStagingName(name)||skipRootLease&&['.lock','materials'].includes(name))continue
     const path=join(directory,name),info=await safePath(path),key=prefix+name
     if(info.isDirectory())for(const [name,text]of await tree(path,key+'/'))files.set(name,text)
     else files.set(key,await readRegular(path))
@@ -49,9 +49,9 @@ function validateSnapshot(snapshot){
 }
 async function plan(directory,now){
   const meta=JSON.parse(await readRegular(join(directory,'scope.json'))??'null')
-  const snapshot=await (meta?.layoutVersion===3?readV3Snapshot(directory,scope):readLegacySnapshot(directory,scope));validateSnapshot(snapshot)
+  const snapshot=await (meta?.layoutVersion===4?readV4Snapshot(directory,scope):meta?.layoutVersion===3?readV3Snapshot(directory,scope):readLegacySnapshot(directory,scope));validateSnapshot(snapshot)
   const files=await originals(directory),writes=buildLayeredWrites(scope,snapshot,now)
-  if(meta?.layoutVersion===3)for(const name of files.keys())if(/^(categories|sources)\//.test(name)&&!snapshot.files?.has(name))fail('DESTINATION_CONFLICT')
+  if([3,4].includes(meta?.layoutVersion))for(const name of files.keys())if(/^(categories|sources)\//.test(name)&&!snapshot.files?.has(name))fail('DESTINATION_CONFLICT')
   // Retire only obsolete category indices; the default policy retains their backup.
   for(const name of files.keys())if(/^categories\/[^/]+\/index\.md$/.test(name)&&!writes.has(name))writes.set(name,null)
   const names=new Set()
@@ -67,7 +67,7 @@ async function rejectRestore(root){for(const name of ['restore.pending.json','ta
 async function existingReceipt(directory){
   const text=await readRegular(join(directory,receiptName));if(text===undefined)return
   let receipt;try{receipt=JSON.parse(text)}catch{fail('RECEIPT_INVALID')}
-  if(![1,2].includes(receipt.version)||![3,LAYOUT_VERSION].includes(receipt.layoutVersion)||receipt.status!=='completed'||!/^[a-f0-9]{64}$/.test(receipt.sourceDigest)||!(receipt.version===1&&receipt.backup==='backups/memory-layout-'+receipt.sourceDigest||receipt.version===2&&receipt.layoutVersion===LAYOUT_VERSION&&receipt.backup===null))fail('RECEIPT_INVALID')
+  if(![1,2].includes(receipt.version)||![3,4,LAYOUT_VERSION].includes(receipt.layoutVersion)||receipt.status!=='completed'||!/^[a-f0-9]{64}$/.test(receipt.sourceDigest)||!(receipt.version===1&&receipt.backup==='backups/memory-layout-'+receipt.sourceDigest||receipt.version===2&&[4,LAYOUT_VERSION].includes(receipt.layoutVersion)&&receipt.backup===null))fail('RECEIPT_INVALID')
   return receipt
 }
 const categoryIndexName=name=>/^categories\/[^/]+\/index\.md$/.test(name)
@@ -75,7 +75,7 @@ const redoDigest=journal=>hash(JSON.stringify([journal.sourceDigest,journal.sour
 function noBackupJournal(journal,planned){
   // v3/v4 候选封装相同，保留已校验的原字节，避免仅字段顺序变化导致改写。
   const writes=[...planned.writes].filter(([name,text])=>name!=='candidates.md'&&planned.files.get(name)!==text)
-  if(writes.some(([name,text])=>!(['index.md','scope.json'].includes(name)&&typeof text==='string'||categoryIndexName(name)&&text===null)))fail('NO_BACKUP_SOURCE_REWRITE')
+  if(writes.some(([name,text])=>!(['index.md','scope.json'].includes(name)&&typeof text==='string'||categoryIndexName(name)&&(text===null||typeof text==='string'))))fail('NO_BACKUP_SOURCE_REWRITE')
   const result={...journal,version:2,backup:null,sourceFiles:[...planned.files].map(([name,text])=>[name,hash(text)]),writes}
   result.redoDigest=redoDigest(result)
   return result
@@ -83,13 +83,16 @@ function noBackupJournal(journal,planned){
 async function verifyRedo(directory,journal){
   const portable=name=>typeof name==='string'&&!name.includes(String.fromCharCode(92))&&!/[<>:"|?*\x00-\x1f]/.test(name)&&name.split('/').every(part=>part&&part!=='.'&&part!=='..')
   const sourceName=name=>portable(name)&&(/^(scope\.json|index\.md|candidates\.md|layout-migration\.json|topics\/[a-f0-9]{64}\.md|sources\/[a-f0-9-]{36}\.md)$/.test(name)||/^categories\/[^/]+\/(index\.md|entries\/[^/]+\.md)$/.test(name))
-  if(!Array.isArray(journal.sourceFiles)||!Array.isArray(journal.writes)||journal.sourceFiles.some(row=>!Array.isArray(row)||row.length!==2||!sourceName(row[0])||typeof row[1]!=='string'||!/^[a-f0-9]{64}$/.test(row[1]))||journal.writes.some(row=>!Array.isArray(row)||row.length!==2||!portable(row[0])||!(['index.md','scope.json'].includes(row[0])&&typeof row[1]==='string'||categoryIndexName(row[0])&&row[1]===null)))fail('JOURNAL_INVALID')
+  if(!Array.isArray(journal.sourceFiles)||!Array.isArray(journal.writes)||journal.sourceFiles.some(row=>!Array.isArray(row)||row.length!==2||!sourceName(row[0])||typeof row[1]!=='string'||!/^[a-f0-9]{64}$/.test(row[1]))||journal.writes.some(row=>!Array.isArray(row)||row.length!==2||!portable(row[0])||!(['index.md','scope.json'].includes(row[0])&&typeof row[1]==='string'||categoryIndexName(row[0])&&(row[1]===null||typeof row[1]==='string'))))fail('JOURNAL_INVALID')
   const source=new Map(journal.sourceFiles),writes=new Map(journal.writes),names=[...source.keys()]
-  if(source.size!==journal.sourceFiles.length||new Set(names.map(name=>name.normalize('NFC').toLowerCase())).size!==names.length||writes.size!==journal.writes.length||[...writes.keys()].some(name=>!source.has(name))||!writes.has('scope.json')||!writes.has('index.md')||journal.redoDigest!==redoDigest(journal))fail('JOURNAL_INVALID')
+  if(source.size!==journal.sourceFiles.length||new Set(names.map(name=>name.normalize('NFC').toLowerCase())).size!==names.length||writes.size!==journal.writes.length||[...writes.keys()].some(name=>!source.has(name)&&!categoryIndexName(name))||!writes.has('scope.json')||!writes.has('index.md')||journal.redoDigest!==redoDigest(journal))fail('JOURNAL_INVALID')
   let meta;try{meta=JSON.parse(writes.get('scope.json'))}catch{fail('JOURNAL_INVALID')}
   const index=decodeRootIndex(writes.get('index.md'),scope,meta)
-  if(index.entries.some(row=>source.get(row.path)!==row.sha256))fail('JOURNAL_INVALID')
+  const categories=new Set(index.topics.map(row=>row.path))
+  if(meta.entryDescriptors.some(row=>source.get(row.path)!==row.sha256))fail('JOURNAL_INVALID')
   const current=await originals(directory)
+  const entries=index.topics.flatMap(row=>decodeCategoryMarkdown(writes.get(row.path)??current.get(row.path),scope,meta,row))
+  if(entries.length!==meta.entryDescriptors.length||[...writes.entries()].some(([name,value])=>categoryIndexName(name)&&categories.has(name)!==(value!==null)))fail('JOURNAL_INVALID')
   for(const name of new Set([...source.keys(),...current.keys()])){
     const text=current.get(name)
     if(source.has(name)&&text!==undefined&&hash(text)===source.get(name))continue
@@ -98,7 +101,7 @@ async function verifyRedo(directory,journal){
     if(name===receiptName){const receipt=await existingReceipt(directory);if(receipt?.version===2&&receipt.sourceDigest===journal.sourceDigest)continue}
     fail('DESTINATION_CONFLICT')
   }
-  return {writes,digest:journal.sourceDigest,entries:index.entries.length,candidates:meta.candidateCount}
+  return {writes,digest:journal.sourceDigest,entries:entries.length,candidates:meta.candidateCount}
 }
 async function preparation(installRoot,{locked=false,now=Date.now(),backup=true}={}){
   if(typeof backup!=='boolean')fail('ARGUMENT_INVALID')
@@ -110,7 +113,7 @@ async function preparation(installRoot,{locked=false,now=Date.now(),backup=true}
   const journalText=await readRegular(join(paths.directory,journalName)),receipt=await existingReceipt(paths.directory)
   const meta=JSON.parse(await readRegular(join(paths.directory,'scope.json'))??'null')
   if(!journalText&&meta?.layoutVersion===LAYOUT_VERSION)return {...paths,report:{status:'already-layered',ready:true,receipt:receipt??null}}
-  if(receipt&&!journalText&&!(meta?.layoutVersion===3&&receipt.layoutVersion===3))fail('RECEIPT_LAYOUT_CONFLICT')
+  if(receipt&&!journalText&&!([3,4].includes(meta?.layoutVersion)&&receipt.layoutVersion===meta?.layoutVersion))fail('RECEIPT_LAYOUT_CONFLICT')
   if(journalText){
     let journal;try{journal=JSON.parse(journalText)}catch{fail('JOURNAL_INVALID')}
     if(journal.targetLayout!==LAYOUT_VERSION)fail('JOURNAL_TARGET_UNSUPPORTED')
@@ -128,8 +131,8 @@ async function preparation(installRoot,{locked=false,now=Date.now(),backup=true}
     await verifyBackup(backupDirectory,planned);await verifyTargets(paths.directory,planned,true)
     return {...paths,planned,journal,report:{status:'interrupted',ready:true,entries:planned.entries,candidates:planned.candidates,backup:journal.backup,sourceDigest:planned.digest}}
   }
-  if(meta?.layoutVersion!==3)for(const name of ['categories','sources'])if(await stat(join(paths.directory,name)))fail('DESTINATION_CONFLICT')
-  if(!backup&&meta?.layoutVersion!==3)fail('NO_BACKUP_REQUIRES_V3')
+  if(![3,4].includes(meta?.layoutVersion))for(const name of ['categories','sources'])if(await stat(join(paths.directory,name)))fail('DESTINATION_CONFLICT')
+  if(!backup&&![3,4].includes(meta?.layoutVersion))fail('NO_BACKUP_REQUIRES_V3_OR_V4')
   const planned=await plan(paths.directory,now)
   await verifyTargets(paths.directory,planned,false)
   let journal={version:1,targetLayout:LAYOUT_VERSION,installRoot:paths.root,now,sourceDigest:planned.digest,backup:'backups/memory-layout-'+planned.digest}

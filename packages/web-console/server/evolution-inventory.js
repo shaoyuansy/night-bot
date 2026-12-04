@@ -4,7 +4,7 @@ import {join, dirname} from 'node:path'
 import {setTimeout as delay} from 'node:timers/promises'
 import {bindingSchema, readableScopes, memoryDirectory} from '../../../src/memory/scope.js'
 import {decodeTopic, hash, label} from '../../../src/memory/format.js'
-import {decodeRootIndex} from '../../../src/memory/layered-format.js'
+import {loadMemoryIndex} from '../../../src/memory/layered-format.js'
 import {boundedRead} from '../../../src/memory/previous.js'
 import {learnedSkillSupported} from '../../../src/memory/evolution.js'
 import {installedSkills, contentVersion, pathSafe} from '../../../src/memory/skill-inventory.js'
@@ -61,14 +61,19 @@ async function readScopeSnapshot(memory, scope) {
     if (bytes > 32 * 1024 * 1024) fail('EVOLUTION_UNAVAILABLE', 503)
     if (expectedHash && hash(text) !== expectedHash) {await checkCurrent(); fail('EVOLUTION_UNAVAILABLE', 503)}
     let value
-    try {value = decode(text)} catch {await checkCurrent(); fail('EVOLUTION_UNAVAILABLE', 503)}
+    try {value = await decode(text)} catch {await checkCurrent(); fail('EVOLUTION_UNAVAILABLE', 503)}
     if (value.scope?.kind !== scope.kind || value.scope?.id !== scope.id) fail('EVOLUTION_UNAVAILABLE', 503)
     if (value.revision !== meta.revision) {await checkCurrent(); fail('EVOLUTION_UNAVAILABLE', 503)}
     return value
   }
   // Markdown owns titles/links/summaries; metadata is fenced above.
   // Never open fact/source bodies for the Web inventory.
-  const index = await loadIndex(join(directory, 'index.md'), text => decodeRootIndex(text, scope, meta))
+  const index = await loadIndex(join(directory, 'index.md'), text => loadMemoryIndex(text, scope, meta, async name => {
+    const category = await read(join(directory, name), root)
+    bytes += Buffer.byteLength(category ?? '')
+    if (bytes > 32 * 1024 * 1024) fail('EVOLUTION_UNAVAILABLE', 503)
+    return category
+  }))
   if (!index && meta.revision > 0) {await checkCurrent(); fail('EVOLUTION_UNAVAILABLE', 503)}
   entries.push(...(index?.entries ?? []).filter(active))
   const candidateIndex = await loadIndex(join(directory, 'candidates.md'), decodeTopic)

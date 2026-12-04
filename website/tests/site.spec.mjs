@@ -148,9 +148,9 @@ test('homepage FAQ expands by keyboard and dark homepage stays readable', async 
 
 test('shared knowledge link opens the current workflow documentation', async ({ page }) => {
   await page.goto('./')
-  await page.getByRole('link', { name: '共享知识库', exact: true }).click()
-  await expect.poll(() => decodeURIComponent(new URL(page.url()).hash)).toBe('#共享知识库')
-  await expect(page.locator('h2#共享知识库')).toBeInViewport()
+  await page.getByRole('link', { name: '共享记忆', exact: true }).click()
+  await expect.poll(() => decodeURIComponent(new URL(page.url()).hash)).toBe('#共享记忆')
+  await expect(page.locator('h2#共享记忆')).toBeInViewport()
   await expect(page.getByText('只有 hot 条目自动带入上下文', { exact: false })).toBeVisible()
   await expect(page.getByText('定时任务交给 Router，不跟创建时的渠道绑定', { exact: false })).toBeVisible()
   await expect(page.getByText('侧栏「Router」显示当前 Router 的统一记录', { exact: false })).toBeVisible()

@@ -24,7 +24,7 @@ test('check and default CLI are read-only, apply retains every record field and 
  const result=await applyMemoryMigration(root);assert.equal(result.status,'completed')
  const store=new MarkdownMemoryStore(join(root,'data/memory'))
  const actual=await store.transaction(scope,s=>({meta:s.meta,entry:s.topics.get('preferences').entries[0],candidates:s.candidates}))
- assert.deepEqual(actual.entry,entry);for(const [key,value]of Object.entries(meta))assert.deepEqual(actual.meta[key],value);assert.equal(actual.meta.layoutVersion,4);assert.deepEqual(actual.candidates,[{...entry,id:'22345678-1234-1234-1234-123456789012',topic:'preferences',key:'candidate'}])
+ assert.deepEqual(actual.entry,entry);for(const [key,value]of Object.entries(meta))assert.deepEqual(actual.meta[key],value);assert.equal(actual.meta.layoutVersion,5);assert.deepEqual(actual.candidates,[{...entry,id:'22345678-1234-1234-1234-123456789012',topic:'preferences',key:'candidate'}])
  for(const name of ['scope.json','index.md','candidates.md','topics/'+hash('preferences')+'.md'])assert.equal(await readFile(join(root,result.receipt.backup,name),'utf8'),before['data/memory/v2/bot/'+name].text)
  assert.equal(await readFile(join(dir,'topics',hash('preferences')+'.md'),'utf8'),before['data/memory/v2/bot/topics/'+hash('preferences')+'.md'].text)
  await store.forget(scope,{topic:'preferences',key:'style',source:{messageId:'forget-fixture',sessionId:'fixture'}})
@@ -162,12 +162,12 @@ async function v3Fixture(t){
  await writeFile(join(dir,'layout-migration.json'),JSON.stringify(receipt))
  return {root,dir}
 }
-test('v3 JSON indices explicitly migrate to direct Markdown links with original source and receipts backed up',async t=>{
+test('v3 JSON indices explicitly migrate to a three-layer Markdown layout with original source and receipts backed up',async t=>{
  const {root,dir}=await v3Fixture(t),before=await snapshot(root)
  const check=await checkMemoryMigration(root);assert.equal(check.status,'ready');assert.equal(check.entries,1);assert.deepEqual(await snapshot(root),before)
- const result=await applyMemoryMigration(root);assert.equal(result.receipt.layoutVersion,4)
- const index=await readFile(join(dir,'index.md'),'utf8');assert.doesNotMatch(index,/night-bot-memory-index|metadataSha256|\n---\n|categories\/preferences\/index/);assert.match(index,/\[style\]\(categories\/preferences\/entries\/style\.md\)/)
- await assert.rejects(lstat(join(dir,categoryPath('preferences'))),{code:'ENOENT'})
+ const result=await applyMemoryMigration(root);assert.equal(result.receipt.layoutVersion,5)
+ const index=await readFile(join(dir,'index.md'),'utf8');assert.doesNotMatch(index,/night-bot-memory-index|metadataSha256|\n---\n|\/entries\//);assert.match(index,/\[preferences\]\(categories\/preferences\/index\.md\)/)
+ assert.match(await readFile(join(dir,categoryPath('preferences')),'utf8'),/\[style\]\(entries\/style\.md\)/)
  for(const name of ['scope.json','index.md','layout-migration.json',categoryPath('preferences'),entryPath('preferences','style'),'sources/'+entry.id+'.md'])assert.equal(await readFile(join(root,result.receipt.backup,name),'utf8'),before['data/memory/v2/bot/'+name].text)
  const store=new MarkdownMemoryStore(join(root,'data/memory'));assert.deepEqual((await store.read(scope,{topic:'preferences',key:'style',includePrevious:true})).entries[0],entry)
  assert.equal((await applyMemoryMigration(root)).status,'already-layered')
@@ -260,4 +260,50 @@ test('no-backup keeps runtime, source-version and existing transaction policy fe
  const other=await v3Fixture(t)
  await assert.rejects(applyMemoryMigration(other.root,{backup:false,afterWrite:()=>{throw Error('pause')}}),/pause/)
  const without=await snapshot(other.root);await assert.rejects(applyMemoryMigration(other.root),/BACKUP_POLICY_CONFLICT/);assert.deepEqual(await snapshot(other.root),without)
+})
+
+test('flat v4 recall upgrades to three levels without rewriting existing canonical entries',async t=>{
+ const root=await mkdtemp(join(await realpath(tmpdir()),'night-memory-v4-'))
+ t.after(()=>rm(root,{recursive:true,force:true}))
+ const memoryRoot=join(root,'data/memory')
+ const store=new MarkdownMemoryStore(memoryRoot)
+ await store.remember(scope,{topic:'preferences',key:'style',title:'Existing title',indexSummary:'Existing hint',expectedRevision:0,text:'Stable old fact',source:{messageId:'old',sessionId:'old'}})
+ const directory=store.directory(scope),index=await store.index(scope),entry=index.entries[0]
+ const original=await readFile(join(directory,entry.path),'utf8'),metaPath=join(directory,'scope.json')
+ const current=JSON.parse(await readFile(metaPath,'utf8'))
+ const {renderIndex}=await import('../src/memory/layered-format.js')
+ delete current.categoryDescriptors
+ await writeFile(metaPath,JSON.stringify({...current,layoutVersion:4}))
+ await writeFile(join(directory,'index.md'),renderIndex(index.entries))
+ await rm(join(directory,categoryPath('preferences')))
+ assert.equal((await checkMemoryMigration(root)).entries,1)
+ assert.equal((await applyMemoryMigration(root,{backup:false})).status,'completed')
+ const after=new MarkdownMemoryStore(memoryRoot),reopened=(await after.index(scope,{topic:'preferences'})).entries[0]
+ assert.deepEqual(reopened,entry)
+ assert.equal(await readFile(join(directory,entry.path),'utf8'),original)
+ assert.match(await readFile(join(directory,'index.md'),'utf8'),/categories\/preferences\/index\.md/)
+ assert.match(await readFile(join(directory,categoryPath('preferences')),'utf8'),/\[Existing title\]\(entries\/style\.md\) — Existing hint/)
+})
+
+test('deployed categorized v4 memory upgrades without losing titles, bodies or original files',async t=>{
+ const root=await mkdtemp(join(await realpath(tmpdir()),'night-memory-v4-categories-'))
+ t.after(()=>rm(root,{recursive:true,force:true}))
+ const memoryRoot=join(root,'data/memory'),store=new MarkdownMemoryStore(memoryRoot)
+ await store.remember(scope,{topic:'preferences',key:'style',title:'Existing fact title',indexSummary:'Existing hint',expectedRevision:0,text:'Stable old fact',source:{messageId:'old',sessionId:'old'}})
+ const dir=store.directory(scope),entry=(await store.index(scope)).entries[0],name=categoryPath('preferences')
+ const body=await readFile(join(dir,entry.path),'utf8'),category=await readFile(join(dir,name),'utf8')
+ const metaPath=join(dir,'scope.json'),current=JSON.parse(await readFile(metaPath,'utf8')),rootPath=join(dir,'index.md')
+ const oldRoot=(await readFile(rootPath,'utf8')).replace(' — 1\n',' — 1 entries\n')
+ delete current.categoryDescriptors
+ await writeFile(rootPath,oldRoot)
+ await writeFile(metaPath,JSON.stringify({...current,layoutVersion:4,categoryIndexes:[{topic:'preferences',path:name,count:1,sha256:hash(category)}]}))
+ const checked=await checkMemoryMigration(root)
+ assert.equal(checked.entries,1)
+ const applied=await applyMemoryMigration(root)
+ assert.equal(applied.status,'completed')
+ assert.equal(await readFile(join(root,applied.receipt.backup,'index.md'),'utf8'),oldRoot)
+ const after=new MarkdownMemoryStore(memoryRoot)
+ assert.deepEqual((await after.index(scope,{topic:'preferences'})).entries[0],entry)
+ assert.equal(await readFile(join(dir,entry.path),'utf8'),body)
+ assert.ok(!JSON.parse(await readFile(metaPath,'utf8')).categoryIndexes)
 })

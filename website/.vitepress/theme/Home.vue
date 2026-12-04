@@ -96,7 +96,7 @@ const faq = [
       <dl>
         <div><dt>轻量，好部署</dt><dd>核心服务可以单独运行，不用另装 Pi CLI。先连上自己的模型，网页和渠道用到再开。</dd></div>
         <div><dt>流程简单，不只用来写代码</dt><dd>整理资料、排查问题、设定时任务，都在你选的入口交代。小任务直接做，复杂任务可以拆给多个会话。要改要求，回原任务补一句。常要提醒的事，可以写进<a class="nb-text-link" :href="guide('configuration') + '#工作原则'">工作原则</a>，让 Bot 更贴合你的业务做法。</dd></div>
-        <div><dt>做完有结果，下次还能用</dt><dd>材料、过程和产物都留在原任务。团队要反复用的资料放进<a class="nb-text-link" :href="guide('usage') + '#共享知识库'">共享知识库</a>，走过弯路才复盘方法。</dd></div>
+        <div><dt>做完有结果，下次还能用</dt><dd>材料、过程和产物都留在原任务。团队要反复用的资料放进<a class="nb-text-link" :href="guide('usage') + '#共享记忆'">共享记忆</a>，走过弯路才复盘方法。</dd></div>
       </dl>
     </section>
 

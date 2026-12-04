@@ -103,7 +103,7 @@ export default class NativeMemory extends Service {
         const entries=index.entries.filter(row=>resourceTemperature(temperature,memoryTemperatureId(row.id),[row.createdAt],this.store.now())==='hot'&&(!row.instructionScope||row.applicability?.status!=='reference-only')&&(!scopedHints||row.applicability?.status==='matching-subject'))
         // Relevance and personal applicability are separate; do not expose other actors' preferences.
         if(fileMemory){
-          const eligible=catalog.entries.filter(row=>(work||row.topic==='experience')&&!row.subject&&!row.instructionScope&&!explicitCold(row))
+          const eligible=catalog.entries.filter(row=>(work||row.topic==='experience')&&!row.subject&&!row.instructionScope&&!explicitCold(row)&&row.migration?.kind!=='instance-knowledge')
           entries.splice(4)
           entries.push(...relatedMemoryHints(eligible,work?workClues:subjects.map(source=>source.text)))
           indices.push('[记忆总索引](memory/index.md)；有相关直达链接就直接 read，没找到再读总索引到分类。链接是线索，不是结论。\n'+renderMemoryIndex({...index,entries:entries.map(row=>({...row,path:'memory/'+row.path}))}))

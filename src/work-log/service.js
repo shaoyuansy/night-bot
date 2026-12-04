@@ -36,8 +36,6 @@ export default class WorkLog extends Service {
     return evidence
    },
    curate:application.tasks.curateDailyReview?options=>application.tasks.curateDailyReview({...options,signal:this.abort.signal}):undefined,
-   curateKnowledge:application.tasks.curateChannelKnowledge
-    ?options=>application.tasks.curateChannelKnowledge({...options,signal:this.abort.signal}):undefined,
    listCompletions:application.tasks.listDailyCompletions?options=>application.tasks.listDailyCompletions({...options,signal:this.abort.signal}):undefined,
    reviewTasks:application.tasks.reviewDailyTasks?batch=>application.tasks.reviewDailyTasks(batch,{signal:this.abort.signal}):undefined,
    secrets:()=>workLogSecrets(this.fullConfig,this.host.credentials,this.host.get('launchEnvironment')),

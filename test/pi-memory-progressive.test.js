@@ -62,9 +62,11 @@ test('public progressive recall opens only the requested Markdown layers',async 
  await store.remember(scope,{topic:'preferences',key:'reports',text:'Concise reports',context,source:{sessionId:'s',messageId:'original'}})
  await store.remember(scope,{topic:'facts',key:'unrelated',text:'Unrelated fact',source:{sessionId:'s',messageId:'other'}})
  const {memory,actor,tools}=fixture();memory.scope=async()=>scope;memory.store=store
- const read=tools.get('memory_read');reads.length=0
- await read.execute({},{agent:actor});assert.ok(reads.includes('index.md'));assert.ok(!reads.some(name=>name.startsWith('categories/')||name.startsWith('sources/')||name==='candidates.md'))
- reads.length=0;await read.execute({topic:'preferences'},{agent:actor});assert.deepEqual(reads.filter(name=>name.startsWith('categories/')),[]);assert.ok(!reads.some(name=>name.startsWith('sources/')))
+ const read=tools.get('memory_read'),{routerMemoryRead}=await import('../src/memory/router-read.js'),nativeRead=routerMemoryRead(memory)
+ const exec={agent:{piSession:{model:{input:['text']}}},callId:'fixture'}
+ reads.length=0
+ await nativeRead.execute({path:'memory/index.md'},exec);assert.ok(reads.includes('index.md'));assert.ok(!reads.some(name=>name.startsWith('categories/')||name.startsWith('sources/')||name==='candidates.md'))
+ reads.length=0;await nativeRead.execute({path:'memory/categories/preferences/index.md'},exec);assert.deepEqual(reads.filter(name=>name.startsWith('categories/')),['categories/preferences/index.md']);assert.ok(!reads.some(name=>name.startsWith('sources/')))
  reads.length=0;const detail=await read.execute({topic:'preferences',key:'reports'},{agent:actor});assert.equal(detail.entries[0].text,'Concise reports');assert.deepEqual(reads.filter(name=>name.includes('/entries/')),['categories/preferences/entries/reports.md']);assert.ok(!reads.some(name=>name.startsWith('sources/')));assert.doesNotMatch(JSON.stringify(detail),/SOURCE_ONLY/)
  reads.length=0;const source=await read.execute({topic:'preferences',key:'reports',includeSources:true},{agent:actor});assert.equal(source.entries[0].context.background.quote,'SOURCE_ONLY');assert.equal(reads.filter(name=>name.startsWith('sources/')).length,1)
 })
@@ -99,7 +101,7 @@ test('model search ranks the useful descriptor beyond its result limit without o
  reads.length=0
  const detail=await tools.get('memory_read').execute({path:ranked.entries[0].path},{agent:actor})
  assert.equal(detail.entries[0].text,'BODY_ONLY')
- assert.equal(reads.filter(name=>name==='index.md').length,1,'index resolution and one body read share the same current snapshot')
+ assert.equal(reads.filter(name=>name==='index.md').length,0,'an exact link reads from checked metadata without reopening either index')
  assert.deepEqual(reads.filter(name=>name.includes('/entries/')),['categories/workflows/entries/change-ticket.md'])
 })
 

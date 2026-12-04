@@ -19,7 +19,7 @@ import {assertPiTaskBackend} from '../../src/runtime/pi-task-backend.js'
 import {AsyncLocalStorage} from 'node:async_hooks'
 import {agentObservationSchema} from '../../src/runtime/pi-agent-observation.js'
 import {TaskArchives} from '../../src/tasks/archive.js'
-import {freezeSingleTaskFiles,reportedWorkFile} from '../../src/tasks/delivery.js'
+import {freezeSingleTaskFiles} from '../../src/tasks/delivery.js'
 import {createSingleTaskSessions,historicalTaskResultEvidence} from '../../src/tasks/single-session.js'
 import {routerHandoffTaskInput} from '../../src/tasks/execution-context.js'
 import {createTaskEffectReconciliation,taskEffectReconciliationIdentity,taskEffectDigest,effectReconciliationAuditKinds} from '../../src/tasks/effect-reconciliation.js'
@@ -46,10 +46,8 @@ import {roleModelSelection} from '../../src/role-models.js'
 import { createStartupMetrics, createCloseObservation, observeClose } from './startup-metrics.js'
 import { createTaskSessionObservability, createTaskObservationQueue } from './task-session-observability.js'
 import { activeFixedUnits, fixedTopicIds, fixedUnitRequestId, platformScheduleSessionId, platformScheduleOutboundId } from './fixed-topics.js'
-import {dayCutoff,inDay,localStamp,shiftDay} from '../../src/work-log/calendar.js'
+import {inDay,localStamp} from '../../src/work-log/calendar.js'
 import {collectRouterDay} from '../../src/work-log/router-evidence.js'
-import {curateDailyKnowledge} from '../../src/work-log/knowledge-curation.js'
-import {workLogSecrets} from '../../src/work-log/redaction.js'
 import {taskDayEvents} from '../../src/work-log/task-evidence.js'
 import {ROUTER_TASK_REMINDER_INTERVAL,selfCheckTaskScope} from '../../src/channels/router-self-check.js'
 import {GLOBAL_ROUTER_SCOPE,GLOBAL_ROUTER_SESSION,openGlobalRouterLifecycle} from '../../src/channels/global-router.js'
@@ -67,9 +65,8 @@ import {assertConversationReply,assertNoConversationReplySecrets,replyInternalId
 import { taskExecutionContext } from './execution-context.js'
 import { assertTaskContextSemantics } from './task-input-contract.js'
 import { projectTaskTimeline, readTaskLifecycle } from './task-execution-timeline.js'
-import { createTaskArtifactFiles,openTaskWorkFile } from './task-artifact-files.js'
-import { parseSharedDirective,sharedKnowledgePublicationRequested,sharedImportRequested } from '../../src/shared-resources/store.js'
-import {openAsyncSharedResources} from '../../src/shared-resources/async-store.js'
+import { createTaskArtifactFiles } from './task-artifact-files.js'
+import {verifyLegacyForwardReceipt} from '../../src/shared-resources/legacy-forward.js'
 import { withTaskFileNotifications } from './task-final-delivery.js'
 export { taskExecutionContext } from './execution-context.js'
 
@@ -146,18 +143,17 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
   }
   const deliveryFiles = createTaskArtifactFiles({ root: join(root, 'delivery-files'),maxSharedFileBytes:Number.MAX_SAFE_INTEGER,getTaskDirectories:async taskId=>taskDirectories(root,taskId,{task:await requireTask(taskId)}) })
   const sharedPath=ctx.get('runtimePaths')?.state
-  const shared=sharedPath&&dirname(resolve(config.dbPath))===resolve(sharedPath)
-    ?await openAsyncSharedResources({dbPath:join(sharedPath,'shared-resources.sqlite'),instanceId:config.instanceId}):undefined
+  const legacySharedDatabase=sharedPath&&dirname(resolve(config.dbPath))===resolve(sharedPath)?join(sharedPath,'shared-resources.sqlite'):undefined
   const forwardedPrefix='shared-resource-forward:'
   async function checkSharedSend(notification,artifact){
     const requestId=artifact?.platformSource?.requestId
     if(!requestId?.startsWith(forwardedPrefix))return
     const scope=artifact.platformSource
     try{
-      if(!shared||scope.groupId!==notification.payload.conversationId)fail('SHARED_FORBIDDEN')
-      const principal=await shared.verifyForwardReceipt(requestId,{conversationId:scope.groupId,sourceId:scope.sourceId,version:scope.messageVersion,sha256:artifact.sha256})
+      if(!legacySharedDatabase||scope.groupId!==notification.payload.conversationId)fail('SHARED_FORBIDDEN')
+      const principal=verifyLegacyForwardReceipt(legacySharedDatabase,config.instanceId,requestId,{conversationId:scope.groupId,sourceId:scope.sourceId,version:scope.messageVersion,sha256:artifact.sha256})
       await sharedCurrentSource(scope.sourceId,scope.groupId,principal,scope.messageVersion)
-      await shared.verifyForwardReceipt(requestId,{conversationId:scope.groupId,sourceId:scope.sourceId,version:scope.messageVersion,sha256:artifact.sha256})
+      verifyLegacyForwardReceipt(legacySharedDatabase,config.instanceId,requestId,{conversationId:scope.groupId,sourceId:scope.sourceId,version:scope.messageVersion,sha256:artifact.sha256})
     }catch{cancelNotificationBeforeSend()}
   }
   function scheduleNotificationCancelled(notification){
@@ -219,8 +215,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
   const archives=new TaskArchives({paths:ctx.get('runtimePaths'),store,routes:ctx.get('taskSessionRoutes'),onSuccess:taskId=>failures.delete('task-archive:'+taskId),onFailure:(taskId,error)=>{failures.set('task-archive:'+taskId,{id:taskId,code:error.code??'TASK_ARCHIVE_CAPTURE_FAILED'});ctx.logger?.warn?.('task archive '+taskId+': '+(error.code??'TASK_ARCHIVE_CAPTURE_FAILED'))}})
   const responsibilityFor=()=>''
   const reflection=ctx.get?.('reflection')
-  let dailyMaintenanceFlight,dailyTasksReviewFlight,dailyKnowledgeFlight
-  const dailyKnowledgeShutdown=new AbortController()
+  let dailyMaintenanceFlight,dailyTasksReviewFlight
   let nextSelfCheckAt=0,selfCheckFlight,taskReminderTimer
   const stopReflection=config.globalRouter===true?undefined:reflection?.attachStore(store,{ownerActorId:config.ownerActorId,responsibilityFor,onReview:archives?(taskId,report)=>archives.recordReview(taskId,report):undefined,model:{provider:config.provider,model:config.model,...config.reasoningEffort?{reasoningEffort:config.reasoningEffort}:{}}})
 
@@ -482,188 +477,6 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
       source.retracted||source.authorizationRevoked||source.triageHold||source.archiveRestoreHold||
       !await query('router.source-latest',{conversationId,sourceId,messageVersion:source.version}))fail('SHARED_SOURCE_STALE')
     return source
-  }
-  async function assertReportedSharedFile(task,source,requirementRevision,path){
-    if(!reportedWorkFile(task,source,requirementRevision,path,await workScope(task)))fail('SHARED_REPORTED_FILE_UNAVAILABLE')
-  }
-  async function importReportedWorkFile({source,taskId,requirementRevision,path,name,indexPath},exec,validate){
-    if(!shared)fail('SHARED_UNAVAILABLE')
-    const task=await requireTask(taskId)
-    const verifyFile=async()=>assertReportedSharedFile(await requireTask(taskId),source,requirementRevision,path)
-    await assertReportedSharedFile(task,source,requirementRevision,path)
-    const file=await readSharedWorkFile(task,path,exec.signal)
-    await verifyFile()
-    await validate()
-    exec.signal.throwIfAborted()
-    return commitSharedImport(source,task,{name,indexPath},file,async()=>{
-      await verifyFile()
-      await validate()
-    })
-  }
-  async function readSharedWorkFile(task,path,signal){
-    try{return await openTaskWorkFile(await taskWorkspace(root,task.taskId,task),path.slice('work/'.length),signal)}
-    catch(error){
-      if(error?.code==='ENOENT')fail('SHARED_FILE_NOT_FOUND')
-      if(String(error?.code).startsWith('TASK_ARTIFACT_'))fail('SHARED_FILE_INVALID')
-      throw error
-    }
-  }
-  async function commitSharedImport(source,task,args,file,validate){
-    const operation='shared-import:'+hash([source.groupId,source.sourceId,source.version])
-    const {result}=await shared.execute({actorId:source.actorId,conversationId:task.groupId??'local-task'},
-      {action:'import',name:args.name,indexPath:args.indexPath,fileName:file.fileName},
-      {source:sharedAttribution(source,task),operation,file:file.file,validate})
-    return shared.verifyImport(result)
-  }
-  function sharedAttribution(source,task){return {sourceId:source.sourceId,version:source.version,taskId:task.taskId}}
-  async function routerMaintainShared(agent,proof,args,validate){
-    if(!shared)fail('SHARED_UNAVAILABLE')
-    const principal={actorId:agent.id,conversationId:proof.conversationId}
-    const {operationId,file,...request}=args
-    let inputFile,verifyFile
-    if(file){
-      if(request.action!=='update'||!file.path.startsWith('work/'))fail('SHARED_INVALID')
-      const task=await requireTask(file.taskId)
-      const origin=task.metadata?.authorizationSourceId??(task.sourceRefs?.length===1?task.sourceRefs[0]:undefined)
-      if(await workScope(task)!==proof.conversationId||!origin||!task.ownerActorId)fail('SHARED_FORBIDDEN')
-      const original=await sharedCurrentSource(origin,proof.conversationId,task.ownerActorId)
-      verifyFile=async()=>{
-        await sharedCurrentSource(origin,proof.conversationId,task.ownerActorId,original.version)
-        await assertReportedSharedFile(await requireTask(task.taskId),original,file.requirementRevision,file.path)
-      }
-      await verifyFile()
-      const material=await readSharedWorkFile(task,file.path)
-      inputFile=material.file;request.fileName=material.fileName;request.kind='file'
-    }
-    await verifyFile?.()
-    await validate()
-    if(operationId&&ctx.get('permissionPresets')?.authorizeMemoryWrite(agent)!==true)fail('SHARED_FORBIDDEN')
-    const {result,duplicate}=await shared.execute(principal,request,{source:{kind:'router-maintenance',...proof,...file?{file}:{}},operation:operationId,file:inputFile,patchExisting:request.action==='update',validate:async()=>{
-      await verifyFile?.()
-      await validate()
-      if(operationId&&ctx.get('permissionPresets')?.authorizeMemoryWrite(agent)!==true)fail('SHARED_FORBIDDEN')
-    }})
-    return {...result,ok:true,...operationId?{persisted:true}:{},...duplicate?{duplicate:true}:{}}
-  }
-  async function taskSharedResource(binding,args,signal){
-    if(!shared||!await currentTask(binding))fail('SHARED_UNAVAILABLE')
-    const task=await requireTask(binding.taskId)
-    if(!task.ownerActorId||!task.sourceRefs?.length)fail('SHARED_FORBIDDEN')
-    // sourceRefs also contains related historical material, and is not ordered
-    // by authority. Prefer the actual current input or recorded handoff;
-    // ambiguous legacy tasks cannot use an arbitrary related source as consent.
-    const handoff=task.metadata?.routerHandoffs?.findLast(item=>item.requirementRevision===task.requirementRevision&&item.contextRevision===(task.contextRevision??0))
-    const origin=task.currentInput?.sourceId?task.currentInput:handoff
-    const sourceId=origin?.sourceId??task.metadata?.authorizationSourceId??(task.sourceRefs.length===1?task.sourceRefs[0]:undefined)
-    if(!task.sourceRefs.includes(sourceId))fail('SHARED_FORBIDDEN')
-    const scope=await workScope(task)
-    const source=await sharedCurrentSource(sourceId,scope??'task:'+task.taskId,task.ownerActorId,origin?.messageVersion)
-    const principal={actorId:source.actorId,conversationId:scope??'local-task'},attribution=sharedAttribution(source,task)
-    const guard=async()=>{
-      signal.throwIfAborted()
-      if(!await currentTask(binding))fail('SHARED_SOURCE_STALE')
-      await sharedCurrentSource(source.sourceId,source.groupId,source.actorId,source.version)
-      signal.throwIfAborted()
-    }
-    if(['index','search','read'].includes(args.action)){
-      const {byteOffset,byteLength,...request}=args
-      if((byteOffset!==undefined||byteLength!==undefined)&&(args.action!=='read'||!Number.isSafeInteger(byteOffset)||
-        byteOffset<0||byteOffset>0&&request.version===undefined||!Number.isSafeInteger(byteLength??8192)||(byteLength??8192)<1||(byteLength??8192)>16384))fail('SHARED_INVALID')
-      await guard()
-      const {result,file}=await shared.execute(principal,request,{source:attribution,streamFile:true,signal,validate:guard})
-      if(byteOffset===undefined)return file?{...result,originalFile:true}:result
-      if(!file||byteOffset>file.size)fail('SHARED_INVALID')
-      const slice=await file.slice(byteOffset,byteLength??8192),next=byteOffset+slice.length
-      return {...result,byteOffset,byteLength:slice.length,contentBase64:slice.toString('base64'),nextByteOffset:next<file.size?next:null}
-    }
-    if(args.action==='import'){
-      if(!sharedImportRequested(source.text,args.path))fail('SHARED_IMPORT_REQUEST_REQUIRED')
-      const file=await readSharedWorkFile(task,args.path,signal)
-      await guard()
-      return commitSharedImport(source,task,args,file,guard)
-    }
-    // Maintenance updates the specified shared file at its expected version.
-    const maintaining=args.action==='maintain'
-    let directive
-    if(maintaining){
-      await guard()
-      const current=await shared.metadataForUpdate(args.id,args.expectedVersion)
-      if(current.kind!=='file')fail('SHARED_INVALID')
-      directive={action:'update',id:current.id,expectedVersion:current.version,name:current.name,kind:current.kind,
-        ...(current.topic?{topic:current.topic}:{}),keywords:current.keywords,indexPath:current.indexPath??[],path:args.path,fileName:current.fileName,
-        ...(args.knowledge?{knowledge:args.knowledge}:{})}
-    }else{
-      directive=parseSharedDirective(source.text)
-      if(args.action!=='apply'||!directive)fail('SHARED_EXPLICIT_DIRECTIVE_REQUIRED')
-    }
-    const {path,...request}=directive
-    if(path!==undefined&&!['publish','update'].includes(request.action))fail('SHARED_INVALID')
-    let inputFile
-    if(path!==undefined){
-      const taskRelative=maintaining&&args.pathBase==='task'
-      if(taskRelative&&(!path.startsWith('work/')||path.includes('\\')))fail('SHARED_FILE_INVALID')
-      const workPath=taskRelative?path.slice('work/'.length):path
-      let file
-      try{file=await openTaskWorkFile(await taskWorkspace(root,task.taskId,task),workPath,signal)}
-      catch(error){
-        if(error?.code==='ENOENT')fail('SHARED_FILE_NOT_FOUND')
-        if(String(error?.code).startsWith('TASK_ARTIFACT_'))fail('SHARED_FILE_INVALID')
-        throw error
-      }
-      if(!maintaining&&request.fileName!==undefined&&request.fileName!==file.fileName)fail('SHARED_INVALID')
-      request.fileName??=file.fileName
-      inputFile=file.file
-    }
-    await guard()
-    if(request.action==='forward')fail('SHARED_FORWARD_ROUTER_ONLY')
-    const operation='shared-resource:'+hash([source.groupId,source.sourceId,source.version,...maintaining?[request.id]:[]])
-    return (await shared.execute(principal,request,{source:attribution,operation,file:inputFile,signal,validate:guard})).result
-  }
-  async function routerPublishShared(source,args,exec,validate){
-    if(!shared)fail('SHARED_UNAVAILABLE')
-    const {name,body}=args
-    if(!sharedKnowledgePublicationRequested(source.text,name,body))fail('SHARED_PUBLICATION_REQUEST_REQUIRED')
-    const request={action:'publish',kind:'knowledge',name,body}
-    await sharedCurrentSource(source.sourceId,source.groupId,source.actorId,source.version)
-    await validate()
-    exec.signal.throwIfAborted()
-    if(ctx.get('permissionPresets')?.authorizeMemoryWrite(exec.agent)!==true)fail('SHARED_FORBIDDEN')
-    const principal={actorId:source.actorId,conversationId:source.groupId}
-    const operation='shared-publish:'+hash([source.groupId,source.sourceId,source.version])
-    const {result,duplicate}=await shared.execute(principal,request,{source:{sourceId:source.sourceId,version:source.version},operation,signal:exec.signal,validate:async()=>{
-      await sharedCurrentSource(source.sourceId,source.groupId,source.actorId,source.version)
-      await validate()
-      if(ctx.get('permissionPresets')?.authorizeMemoryWrite(exec.agent)!==true)fail('SHARED_FORBIDDEN')
-    }})
-    return {...result,ok:true,persisted:true,visibility:'bot-instance',...duplicate?{duplicate:true}:{}}
-  }
-  async function routerForwardShared(source,args,binding,exec,validate){
-    if(!shared)fail('SHARED_UNAVAILABLE')
-    const directive=parseSharedDirective(source.text)
-    if(directive&&directive.action!=='forward')fail('SHARED_FORWARD_REQUEST_REQUIRED')
-    await sharedCurrentSource(source.sourceId,source.groupId,source.actorId,source.version)
-    const principal={actorId:source.actorId,conversationId:source.groupId}
-    const operation=forwardedPrefix+hash([source.groupId,source.sourceId,source.version])
-    const channels=ctx.get('channels'),group=channels.groupContext(source.groupId),transport=channels.transports.get(group?.channelId)
-    if(!group||typeof transport?.sendFile!=='function'||typeof transport.readbackFile!=='function'
-      ||transport.capabilities?.files&&!transport.capabilities.files.includes(group.type))fail('SHARED_FORWARD_UNAVAILABLE')
-    channels.assertGroupTarget(source.groupId)
-    await validate()
-    exec.signal.throwIfAborted()
-    const proof={sourceId:source.sourceId,version:source.version}
-    const request=directive??await shared.resolveNaturalForward(source.text,args,{operation,source:proof})
-    const forwarded=await shared.execute(principal,request,{source:proof,operation,streamFile:true,signal:exec.signal,validate:async()=>{
-      await sharedCurrentSource(source.sourceId,source.groupId,source.actorId,source.version)
-      await validate()
-    }})
-    const platformSource={requestId:operation,sessionId:binding.sessionId,groupId:source.groupId,messageId:source.messageId,messageVersion:source.version,sourceId:source.sourceId}
-    const artifact=await deliveryFiles.registerSharedStream({platformSource,role:'shared-resource',fileName:forwarded.result.fileName,...forwarded.file},exec.signal)
-    await validate()
-    exec.signal.throwIfAborted()
-    await shared.verifyForwardReceipt(operation,{conversationId:source.groupId,sourceId:source.sourceId,version:source.version,sha256:artifact.sha256})
-    const {notification}=await prepareDirectReply({source,kind:'router-reply',generation:binding.generation,outboundId:operation,text:'共享文件见附件。',recipientActorIds:[source.actorId],artifactFiles:[{artifact,caption:'共享文件'}]},exec)
-    return {...forwarded.result,status:notification.attachmentSizeNotice?'attachment-too-large':notification.state==='delivered'?'delivered':'queued',
-      ...notification.attachmentSizeNotice?{notification:channelReplyReceipt(notification)}:{}}
   }
   const taskSessions = suppliedTaskSessions ?? createSingleTaskSessions({ ctx, isCurrent: currentTask, isOwnerCurrent:binding=>currentTask(binding,{allowLiveSupplements:true}),
     readEffectScope:async(binding,stored)=>readTaskEffectScope(ctx,await query('task.get',{taskId:binding.taskId}),stored),
@@ -1547,45 +1360,6 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
       return pending
     })().finally(()=>{dailyTasksReviewFlight=undefined})
   }
-  function curateChannelKnowledge(options){
-    return dailyKnowledgeFlight??=runChannelKnowledge(options).finally(()=>{dailyKnowledgeFlight=undefined})
-  }
-  async function runChannelKnowledge({day,timezone,cutoff,after,sourceAfter=null,checkpoint,signal:parentSignal}){
-    if(closed||config.globalRouter!==true||!shared||!day)return
-    const signal=AbortSignal.any([parentSignal,dailyKnowledgeShutdown.signal,AbortSignal.timeout(15*60_000)].filter(Boolean))
-    const from=Math.max(dayCutoff(cutoff,shiftDay(day,-1),timezone)+1,after??0)
-    if(from>cutoff)return
-    const channels=ctx.get('channels')
-    const principal={actorId:GLOBAL_ROUTER_SESSION,conversationId:GLOBAL_ROUTER_SCOPE}
-    const check=async source=>{
-      signal.throwIfAborted()
-      if(closed||!inDay(source.timestamp,day,timezone,cutoff)||Date.parse(source.timestamp)<from)return false
-      const context=channels.groupContext(source.groupId),fact=context?.messageFacts?.[source.messageId]
-      if(context?.type!=='chat-room'
-        ||fact?.retracted||fact?.automated||fact?.actorId!==source.actorId||fact?.version!==source.version)return false
-      try{
-        channels.assertGroupTarget(source.groupId)
-        const current=await sharedCurrentSource(source.sourceId,source.groupId,source.actorId,source.version)
-        return current.timestamp===source.timestamp&&current.text===source.text
-      }catch(error){
-        if(['SHARED_SOURCE_STALE','DINGTALK_CHANNEL_SWITCH_BLOCKED','CHANNEL_RECONFIGURING'].includes(error.code))return false
-        throw error
-      }
-    }
-    const secrets=await workLogSecrets(config,ctx.get('credentials'),ctx.get('launchEnvironment'))
-    let cursor=sourceAfter,model
-    do{
-      signal.throwIfAborted()
-      const page=await query('router.daily-knowledge-sources',{from,through:cutoff,after:cursor})
-      await curateDailyKnowledge({day,sources:page.items,signal,secrets,check,
-        resolve:()=>model??=ctx.nativePiProvider.official.resolve({...roleModels('router'),signal},{credentials:ctx.get('credentials')}),
-        read:async request=>(await shared.execute(principal,request,{signal,source:{kind:'router-daily-knowledge-read',day}})).result,
-        write:(request,options)=>shared.execute(principal,request,{...options,signal,patchExisting:request.action==='update'}),
-      })
-      cursor=page.nextAfter
-      if(cursor)await checkpoint?.(cursor)
-    }while(cursor!==null)
-  }
   function curateDailyReview({day,timezone,cutoff,signal}){
     if(!dailyReviewEnabled())return
     return dailyMaintenanceFlight??=(async()=>{
@@ -1894,7 +1668,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
     return registerResidentRouterTools(agentCtx,binding,{
     query,command,responsibilityFor,followUpGrantActive,...binding.global?{routerSchedules,sendCrossChannel,outcomeAssessment,externalProgress}:{},correctMessage,startLookup:args=>readonlyLookups.submit(args),
     ...binding.global?{startSelfCheck:args=>readonlyLookups.submit({...args,operationId:'self-check-review:'+hash([args.selfCheckEventId,[...args.taskIds].sort()])}),continueStandaloneSelfCheck}:{},
-    applyTaskAction:applyDirectTaskAction,linkInbox:linkRouterInbox,submitMaterials,maintainShared:shared?routerMaintainShared:undefined,importShared:shared?importReportedWorkFile:undefined,publishShared:shared?routerPublishShared:undefined,forwardShared:(source,args,exec,validate)=>routerForwardShared(source,args,binding,exec,validate),prepareReply:(args,exec)=>{if([...platformPages.values()].some(page=>page.consumed<page.total))fail('platform_task_pages_unread');return prepareDirectReply(args,exec)},
+    applyTaskAction:applyDirectTaskAction,linkInbox:linkRouterInbox,submitMaterials,prepareReply:(args,exec)=>{if([...platformPages.values()].some(page=>page.consumed<page.total))fail('platform_task_pages_unread');return prepareDirectReply(args,exec)},
     platformQuery:async(groupId,args)=>{
       const key=JSON.stringify([args.state??'all',args.day??null,args.limit??50])
       let snapshot=platformPages.get(key)
@@ -2108,7 +1882,6 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
               throw error
             }
           }:undefined,
-          sharedResources:ordinaryRound&&shared?(args,version,signal)=>taskSharedResource(version,args,signal):undefined,
           submit: async (decision,submittedBinding,exec) => {
             if(ordinaryRound&&currentTaskMilestone(task)&&decision.action==='complete'){
               const m=await query('task.milestone',{taskId})
@@ -2889,12 +2662,6 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
     }finally{hold.release()}
   }
   const api = {
-    sharedOperator(args,{bytes,file,streamFile,requestId,validate}){
-      if(closed||!shared)fail('SHARED_UNAVAILABLE')
-      if(typeof requestId!=='string'||! /^[a-zA-Z0-9-]{1,100}$/u.test(requestId))fail('SHARED_INVALID')
-      const identity={operator:true,actorId:config.webActorId,conversationId:'local-operator'}
-      return shared.execute(identity,args,{bytes,file,streamFile,validate,source:{kind:'local-operator',requestId},...['audit','index','search','read'].includes(args.action)?{}:{operation:'operator:'+requestId}})
-    },
     withChannelTargetSwitch,
     async sendRouterOperatorMessage({conversationId,requestId,text}){
       if(closed)fail('TASK_SESSION_CLOSED')
@@ -3134,7 +2901,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
       await cancelLiveTask(task.taskId,inflightTasks.get(task.taskId),inflightExecutions);return taskDTO(await requireTask(task.taskId))
     },
     hasPendingTopicFacts: groupId => query('topic.fact.unsettled', { groupId }),
-    routerSelfCheck,curateDailyReview,curateChannelKnowledge,listDailyCompletions,reviewDailyTasks,
+    routerSelfCheck,curateDailyReview,listDailyCompletions,reviewDailyTasks,
     async whenIdle() {
       const notificationAttempts = new Set()
       await schedulePending()
@@ -3157,8 +2924,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
       await attempt(()=>Promise.allSettled(scheduleOriginJobs.values()))
       await attempt(()=>detachRouterSchedule?.())
       await attempt(()=>detachIngress?.())
-      dailyKnowledgeShutdown.abort()
-      await attempt(()=>Promise.allSettled([dailyMaintenanceFlight,dailyTasksReviewFlight,dailyKnowledgeFlight,selfCheckFlight].filter(Boolean)))
+      await attempt(()=>Promise.allSettled([dailyMaintenanceFlight,dailyTasksReviewFlight,selfCheckFlight].filter(Boolean)))
       await attempt(()=>reflection?.whenIdle())
       materialShutdown.abort()
       await attempt(()=>Promise.allSettled(materialJobs.values()))
@@ -3185,7 +2951,6 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
       await attempt(()=>observeClose(closeTrace, 'service.observer-page.close', () => observerGroupPage.close(), counts))
       // 完整文件封存由离线 backup 显式执行；普通停机只等待已提交投影。
       if(archives)await attempt(()=>archives.idle())
-      await attempt(()=>shared?.close())
       if (!suppliedStore) await attempt(()=>observeClose(closeTrace, 'service.store.close', () => store.close(), counts))
       if(errors.length)throw new AggregateError(errors,'Task service shutdown failed')
     })()},

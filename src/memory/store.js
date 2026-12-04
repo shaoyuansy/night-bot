@@ -1,5 +1,5 @@
 import {STANDING_TOPIC,checkedInstructionScope} from './standing-instructions.js'
-import {contentSnapshot,CONTENT_LIMIT,boundedRead} from './previous.js'
+import {contentSnapshot,CONTENT_LIMIT,MATERIAL_TEXT_LIMIT,boundedRead} from './previous.js'
 import {memoryDirectory} from './scope.js'
 import {join,dirname,resolve} from 'node:path'
 import {readdir,unlink,lstat} from 'node:fs/promises'
@@ -8,7 +8,7 @@ import {privateDirectory,atomicWrite,withLock,failure} from '../runtime/files.js
 import {mapIndependentReads} from '../runtime/parallel-read.js'
 import {measuredMemoryLock} from './lock-observation.js'
 import {hash,label,checkedText,checkedTextWithLimit,encodeTopic,decodeTopic,checkedMemoryContext,memoryContextText,renderRouterMemory,checkedMemoryContent,isStructuredMemory,memoryTextDigests} from './format.js'
-import {LAYOUT_VERSION,buildLayeredWrites,writeLayeredEntry,writeLayeredIndex,decodeRootIndex,decodeLegacyRootIndex,decodeCategoryIndex,renderIndex,decodeEntry,entrySourceReference,categoryPath,entryPath,sourcePath,entrySummary} from './layered-format.js'
+import {LAYOUT_VERSION,buildLayeredWrites,writeLayeredEntry,writeLayeredCategory,decodeRootIndex,decodeCategoryMarkdown,decodeLegacyRootIndex,decodeCategoryIndex,renderIndex,renderCategoryRoot,decodeEntry,entrySourceReference,categoryPath,entryPath,sourcePath,entrySummary} from './layered-format.js'
 
 const withoutPrevious=({previous,...entry})=>entry
 const empty=()=>({version:1,revision:0,forgotten:[],seen:[]})
@@ -48,7 +48,7 @@ export async function readV3Snapshot(directory,scope){
   if(await safeRead(directory,'pending.json'))throw failure('MEMORY_MIGRATION_RECOVERY_REQUIRED')
   const meta=metadata(await safeRead(directory,'scope.json'))
   if(meta.layoutVersion!==3)throw failure('MEMORY_MIGRATION_LAYOUT_INVALID')
-  const root=decodeLegacyRootIndex(await safeRead(directory,'index.md'),scope),topics=new Map(),files=new Set(['index.md','scope.json','candidates.md'])
+  const root=decodeLegacyRootIndex(await safeRead(directory,'index.md'),scope),topics=new Map(),indexEntries=[],files=new Set(['index.md','scope.json','candidates.md'])
   if(root.revision!==meta.revision)throw failure('MEMORY_INDEX_STALE')
   for(const descriptor of root.topics){
     const path=categoryPath(descriptor.topic),raw=await safeRead(directory,path)
@@ -56,7 +56,7 @@ export async function readV3Snapshot(directory,scope){
     const category=decodeCategoryIndex(raw,scope,descriptor.topic),entries=[];files.add(path)
     if(category.revision!==meta.revision)throw failure('MEMORY_INDEX_STALE')
     for(const row of category.entries){
-      const path=entryPath(row.topic,row.key),raw=await safeRead(directory,path);files.add(path)
+      const path=entryPath(row.topic,row.key),raw=await safeRead(directory,path);files.add(path);indexEntries.push({...row,path})
       if(hash(raw??'')!==row.sha256)throw failure('MEMORY_CONTENT_CHANGED')
       const reference=entrySourceReference(raw)
       if(reference&&(reference.path!==sourcePath(row.id)||!/^[a-f0-9]{64}$/.test(reference.sha256)))throw failure('MEMORY_SOURCE_INVALID')
@@ -68,7 +68,16 @@ export async function readV3Snapshot(directory,scope){
     topics.set(descriptor.topic,{topic:descriptor.topic,entries})
   }
   const candidateText=await safeRead(directory,'candidates.md')
-  return {meta,topics,candidates:candidateText?scopedTopic(candidateText,scope).entries:[],files}
+  return {meta,topics,candidates:candidateText?scopedTopic(candidateText,scope).entries:[],files,indexEntries}
+}
+// Strict offline v4 decoder used when upgrading the flat memory directory.
+export async function readV4Snapshot(directory,scope){
+  const store=new MarkdownMemoryStore(directory)
+  await safeAncestors(join(directory,'categories','.check'))
+  if(await safeRead(directory,'pending.json'))throw failure('MEMORY_MIGRATION_RECOVERY_REQUIRED')
+  const meta=metadata(await safeRead(directory,'scope.json'))
+  if(meta.layoutVersion!==4)throw failure('MEMORY_MIGRATION_LAYOUT_INVALID')
+  return store.snapshot(directory,scope,meta)
 }
 const evolutionWrite=name=>['evolution/state.json','evolution/maintenance.json'].includes(name)||/^evolution\/reviews\/[a-f0-9]{64}\.json$/.test(name)||/^evolution\/maintenance\/[a-f0-9-]{36}\.json$/.test(name)||/^evolution\/skills\/[a-z0-9]+(?:-[a-z0-9]+)*\/SKILL\.md$/.test(name)
 function allowedWrite(name){
@@ -110,7 +119,7 @@ export class MarkdownMemoryStore {
     for(const [name,text]of pending.writes){const path=join(dir,name);await safeAncestors(path);if(text===null)await unlink(path).catch(error=>{if(error.code!=='ENOENT')throw error});else await atomicWrite(path,text)}
     await unlink(join(dir,'pending.json'))
   }
-  async rootIndex(dir,scope,meta){
+  async rootIndex(dir,scope,meta,{headersOnly=false,categoryPath:onlyCategory}={}){
     const raw=await this.file(dir,'index.md')
     if(!raw){if(meta.layoutVersion===LAYOUT_VERSION)throw failure('MEMORY_INDEX_MISSING');return {revision:meta.revision,topics:[],entries:[],markdown:renderIndex([]),candidateCount:0,candidateExpiries:[]}}
     // Keep one small decoded catalog, never another durable index or a large raw copy.
@@ -118,6 +127,11 @@ export class MarkdownMemoryStore {
     const digest=cacheable?hash(raw):undefined,cached=this.lastRoot
     if(cacheable&&cached?.dir===dir&&cached.revision===meta.revision&&cached.digest===digest)return cached.index
     const index=decodeRootIndex(raw,scope,meta)
+    if(index.entries===undefined){
+      if(headersOnly&&!onlyCategory)return {...index,entries:[]}
+      const selected=onlyCategory?index.topics.filter(row=>row.path===onlyCategory):index.topics
+      index.entries=(await mapIndependentReads(selected,4,async descriptor=>decodeCategoryMarkdown(await this.file(dir,descriptor.path),scope,meta,descriptor))).flat()
+    }
     if(index.revision!==meta.revision)throw failure('MEMORY_INDEX_STALE')
     const byPath=new Map(),byTopic=new Map()
     for(const row of index.entries){
@@ -127,7 +141,7 @@ export class MarkdownMemoryStore {
       else byTopic.set(row.topic,[row])
     }
     Object.defineProperties(index,{byPath:{value:byPath},byTopic:{value:byTopic}})
-    this.lastRoot=cacheable?{dir,revision:meta.revision,digest,index}:undefined
+    if(!onlyCategory)this.lastRoot=cacheable?{dir,revision:meta.revision,digest,index}:undefined
     return index
   }
   async categoryIndex(dir,scope,root,topic){
@@ -155,6 +169,7 @@ export class MarkdownMemoryStore {
     const root=await this.rootIndex(dir,scope,meta),topics=new Map(),files=new Set(['index.md','scope.json','candidates.md']),fileHashes=new Map()
     for(const descriptor of root.topics){
       const category=await this.categoryIndex(dir,scope,root,descriptor.topic),entries=[]
+      if(descriptor.path){files.add(descriptor.path);fileHashes.set(descriptor.path,descriptor.sha256)}
       for(const row of category.entries){const entry=await this.entry(dir,scope,row,{includePrevious:true,fileHashes});entries.push(entry);files.add(entryPath(row.topic,row.key));if(entry.context?.evidence||entry.context?.background?.quote!==undefined)files.add(sourcePath(entry.id))}
       topics.set(descriptor.topic,{topic:descriptor.topic,entries})
     }
@@ -164,28 +179,21 @@ export class MarkdownMemoryStore {
   // being changed. Other validated index descriptors are carried forward;
   // their Markdown and sources are validated when those facts are read.
   async singleSnapshot(dir,scope,meta,{topic,key}){
-    const root=await this.rootIndex(dir,scope,meta),path=entryPath(topic,key)
+    const root=await this.rootIndex(dir,scope,meta,{categoryPath:categoryPath(topic)}),path=entryPath(topic,key)
     const row=root.entries.find(row=>row.path===path),fileHashes=new Map(),entries=[]
     if(row){
       if(row.topic!==topic||row.key!==key)throw failure('MEMORY_INDEX_CHANGED')
       entries.push(await this.entry(dir,scope,row,{includePrevious:true,fileHashes}))
     }
     return {meta,topics:new Map([[topic,{topic,entries}]]),candidates:await this.candidates(dir,scope),
-      files:new Set(['candidates.md',...fileHashes.keys()]),fileHashes,indexEntries:row?[row]:[],rows:root.entries}
+      files:new Set(['candidates.md',...fileHashes.keys(),...root.topics.filter(item=>item.topic===topic&&item.path).map(item=>item.path)]),fileHashes:new Map([...fileHashes,...root.topics.filter(item=>item.path).map(item=>[item.path,item.sha256])]),indexEntries:row?[row]:[],rows:root.entries}
   }
   singleWrites(scope,state,{topic,key}){
-    const writes=new Map(),byTopic=new Map(),path=entryPath(topic,key)
-    for(const row of state.rows){
-      if(!byTopic.has(row.topic))byTopic.set(row.topic,[])
-      if(row.path!==path)byTopic.get(row.topic).push(row)
-    }
+    const writes=new Map(),path=entryPath(topic,key)
+    const rows=state.rows.filter(row=>row.topic===topic&&row.path!==path)
     const updated=state.topics.get(topic).entries[0]
-    if(updated){
-      if(!byTopic.has(topic))byTopic.set(topic,[])
-      byTopic.get(topic).push(writeLayeredEntry(writes,scope,topic,updated,state.indexEntries[0]))
-    }
-    const rows=[...byTopic].sort(([a],[b])=>a.localeCompare(b)).flatMap(([,rows])=>rows)
-    return writeLayeredIndex(writes,scope,state.meta,rows,state.candidates)
+    if(updated)rows.push(writeLayeredEntry(writes,scope,topic,updated,state.indexEntries[0]))
+    return writeLayeredCategory(writes,scope,state.meta,topic,rows,state.candidates)
   }
   async transaction(scope,work){return this.runTransaction(scope,work)}
   async runTransaction(scope,work,selection){return this.locked(scope,async(dir,meta)=>{
@@ -221,14 +229,14 @@ export class MarkdownMemoryStore {
     }
     return structuredClone(typeof result==='function'?result():result)
   })}
-  async index(scope,{topic,includeExpired=false,renderMarkdown=true}={}){
+  async index(scope,{topic,includeExpired=false,renderMarkdown=true,headersOnly=false,category}={}){
     if(scope.kind!=='bot')return this.transaction(scope,s=>({revision:s.meta.revision,topics:[...s.topics].map(([topic,v])=>({topic,count:v.entries.filter(e=>active(e,this.now())).length})),candidateCount:s.candidates.filter(e=>active(e,this.now())).length}))
     return this.locked(scope,async(dir,meta)=>{
-      const root=await this.rootIndex(dir,scope,meta),now=this.now(),unexpired=(count,expiries)=>count-expiries.filter(at=>Date.parse(at)<=now).length
+      const root=await this.rootIndex(dir,scope,meta,{headersOnly,categoryPath:category??(topic?categoryPath(topic):undefined)}),now=this.now(),unexpired=(count,expiries)=>count-expiries.filter(at=>Date.parse(at)<=now).length
       const result={revision:root.revision,topics:root.topics.map(row=>({...row,count:unexpired(row.count,row.expiries)})).filter(row=>row.count),candidateCount:unexpired(root.candidateCount,root.candidateExpiries)}
       result.entries=(topic===undefined?root.entries:root.byTopic?.get(topic)??[]).filter(entry=>includeExpired||active(entry,now)).map(entry=>renderMarkdown?structuredClone(entry):{...entry})
       if(topic!==undefined){if(!label(topic))throw failure('MEMORY_RECORD_INVALID');result.topic=topic}
-      if(renderMarkdown)result.markdown=renderIndex(result.entries)
+      if(renderMarkdown)result.markdown=topic===undefined?renderCategoryRoot(result.topics):renderIndex(result.entries)
       return result
     })
   }
@@ -263,16 +271,30 @@ export class MarkdownMemoryStore {
     if(key!==undefined&&!label(key))throw failure('MEMORY_RECORD_INVALID')
     if(scope.kind!=='bot')return this.transaction(scope,s=>({revision:s.meta.revision,entries:(candidates?s.candidates:s.topics.get(topic)?.entries??[]).filter(e=>(!key||e.key===key)&&active(e,this.now())).slice(0,50).map(e=>includePrevious?e:withoutPrevious(e))}))
     return this.locked(scope,async(dir,meta)=>{
-      const root=await this.rootIndex(dir,scope,meta)
       if(path!==undefined){
-        const row=root.byPath?.get(path)
+        // A previously obtained exact link goes straight to the described body.
+        // Scope metadata and the body digest are checked under the same lease.
+        const row=meta.entryDescriptors?.find(row=>row.path===path&&entryPath(row.topic,row.key)===path)
+
         if(!row||!active(row,this.now()))throw failure('MEMORY_INDEX_LINK_INVALID')
-        return {revision:root.revision,entries:[await this.entry(dir,scope,row,{includeSources,includePrevious})]}
+        return {revision:meta.revision,entries:[await this.entry(dir,scope,row,{includeSources,includePrevious})]}
       }
-      if(candidates)return {revision:root.revision,entries:(await this.candidates(dir,scope)).filter(e=>(!topic||e.topic===topic)&&(!key||e.key===key)&&active(e,this.now())).slice(0,50).map(e=>includePrevious?e:withoutPrevious(e))}
+      if(candidates)return {revision:meta.revision,entries:(await this.candidates(dir,scope)).filter(e=>(!topic||e.topic===topic)&&(!key||e.key===key)&&active(e,this.now())).slice(0,50).map(e=>includePrevious?e:withoutPrevious(e))}
+      const root=await this.rootIndex(dir,scope,meta,{categoryPath:topic?categoryPath(topic):undefined})
       const category=await this.categoryIndex(dir,scope,root,topic),rows=category.entries.filter(e=>(!key||e.key===key)&&active(e,this.now())).slice(0,50),entries=[]
       for(const row of rows)entries.push(await this.entry(dir,scope,row,{includeSources,includePrevious}))
       return {revision:root.revision,entries}
+    })
+  }
+  async readMaterial(scope,path){
+    const expected=/^materials\/([a-f0-9]{64})\.[a-z0-9]{1,9}$/.exec(path)
+    if(scope.kind!=='bot'||!expected)throw failure('MEMORY_INDEX_LINK_INVALID')
+    return this.locked(scope,async(dir,meta)=>{
+      const entry=meta.entryDescriptors?.find(row=>row.migration?.kind==='instance-knowledge'&&row.migration?.materials?.includes(path)&&active(row,this.now()))
+      if(!entry)throw failure('MEMORY_INDEX_LINK_INVALID')
+      const value=await boundedRead(join(dir,path),MATERIAL_TEXT_LIMIT,{root:dir,verifySha256:expected[1]})
+      if(!value)throw failure('MEMORY_INDEX_LINK_INVALID')
+      return {text:value.text,revision:meta.revision,entries:[{id:entry.id}]}
     })
   }
   async search(scope,{query,limit=10,mode='index',topic,includeSources=false}={}){
@@ -347,6 +369,11 @@ export class MarkdownMemoryStore {
       if(candidate&&(memoryTextDigests(text).some(value=>s.meta.forgotten.includes(value))||topicState.entries.some(e=>e.key===key)))return {ok:false,code:'MEMORY_CANDIDATE_SUPPRESSED'}
       const expiry=expiresAt??(prior&&active(prior,this.now())?prior.expiresAt:undefined)
       const now=new Date(this.now()).toISOString(),entry={id:prior?.id??randomUUID(),key,...candidate?{topic}: {},text,...context?{context}:{},...effectiveInstructionScope?{instructionScope:effectiveInstructionScope}:{},revision:(prior?.revision??0)+1,scope:scope.kind,createdAt:prior?.createdAt??now,updatedAt:now,source:{sessionId:source.sessionId,messageId:source.messageId,observedAt:source.observedAt??now,...source.quoteSha256?{quoteSha256:source.quoteSha256}:{},actor:scope.actor},...(provenance?{provenance:structuredClone(provenance)}:{}),origins:[...new Map([...(prior?.origins??[]),...prior?.provenance?[prior.provenance]:[],...provenance?[provenance]:[]].map(value=>[JSON.stringify(value),value])).values()].slice(-32),...expiry?{expiresAt:expiry}:{}}
+      if(prior?.migration?.kind==='instance-knowledge'){
+        const {materials,...migration}=prior.migration
+        const retained=materials?.filter(path=>text.includes(path))
+        entry.migration={...migration,...retained?.length?{materials:retained}:{}}
+      }
       if(prior)entry.previous=preserveBody?prior.previous:contentSnapshot(prior.text,prior.revision,prior.updatedAt)
       originSource??=prior?.originSource??(editingIndex||topic===STANDING_TOPIC?prior?.source:undefined)
       if(originSource)entry.originSource={sessionId:originSource.sessionId,messageId:originSource.messageId,observedAt:originSource.observedAt,quoteSha256:originSource.quoteSha256,actor:originSource.actor}

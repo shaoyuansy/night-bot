@@ -1,8 +1,9 @@
 import {STANDING_TOPIC,checkedInstructionScope} from './standing-instructions.js'
 import {hash,label,checkedMemoryContext,renderRouterMemory,encodeTopic} from './format.js'
 import {failure} from '../runtime/files.js'
+import {mapIndependentReads} from '../runtime/parallel-read.js'
 
-export const LAYOUT_VERSION=4
+export const LAYOUT_VERSION=5
 // Portable even on case-insensitive filesystems and Windows reserved basenames.
 const encode=value=>{let part=Array.from(value,char=>/[a-z0-9_-]/.test(char)?char:char.codePointAt(0)<128?'%'+char.charCodeAt(0).toString(16).toUpperCase():encodeURIComponent(char)).join('');if(/^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(part))part='%'+part.charCodeAt(0).toString(16).toUpperCase()+part.slice(1);if(part.length>120)part=part.slice(0,120).replace(/%(?:[0-9A-F])?$/,'')+'--'+hash(value).slice(0,24);return part}
 export const categoryPath=topic=>'categories/'+encode(topic)+'/index.md'
@@ -56,8 +57,8 @@ export function decodeCategoryIndex(text,scope,topic){
 export function renderIndex(entries){
   return '# Memory index\n\n'+entries.map(row=>`- [${escape(row.title)}](${linkPath(row.path)}) — ${escape(row.summary)}`).join('\n')+'\n'
 }
-export function decodeRootIndex(text,scope,meta){
-  if(typeof text!=='string'||text.startsWith('---')||!meta||meta.layoutVersion!==LAYOUT_VERSION||!Array.isArray(meta.entryDescriptors))throw failure('MEMORY_INDEX_INVALID')
+function decodeFlatIndex(text,scope,meta){
+  if(typeof text!=='string'||text.startsWith('---')||!meta||![4,LAYOUT_VERSION].includes(meta.layoutVersion)||!Array.isArray(meta.entryDescriptors))throw failure('MEMORY_INDEX_INVALID')
   const descriptors=new Map(),entries=[],seen=new Set()
   for(const row of meta.entryDescriptors){
     if(!label(row.topic)||!label(row.key)||row.path!==entryPath(row.topic,row.key)||!validId(row.id)||!validHash(row.sha256)||!validRevision(row.revision)||!validExpiry(row.expiresAt)||descriptors.has(row.path))throw failure('MEMORY_INDEX_INVALID')
@@ -138,11 +139,80 @@ export function writeLayeredEntry(writes,scope,topic,entry,existing){
   return {id,key,topic,title:prior?.title??key,summary:prior?.summary??entrySummary(entry),...prior?.customSummary===true?{customSummary:true}:{},path,sha256:hash(encoded.text),revision,createdAt,updatedAt,...expiresAt?{expiresAt}:{},...entry.context?.subject?{subject:entry.context.subject}:{},...instructionScope?{instructionScope:checkedInstructionScope(instructionScope)}:{},...source?.actor?{sourceActor:source.actor}:{},...provenance?{provenance}:{},...origins?{origins}:{},...migration?{migration}:{}}
 }
 
-export function writeLayeredIndex(writes,scope,meta,rows,candidates){
-  writes.set('index.md',renderIndex(rows))
-  // No duplicate titles, summaries or body text in machine transaction state.
-  const entryDescriptors=rows.map(({title,summary,...row})=>row)
-  writes.set('scope.json',JSON.stringify({...meta,layoutVersion:LAYOUT_VERSION,entryDescriptors,candidateCount:candidates.length,candidateExpiries:candidates.filter(row=>row.expiresAt).map(row=>row.expiresAt)},null,2)+'\n')
+export function renderCategoryRoot(topics){
+  return '# Memory index\n\n'+topics.map(row=>`- [${escape(row.topic)}](${linkPath(categoryPath(row.topic))}) — ${row.count}`).join('\n')+'\n'
+}
+const categoryRows=rows=>{
+  const groups=new Map()
+  for(const row of rows){let items=groups.get(row.topic);if(!items){items=[];groups.set(row.topic,items)}items.push(row)}
+  return groups
+}
+const categoryMarkdown=rows=>renderIndex(rows.map(row=>({...row,path:row.path.split('/').slice(2).join('/')})))
+export function decodeRootIndex(text,scope,meta){
+  const legacy=meta?.layoutVersion===4
+  if(legacy&&meta.categoryIndexes===undefined)return decodeFlatIndex(text,scope,meta)
+  const categories=legacy?meta.categoryIndexes:meta?.categoryDescriptors
+  if(!legacy&&meta?.layoutVersion!==LAYOUT_VERSION||!Array.isArray(meta.entryDescriptors)||!Array.isArray(categories))throw failure('MEMORY_INDEX_INVALID')
+  const groups=categoryRows(meta.entryDescriptors),seen=new Set()
+  const topics=categories.map(({topic,sha256,count,path})=>{
+    const rows=groups.get(topic)
+    if(!label(topic)||seen.has(topic)||!rows?.length||!validHash(sha256)||legacy&&(count!==rows.length||path!==categoryPath(topic)))throw failure('MEMORY_INDEX_INVALID')
+    seen.add(topic)
+    return {topic,path:categoryPath(topic),sha256,count:rows.length,expiries:rows.flatMap(row=>row.expiresAt?[row.expiresAt]:[])}
+  })
+  const root=legacy?renderCategoryRoot(topics).replace(/^(.* — \d+)$/gm,'$1 entries'):renderCategoryRoot(topics)
+  if(groups.size!==topics.length||text!==root)throw failure('MEMORY_INDEX_CHANGED')
+  return {scope:scopeValue(scope),revision:meta.revision,topics,candidateCount:meta.candidateCount,candidateExpiries:meta.candidateExpiries,markdown:text}
+}
+export function decodeCategoryMarkdown(text,scope,meta,descriptor){
+  if(hash(text??'')!==descriptor.sha256)throw failure('MEMORY_INDEX_CHANGED')
+  const rows=meta.entryDescriptors.filter(row=>row.topic===descriptor.topic)
+  const lines=text.split('\n').map(line=>line.replace(/^(\- \[(?:\\.|[^\]\\])*\]\()entries\//, (_all,open)=>open+linkPath(categoryPath(descriptor.topic).slice(0,-8))+'entries/'))
+  return decodeFlatIndex(lines.join('\n'),scope,{...meta,entryDescriptors:rows}).entries
+}
+function metadataDocument(meta,entryDescriptors,categoryDescriptors,candidates){
+  const {categoryIndexes,...fields}=meta
+  return JSON.stringify({...fields,layoutVersion:LAYOUT_VERSION,categoryDescriptors,entryDescriptors,candidateCount:candidates.length,candidateExpiries:candidates.filter(row=>row.expiresAt).map(row=>row.expiresAt)},null,2)+'\n'
+}
+const entryDescriptor=({title,summary,...row})=>row
+
+/** Update only the selected category. Untouched category files and titles are
+ * immutable inputs to this transaction and do not need to be opened. */
+export function writeLayeredCategory(writes,scope,meta,topic,rows,candidates){
+  const categoryDescriptors=(meta.categoryDescriptors??[]).filter(row=>row.topic!==topic)
+  const entryDescriptors=(meta.entryDescriptors??[]).filter(row=>row.topic!==topic)
+  if(rows.length){
+    const text=categoryMarkdown(rows)
+    writes.set(categoryPath(topic),text)
+    categoryDescriptors.push({topic,sha256:hash(text)})
+    entryDescriptors.push(...rows.map(entryDescriptor))
+  }
+  categoryDescriptors.sort((a,b)=>a.topic.localeCompare(b.topic))
+  const groups=categoryRows(entryDescriptors)
+  writes.set('index.md',renderCategoryRoot(categoryDescriptors.map(row=>({...row,count:groups.get(row.topic).length}))))
+  writes.set('scope.json',metadataDocument(meta,entryDescriptors,categoryDescriptors,candidates))
   if(candidates.length)writes.set('candidates.md',encodeTopic('candidates',meta.revision,candidates,scopeValue(scope)))
   return writes
+}
+export function writeLayeredIndex(writes,scope,meta,rows,candidates){
+  const categoryDescriptors=[],topics=[]
+  for(const [topic,items] of categoryRows(rows)){
+    const text=categoryMarkdown(items)
+    writes.set(categoryPath(topic),text)
+    categoryDescriptors.push({topic,sha256:hash(text)})
+    topics.push({topic,count:items.length})
+  }
+  writes.set('index.md',renderCategoryRoot(topics))
+  // No duplicate titles, summaries or body text in machine transaction state.
+  writes.set('scope.json',metadataDocument(meta,rows.map(entryDescriptor),categoryDescriptors,candidates))
+  if(candidates.length)writes.set('candidates.md',encodeTopic('candidates',meta.revision,candidates,scopeValue(scope)))
+  return writes
+}
+
+// A complete metadata-only projection for consumers such as Web inventory.
+export async function loadMemoryIndex(text,scope,meta,read){
+  const index=decodeRootIndex(text,scope,meta)
+  if(index.entries)return index
+  const categories=await mapIndependentReads(index.topics,4,async descriptor=>decodeCategoryMarkdown(await read(descriptor.path),scope,meta,descriptor))
+  return {...index,entries:categories.flat()}
 }

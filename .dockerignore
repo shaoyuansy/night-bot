@@ -18,6 +18,8 @@
 !src/**
 !scripts/
 !scripts/docker-entrypoint.sh
+!scripts/migrate-memory.mjs
+!scripts/migrate-knowledge-to-memory.mjs
 !packages/
 !packages/dingtalk-core/
 !packages/dingtalk-core/**

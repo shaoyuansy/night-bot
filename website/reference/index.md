@@ -17,7 +17,7 @@
 - [Web 使用手册](https://github.com/zzusp/night-bot/blob/main/docs/manual/web-console.md)
 - [报错反馈手册](https://github.com/zzusp/night-bot/blob/main/docs/manual/error-feedback.md)
 - [任务模型](https://github.com/zzusp/night-bot/blob/main/docs/SINGLE-TASK.md)
-- [Bot 共享知识库](https://github.com/zzusp/night-bot/blob/main/docs/SHARED-RESOURCES.md)
+- [旧知识库离线迁移](https://github.com/zzusp/night-bot/blob/main/docs/SHARED-RESOURCES.md)
 - [长期记忆](https://github.com/zzusp/night-bot/blob/main/docs/MEMORY.md)
 - [自进化](https://github.com/zzusp/night-bot/blob/main/docs/SELF-EVOLUTION.md)
 - [定时任务与渠道](https://github.com/zzusp/night-bot/blob/main/docs/CHANNELS.md#定时任务)

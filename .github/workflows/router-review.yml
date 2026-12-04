@@ -6,6 +6,13 @@ on:
       - '.github/workflows/router-review.yml'
       - 'bin/night-bot-router.js'
       - 'src/channels/**'
+      - 'src/memory/**'
+      - 'scripts/migrate-*memory.mjs'
+      - 'test/pi-knowledge-memory-migration.test.js'
+      - 'test/pi-memory-layered-migration.test.js'
+      - 'test/pi-memory-progressive.test.js'
+      - 'packages/web-console/server/evolution-inventory.js'
+      - 'packages/web-console/test/evolution-inventory.test.js'
       - 'packages/dingtalk-core/**'
       - 'test/pi-global-router.test.js'
       - 'test/pi-router-native-steer.test.js'
@@ -36,6 +43,10 @@ jobs:
       - run: npm install --global pnpm@11.25.0
       - run: pnpm install --frozen-lockfile
       - run: pnpm check
+      - run: >-
+          node --experimental-test-module-mocks --test test/pi-knowledge-memory-migration.test.js
+          test/pi-memory-layered-migration.test.js test/pi-memory-progressive.test.js
+          packages/web-console/test/evolution-inventory.test.js
       - run: node --experimental-test-module-mocks --test test/pi-router-ledger.test.js test/pi-router-model-input.test.js test/router-task-lifecycle-436.test.js test/router-task-collaborators.test.js test/pi-router-external-progress.test.js test/pi-router-native-steer.test.js
       - run: >-
           node --experimental-test-module-mocks --test

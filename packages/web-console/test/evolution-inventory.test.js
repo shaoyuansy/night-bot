@@ -234,9 +234,9 @@ test('memory display uses index title and summary, with generated-key and missin
 test('inventory projects index labels without changing identity or reading the leaf file', async t => {
   const f = await fixture(t)
   const old = await readEvolutionInventory(f)
-  const path = join(f.directory, 'index.md')
-  const source = await readFile(path, 'utf8')
-  await writeFile(path, source.replace('[one]', '[可读标题]').replace('Known fact', '文件创建与读回验证通过，不等于已通过渠道送达。'))
+  const existing=(await f.store.index(f.scope,{topic:'facts'})).entries.find(item=>item.key==='one')
+  await f.store.remember(f.scope,{topic:'facts',key:'one',title:'可读标题',indexSummary:'文件创建与读回验证通过，不等于已通过渠道送达。',
+    expectedRevision:existing.revision,source:{messageId:'fixture-update',sessionId:'fixture'}})
   await writeFile(join(f.directory, entryPath('facts', 'one')), 'UNREADABLE_DETAIL_SENTINEL')
   const before = await tree(f.root)
   const result = await readEvolutionInventory(f)

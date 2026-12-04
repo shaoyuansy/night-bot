@@ -44,6 +44,7 @@ async function attachmentFixture(t,files=['chat-room'],holdCompletion=false,maxA
  h=await residentRouterHost(t,async body=>{
   const names=requestTools(body)
   if(names.includes('task_result')){
+   assert.ok(names.includes('read'));assert.ok(!names.some(name=>name.startsWith('shared_resource_')))
    if(result(body,'task_result'))return {text:'Done'}
    const texts=requestText(body)
    if(texts.some(text=>text.includes('按原交办清理已核对的旧原件'))){
@@ -299,7 +300,7 @@ test('Router respects file capabilities and preserves independently proven attac
  setPhase('verified')
 })
 
-test('Router sends, imports and seals an original reported by a completed task',{timeout:nativeTestTimeout(65000)},async t=>{
+test('Router sends and seals an original reported by a completed task',{timeout:nativeTestTimeout(65000)},async t=>{
  const fixture=await attachmentFixture(t,['chat-room','chat'],true)
  const {h,attempts,parts,deliver,setPhase,recoverFromSkillChange}=fixture
  async function receive(message){setPhase(message.messageId);await h.receive(message);await h.service.whenIdle()}
@@ -333,12 +334,6 @@ test('Router sends, imports and seals an original reported by a completed task',
  }
  assert.equal(throughPeer.find(part=>part.payload.artifact).payload.artifact.sha256,sha256)
  assert.deepEqual((await h.query('task.get',{taskId:'task-reported'})).completion,original.completion)
- await receive(channelMessage('import-existing',{type:'chat',conversationId:'private-room',text:'刚才那份草稿也收录到我们的知识库吧。'}))
- const {acceptedImport}=fixture
- assert.equal(acceptedImport?.verified,true,JSON.stringify(h.results.filter(row=>row.name==='resident_router_shared_import').map(row=>row.result)))
- assert.equal(acceptedImport.file.sha256,sha256)
- assert.equal(acceptedImport.visibility,'bot-instance')
- assert.equal(acceptedImport.originalDisposition,'retained')
  const originalDirectory=await taskWorkspace(h.host.ctx.runtimePaths.workspaces,original.taskId,original)
  assert.equal(await readFile(join(originalDirectory,reportedPath),'utf8'),contents)
  assert.deepEqual((await h.query('task.get',{taskId:'task-reported'})).completion,original.completion)
@@ -346,7 +341,7 @@ test('Router sends, imports and seals an original reported by a completed task',
  const sentBeforeRepeat=attempts.length
  await receive(channelMessage('send-reported',{type:'chat',conversationId:'private-room',text:'把刚才留的原稿发我。'}))
  assert.equal(attempts.length,sentBeforeRepeat)
- for(const id of ['send-other-room','import-other-room','import-stale','import-unreported']){
+ for(const id of ['send-other-room']){
   const wrongRoom=id.endsWith('other-room')
   await receive(channelMessage(id,{type:'chat',conversationId:wrongRoom?'unrelated-room':'private-room',text:'测试无效的原文件请求。'}))
   const tool=id.startsWith('send')?'resident_router_reply':'resident_router_shared_import'
@@ -354,10 +349,6 @@ test('Router sends, imports and seals an original reported by a completed task',
   assert.deepEqual(await parts(id),[])
  }
  assert.equal(attempts.length,sentBeforeRepeat)
- await receive(channelMessage('lookup',{channelId:'other-fixture',conversationId:'other-read-room',senderId:'bob',text:'查找并读取合成资料归档。'}))
- const {crossChannelRead}=fixture
- assert.deepEqual([crossChannelRead?.id,crossChannelRead?.version,crossChannelRead?.sha256],[acceptedImport.file.id,acceptedImport.file.version,acceptedImport.file.sha256])
- assert.equal(Buffer.from(crossChannelRead.contentBase64,'base64').toString('utf8'),contents)
  setPhase('close Host before offline seal')
  await h.close();await h.host.close()
  setPhase('offline seal')
@@ -480,33 +471,5 @@ test('Router delivers a reported original after a later revision completes with 
  await h.restart()
  await h.service.whenIdle()
  assert.deepEqual(attempts.map(row=>row.kind),['text','file'])
- setPhase('verified')
-})
-
-test('explicit import and cleanup reuses the original execution and removes only the verified file',{timeout:nativeTestTimeout(65000),
- skip:process.platform!=='linux'&&'实际清理由 Linux 安装沙箱验证；其他系统不提供该受限 shell 合同'},async t=>{
- const fixture=await attachmentFixture(t),{h,setPhase}=fixture
- const originalInput=channelMessage('cleanup-draft',{text:'留一份合成草稿和一份不清理的旁文件，先不用发。'})
- await h.receive(originalInput);await h.service.whenIdle()
- const taskId='task-cleanup-draft',original=await h.query('task.get',{taskId})
- assert.equal(original.status,'completed')
- const directory=await taskWorkspace(h.host.ctx.runtimePaths.workspaces,taskId,original)
- assert.equal(await readFile(join(directory,cleanupPath),'utf8'),contents)
- setPhase('import-cleanup')
- await h.receive(channelMessage('import-cleanup',{text:'把刚才留的草稿收录到知识库，确认收录后只清理这份旧草稿。'}))
- await h.service.whenIdle().catch(error=>{
-  const detail=e=>e&&{message:e.message,code:e.code,cause:detail(e.cause),businessFailure:detail(e.businessFailure),errors:e.errors?.map(detail)}
-  t.diagnostic(JSON.stringify({error:detail(error),agentErrors:h.errors.map(detail),toolResults:h.results.slice(-6).map(row=>[row.name,row.result.error?.code??row.result.value?.exitCode??row.result.error]),alerts:h.service.listAlerts()}))
-  throw error
- })
- const final=await h.query('task.get',{taskId})
- const execution=h.results.findLast(row=>row.name==='bash')?.result
- assert.equal(execution?.value?.exitCode,0,JSON.stringify({execution,errors:h.errors.map(error=>error.message),alerts:h.service.listAlerts()}))
- assert.equal(final.sessionId,original.sessionId)
- assert.equal(final.status,'completed')
- assert.equal(final.completion.result.summary,'合成原件已入库，旧文件已清理。')
- assert.equal(fixture.acceptedImport.file.sha256,cleanupHash)
- await assert.rejects(readFile(join(directory,cleanupPath)),{code:'ENOENT'})
- assert.equal(await readFile(join(directory,neighborPath),'utf8'),'保留这份合成旁文件')
  setPhase('verified')
 })

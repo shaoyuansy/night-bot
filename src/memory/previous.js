@@ -5,6 +5,7 @@ import {containsSecret,hash} from './format.js'
 import {failure} from '../runtime/files.js'
 
 export const CONTENT_LIMIT=64*1024
+export const MATERIAL_TEXT_LIMIT=2*1024*1024
 // A single prior body, not a chain. Reject secrets before any snapshot is saved.
 export function contentSnapshot(text,revision,updatedAt){
   if(typeof text!=='string'||Buffer.byteLength(text)>CONTENT_LIMIT||/[\x00-\x08\x0b\x0c\x0e-\x1f]/.test(text)||containsSecret(text))return null
@@ -50,7 +51,7 @@ async function checkedParent(path){
   return {path,verify:async()=>{for(const entry of directories){const info=await lstat(entry.path,{bigint:true});if(!safeDirectory(info)||!sameIdentity(info,entry.info))throw failure('EVOLUTION_VERSION_STALE')}},close:async()=>{}}
 }
 
-export async function boundedRead(path,limit=CONTENT_LIMIT,{root}={}){
+export async function boundedRead(path,limit=CONTENT_LIMIT,{root,verifySha256}={}){
   if(typeof path!=='string'||path.includes('\0')||!Number.isSafeInteger(limit)||limit<1)throw forbidden()
   path=resolve(path)
   if(root!==undefined){
@@ -78,7 +79,9 @@ export async function boundedRead(path,limit=CONTENT_LIMIT,{root}={}){
     await parent.verify()
     const final=await lstat(parent.path,{bigint:true})
     if(!final.isFile()||!sameIdentity(final,after))throw failure('EVOLUTION_VERSION_STALE')
-    const text=new TextDecoder('utf-8',{fatal:true}).decode(buffer.subarray(0,bytesRead))
+    const bytes=buffer.subarray(0,bytesRead)
+    if(verifySha256!==undefined&&hash(bytes)!==verifySha256)throw failure('EVOLUTION_VERSION_STALE')
+    const text=new TextDecoder('utf-8',{fatal:true}).decode(bytes)
     return {text,revision:hash(text),updatedAt:new Date(Number(after.mtimeMs)).toISOString()}
   }catch(error){
     if(error.code==='ENOENT')return null

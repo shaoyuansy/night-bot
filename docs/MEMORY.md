@@ -228,7 +228,7 @@ not a claim to erase original chats, backups, vendor logs, or manually copied fi
    These are recorded excerpts and source references, not access to another conversation's
    original transcript. Pi remains the authority for original committed conversation history.
 
-Router 和执行会话（Work）读取同一份 Bot 共享记忆，都用 Pi 的 read，不另选 memory 查询工具。首轮只呈现少量与当前消息或任务交办相关的共享经验链接，不读正文，也不把索引当成事实或授权；个人偏好仍按当前主体判断。命中后直接读取那份 Markdown。没有线索才读 memory/index.md 总索引、选分类、再读对应正文。分类索引按条目分页，不套子分类；总索引中有直达链接时可以跳过分类，最多两层索引。显式设为冷的条目不在自动相关提示中出现，仍可主动翻查；自然冷却的共享经验只有匹配当前消息时才提供链接，不重新回温。来源证据仍单独按需核对。Router 和 Work 发现有依据、下次能复用的经验，可主动用 Pi 的 write 新增、edit 更新同一条；索引随正文更新。Work 的记录指向当前任务及实际调用，不把个人偏好改作共享规则。Router 有明确删除意图时才按 edit 的遗忘说明撤下。后台记录使用次数，不拖住正文读取。来源与适用范围随原条目保留。
+Router 和执行会话（Work）读取同一份 Bot 共享记忆，都用 Pi 的 read，不另选 memory 查询工具。首轮只呈现少量与当前消息或任务交办相关的共享经验链接，不读正文，也不把索引当成事实或授权；个人偏好仍按当前主体判断。命中后直接读取那份 Markdown。没有线索才读 memory/index.md 总索引、选分类、再读对应正文。固定三层：总索引只列分类，分类索引按条目分页并直连正文，不套子分类。已有正文链接可直接读取。显式设为冷的条目不在自动相关提示中出现，仍可主动翻查；自然冷却的共享经验只有匹配当前消息时才提供链接，不重新回温。来源证据仍单独按需核对。Router 和 Work 发现有依据、下次能复用的经验，可主动用 Pi 的 write 新增、edit 更新同一条；索引随正文更新。Work 的记录指向当前任务及实际调用，不把个人偏好改作共享规则。Router 有明确删除意图时才按 edit 的遗忘说明撤下。后台记录使用次数，不拖住正文读取。来源与适用范围随原条目保留。
 
 Outside the unified Router, legacy callers may use the registered `memory_read` tool. Direct
 native `read` of a linked file is available only when the existing full-access file
