@@ -71,3 +71,27 @@ test('workspace startup enumerates persisted metadata once and rechecks shared c
  await rm(cwd,{recursive:true});await cold.registry.indexHeaders(headers)
  assert.equal(cold.registry.sessionPaths.size,0);assert.equal(cold.registry.invalidSessionPaths.size,2)
 })
+
+test('workspace restores an existing raw slot with one validated header and no detach/rewrite',async t=>{
+ const h=await fixture(t),cwd=await h.directory('bound'),other=await h.directory('other')
+ const header={id:'bound-session',cwd,createdAt:1}
+ h.live.set(header.id,{header})
+ const workspace=await h.registry.create(cwd)
+ await workspace.attachSession(header.id)
+ const before=h.registry.table.get(workspace.id)
+ h.registry.sessionPaths.delete(header.id)
+ assert.deepEqual(workspace.sessionIds,[])
+ let reads=0
+ const original=h.ctx.sessionCatalog.header.bind(h.ctx.sessionCatalog)
+ h.ctx.sessionCatalog.header=async (...args)=>{reads++;return original(...args)}
+ await workspace.attachSession(header.id)
+ await workspace.attachSession(header.id)
+ assert.equal(reads,1)
+ assert.deepEqual(workspace.sessionIds,[header.id])
+ assert.deepEqual(h.registry.table.get(workspace.id),before)
+ h.registry.sessionPaths.delete(header.id)
+ h.live.set(header.id,{header:{...header,cwd:other}})
+ await assert.rejects(workspace.attachSession(header.id),/does not match/)
+ assert.deepEqual(workspace.sessionIds,[])
+ assert.deepEqual(h.registry.table.get(workspace.id),before)
+})

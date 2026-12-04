@@ -800,12 +800,14 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
   async function attachWorkspace(sessionId, cwd, title) {
     const registry = ctx.get?.('workspaceRegistry') ?? ctx.workspaceRegistry
     if (!registry) { if (!suppliedTaskSessions) fail('TASK_WORKSPACE_REGISTRY_REQUIRED'); return }
-    await registry.sessionKnown(sessionId)
-    const workspace = await registry.resolveByPath(cwd) ?? await registry.create(cwd, title)
-    // A registry initialized before task-specific persistence may have retained the
-    // durable slot without its header index. Rebind that same slot via public APIs.
-    if (!workspace.sessionIds.includes(sessionId)) await workspace.detachSession(sessionId)
-    await workspace.attachSession(sessionId)
+    let workspace = await registry.resolveByPath(cwd)
+    // Attached membership is independently validated by the workspace. Do not
+    // decode the journal once for existence and again for that same binding.
+    if (!workspace) {
+      await registry.sessionKnown(sessionId)
+      workspace = await registry.create(cwd, title)
+    }
+    if (!workspace.sessionIds.includes(sessionId)) await workspace.attachSession(sessionId)
     if (title?.trim() && workspace.title !== title.trim()) await workspace.setTitle(title.trim())
   }
   const sourceFor = async task => {
@@ -2533,14 +2535,25 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
 
       await refreshTasks()
       for(const candidate of recoveryCandidates)failures.set(candidate.taskId,{id:candidate.taskId,code:'TASK_LEGACY_OPERATION_REVIEW_REQUIRED'})
-      for (const task of await query('task.list')) if (task.sessionBound) {
-        const cwd = await taskWorkspace(root,task.taskId,task)
-        await attachWorkspace(task.sessionId, cwd, task.title)
-        if(!timingBackfilled){
-          await recoverTaskTiming(task)
-          await recoverHistoricalTaskClosure(task,cwd)
+      const workspaceRecovery = async () => {
+        const phases={bindingMs:0,timingMs:0,closureMs:0,tasks:0}
+        for (const task of await query('task.list')) if (task.sessionBound) {
+          let at=restoreIdleRouters?performance.now():0
+          const cwd = await taskWorkspace(root,task.taskId,task)
+          await attachWorkspace(task.sessionId, cwd, task.title)
+          phases.tasks++
+          if(restoreIdleRouters)phases.bindingMs+=performance.now()-at
+          if(!timingBackfilled){
+            at=restoreIdleRouters?performance.now():0;await recoverTaskTiming(task);if(restoreIdleRouters)phases.timingMs+=performance.now()-at
+            at=restoreIdleRouters?performance.now():0;await recoverHistoricalTaskClosure(task,cwd);if(restoreIdleRouters)phases.closureMs+=performance.now()-at
+          }
         }
+        return phases
       }
+      if(restoreIdleRouters){
+        const since=performance.now(),phases=await workspaceRecovery()
+        startup.record('task-service.workspace-recovery',since,'ok',Object.fromEntries(Object.entries(phases).map(([key,value])=>[key,Math.round(value)])))
+      }else await workspaceRecovery()
       timingBackfilled=true
 
       for(const group of residentStore.listGroups())for(const outbound of group.outbox){

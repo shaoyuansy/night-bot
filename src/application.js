@@ -6,6 +6,7 @@ import {createEffectOperatorAuth} from './tasks/effect-operator-auth.js'
 import {createServer} from 'node:http'
 import {join} from 'node:path'
 import {openResidentStore} from '../packages/dingtalk-core/store.js'
+import {createStartupMetrics} from '../packages/dingtalk-core/startup-metrics.js'
 import {openTaskResidentRuntime} from '../packages/dingtalk-core/task-resident-runtime.js'
 import {openTaskSessionService} from '../packages/dingtalk-core/task-session-service.js'
 import {handleRequest,applyResidentCorsHeaders,residentErrorStatus} from '../packages/dingtalk-core/http.js'
@@ -16,7 +17,9 @@ export async function apply(ctx,config){
   const paths=ctx.get('runtimePaths'),resident=config.resident??{},taskConfig={...config.model,...resident.taskSessions,globalRouter:true,workspaceDir:paths.workspaces,dbPath:join(paths.state,'tasks.sqlite')}
   for(const field of ['instanceId','ownerActorId','webActorId'])if(typeof taskConfig[field]!=='string'||!taskConfig[field].trim())throw Error('TASK_SESSION_CONFIGURATION_REQUIRED:'+field)
   if(!Number.isFinite(Date.parse(taskConfig.ingressEpoch)))throw Error('TASK_SESSION_INGRESS_EPOCH_INVALID')
-  const store=await openResidentStore(ctx.storageDomain),runtime=await openTaskResidentRuntime(ctx,store,paths.workspaces,{agentPreset:'night-bot',agentWorkspaceDir:paths.workspaces,taskSessionModel:taskConfig,maxConcurrentTasks:resident.maxConcurrentTasks??undefined})
+  const observeStartup=sample=>ctx.logger?.info?.('NIGHT_STARTUP_PHASE '+JSON.stringify(sample))
+  const startup=createStartupMetrics(observeStartup)
+  const store=await startup.measure('application.resident-store',()=>openResidentStore(ctx.storageDomain)),runtime=await openTaskResidentRuntime(ctx,store,paths.workspaces,{agentPreset:'night-bot',agentWorkspaceDir:paths.workspaces,taskSessionModel:taskConfig,maxConcurrentTasks:resident.maxConcurrentTasks??undefined})
   runtime.setGroupMessageReader((...args)=>ctx.get('channels').readResource('readMessage',...args));runtime.setGroupResourceReader(async(...args)=>{const value=await ctx.get('channels').readResource('readResource',...args);if(!value?.image)return value;return {...value,imageRefs:await ctx.attachments.saveImages([value.image])}})
   let tasks,server,timer,closing
   const close=()=>closing??=(async()=>{
@@ -36,11 +39,11 @@ export async function apply(ctx,config){
   ctx.effect(()=>close,'application shutdown')
   const unsupported=()=>{throw Object.assign(Error('CHANNEL_TRANSPORT_UNAVAILABLE'),{code:'CHANNEL_TRANSPORT_UNAVAILABLE'})}
   const operatorNotifications=ctx.get('channels').operatorNotifications
-  tasks=await openTaskSessionService({ctx,config:taskConfig,legacy:runtime,residentStore:store,
+  tasks=await startup.measure('application.task-service',()=>openTaskSessionService({ctx,config:taskConfig,legacy:runtime,residentStore:store,startupObserver:observeStartup,
     readMessage:(...args)=>ctx.get('channels').readResource('readMessage',...args),
     readResource:(...args)=>ctx.get('channels').readResource('readResource',...args),
     readMentioned:(...args)=>ctx.get('channels').readResource('readMentioned',...args),
-    notifications:operatorNotifications??{canDisclose:()=>false,send:unsupported,readback:unsupported}})
+    notifications:operatorNotifications??{canDisclose:()=>false,send:unsupported,readback:unsupported}}))
   const routerAuth=await createRouterOperatorAuth(paths),routerHttp=createRouterOperatorHttp({auth:routerAuth,getTasks:()=>tasks})
   const effectOperatorAuth=await createEffectOperatorAuth(paths)
   const settingsAuth=await createSettingsOperatorAuth(paths),settingsHttp=createSettingsHttp({auth:settingsAuth,getSettings:()=>ctx.get('operatorSettings'),getChannels:()=>ctx.get('channelConfiguration')})
@@ -52,7 +55,7 @@ export async function apply(ctx,config){
   const application={runtime,tasks,store,config,close};ctx.provide('application',application)
   server=createServer((request,response)=>(async()=>{if(await routerHttp(request,response)||await settingsHttp(request,response)||await sharedHttp(request,response))return;await handleRequest(request,response,runtime,{transport:'channels',outboundAuthorized:ctx.get('channels').transports.size>0,modelMode:'real',effectOperatorAuth})})().catch(error=>{applyResidentCorsHeaders(request,response);if(!response.headersSent)response.writeHead(residentErrorStatus(error),{'content-type':'application/json; charset=utf-8'});response.end(JSON.stringify({error:error.code??error.message}))}))
   await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(resident.port??18998,resident.host??'127.0.0.1',resolve)})
-  await tasks.recover({waitForRouter:false,restoreIdleRouters:true})
+  await startup.measure('application.initial-recovery',()=>tasks.recover({waitForRouter:false,restoreIdleRouters:true}))
   if(closing)return
   timer=setInterval(()=>void tasks.recover({waitForRouter:false}).catch(error=>ctx.logger.warn(error.code??'TASK_RECOVERY_FAILED')),taskConfig.recoveryIntervalMs??5000);timer.unref()
   await ctx.parallel('night/ready',application)
