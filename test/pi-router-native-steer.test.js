@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {GLOBAL_ROUTER_SESSION} from '../src/channels/router-identity.js'
-import {channelMessage,eventually,requestEnvelope,requestTools,residentRouterHost} from './fixtures/resident-router-host.js'
+import {channelMessage,eventually,requestEnvelope,requestText,requestTools,residentRouterHost} from './fixtures/resident-router-host.js'
 import {nativeTestTimeout} from './fixtures/native-lifecycle.js'
 
 test('Router steers the waiting messages together before the previous request has finished',{timeout:nativeTestTimeout(40000)},async t=>{
@@ -59,10 +59,10 @@ test('Router steers the waiting messages together before the previous request ha
  assert.equal(h.sent.length,1)
 })
 
-for(const length of [16,31])test(`existing backlog (${length}) drains without another arrival after Pi accepts each batch`,{timeout:nativeTestTimeout(65000)},async t=>{
+for(const length of [16,20,21,31])test(`backlog (${length}) steers at most 20 and leaves overflow for normal delivery`,{timeout:nativeTestTimeout(65000)},async t=>{
  const started=Promise.withResolvers(),firstRelease=Promise.withResolvers(),queryGate=Promise.withResolvers(),queryStarted=Promise.withResolvers()
  const names=Array.from({length},(_,i)=>'overflow-'+(i+1))
- const groups=Array.from({length:Math.ceil(length/15)},(_,i)=>names.slice(i*15,(i+1)*15))
+ const groups=[names.slice(0,20),names.slice(20)].filter(ids=>ids.length)
  const gates=new Map(groups.map(ids=>[ids[0],{received:Promise.withResolvers(),release:Promise.withResolvers()}]))
  t.after(()=>{firstRelease.resolve();queryGate.resolve();for(const {release}of gates.values())release.resolve()})
  let seen=[],closeGate=true
@@ -88,9 +88,92 @@ for(const length of [16,31])test(`existing backlog (${length}) drains without an
  for(const [i,group]of groups.entries()){
   const gate=gates.get(group[0])
   assert.deepEqual(await gate.received.promise,group)
-  try{if(i<groups.length-1)await eventually(hasQueued,'next existing batch before the current steer finishes',AbortSignal.timeout(2500))}
+  try{if(i===0&&groups.length>1){await new Promise(resolve=>setTimeout(resolve,120));assert.equal(Boolean(hasQueued()),false)}}
   finally{gate.release.resolve()}
  }
  await h.service.whenIdle()
  assert.deepEqual(seen,[['overflow-start'],...groups])
+})
+
+test('a second channel steers with its own prompt, quote and reply destination',{timeout:nativeTestTimeout(45000)},async t=>{
+ const first=Promise.withResolvers(),release=Promise.withResolvers(),second=Promise.withResolvers()
+ t.after(()=>release.resolve())
+ const seen=new Set()
+ const h=await residentRouterHost(t,async request=>{
+  const e=requestEnvelope(request,'Router 请求：')?.events?.[0]
+  if(!e?.source||seen.has(e.id))return {text:'Done'}
+  seen.add(e.id)
+  if(e.source.messageId==='source-a'){first.resolve();await release.promise}
+  else{
+    assert.equal(e.source.messageId,'source-b')
+    assert.ok(!requestText(request).some(text=>text.includes('PRIVATE_SCOPE_A_MARKER')))
+    second.resolve()
+  }
+  return {tool:'resident_router_reply',args:{operationId:'reply-'+e.id,sourceId:e.sourceId,messageVersion:e.messageVersion,replyPurpose:'direct-answer',text:e.source.messageId==='source-a'?'Confirmed in the first room':'Confirmed in the second room'}}
+ },{config:{globalRouter:true},strictModelDecisions:true,channelIds:['resident-fixture','second-fixture']})
+ await h.receive(channelMessage('source-a',{text:'PRIVATE_SCOPE_A_MARKER'}));await first.promise
+ await h.receive(channelMessage('source-b',{channelId:'second-fixture',conversationId:'second-room',text:'Question in channel B'}))
+ await eventually(()=>h.host.ctx.agents.get(GLOBAL_ROUTER_SESSION)?.piSession?.agent.hasQueuedMessages(),'steer from second channel before first answer')
+ release.resolve();await second.promise;await h.service.whenIdle()
+ assert.deepEqual(h.sent.map(row=>[row.text,row.replyToMessageId]),[['Confirmed in the first room','source-a'],['Confirmed in the second room','source-b']])
+})
+
+test('Web operator input steers during an ordinary turn without leaking into the external reply',{timeout:nativeTestTimeout(45000)},async t=>{
+ const first=Promise.withResolvers(),release=Promise.withResolvers()
+ t.after(()=>release.resolve())
+ const done=new Set()
+ let operatorReplied=false
+ const h=await residentRouterHost(t,async request=>{
+  const e=requestEnvelope(request,'Router 请求：')?.events?.[0]
+  if(e?.kind==='operator.message'){
+   assert.ok(!requestText(request).some(text=>text.includes('PRIVATE_CHAT_MARKER')))
+   assert.equal(e.operator.requestId,'web-steer-exact-request')
+   if(!operatorReplied){operatorReplied=true;return {tool:'resident_operator_reply',args:{eventId:e.id,text:'Web only result'}}}
+   if(!done.has(e.id)){done.add(e.id);return {tool:'resident_router_settle',args:{operationId:'web-steer-settle',eventIds:[e.id]}}}
+  }else if(e&&!done.has(e.id)){
+   done.add(e.id)
+   first.resolve(e.source.conversationId);await release.promise
+   return {tool:'resident_router_reply',args:{operationId:'origin-web-steer-test',sourceId:e.sourceId,messageVersion:e.messageVersion,replyPurpose:'direct-answer',text:'Channel result'}}
+  }
+  return {text:'Done'}
+ },{config:{globalRouter:true},strictModelDecisions:true})
+ await h.receive(channelMessage('initial-chat',{text:'PRIVATE_CHAT_MARKER'}))
+ const conversationId=await first.promise,requestId='web-steer-exact-request'
+ await h.service.sendRouterOperatorMessage({conversationId,requestId,text:'Web read-only question'})
+ await eventually(()=>h.host.ctx.agents.get(GLOBAL_ROUTER_SESSION)?.piSession?.agent.hasQueuedMessages(),'operator input enters native steer')
+ release.resolve();await h.service.whenIdle()
+ assert.equal(operatorReplied,true)
+ const result=await h.service.routerOperatorRequest({conversationId,requestId})
+ assert.equal(result.status,'accepted')
+ assert.equal(h.results.find(row=>row.name==='resident_operator_reply')?.result.value?.result?.text,'Web only result')
+ assert.equal((await h.query('router.batch-events',{conversationId,eventIds:[result.eventId]}))[0].state,'consumed')
+ assert.deepEqual(h.sent.map(row=>row.text),['Channel result'])
+})
+
+test('ordinary input enters native steer during a background Router receipt',{timeout:nativeTestTimeout(45000)},async t=>{
+ const started=Promise.withResolvers(),release=Promise.withResolvers()
+ t.after(()=>release.resolve())
+ const seen=new Set()
+ const h=await residentRouterHost(t,async request=>{
+  if(requestTools(request).includes('task_result')&&!requestTools(request).includes('resident_router_settle'))return {tool:'task_result',args:{decision:{action:'blocked',summary:'Awaiting evidence',evidence:[],limitations:[]}}}
+  const e=requestEnvelope(request,'Router 请求：')?.events?.[0]
+  if(!e||seen.has(e.id))return {text:'Done'}
+  seen.add(e.id)
+  if(e.source?.messageId==='setup-reminder')return {tool:'resident_task_plan',args:{operationId:'reminder-setup',sourceId:e.sourceId,messageVersion:e.messageVersion,dependencies:[],tasks:[{taskId:'real-background-reminder-fixture',title:'Check for the reviewer reply',objective:'Read an eventual reviewer reply',requirements:[],handoff:'Return findings only, without external messages.',nextStep:{action:'Check reviewer reply',owner:'Router',expectedAt:new Date(Date.now()+2500).toISOString(),estimated:true,waitKind:'reply'}}]}}
+  if(e.kind==='router.self-check'){
+    started.resolve();await release.promise
+    return {tool:'resident_router_settle',args:{operationId:'fixture-background-complete',eventIds:[e.id]}}
+  }
+  if(e.source?.messageId==='live-channel-during-check')return {tool:'resident_router_reply',args:{operationId:'fixture-foreground-complete',sourceId:e.sourceId,messageVersion:e.messageVersion,replyPurpose:'direct-answer',text:'The reply reached this room.'}}
+  return {text:'Done'}
+ },{config:{globalRouter:true,asyncOutcomeAssessment:true},strictModelDecisions:true})
+ await h.receive(channelMessage('setup-reminder'))
+ await h.service.whenIdle()
+ await h.service.routerSelfCheck(Date.now()+120000)
+ await started.promise
+ await h.receive(channelMessage('live-channel-during-check'))
+ await eventually(()=>h.host.ctx.agents.get(GLOBAL_ROUTER_SESSION)?.piSession?.agent.hasQueuedMessages(),'foreground queued into running background')
+ assert.equal(h.sent.length,0)
+ release.resolve();await h.service.whenIdle()
+ assert.deepEqual(h.sent.map(row=>[row.replyToMessageId,row.text]),[['live-channel-during-check','The reply reached this room.']])
 })

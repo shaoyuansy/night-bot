@@ -124,7 +124,7 @@ export class OfficialAgentFactory {
     return await authorizeCommand(packet,name,actor)===true
    },bindInternal:publish=>{publishInternal=(...args)=>{if(bundle?.durability.failure)throw bundle.durability.failure;return publish(...args)}}}))
    const state=await measurePhase('session-state-restore',()=>createNativeBusinessState(store,{readOnly:options.readOnly===true}))
-   bundle=await createNightOfficialSession({ctx:ownerCtx,store,admission,deferResources:true,measurePhase,filterContext:options.filterContext,compactedWorkRecall:options.compactedWorkRecall,
+   bundle=await createNightOfficialSession({ctx:ownerCtx,store,admission,deferResources:true,measurePhase,filterContext:options.filterContext,requestBusinessInput:options.requestBusinessInput,compactedWorkRecall:options.compactedWorkRecall,
     prepareActor:async value=>{
      actor=value;phaseActor=actor;Object.defineProperty(actor,'measurePhase',{value:measurePhase});scope=createScope(ownerCtx,actor,{parent:options.parentAgent});actor.ctx=scope.ctx
      Object.defineProperty(actor,'metadata',{value:deepFreeze(structuredClone(store.header)),enumerable:true});actor.options=deepFreeze(Object.fromEntries(['provider','model','reasoningEffort','maxTokens','temperature'].filter(key=>options.agentOptions?.[key]!==undefined).map(key=>[key,options.agentOptions[key]])))
@@ -153,9 +153,9 @@ export class OfficialAgentFactory {
     createAudit:()=>state.audit({isLive:()=>published&&live(),isTurnOpen:()=>!!actor.piSession?.isStreaming}),
     beforeRequest:async()=>{
      active();await admission.beforeRequest();assertPlatformScheduleSource(actor)
+     await routerResumeCheck?.()
      await options.beforeRequest?.(actor)
      for(const guard of requestGuards)await guard({actor,signal:lifecycle.signal})
-     await routerResumeCheck?.()
     },
     beforeStoreClose:async()=>{await ownerCtx.get('sessionNames')?.closeActor(actor);await skillRefresh?.close();if(published)await drain('dispose');await admission.close()},
    })
@@ -295,9 +295,9 @@ export class OfficialAgentFactory {
      if(packet?.source.kind!=='conversation-router-held-review'||!isDeepStrictEqual(admission.pending(),[packetId])||pending.size||!bundle.session.isIdle)throw fail('PI_ROUTER_RESUME_INPUT_INVALID')
      return admission.cancelPending('router-held-review-stale')
     },
-    enqueue:packet=>{active();if(routerFrozen||routerContinuing)throw fail('PI_ROUTER_FROZEN');return admission.enqueue(packet)},
+    enqueue:packet=>{active();if(routerFrozen||routerContinuing&&!(isGlobalRouter(store.header)&&options.requestBusinessInput&&!routerResumeCheck&&bundle.session.isStreaming&&packet.source.kind==='conversation-router'))throw fail('PI_ROUTER_FROZEN');return admission.enqueue(packet)},
     deliver:(packetId,deliveryOptions)=>{
-     active();if(routerFrozen||routerContinuing)throw fail('PI_ROUTER_FROZEN');const operation=deliveryContext.run(actor,()=>thisFactory.executionContext.run(actor,()=>bundle.deliver(packetId,deliveryOptions)));pending.add(operation);void operation.finally(()=>pending.delete(operation)).catch(()=>{});return operation
+     active();if(routerFrozen||routerContinuing&&!(isGlobalRouter(store.header)&&options.requestBusinessInput&&!routerResumeCheck&&bundle.session.isStreaming&&deliveryOptions?.onlyWhileStreaming&&admission.lookupPacket(packetId)?.source.kind==='conversation-router'))throw fail('PI_ROUTER_FROZEN');const operation=deliveryContext.run(actor,()=>thisFactory.executionContext.run(actor,()=>bundle.deliver(packetId,deliveryOptions)));pending.add(operation);void operation.finally(()=>pending.delete(operation)).catch(()=>{});return operation
     },whenIdle,interrupt,cancel,
     checkRouterBatch({packet,failedEntryId,isolationOnly=false,isolateUnpairedReplies=false,resumeClaim}){
      active();check()

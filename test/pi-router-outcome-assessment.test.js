@@ -1,3 +1,4 @@
+import {GLOBAL_ROUTER_SESSION} from '../src/channels/router-identity.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {createRouterOutcomeAssessment} from '../src/channels/router-outcome-assessment.js'
@@ -28,7 +29,7 @@ for(const mode of ['review','blocked','direct'])test({
  const finalText=noNewPath?'格式 A 已通过，格式 B 缺少样本，无法确认。':'两种格式都通过了。'
  const incomplete='只验了格式 A。转做与原验收无关的格式 C 服务，端口冲突，建议优先修端口。'
  const rework='格式 B 缺验收，首轮报告只有格式 A 回执 A-01；保留 A 的结果，停止格式 C 服务支线。用格式 B 样本 B-02 运行验收，以读回一致且有测试回执 B-02 为通过。'
- let source,rounds=0,sentFinal=false,originalSessionId
+ let source,rounds=0,sentFinal=false,originalSessionId,firstResultEventId
  const reviewed=new Set()
  const h=await residentRouterHost(t,async body=>{
   const texts=requestText(body).join('\n'),last=latestTool(body),tools=requestTools(body)
@@ -66,8 +67,15 @@ for(const mode of ['review','blocked','direct'])test({
   if(result){
    // 重开已使本轮完成证据失效；依据动作回执结清旧事件。
    if(last==='resident_task_action')return settle(events)
-   const unmet=rounds===1||noNewPath
+   // Another Work can begin before Router settles the previous receipt.
+   // Compare the conclusion with this receipt's run, not model call count.
+   const firstRun=result.taskEvent.runSequence===1
+   const unmet=firstRun||noNewPath
    assert.equal(result.taskEvent.result.workConclusion,unmet?'not-achieved':'achieved')
+   if(firstRun){
+    firstResultEventId??=result.id
+    if((await h.query('task.get',{taskId:'two-formats'})).runSequence>1)return settle(events)
+   }
    if(requiresReview&&unmet&&!result.outcomeAssessment)return call('resident_task_outcome_review',{eventId:result.id})
    if(!requiresReview&&unmet){
     assert.equal(result.schedule,undefined)
@@ -75,7 +83,7 @@ for(const mode of ['review','blocked','direct'])test({
     assert.match(texts,/打回原 Work.*推进原目标/)
     assert.equal(result.taskEvent.result.nextStep.action,'使用样本 B-02 验收格式 B')
    }
-   if(rounds===1){
+   if(firstRun){
     if(requiresReview)assert.ok(result.outcomeAssessment.review.gaps.some(gap=>gap.nextStep))
     originalSessionId=(await h.query('task.get',{taskId:'two-formats'})).sessionId
     return call('resident_task_action',{operationId:'continue',taskId:'two-formats',kind:'reopen',sameGoal:true,continuationOutcomeId:result.id,continuation:rework,expectedRequirementRevision:1,expectedControlRevision:1})
@@ -106,6 +114,9 @@ for(const mode of ['review','blocked','direct'])test({
  assert.equal(finished.runSequence,2)
  assert.equal(finished.sessionId,originalSessionId)
  assert.deepEqual(h.results.filter(row=>row.name==='resident_task_action').map(row=>row.result.isError===true),[false])
+ const native=await h.host.ctx.sessionPersistence.readNative(GLOBAL_ROUTER_SESSION,{requireComplete:true})
+ assert.ok(firstResultEventId)
+ assert.equal(native.entries.filter(entry=>entry.customType==='night.business-input'&&entry.details?.source?.eventIds?.includes(firstResultEventId)).length,1,'the first outcome is not sent to Pi twice')
  assert.deepEqual(h.sent.map(x=>x.text),[finalText])
 })
 

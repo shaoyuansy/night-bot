@@ -17,12 +17,12 @@ import {ROUTER_TOOL_SEARCH,routerDeferredTool,routerTurnToolNames} from './pi-ro
  * No global/home resources, alternate message model or model loop is installed.
  * The application must durably admit work before calling session.prompt/steer.
  */
-export async function createNightOfficialSession({ctx,store,resolved,agentDir,registry,maxParallelToolCalls,admission,createAudit,settingsManager,context={},beforeRequest,filterContext,compactedWorkRecall,prepareActor,beforeStoreClose,resolveResources,deferResources=false,measurePhase=(_phase,run)=>run()}) {
+export async function createNightOfficialSession({ctx,store,resolved,agentDir,registry,maxParallelToolCalls,admission,createAudit,settingsManager,context={},beforeRequest,filterContext,requestBusinessInput,compactedWorkRecall,prepareActor,beforeStoreClose,resolveResources,deferResources=false,measurePhase=(_phase,run)=>run()}) {
  if(store?.kind!=='pi-native'||!admission||typeof createAudit!=='function')throw new TypeError('Explicit native store and business admission required')
  let resumedInput
  const actorAdmission=Object.fromEntries(['enqueue','has','status','lookupPacket','pending','current'].filter(key=>typeof admission[key]==='function').map(key=>[key,admission[key].bind(admission)]))
  const current=actorAdmission.current
- if(current)actorAdmission.current=()=>resumedInput===undefined?current():structuredClone(resumedInput)
+ if(current)actorAdmission.current=()=>requestBusinessInput?.()??(resumedInput===undefined?current():structuredClone(resumedInput))
  Object.defineProperty(actorAdmission,'paused',{enumerable:true,get:()=>admission.paused});Object.freeze(actorAdmission)
  const actor={id:store.id,ctx,admission:actorAdmission,piSession:undefined}
  Object.defineProperty(actor,'id',{value:store.id,enumerable:true,writable:false,configurable:false})

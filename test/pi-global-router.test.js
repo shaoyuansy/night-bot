@@ -47,6 +47,9 @@ function retireSyntheticWorkWake(h,taskId){
 test('minute task reminder in the actual scheduler reaches one Router and yields to fresh user input',{timeout:nativeTestTimeout(45000)},async t=>{
  const foreground=Promise.withResolvers(),release=Promise.withResolvers()
  t.after(()=>release.resolve())
+ const lookup=Promise.withResolvers(), allowLookup=Promise.withResolvers()
+ let blockReminderLookup=false
+ t.after(()=>allowLookup.resolve())
  const seen=[]
  const requests=[]
  const h=await residentRouterHost(t,async body=>{
@@ -60,7 +63,12 @@ test('minute task reminder in the actual scheduler reaches one Router and yields
   if(e.selfCheck?.taskReminder)requests.push(e.selfCheck.taskReminder)
   seen.push(e.source?.messageId??e.kind)
   return settle(input)
- },{config:{globalRouter:true},strictModelDecisions:true})
+ },{config:{globalRouter:true},strictModelDecisions:true,wrapStore:store=>({...store,async query(query){
+   if(blockReminderLookup&&query.kind==='router.inbox-page'&&query.lane==='self-check'){
+     lookup.resolve();await allowLookup.promise
+   }
+   return store.query(query)
+ }})})
  const seed=channelMessage('reminder-source',{conversationId:'reminder-room'})
  await h.receive(seed)
  await h.service.whenIdle()
@@ -76,8 +84,14 @@ test('minute task reminder in the actual scheduler reaches one Router and yields
  await foreground.promise
  await h.service.routerSelfCheck(nextAt-1)
  assert.equal((await h.query('router.inbox',{conversationId:scope})).some(row=>row.selfCheck?.taskReminder),false)
+ // Prove priority before the reminder is offered, not after it already
+ // entered Pi. An already-offered packet must not be removed or reordered.
+ blockReminderLookup=true
  await h.service.routerSelfCheck(nextAt)
+ await lookup.promise
  await h.receive(channelMessage('correction',{conversationId:'reminder-room'}))
+ blockReminderLookup=false
+ allowLookup.resolve()
  release.resolve()
  await h.service.whenIdle()
  assert.deepEqual(seen.slice(-3),['busy','correction','router.self-check'])

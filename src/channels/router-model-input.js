@@ -161,7 +161,7 @@ export function routerModelBody(row,batch,options={}){
  */
 export const ROUTER_MODEL_USER_BATCH_SIZE=15
 
-export function routerModelBatch(row,inbox){
+export function routerModelBatch(row,inbox,userBatchSize=ROUTER_MODEL_USER_BATCH_SIZE){
   const batch=[]
   let users=0
   for(const event of inbox){
@@ -174,7 +174,7 @@ export function routerModelBatch(row,inbox){
     if(batch.length&&(event.outcomeAssessment||batch[0].outcomeAssessment))break
     if(batch.length&&(event.kind==='operator.message')!==(batch[0].kind==='operator.message'))break
     if(batch.length&&(event.suppressChannelOutcome===true)!==(batch[0].suppressChannelOutcome===true))break
-    if(['source.message','operator.message'].includes(event.kind)&&users>=ROUTER_MODEL_USER_BATCH_SIZE)break
+    if(['source.message','operator.message'].includes(event.kind)&&users>=userBatchSize)break
     const candidate=[...batch,event]
     if(batch.length&&Buffer.byteLength(JSON.stringify(routerModelBody(row,candidate)))>131072)break
     batch.push(event)

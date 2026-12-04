@@ -2070,6 +2070,14 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       }
       return changed({offset})
     }
+    if(kind==='router.shared.defer-steered'){
+      const conversation=conversationOf(a),event=read('router_inbox',required(a.eventId),true)
+      if(conversation.sharedSessionId!==a.sessionId||event?.conversationId!==conversation.id||event.state!=='pending'
+        ||event.deliveryHold||event.sharedHold)fail('ROUTER_EVENT_SCOPE')
+      event.reviewedPacketIds=[...new Set([...(event.reviewedPacketIds??[]),required(a.packetId)])]
+      write('router_inbox',event)
+      return changed({deferred:true})
+    }
     if(kind==='router.self-check.defer'){
       const conversation=conversationOf(a),event=read('router_inbox',required(a.eventId),true)
       if(conversation.sharedSessionId!==a.sessionId||event?.conversationId!==conversation.id||event.state!=='pending'
