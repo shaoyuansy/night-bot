@@ -2007,6 +2007,60 @@ test('silent team completion reaches Router for explicit disposition without a n
  assert.equal((await f.query('notification.list')).length,0)
 })
 
+test('explicit stop closes only an obsolete internal reassessment and preserves the shared hold',async t=>{
+ const {GLOBAL_ROUTER_SESSION}=await import('../src/channels/router-identity.js')
+ const f=await fixture(t,{channel:'im'}),scope={conversationId:f.conversationId,generation:f.generation}
+ await f.plan({dependencies:[]})
+ await f.complete('a',{result:{action:'blocked',summary:'The original task needs another check'}})
+ const now=Date.now(),nextAt=new Date(now).toISOString()
+ await f.command('router.external-progress.follow-up',{...scope,taskId:'a',taskVersion:[1,1,0],nextAt,
+  nextStep:{action:'Read evidence only',owner:'Router',expectedAt:nextAt,estimated:false}})
+ await f.command('router.self-check.tick',{now})
+ await f.command('router.self-check.tick',{now:now+3600000})
+ const check=(await f.query('router.inbox',scope)).find(row=>row.kind==='router.self-check')
+ const taskId='legacy-check'
+ await f.plan({...scope,sourceId:f.sourceId,messageVersion:1,operationId:'legacy-investigation',
+  selfCheck:{eventId:check.id,taskId:'a',expectedRequirementRevision:1,expectedControlRevision:1,progressReassessment:true},
+  tasks:[{taskId,title:'Check an internal fact',request:'Read evidence only',objective:'Read evidence only',requirements:[],workRole:'investigation',reportsFinal:false}],dependencies:[]})
+ await f.complete(taskId,{result:{action:'complete',summary:'Known fact verified',evidence:['proof:fact'],limitations:[]}})
+ const receipt=(await f.query('router.inbox',scope)).find(row=>row.externalProgress?.reassessment?.investigationTaskId===taskId)
+ const child=await f.query('task.get',{taskId})
+ const selection={items:[{taskId,scope:f.conversationId,completionCommandId:child.completion.commandId,
+  expectedRequirementRevision:child.requirementRevision,expectedControlRevision:child.controlRevision,
+  expectedContextRevision:child.contextRevision??0,expectedRunSequence:child.runSequence??0,expectedLeaseEpoch:child.leaseEpoch??0}],
+  reason:'Operator stopped this obsolete internal follow-up.',operatorStop:true}
+ await f.command('router.shared.adopt',{...scope,sessionId:GLOBAL_ROUTER_SESSION,expectedId:'router-generation-one',expectedGeneration:f.generation,eventIds:[]})
+ const extra=(await f.query('router.inbox',scope)).find(row=>row.sourceId===f.sourceId)
+ assert.ok(extra)
+ await f.command('router.shared.hold',{...scope,sessionId:GLOBAL_ROUTER_SESSION,eventIds:[receipt.id,extra.id],packetId:'mixed-packet'})
+ const preview=()=>f.query('router.historical-close.check',selection)
+ assert.deepEqual((await preview()).counts,{'unresolved-effect':1},'a current parent must not be bypassed')
+ const parent=await f.query('task.get',{taskId:'a'})
+ const parentStop={...selection,items:[{...selection.items[0],taskId:'a',completionCommandId:parent.completion.commandId,
+   expectedRequirementRevision:parent.requirementRevision,expectedControlRevision:parent.controlRevision,
+   expectedContextRevision:parent.contextRevision??0,expectedRunSequence:parent.runSequence,expectedLeaseEpoch:parent.leaseEpoch}]}
+ const parentPreview=await f.query('router.historical-close.check',parentStop)
+ await f.command('router.historical-close.start',{...parentStop,digest:parentPreview.digest})
+ const stopped=await f.query('task.get',{taskId:'a'})
+ assert.equal(stopped.status,'closed')
+ assert.deepEqual((await f.query('router.historical-close.check',{...selection,operatorStop:undefined})).counts,{'unresolved-effect':1})
+ const candidate=await preview()
+ assert.deepEqual(candidate.counts,{eligible:1})
+ await f.command('router.historical-close.start',{...selection,digest:candidate.digest})
+ assert.equal((await f.query('task.get',{taskId})).status,'closed')
+ assert.deepEqual(await f.query('task.get',{taskId:'a'}),stopped)
+ const held=await f.query('router.batch-events',{...scope,eventIds:[receipt.id,extra.id]})
+ assert.equal(held.length,2)
+ for(const row of held){
+  assert.equal(row.sharedHold.packetId,'mixed-packet')
+  assert.equal(row.state,'pending')
+ }
+ await f.reopen()
+ assert.equal((await f.query('task.get',{taskId})).status,'closed')
+ assert.deepEqual(await f.query('task.get',{taskId:'a'}),stopped)
+ assert.equal((await f.query('notification.list')).length,0)
+})
+
 test('legacy consumed reassessment is available to historical review without replay or auto-close',async t=>{
  const f=await fixture(t,{channel:'im'}),scope={conversationId:f.conversationId,generation:f.generation}
  await f.plan({dependencies:[]})

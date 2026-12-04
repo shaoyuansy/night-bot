@@ -1233,6 +1233,23 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
     return {digest:run.digest,startedAt:run.startedAt,total:run.total,counts,state:counts.pending?'pending':counts.blocked||counts.unavailable||counts.held||counts['already-in-review']?'needs-attention':'processed',...taskId!==undefined?{task:tasks[0]}:{}}
   }
   const operatorCloseId=digest=>`router-operator-close:${digest}`
+  // A superseded internal callback is not a pending delivery of the child.
+  // An explicit stop can close the child without releasing or replaying the packet.
+  function obsoleteStoppedReassessment(row,taskId){
+    const proof=row.externalProgress?.reassessment
+    if(!row.sharedHold||row.deliveryHold||row.taskId||row.sourceId||row.trackOutcome
+      ||row.externalProgress?.observations?.length!==0||proof?.investigationTaskId!==taskId
+      ||proof.taskId===taskId||!Array.isArray(proof.taskVersion)||proof.taskVersion.length!==3
+      ||!proof.taskVersion.every(Number.isSafeInteger))return false
+    const child=internalReassessment(row),binding=child?.metadata?.progressReassessment
+    if(!binding||binding.goalKey!==proof.goalKey||binding.leaseEpoch!==proof.leaseEpoch
+      ||digest(binding.taskVersion)!==digest(proof.taskVersion))return false
+    const parent=read('tasks',proof.taskId,true)
+    return parent?.status==='closed'&&parent.control==='cancelled'&&parent.drained&&!parent.recovering
+      &&selfScope(parent)===row.conversationId&&parent.requirementRevision===proof.taskVersion[0]
+      &&parent.controlRevision===proof.taskVersion[1]+1&&(parent.contextRevision??0)===proof.taskVersion[2]
+      &&(parent.leaseEpoch??0)===proof.leaseEpoch&&progressGoalKey(parent)===proof.goalKey
+  }
   function operatorClosePlan(selection){
     const {items,reason,operatorStop}=normalizeHistoricalClose(selection)
     assertNoConversationReplySecrets(reason)
@@ -1244,11 +1261,13 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       JOIN json_each(?) task ON task.value IN (json_extract(n.body,'$.taskId'),json_extract(n.body,'$.payload.completionBinding.taskId'),
         json_extract(n.body,'$.payload.blockedBinding.taskId'),json_extract(n.body,'$.payload.taskDelivery.taskId'))
       WHERE coalesce(json_extract(n.body,'$.state'),'') NOT IN ('delivered','failed','superseded')`).iterate(ids))pendingNotifications.add(taskId)
-    for(const {taskId} of db.prepare(`SELECT DISTINCT task.value AS taskId FROM dynamic_router_inbox i
+    for(const {taskId,body} of db.prepare(`SELECT DISTINCT task.value AS taskId,i.body FROM dynamic_router_inbox i
       JOIN json_each(?) task ON task.value IN (json_extract(i.body,'$.taskId'),json_extract(i.body,'$.externalProgress.reassessment.investigationTaskId'))
       WHERE json_extract(i.body,'$.state')='pending'
         AND (json_type(i.body,'$.sharedHold')='object' OR json_type(i.body,'$.deliveryHold')='object')
-        AND json_extract(i.body,'$.kind') NOT IN ('router.self-check','router.self-check.completed')`).iterate(ids))directHolds.add(taskId)
+        AND json_extract(i.body,'$.kind') NOT IN ('router.self-check','router.self-check.completed')`).iterate(ids)){
+      if(!operatorStop||!obsoleteStoppedReassessment(JSON.parse(body),taskId))directHolds.add(taskId)
+    }
     for(const {taskId} of db.prepare(`SELECT DISTINCT member.value AS taskId FROM dynamic_router_inbox i
       JOIN json_each(i.body,'$.selfCheck.taskIds') member JOIN json_each(?) selection ON selection.value=member.value
       WHERE json_extract(i.body,'$.state')='pending' AND json_type(i.body,'$.selfCheck.historicalReview')='object'

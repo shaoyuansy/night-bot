@@ -37,7 +37,7 @@
 - check：`{"command":"check","proposal":{...}}` 零写检查；proposal 精确包含 `conversationId,generation,sessionId,packetId,failedEntryId,checkpointRevision,inboxDigest`，不接受额外字段。
 - resume：`{"command":"resume","proposal":{...}}` 按原 Host 合同重验并续办；保留来源授权、当前 owner、原输入唯一接纳、claim、效果及 15/30 限制。全部原/新增事件消费才返回 `settled:true`。
 
-操作员已经逐条核对过的历史任务可以用 `night-bot-router.js CONFIG historical-close check --proposal EXACT.json` 预览。JSON 含 `items` 和具体 `reason`，最多 40 条；每条须来自当前任务的会话范围、需求/控制/上下文版本、运行和租约及完成指令。只在全部预览项仍符合时用 `historical-close start --digest SHA256 --proposal EXACT.json`，随后用 `historical-close status --digest SHA256` 回读。关闭保留原结果与等待核对的旧批次，不标记交付，不发送、不重放。工具不会从负责人字段为空自动挑选任务。
+操作员已经逐条核对过的历史任务可以用 `night-bot-router.js CONFIG historical-close check --proposal EXACT.json` 预览。JSON 含 `items` 和具体 `reason`，最多 40 条；每条须来自当前任务的会话范围、需求/控制/上下文版本、运行和租约及完成指令。只在全部预览项仍符合时用 `historical-close start --digest SHA256 --proposal EXACT.json`，随后用 `historical-close status --digest SHA256` 回读。关闭保留原结果与等待核对的旧批次，不标记交付，不发送、不重放。工具不会从负责人字段为空自动挑选任务。 显式停止（`operatorStop: true`）可以关闭与刚停止的原任务准确绑定、且回执没有其他外部观察的内部补查；原暂挂及同批其他事件保留不变。有未确认发送或执行效果时仍不关闭。
 
 检查不创建 owner、不清错误、不调模型。执行不会因客户端断开自动回滚或重试；不确定时按 [runbook](ops/windows-local-runtime.md#router-模型错误的显式续办) 先读回。响应 `cache-control:no-store`，只输出安全错误码，不返回异常正文、token 或完整历史。
 
