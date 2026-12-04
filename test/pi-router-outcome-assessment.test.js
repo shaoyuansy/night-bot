@@ -1,12 +1,24 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {createRouterOutcomeAssessment} from '../src/channels/router-outcome-assessment.js'
+import {previousReworkResult} from '../src/channels/router-task-context.js'
 import {residentRouterHost,channelMessage,requestEnvelope,requestText,requestTools,eventually,scheduleFixtureReview} from './fixtures/resident-router-host.js'
 import {nativeTestTimeout} from './fixtures/native-lifecycle.js'
 
 const call=(tool,args)=>({tool,args})
 const latestTool=body=>body.messages.at(-1)?.role==='tool'?body.messages.findLast(row=>row.role==='assistant')?.tool_calls?.at(-1)?.function?.name:undefined
 const settle=(events,extra={})=>call('resident_router_settle',{eventIds:events.map(e=>e.id),operationId:'settle:'+events.map(e=>e.id).join(','),...extra})
+test('rework baseline is bounded and stays on the exact same task and goal',()=>{
+ const task={taskId:'work-a',contextRevision:0,metadata:{routerOutcomeContinuation:{eventId:'prior-inbox',text:'Verify one gap.',requirementRevision:2,controlRevision:3,contextRevision:0}}}
+ const current={kind:'task.completed',taskId:'work-a',requirementRevision:2,controlRevision:3,contextRevision:0,runSequence:4}
+ const prior={id:'prior-completion',kind:'task.completed',taskId:'work-a',requirementRevision:1,controlRevision:2,runSequence:3,
+  result:{action:'blocked',summary:'x'.repeat(1000),evidence:['A','B','Internal extra'],limitations:['y'.repeat(400)]}}
+ assert.deepEqual(previousReworkResult(task,current,prior),{eventId:'prior-completion',runSequence:3,action:'blocked',summary:'x'.repeat(560),evidence:['A','B'],limitations:['y'.repeat(220)]})
+ for(const change of [{taskId:'unrelated'},{requirementRevision:0},{requirementRevision:2},{runSequence:4},{runSequence:undefined},{kind:'task.changed'}])
+  assert.equal(previousReworkResult(task,current,{...prior,...change}),undefined)
+ assert.equal(previousReworkResult(task,{...current,contextRevision:1},prior),undefined)
+})
+
 for(const mode of ['review','blocked','direct'])test({
  review:'Router uses review evidence to continue the same goal and sends only its final decision',
  blocked:'Router reports a remaining gap without reopening when no new evidence path exists',
@@ -27,7 +39,14 @@ for(const mode of ['review','blocked','direct'])test({
    assert.match(texts,/换个说法重查同一来源不算新路径/)
    assert.match(texts,/具体修复或补查方向和验收办法/)
    assert.match(texts,/不为偏题步骤解卡/)
-   if(reviewed.size===2)assert.equal(input.workHandoff,rework)
+   if(reviewed.size===1)assert.equal(input.beforeRework,undefined)
+   if(reviewed.size===2){
+    assert.equal(input.workHandoff,rework)
+    assert.equal(input.beforeRework?.summary,incomplete)
+    assert.equal(input.beforeRework?.runSequence,1)
+    assert.deepEqual(input.beforeRework?.evidence,['格式 A 测试回执 A-01'])
+    assert.match(texts,/缺口原样时别重复上一轮计划/)
+   }
    return {text:JSON.stringify(input.result.summary===incomplete?{met:['格式 A 已验'],gaps:[{item:'格式 B 还没有验收',nextStep:'停止格式 C 服务支线，用格式 B 样本 B-02 验收，保留格式 A；核对读回值和测试回执 B-02。'}]}:noNewPath?{met:['格式 A 已验'],gaps:[{item:'格式 B 缺少样本',nextStep:''}]}:{met:['两种格式都已通过'],gaps:[]})}
   }
   if(tools.includes('task_result')){
@@ -59,6 +78,9 @@ for(const mode of ['review','blocked','direct'])test({
     return call('resident_task_action',{operationId:'continue',taskId:'two-formats',kind:'reopen',sameGoal:true,continuationOutcomeId:result.id,continuation:rework,expectedRequirementRevision:1,expectedControlRevision:1})
    }
    assert.ok(texts.includes(JSON.stringify({text:rework})), 'the second Router review sees the exact previous rework, not just chat history')
+   assert.ok(texts.includes('"beforeRework":'))
+   assert.ok(texts.includes(incomplete),'previous outcome must survive independently of model history')
+   assert.match(texts,/没有实质变化，就换一条没试过且可执行的路径/)
    if(last==='resident_router_reply'){sentFinal=true;return settle(events)}
    return call('resident_router_reply',{operationId:'reply-'+result.id,sourceId:source.sourceId,messageVersion:source.messageVersion,outcomeEventId:result.taskEventId,text:finalText})
   }

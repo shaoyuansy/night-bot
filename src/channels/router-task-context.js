@@ -103,6 +103,19 @@ export function outcomeContinuationText(task,event){
   ?continuation.text:undefined
 }
 
+ // Project only the previous result named by the current same-goal handoff.
+ // This is a comparison baseline, not a second task record or authorization.
+export function previousReworkResult(task,current,previous){
+ if(!outcomeContinuationText(task,current)||!isTaskOutcome(previous)||previous.taskId!==task.taskId
+  // An exact same-goal reopen still increments requirementRevision once.
+  ||!Number.isSafeInteger(previous.requirementRevision)||previous.requirementRevision+1!==current.requirementRevision
+  ||!Number.isSafeInteger(previous.runSequence)||!Number.isSafeInteger(current.runSequence)
+  ||previous.runSequence>=current.runSequence||!previous.result)return undefined
+ const {action,summary,evidence,limitations}=completionResultView(previous.result)
+ return {eventId:previous.id,runSequence:previous.runSequence,action,summary:clip(summary,560),
+  evidence:evidence.slice(0,2),limitations:limitations.slice(0,2).map(x=>clip(x,220))}
+}
+
 export function completionResultView(result){
  const value=result??{},evidence=bounded(value.evidence),limitations=bounded(value.limitations)
  const refs=evidence.items.map(item=>typeof item==='string'?clip(item,300):Object.fromEntries(['ref','path','id','summary'].filter(k=>typeof item?.[k]==='string').map(k=>[k,clip(item[k],300)])))
@@ -131,7 +144,17 @@ export async function routerTaskContext(query,conversationId,taskId,{completionE
    sourceViews.push({sourceId,messageId:source.messageId,messageVersion:source.version,actorId:source.actorId,status:'current',completionReply:{...completionReply,notificationId,replies:completionReply.replies.filter(row=>row.notificationId===notificationId&&row.sourceId===sourceId&&row.messageVersion===source.version&&row.completionEventId===proof.id)},replyHistory:{...receipts,replies:receipts.replies.filter(row=>row.sourceId===sourceId&&row.messageVersion===source.version)}})
   }
   const reviewHandoff=outcomeContinuationText(task,proof)
-  value.completion={...reviewHandoff?{reviewHandoff:outcomeSourceExcerpt(reviewHandoff)}:{},status:'current',eventId:proof.id,commandId:proof.commandId,summary:clip(task.completion.summary),summaryTruncated:typeof task.completion.summary==='string'&&task.completion.summary.length>2048,
+  let beforeRework
+  if(reviewHandoff){
+   const eventId=task.metadata.routerOutcomeContinuation.eventId
+   if(typeof eventId==='string'&&eventId){
+    try{
+     const [previous]=await query('router.batch-events',{conversationId,eventIds:[eventId]})
+     beforeRework=previousReworkResult(task,proof,previous?.taskEvent)
+    }catch(error){if(error.code!=='ROUTER_EVENT_SCOPE')throw error}
+   }
+  }
+  value.completion={...reviewHandoff?{reviewHandoff:outcomeSourceExcerpt(reviewHandoff)}:{},...beforeRework?{beforeRework}:{},status:'current',eventId:proof.id,commandId:proof.commandId,summary:clip(task.completion.summary),summaryTruncated:typeof task.completion.summary==='string'&&task.completion.summary.length>2048,
    result:completionResultView(task.completion.result),sources:sourceViews,sourcesTruncated:sources.truncated,at:task.completion.at,
    evidenceStatus:'recorded-task-result-not-independent-verification'}
   value.completion.requiresFullRead=value.completion.summaryTruncated||value.completion.result.truncated||!!value.completion.result.omittedFields.length
