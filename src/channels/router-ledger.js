@@ -1489,6 +1489,10 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       return operation(a,()=>{
         const item=historicalReviewItem(event,task)
         if(event.kind==='router.self-check'&&!event.selfCheckPageWork?.some(([id])=>id===task.taskId))fail('ROUTER_HISTORICAL_REVIEW_EVIDENCE_REQUIRED')
+        // An accepted child review owns this evidence step. A terminal
+        // disposition on the parent would discard the child's later receipt.
+        if(selfCheckAcceptedTasks(event.id,[task.taskId]).length)
+          return changed({state:'awaiting-evidence',taskId:task.taskId})
         commitHistoricalDecision(item,a.state,a.reason)
         return changed({state:a.state,taskId:a.taskId})
       })

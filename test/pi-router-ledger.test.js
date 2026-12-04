@@ -674,6 +674,41 @@ test('historical review counts archived completions, rejects stale and foreign a
  assert.deepEqual((await f.command('router.historical-review.start',{digest})).result.scopes,[])
 })
 
+test('a failed historical evidence group cannot block a task already admitted to a child review',async t=>{
+ const f=await fixture(t,{channel:'chat-room'}),scope={conversationId:f.conversationId,generation:f.generation}
+ const taskIds=['a','b']
+ await f.plan({dependencies:[]})
+ for(const taskId of taskIds)await f.complete(taskId)
+ const {digest}=await f.query('router.historical-review.check',{taskIds})
+ await f.command('router.historical-review.start',{digest,taskIds})
+ const root=(await f.query('router.inbox',scope)).find(row=>row.selfCheck?.historicalReview?.digest===digest)
+ const submit=async(event,ids,operationId)=>(await f.command('router.lookup.submit',{...scope,selfCheckEventId:event.id,taskIds:ids,operationId})).result.lookup
+ const settle=event=>f.command('router.settle',{...scope,eventIds:[event.id],operationId:'settle-'+event.id})
+ const original=await submit(root,taskIds,'split-original')
+ await settle(root)
+ const {event:failed}=(await f.command('router.lookup.complete',{...scope,lookupId:original.id,status:'failed',selfCheckBatchMs:0,
+  selfCheckDiagnostics:{stage:'collect',code:'ROUTER_SELF_CHECK_INPUT_TOO_LARGE',timings:{collect:1}}})).result
+ const child=await submit(failed,['a'],'retry-a')
+ const record=taskId=>f.command('router.historical-review.record',{...scope,eventId:failed.id,taskId,state:'blocked',
+  reason:'This evidence packet was oversized.',operationId:'blocked-'+taskId})
+ assert.deepEqual((await record('a')).result,{state:'awaiting-evidence',taskId:'a'})
+ assert.deepEqual((await record('b')).result,{state:'blocked',taskId:'b'})
+ await settle(failed)
+ await f.reopen()
+ assert.deepEqual((await f.query('router.historical-review.status',{digest})).counts,{pending:1,blocked:1})
+ const task=await f.query('task.get',{taskId:'a'})
+ const {event:accepted}=(await f.command('router.lookup.complete',{...scope,lookupId:child.id,status:'completed',selfCheckBatchMs:0,
+  summary:'Verification and delivery evidence match the current task.',limitations:[],snapshots:[{taskId:'a',status:'completed',
+   requirementRevision:task.requirementRevision,controlRevision:task.controlRevision,contextRevision:task.contextRevision??0,
+   leaseEpoch:task.leaseEpoch??0,runSequence:task.runSequence??0}]})).result
+ await f.command('router.task-delivered',{...scope,eventId:accepted.id,taskId:'a',operationId:'deliver-retry-a'})
+ await settle(accepted)
+ assert.deepEqual((await f.query('router.historical-review.status',{digest})).counts,{'marked-delivered':1,blocked:1})
+ assert.ok((await f.query('task.get',{taskId:'a'})).completion.goalDeliveredAt)
+ assert.equal((await f.query('task.get',{taskId:'b'})).completion.goalDeliveredAt,undefined)
+ assert.equal((await f.query('notification.list')).length,0)
+})
+
 test('an exact historical selection can start alongside a disjoint held run and only closes the selected task',async t=>{
  const f=await fixture(t,{channel:'chat-room'}),scope={conversationId:f.conversationId,generation:f.generation}
  await f.plan({tasks:['old','other','requested'].map(taskId=>({taskId,request:'Check '+taskId,ownerActorId:'alice',groupId:f.conversationId})),dependencies:[]})
