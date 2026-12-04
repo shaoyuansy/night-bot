@@ -6,6 +6,7 @@ import {nativeStore,fileStamp} from './runtime/pi-native-store.js'
 import {decodePiJournal,piJournalFilename} from './runtime/pi-journal.js'
 import { Service } from '@deepseek-ai/cordis'
 import { SessionManager, buildSessionProjection, convertToLlm } from '@earendil-works/pi-coding-agent'
+import { constants } from 'node:fs'
 import { mkdir, readFile, writeFile, open, stat, readdir, rm, lstat, link, unlink } from 'node:fs/promises'
 import { resolve, join, dirname } from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
@@ -335,6 +336,46 @@ export default class PiSessionPersistence extends Service {
       if(index&&index===this.routerHistoryIndexToken(id))seedRouterJournal(routerJournals.get(this.identity).cache,path,data)
       return writer
     }catch(error){await lease.close();throw error}
+  }
+  // Registry membership needs only immutable, committed creation metadata.
+  // This is not a journal health check; readNative/openNative still verify history.
+  async workspaceHeader(id) {
+    if(this.closed)throw fail('PI_PERSISTENCE_CLOSED')
+    const info=await this.checkedFile(id,true)
+    if(!info)return this.writers.get(id)?.snapshot().header
+    const writer=this.writers.get(id)
+    if(writer)return writer.snapshot().header
+    const path=this.path(id),codec=this.ctx.get('portablePaths')
+    const file=await open(path,constants.O_RDONLY|(constants.O_NOFOLLOW??0))
+      .catch(error=>{if(error.code==='ENOENT')throw new SessionPersistenceNotFoundError(id);throw error})
+    let header
+    try {
+      const before=await file.stat()
+      if(!before.isFile()||before.nlink!==1||fileStamp(before)!==fileStamp(info))throw fail('PI_SESSION_CHANGED')
+      // New files are atomically published with this first commit. Do not infer
+      // membership from uncommitted metadata if an older oversized genesis needs
+      // the legacy full reader.
+      const bytes=Buffer.allocUnsafe(Math.min(before.size,64*1024))
+      let length=0
+      for(;length<bytes.length;){
+        const {bytesRead}=await file.read(bytes,length,bytes.length-length,length)
+        if(!bytesRead)break
+        length+=bytesRead
+      }
+      const read=bytes.subarray(0,length)
+      for(let at=0,nl; (nl=read.indexOf(10,at))!==-1; at=nl+1){
+        let item
+        try{item=JSON.parse(read.toString('utf8',at,nl))}catch{throw fail('PI_SESSION_JOURNAL_CORRUPT')}
+        if(item.type==='custom'&&item.customType==='night.commit'){
+          header=decodePiJournal(bytes.subarray(0,nl+1),id,{codec,requireComplete:true}).header
+          break
+        }
+      }
+      const after=await file.stat(),current=await this.checkedFile(id)
+      if(this.closed)throw fail('PI_PERSISTENCE_CLOSED')
+      if(this.path(id)!==path||fileStamp(after)!==fileStamp(before)||fileStamp(current)!==fileStamp(before))throw fail('PI_SESSION_CHANGED')
+    }finally{await file.close()}
+    return header??(await this.stat(id))?.header
   }
   async stat(id,options={}){options.signal?.throwIfAborted();if(this.closed)throw fail('PI_PERSISTENCE_CLOSED');await this.checkedFile(id,true);if(this.writers.has(id))return this.writers.get(id).snapshot();try{const data=await load(this.path(id),id,this.ctx.get('portablePaths'));return sessionStat(data)}catch(error){if(error.name==='SessionPersistenceNotFoundError')return undefined;throw error}}
   async list(options={}){

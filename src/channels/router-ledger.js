@@ -40,6 +40,9 @@ export const routerPendingQueueIndex = `DROP INDEX IF EXISTS dynamic_router_fore
 DROP INDEX IF EXISTS dynamic_router_background_self_check_queue;
 CREATE INDEX IF NOT EXISTS dynamic_router_pending_queue
  ON dynamic_router_inbox(json_extract(body,'$.conversationId')) WHERE ${deliverableQueueRow};
+-- Rebuilding the inbox observer performs one lookup per stored message.
+CREATE INDEX IF NOT EXISTS dynamic_router_inbox_source
+ ON dynamic_router_inbox(json_extract(body,'$.sourceId')) WHERE json_type(body,'$.sourceId')='text';
 CREATE INDEX IF NOT EXISTS dynamic_router_foreground_queue_v2
  ON dynamic_router_inbox(json_extract(body,'$.conversationId')) WHERE ${deliverableQueueRow} AND NOT ${selfCheckQueueRow};
 CREATE INDEX IF NOT EXISTS dynamic_router_background_self_check_queue_v2
@@ -2744,7 +2747,15 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
     if(q.kind==='router.source-current')return queryCurrentSource(db,{...q,includeTaskQuote:true})
     if(q.kind==='triage.pending')return rows('triage').filter(row=>row.state==='pending'&&(!q.conversationId||row.conversationId===q.conversationId)).map(row=>read('sources',row.sourceId)).filter(row=>!row.routed&&!row.authorizationRevoked&&!row.triageHold&&!row.archiveRestoreHold&&latest(row)).slice(0,bounded(q.limit))
     if(q.kind==='router.upgrade-held')return {sources:rows('sources').filter(row=>row.triageHold&&(!q.conversationId||row.groupId===q.conversationId)),audit:rows('router_upgrade_audit').filter(row=>!q.conversationId||row.conversationId===q.conversationId)}
-    if(q.kind==='router.source-status')return {triage:read('triage',`triage:${q.sourceId}`,true),event:rows('router_inbox').find(row=>row.sourceId===q.sourceId)??null}
+    if(q.kind==='router.source-status'){
+      const sourceId=required(q.sourceId)
+      // Keep the earliest persisted event (the original row order), including
+      // consumed and held events. This only changes the read path, not routing.
+      const event=db.prepare(`SELECT body FROM dynamic_router_inbox
+        WHERE json_type(body,'$.sourceId')='text' AND json_extract(body,'$.sourceId')=?
+        ORDER BY rowid LIMIT 1`).get(sourceId)
+      return {triage:read('triage',`triage:${sourceId}`,true),event:event?JSON.parse(event.body):null}
+    }
     if(q.kind==='router.historical-review.channel-check'){
       const source=channelReviewSource(q,{pending:true})
       const prior=read('router_upgrade_audit',reviewRequestKey(source),true)
