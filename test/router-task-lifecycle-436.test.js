@@ -192,7 +192,27 @@ test('Router closure is explicit, scoped and versioned; legacy cancellation stay
  finally{verify.close()}
 })
 
-test('an internal investigation is settled with its actual result but does not deliver user-requested work',{timeout:40000},async t=>{
+test('hourly check skips running tasks and does not forget completed work without a follow-up plan',async t=>{
+ const f=await fixture(t),now=Date.now(),hour=3600000
+ for(const id of ['running','idle','unresolved'])await f.task(id)
+ const db=new DatabaseSync(f.dbPath)
+ try{
+  db.prepare("UPDATE dynamic_tasks SET body=json_set(body,'$.drained',json('false')) WHERE id='running'").run()
+  db.prepare("UPDATE dynamic_tasks SET body=json_set(body,'$.status','completed','$.completion',json_object('commandId','result')) WHERE id='unresolved'").run()
+ }finally{db.close()}
+ await f.tick(now)
+ const first=await f.tick(now+hour)
+ assert.deepEqual((await f.page(first)).tasks.map(row=>row.taskId),['idle','unresolved'])
+ await f.settle(first)
+ const second=await f.tick(now+2*hour)
+ assert.deepEqual((await f.page(second)).tasks.map(row=>row.taskId),['unresolved'])
+ await f.command('router.external-progress.follow-up',{...f.scope,taskId:'unresolved',taskVersion:[1,1,0],
+  nextStep:{action:'Review recorded acceptance',owner:'Router',expectedAt:new Date(now+6*hour).toISOString(),estimated:true}})
+ await f.settle(second)
+ assert.equal(await f.tick(now+3*hour),undefined)
+})
+
+test('Router closes an internal investigation with its actual result without closing or delivering the parent',{timeout:40000},async t=>{
  const {residentRouterHost,channelMessage,requestEnvelope,requestTools}=await import('./fixtures/resident-router-host.js')
  let internalReceipt=false, explicitSource, finalCompletionId
  const planned=new Set()
@@ -216,6 +236,8 @@ test('an internal investigation is settled with its actual result but does not d
   if(event.kind==='task.completed'&&['internal','linked-internal'].includes(event.taskId)){
    assert.equal(event.suppressChannelOutcome,true)
    internalReceipt=true
+   if(event.taskId==='linked-internal'&&!last)return {tool:'resident_task_close',args:{
+    eventId:event.id,taskId:event.taskId,taskVersion:[1,1,0],reason:'Internal review result received; no work remains in this subtask.'}}
   }
   if(event.kind==='task.completed'&&event.taskId==='explicit'&&!last)return {tool:'resident_router_reply',args:{
    operationId:'explicit-stage',sourceId:explicitSource.sourceId,messageVersion:explicitSource.messageVersion,
@@ -245,11 +267,18 @@ test('an internal investigation is settled with its actual result but does not d
  await command('tick-review','router.self-check.tick',{now:seed+3600000})
  const round=(await h.query('router.inbox',{conversationId})).find(row=>row.kind==='router.self-check')
  assert.ok(round.selfCheck.taskIds.includes('explicit'))
- assert.ok(!round.selfCheck.taskIds.includes('internal'))
+ assert.ok(round.selfCheck.taskIds.includes('internal'),'a processed receipt is not an actual closure')
+ await command('probe-page','router.self-check.page',{conversationId,generation:1,eventId:round.id,offset:0})
+ const [old]=(await h.query('router.self-check.tasks',{conversationId,eventId:round.id})).tasks.filter(row=>row.taskId==='internal')
+ assert.equal(old.internalResultProcessed,true)
+ await command('close-old','router.task-close',{conversationId,generation:1,eventId:round.id,taskId:old.taskId,
+  taskVersion:[old.requirementRevision,old.controlRevision,old.contextRevision],operationId:'close-old',reason:'Internal result already received.'})
+ assert.equal((await h.query('task.get',{taskId:'internal'})).status,'closed')
  await command('settle-probe','router.settle',{conversationId,generation:1,operationId:'settle-probe',eventIds:[round.id]})
  await h.receive(channelMessage('linked-internal',{text:'Check one already-known fact relevant to the explicit investigation.'}))
  await h.service.whenIdle()
  const linked=await h.query('task.get',{taskId:'linked-internal'})
+ assert.equal(linked?.status,'closed')
  assert.ok(linked?.completion?.internalSettledAt,JSON.stringify(h.results.filter(row=>row.result.isError).slice(-5)))
  assert.deepEqual((await h.query('task.get',{taskId:'explicit'})).internalReviewEvidence.map(row=>row.completionCommandId),[linked.completion.commandId])
  finalCompletionId=explicit.completion.commandId

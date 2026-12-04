@@ -355,7 +355,9 @@ for(const recurring of [false,true])test(recurring?'Router checks real external 
    assert.equal(row.externalProgress.internalWorkTaskId,helper)
    helperReceipt={eventId:row.id,status:'processed'}
    assert.equal(row.externalProgress.evidence.summary,'Current work moved to a replacement candidate')
-   if(last==='resident_task_action')return settle()
+   if(last==='resident_task_close')return settle()
+   if(last==='resident_task_action')return call('resident_task_close',{eventId:row.id,taskId:helper,
+    taskVersion:[1,1,0],reason:'Fresh investigation evidence received; no remaining work in this subtask.'})
    return call('resident_task_action',{operationId:'continue-after-discovery',taskId:parent,kind:'reopen',sameGoal:true,externalProgressEventId:row.id,
     expectedRequirementRevision:1,expectedControlRevision:1,continuation:'Verify and deliver the replacement candidate.'})
   }
@@ -380,6 +382,7 @@ for(const recurring of [false,true])test(recurring?'Router checks real external 
  assert.equal((await h.query('task.get',{taskId:parent})).completion.result.summary,'Accepted the replacement and completed the original delivery')
  assert.equal(h.sent.filter(message=>message.text===reply).length,1,'only the original task is delivered')
  const finishedHelper=await h.query('task.get',{taskId:helper})
+ assert.equal(finishedHelper.status,'closed')
  assert.ok(finishedHelper.completion.internalSettledAt)
  assert.equal(finishedHelper.completion.goalDeliveredAt,undefined)
  assert.equal((await h.query('task.get',{taskId:parent})).completion.goalDeliveredAt,undefined)
