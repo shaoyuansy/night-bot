@@ -11,7 +11,7 @@ import {inspectionHoldsExecution,inspectionIsCurrent,taskWaitIdentity,MIN_WAIT_R
 import {checkArrangementRange,queryArrangementHistory} from './router-arrangement-history.js'
 import {queryTaskIndex,queryReplyHistory} from './conversation-context.js'
 import {createHash} from 'node:crypto'
-import {assessmentOperationId,reassessedReplyId,crossChannelReplyId,normalizeDeliveryDestination,blockedReplyId,completionReplyId,completionResultView,currentOutcomeBinding,isOutcomeChannelSource,isTaskOutcome,outcomeHandoffSources,outcomeOverviewRefs,outcomeSourceExcerpt,outcomeContinuationText,previousReworkResult,outcomeOriginId,suppressChannelOutcome} from './router-task-context.js'
+import {assessmentOperationId,reassessedReplyId,crossChannelReplyId,normalizeDeliveryDestination,blockedReplyId,completionReplyId,completionResultView,currentOutcomeBinding,isOutcomeChannelSource,isTaskOutcome,outcomeHandoffSources,outcomeOverviewRefs,outcomeSourceExcerpt,outcomeContinuationText,previousReworkResult,outcomeOriginId,suppressChannelOutcome,isAchievedWorkOutcome} from './router-task-context.js'
 import {querySourceHistory,queryCurrentSource,queryRouterInboxHistory,sourceHistorySchema} from './source-history.js'
 import {normalizeRouterHandoff,recordRouterHandoff,ROUTER_HANDOFF_POLICY} from './router-handoff.js'
 import {assertConversationReply,assertNoConversationReplySecrets} from './message-safety.js'
@@ -797,6 +797,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
     return {eventId:event.id,snapshotId:hash([event.id,views,facts]),needsReview:views.some(member=>member.failed||member.blocked),members:views,feedback}
   }
   function checkTeamOutcome(task,event,review){
+    if(isAchievedWorkOutcome(event)&&!review)return
     const team=teamOutcome(task,event)
     if(!review){if(team?.needsReview)fail('ROUTER_TEAM_REVIEW_REQUIRED');return}
     const evidence=new Set((task.completion?.result?.evidence??[]).map(item=>typeof item==='string'?item:item?.ref??item?.path??item?.id))

@@ -2133,6 +2133,19 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
               `human-review:${taskId}:${humanReview.requestId}:${binding.leaseEpoch}`)).result
           },
           notifyMilestone:ordinaryRound?(args,version,signal)=>notifyTaskMilestone(version,args,signal):undefined,
+          readMessages:sources.some(source=>['im','chat','chat-room'].includes(source.channel))?async(kind,args,current)=>{
+            const conversationId=await query('router.work-scope',{taskId:current.taskId})
+            if(!conversationId||!sources.some(source=>source.groupId===conversationId&&['im','chat','chat-room'].includes(source.channel)))
+              return {status:'unavailable'}
+            try{
+              return kind==='history'
+                ?await query('router.source-history',{...args,conversationId})
+                :await query('router.source-current',{sourceId:args.sourceId,conversationId})
+            }catch(error){
+              if(error.code==='ROUTER_SOURCE_HISTORY_INVALID')return {status:'unavailable',reason:'Use a sourceId from this conversation and a valid time range.'}
+              throw error
+            }
+          }:undefined,
           sharedResources:ordinaryRound&&shared?(args,version,signal)=>taskSharedResource(version,args,signal):undefined,
           submit: async (decision,submittedBinding,exec) => {
             if(ordinaryRound&&currentTaskMilestone(task)&&decision.action==='complete'){

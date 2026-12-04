@@ -133,3 +133,14 @@ test('existing v4 ledger gains derived history indexes only after installation i
  finally {await store.close()}
  db=new DatabaseSync(config.dbPath);assert.equal(db.prepare("SELECT count(*) n FROM sqlite_master WHERE name LIKE 'dynamic_source_history_%'").get().n,2);db.close()
 })
+
+test('author and keyword together find same-conversation source, never other conversations',t=>{
+ const {put,query}=fixture(t)
+ put('found',{senderName:'Casey',text:'Release window approved'})
+ put('different-author',{actorId:'bob',senderName:'Bob',text:'Release window tentative'})
+ put('different-subject',{senderName:'Casey',text:'Other work'})
+ put('foreign',{groupId:'foreign',senderName:'Casey',text:'Release window private'})
+ assert.deepEqual(query({author:'casey',keyword:'release window'}).sources.map(s=>s.sourceId),['found'])
+ assert.deepEqual(query({author:'alice',keyword:'approved'}).sources.map(s=>s.sourceId),['found'])
+ assert.deepEqual(query({author:'Bob',keyword:'approved'}).sources,[])
+})

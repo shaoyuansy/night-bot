@@ -56,21 +56,24 @@ for(const mode of ['review','blocked','direct'])test({
     assert.ok(texts.includes(rework),'the same execution is redirected to format B with prior valid work and acceptance')
     assert.doesNotMatch(rework,/改端口|修端口/)
    }
-   return call('task_result',{decision:{action:'complete',summary:rounds===1?incomplete:noNewPath?finalText:'两种格式都通过验收。',evidence:rounds===1?['格式 A 测试回执 A-01']:noNewPath?['样本 B-02 未取得，未验证']:['格式 B 样本 B-02 读回一致，测试回执 B-02 已记录'],limitations:[]}})
+   const unmet=rounds===1||noNewPath
+   return call('task_result',{decision:{action:unmet?'blocked':'complete',summary:rounds===1?incomplete:noNewPath?finalText:'两种格式都通过验收。',evidence:rounds===1?['格式 A 测试回执 A-01']:noNewPath?['样本 B-02 未取得，未验证']:['格式 B 样本 B-02 读回一致，测试回执 B-02 已记录'],limitations:[],
+    ...(unmet?{nextStep:{action:'使用样本 B-02 验收格式 B',owner:'验收执行人',deadline:'2026-12-07T09:00:00+08:00'}}:{})}})
   }
   const events=requestEnvelope(body,'Router 请求：')?.events
   if(!events||['resident_router_settle','resident_task_outcome_review'].includes(last))return {text:'Done'}
-  const result=events.find(row=>row.kind==='task.completed')
+  const result=events.find(row=>['task.completed','task.blocked'].includes(row.kind))
   if(result){
    // 重开已使本轮完成证据失效；依据动作回执结清旧事件。
    if(last==='resident_task_action')return settle(events)
-   if(requiresReview&&!result.outcomeAssessment)return call('resident_task_outcome_review',{eventId:result.id})
-   if(!requiresReview){
+   const unmet=rounds===1||noNewPath
+   assert.equal(result.taskEvent.result.workConclusion,unmet?'not-achieved':'achieved')
+   if(requiresReview&&unmet&&!result.outcomeAssessment)return call('resident_task_outcome_review',{eventId:result.id})
+   if(!requiresReview&&unmet){
     assert.equal(result.schedule,undefined)
-    assert.match(texts,/Work 的 complete 只表示这一轮执行结束/)
-    assert.match(texts,/有授权范围内可执行的下一步.*交回原 Work/)
-    assert.match(texts,/没达到哪条要求、依据在哪、保留哪些已通过结果、下一步怎么修、用什么结果验收/)
-    assert.match(texts,/停止无关支线.*不替偏离方向遇到的问题解卡/)
+    assert.match(texts,/不要发交付回复/)
+    assert.match(texts,/打回原 Work.*推进原目标/)
+    assert.equal(result.taskEvent.result.nextStep.action,'使用样本 B-02 验收格式 B')
    }
    if(rounds===1){
     if(requiresReview)assert.ok(result.outcomeAssessment.review.gaps.some(gap=>gap.nextStep))
@@ -80,7 +83,7 @@ for(const mode of ['review','blocked','direct'])test({
    assert.ok(texts.includes(JSON.stringify({text:rework})), 'the second Router review sees the exact previous rework, not just chat history')
    assert.ok(texts.includes('"beforeRework":'))
    assert.ok(texts.includes(incomplete),'previous outcome must survive independently of model history')
-   assert.match(texts,/没有实质变化，就换一条没试过且可执行的路径/)
+   assert.match(texts,noNewPath?/未达标的 Work 结果/:/不重新验收、不派审核/)
    if(last==='resident_router_reply'){sentFinal=true;return settle(events)}
    return call('resident_router_reply',{operationId:'reply-'+result.id,sourceId:source.sourceId,messageVersion:source.messageVersion,outcomeEventId:result.taskEventId,text:finalText})
   }
@@ -97,7 +100,7 @@ for(const mode of ['review','blocked','direct'])test({
  await eventually(()=>sentFinal,'Router resumes original Work and sends only final result')
  await h.service.whenIdle()
  assert.equal(rounds,2)
- assert.equal(reviewed.size,requiresReview?2:0)
+ assert.equal(reviewed.size,requiresReview?(noNewPath?2:1):0)
  const finished=await h.query('task.get',{taskId:'two-formats'})
  assert.equal(finished.status,'completed')
  assert.equal(finished.runSequence,2)
@@ -117,7 +120,8 @@ test('silent ordinary Work continues the original goal without sending a reply',
    rounds++
    if(rounds===1)return {error:'400 litellm.ContentPolicyViolationError: synthetic first attempt'}
    if(rounds===3)assert.match(texts,/验收格式 B/)
-   return call('task_result',{decision:{action:'complete',summary:rounds===2?'格式 A 已通过。':'两种格式均已通过。',evidence:[],limitations:[]}})
+   return call('task_result',{decision:{action:rounds===2?'blocked':'complete',summary:rounds===2?'格式 A 已通过。':'两种格式均已通过。',evidence:[],limitations:[],
+    ...(rounds===2?{nextStep:{action:'验收格式 B',owner:'验收执行人',deadline:'2026-12-07T09:00:00+08:00'}}:{})}})
   }
   const events=requestEnvelope(body,'Router 请求：')?.events
   if(!events||last==='resident_router_settle')return {text:'Done'}
@@ -126,13 +130,13 @@ test('silent ordinary Work continues the original goal without sending a reply',
    return call('resident_task_plan',{operationId:'plan-silent',sourceId:original.sourceId,messageVersion:original.messageVersion,tasks:[{taskId,title:'验收两种格式',objective:'验收两种格式',requirements:['格式 A','格式 B'],handoff:'验收两种格式，不向渠道发消息。'}],dependencies:[]})
   }
   if(last==='resident_task_action')return settle(events)
-  const event=events.find(row=>row.kind==='task.completed')
+  const event=events.find(row=>['task.completed','task.blocked'].includes(row.kind))
   if(!event)return settle(events)
   if(rounds===2){
    firstResult=event
    assert.equal(event.suppressChannelOutcome,true)
-   assert.match(texts,/Work 的 complete 只表示这一轮执行结束/)
-   assert.match(texts,/照常对照原目标判断是否在授权范围内续办/)
+   assert.match(texts,/未达标的 Work 结果.*打回原 Work/)
+   assert.equal(event.taskEvent.result.nextStep.action,'验收格式 B')
    assert.doesNotMatch(texts,/"taskOutcomeReplies":/)
    const task=await h.query('task.get',{taskId})
    return call('resident_task_action',{operationId:'continue-silently',taskId,kind:'reopen',sameGoal:true,continuationOutcomeId:event.id,continuation:'验收格式 B，仍不向渠道发消息。',expectedRequirementRevision:task.requirementRevision,expectedControlRevision:task.controlRevision})

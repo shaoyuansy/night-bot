@@ -116,11 +116,19 @@ export function previousReworkResult(task,current,previous){
   evidence:evidence.slice(0,2),limitations:limitations.slice(0,2).map(x=>clip(x,220))}
 }
 
+// Only an explicit successful Work result, not an old completion, a normal
+// model stop, or the end of a blocked round, is ready for direct delivery.
+export const isAchievedWorkOutcome=event=>event?.kind==='task.completed'
+ &&event.result?.workConclusion==='achieved'&&event.result?.action==='complete'
+
 export function completionResultView(result){
  const value=result??{},evidence=bounded(value.evidence),limitations=bounded(value.limitations)
  const refs=evidence.items.map(item=>typeof item==='string'?clip(item,300):Object.fromEntries(['ref','path','id','summary'].filter(k=>typeof item?.[k]==='string').map(k=>[k,clip(item[k],300)])))
- return {...typeof value.action==='string'?{action:value.action}:{},summary:clip(value.summary),evidence:refs,limitations:limitations.items.map(x=>clip(x,512)),
-  detailAvailable:true,omittedFields:Object.keys(value).filter(key=>!['action','summary','evidence','limitations','artifactFiles','artifacts','deliveryFiles'].includes(key)),truncated:evidence.truncated||limitations.truncated||JSON.stringify(value.evidence??[]).length>JSON.stringify(refs).length||JSON.stringify(value.limitations??[]).length>JSON.stringify(limitations.items.map(x=>clip(x,512))).length||typeof value.summary==='string'&&value.summary.length>2048,
+ return {...typeof value.action==='string'?{action:value.action}:{},
+  ...value.workConclusion==='achieved'||value.workConclusion==='not-achieved'?{workConclusion:value.workConclusion}:{},
+  ...value.nextStep?{nextStep:{action:clip(value.nextStep.action,1600),owner:clip(value.nextStep.owner,240),deadline:clip(value.nextStep.deadline,40),deadlineEstimated:value.nextStep.deadlineEstimated===true}}:{},
+  summary:clip(value.summary),evidence:refs,limitations:limitations.items.map(x=>clip(x,512)),
+  detailAvailable:true,omittedFields:Object.keys(value).filter(key=>!['action','summary','evidence','limitations','artifactFiles','artifacts','deliveryFiles','workConclusion','nextStep'].includes(key)),truncated:evidence.truncated||limitations.truncated||JSON.stringify(value.evidence??[]).length>JSON.stringify(refs).length||JSON.stringify(value.limitations??[]).length>JSON.stringify(limitations.items.map(x=>clip(x,512))).length||typeof value.summary==='string'&&value.summary.length>2048,
   artifactCount:Array.isArray(value.artifactFiles)?value.artifactFiles.length:0}
 }
 // Read projections only: current Host commands still recheck source, generation,

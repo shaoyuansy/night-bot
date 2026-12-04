@@ -1755,3 +1755,71 @@ for(const fault of [null,'missing-row','missing-receipt','changed-packet','unkno
   assert.equal(h.requests.length,requests,'restart must not replay any consumed event')
   assert.deepEqual(await h.query('router.get',{conversationId}),final)
 })
+
+test('Work reads scoped messages and an explicit achieved result returns to the original message without a review',{timeout:nativeTestTimeout(90000)},async t=>{
+ let work=0,reply=0
+ const h=await residentRouterHost(t,body=>{
+  const tools=requestTools(body),last=body.messages.at(-1)
+  if(tools.includes('task_result')){
+   const observed=last?.role==='tool'?JSON.parse(last.content):null
+   switch(work++){
+   case 0:
+    assert.ok(tools.includes('resident_source_query'))
+    return {tool:'resident_source_query',args:{keyword:'Official calibration is'}}
+   case 1:
+    assert.deepEqual(observed.sources.map(s=>s.messageId),['calibration-record'])
+    return {tool:'resident_source_get',args:{sourceId:observed.sources[0].sourceId}}
+   default:
+    assert.equal(observed.text,'Official calibration is 42.')
+    return {tool:'task_result',args:{decision:{action:'complete',summary:'Calibration is 42.',evidence:[observed.sourceId],limitations:[]}}}
+   }
+  }
+  const batch=router(body)
+  if(!batch)return {text:'No other work'}
+  const item=batch.events.find(e=>e.source?.messageId==='check-calibration')
+  const source=batch.events.find(e=>e.source)
+  if(item&&last?.role!=='tool')return {tool:'resident_task_plan',args:{operationId:'plan-check-calibration',sourceId:item.source.sourceId,messageVersion:item.source.version??item.source.messageVersion,tasks:[{taskId:'work-check-calibration',title:'Calibration lookup',objective:'Find the calibration',requirements:['Read the actual original record'],handoff:'Find the calibration number from the original message history.'}],dependencies:[]}}
+  if(source&&!item&&last?.role!=='tool')return {tool:'resident_router_settle',args:{operationId:'keep:'+source.id,eventIds:[source.id],noTaskDispositions:[{eventId:source.id,outcome:'context-only',sourceQuote:source.source.text,reason:'Record only'}]}}
+  const outcome=batch.events.find(e=>e.taskEvent?.kind==='task.completed')
+  if(outcome&&!reply++){
+   assert.match(requestText(body).join('\n'),/采用 Work 的已核验结论，不重新验收/)
+   assert.equal(outcome.taskEvent.result.workConclusion,'achieved')
+   const evidence=batch.events.find(e=>e.taskEvent?.id===outcome.taskEvent.id)
+   const publicBinding=(requestText(body).map(s=>{try{return JSON.parse(s.split('\n').find(x=>x.startsWith('{')&&x.includes('taskOutcomeReplies'))??'{}').taskOutcomeReplies}catch{return null}}).find(Boolean)??[]).find(x=>x.outcomeEventId===evidence.taskEvent.id)
+   assert.ok(publicBinding)
+   return {tool:'resident_router_reply',args:{operationId:'deliver-calibration',sourceId:publicBinding.sourceId,messageVersion:publicBinding.messageVersion,outcomeEventId:publicBinding.outcomeEventId,text:'已查到，校准值为 42。'}}
+  }
+  return settle(body,batch)
+ },{config:{globalRouter:true},strictModelDecisions:true,transportCapabilities:{quotedReplies:['chat-room']}})
+ await h.receive(channelMessage('calibration-record',{senderId:'casey',text:'Official calibration is 42.'}));await h.service.whenIdle()
+ await h.receive(channelMessage('other-calibration',{conversationId:'other-room',senderId:'casey',text:'Official calibration is 123.'}));await h.service.whenIdle()
+ await h.receive(channelMessage('check-calibration',{text:'Find the calibration number and reply.'}));await h.service.whenIdle()
+ const task=await h.query('task.get',{taskId:'work-check-calibration'})
+ assert.equal(task?.completion?.result?.workConclusion,'achieved',JSON.stringify({work,reply,task,results:h.results.map(x=>[x.name,x.result?.code,x.result?.value?.status,x.result?.value?.code])}))
+ assert.equal(work,3)
+ assert.equal(h.sent.length,1)
+ assert.match(JSON.stringify(h.sent[0]),/check-calibration/)
+ assert.match(JSON.stringify(h.sent[0]),/42/)
+ assert.ok(!h.results.some(r=>r.name==='resident_task_outcome_review'))
+})
+
+test('unmet Work result reaches Router with an actionable follow-up, never a delivery',{timeout:nativeTestTimeout(90000)},async t=>{
+ const nextStep={action:'Validate the remaining record in the original task',owner:'Work',deadline:'2026-12-05T10:00:00+08:00',deadlineEstimated:true}
+ let seen=false,work=0
+ const h=await residentRouterHost(t,body=>{
+  const tools=requestTools(body),last=body.messages.at(-1)
+  if(tools.includes('task_result')){work++;return {tool:'task_result',args:{decision:{action:'blocked',summary:'One record still needs verification.',evidence:['Verified record A'],limitations:['Record B was unavailable'],nextStep}}}}
+  const batch=router(body)
+  if(!batch)return {text:'No other work'}
+  const source=batch.events.find(event=>event.source?.messageId==='partial-target')?.source
+  if(source&&last?.role!=='tool')return {tool:'resident_task_plan',args:{operationId:'plan-partial-target',sourceId:source.sourceId,messageVersion:source.version??source.messageVersion,
+   tasks:[{taskId:'partial-work',title:'Verify both records',objective:'Verify both records',requirements:['Verify A and B'],handoff:'Verify A and B and report missing evidence.'}],dependencies:[]}}
+  const event=batch.events.find(e=>e.taskEvent?.result?.workConclusion==='not-achieved')
+  if(event&&!seen){seen=true;assert.deepEqual(event.taskEvent.result.nextStep,nextStep);assert.match(requestText(body).join('\n'),/不要发交付回复/)}
+  return settle(body,batch)
+ },{config:{globalRouter:true},strictModelDecisions:true})
+ await h.receive(channelMessage('partial-target',{text:'Verify both records.'}));await h.service.whenIdle()
+ const current=await h.query('task.get',{taskId:'partial-work'})
+ assert.equal(current?.completion?.result?.workConclusion,'not-achieved');assert.deepEqual(current?.completion?.result?.nextStep,nextStep)
+ assert.ok(seen);assert.equal(work,1);assert.deepEqual(h.sent,[])
+})

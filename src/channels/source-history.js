@@ -3,6 +3,10 @@ import {conversationSource} from './message-safety.js'
 export const sourceHistorySchema=`CREATE INDEX IF NOT EXISTS dynamic_source_history_conversation ON dynamic_sources(json_extract(body,'$.groupId'));
 CREATE INDEX IF NOT EXISTS dynamic_source_history_version ON dynamic_sources(json_extract(body,'$.groupId'),json_extract(body,'$.messageId'),json_extract(body,'$.version'));`
 
+const string={type:'string'}
+export const sourceHistoryParameters={type:'object',additionalProperties:false,properties:{keyword:{type:'string',maxLength:200},author:{type:'string',maxLength:200},before:string,after:string,cursor:{type:'integer',minimum:1},anchorSourceId:string,limit:{type:'integer',minimum:1,maximum:20}}}
+export const currentSourceParameters={type:'object',additionalProperties:false,required:['sourceId'],properties:{sourceId:string}}
+
 const fail=()=>{throw Object.assign(new Error('ROUTER_SOURCE_HISTORY_INVALID'),{code:'ROUTER_SOURCE_HISTORY_INVALID'})}
 const clip=(value,limit)=>typeof value==='string'?value.slice(0,limit):undefined
 
@@ -15,9 +19,10 @@ export function sourceHasNewerVersion(db,{groupId,messageId,messageVersion}){
 }
 
 /** Read-only keyset page over the existing source ledger. No new history store. */
-export function querySourceHistory(db,{conversationId,keyword,before,after,cursor,anchorSourceId,limit=10}) {
+export function querySourceHistory(db,{conversationId,keyword,author,before,after,cursor,anchorSourceId,limit=10}) {
   if(typeof conversationId!=='string'||!conversationId||!Number.isSafeInteger(limit)||limit<1||limit>20)fail()
   if(keyword!==undefined&&(typeof keyword!=='string'||keyword.length>200))fail()
+  if(author!==undefined&&(typeof author!=='string'||!author.trim()||author.length>200))fail()
   if(cursor!==undefined&&(!Number.isSafeInteger(cursor)||cursor<1))fail()
   const clauses=["json_extract(s.body,'$.groupId')=?", "coalesce(json_extract(s.body,'$.channel'),'')!='internal'",
     "NOT EXISTS (SELECT 1 FROM dynamic_sources newer WHERE json_extract(newer.body,'$.groupId')=json_extract(s.body,'$.groupId') AND json_extract(newer.body,'$.messageId')=json_extract(s.body,'$.messageId') AND json_extract(newer.body,'$.version')>json_extract(s.body,'$.version'))"], args=[conversationId]
@@ -34,6 +39,7 @@ export function querySourceHistory(db,{conversationId,keyword,before,after,curso
     clauses.push(`julianday(json_extract(s.body,'$.timestamp'))${op}julianday(?)`);args.push(new Date(value).toISOString())
   }
   if(before!==undefined&&after!==undefined&&Date.parse(after)>Date.parse(before))fail()
+  if(author){clauses.push("(json_extract(s.body,'$.actorId')=? OR lower(coalesce(json_extract(s.body,'$.senderName'),''))=lower(?))");args.push(author.trim(),author.trim())}
   if(keyword){clauses.push("instr(lower(coalesce(json_extract(s.body,'$.text'),'')),lower(?))>0");args.push(keyword)}
   const rows=db.prepare(`SELECT s.rowid,s.body FROM dynamic_sources s INDEXED BY dynamic_source_history_conversation WHERE ${clauses.join(' AND ')} ORDER BY s.rowid DESC LIMIT ?`).all(...args,limit+1)
   const selected=rows.slice(0,limit)
