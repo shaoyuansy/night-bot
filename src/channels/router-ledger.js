@@ -1087,19 +1087,44 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
   const historicalReviewId=digest=>`router-historical-review:${digest}`
   const historicalVersion=(task,follow)=>[task.completion?.commandId,task.requirementRevision,task.controlRevision,task.contextRevision??0,
     task.runSequence,task.leaseEpoch,task.control,waitReviewVersion(follow)]
-  const historicalReviewDigest=(items,selected)=>digest(selected===undefined?items:{selected:true,items})
-  function historicalReviewPlan(selected){
+  const reviewRequestKey=source=>`router-historical-review-source:${hash([source.groupId,source.sourceId,source.version])}`
+  function channelReviewSource(args,{pending=false}={}){
+    conversationOf(args)
+    const source=sourceOf(args)
+    if(!activeChannelSource(source,args.conversationId))fail('ROUTER_HISTORICAL_REVIEW_SOURCE_REQUIRED')
+    if(pending){
+      const event=sourceMessageEvent(source)
+      if(event?.kind!=='source.message'||event.state!=='pending'||event.sharedHold||event.deliveryHold)
+        fail('ROUTER_HISTORICAL_REVIEW_SOURCE_REQUIRED')
+    }
+    return source
+  }
+  const inChannelReviewScope=(task,source)=>task&&selfScope(task)===source.groupId&&!task.archivedAt
+  const historicalReviewDigest=(items,selected,source)=>source
+    ?digest({source:reviewRequestKey(source),selected:selected?[...selected].sort():null,items})
+    :digest(selected===undefined?items:{selected:true,items})
+  function historicalReviewPlan(selected,source){
     if(selected!==undefined&&(!Array.isArray(selected)||!selected.length||selected.length>100
       ||selected.some(id=>typeof id!=='string'||!id||id.length>256)||new Set(selected).size!==selected.length))
       fail('ROUTER_HISTORICAL_REVIEW_ARGUMENT_INVALID')
     const now=new Date().toISOString()
-    const ids=selected?[...selected].sort().map(id=>({id})):db.prepare(`SELECT json_extract(body,'$.taskId') AS id FROM dynamic_task_events WHERE json_extract(body,'$.kind')='task.completed'
+    const inConversation=source&&db.prepare(`SELECT t.id FROM dynamic_tasks t
+      LEFT JOIN dynamic_router_work_routes r ON r.id=t.id
+      WHERE coalesce(json_extract(r.body,'$.conversationId'),json_extract(t.body,'$.conversationId'),json_extract(t.body,'$.groupId'))=?
+        AND json_extract(t.body,'$.status')='completed' AND json_extract(t.body,'$.archivedAt') IS NULL ORDER BY t.id`).all(source.groupId)
+    const ids=selected?[...selected].sort().map(id=>({id})):inConversation??db.prepare(`SELECT json_extract(body,'$.taskId') AS id FROM dynamic_task_events WHERE json_extract(body,'$.kind')='task.completed'
       UNION SELECT json_extract(body,'$.taskId') FROM dynamic_archived_task_events WHERE json_extract(body,'$.kind')='task.completed'
       UNION SELECT id FROM dynamic_tasks WHERE json_extract(body,'$.status')='completed' OR json_type(body,'$.completion')='object'
       UNION SELECT id FROM dynamic_archived_tasks WHERE json_extract(body,'$.status')='completed' OR json_type(body,'$.completion')='object'
       UNION SELECT coalesce(json_extract(body,'$.result.task.taskId'),json_extract(body,'$.archivedTaskId')) FROM dynamic_receipts
         WHERE id>='historical-close:' AND id<'historical-close;' ORDER BY 1`).all()
-    return ids.filter(({id})=>typeof id==='string'&&id.length).map(({id:taskId})=>{
+    const found=ids.filter(({id})=>typeof id==='string'&&id.length).filter(({id})=>{
+      if(!source)return true
+      if(inChannelReviewScope(read('tasks',id,true),source))return true
+      if(selected)fail('ROUTER_HISTORICAL_REVIEW_TASK_FORBIDDEN')
+      return false
+    })
+    return found.map(({id:taskId})=>{
       const task=read('tasks',taskId,true)
       if(!task)return {taskId,state:'unavailable'}
       if(task.status==='closed')return {taskId,state:'already-closed'}
@@ -1114,6 +1139,22 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       return {taskId,state:'pending',scope,version:historicalVersion(task,follow)}
     })
   }
+  function channelReviewConflicts(items){
+    const candidates=new Map(items.filter(x=>x.state==='pending').map(x=>[x.taskId,x]))
+    if(!candidates.size)return items
+    const rows=db.prepare(`SELECT body FROM dynamic_router_inbox WHERE json_extract(body,'$.kind')='router.self-check'
+      AND json_type(body,'$.selfCheck.historicalReview.items')='array'`)
+    for(const {body} of rows.iterate()){
+      const root=JSON.parse(body)
+      for(const item of root.selfCheck.historicalReview.items){
+        if(item.state!=='pending'||!candidates.has(item.taskId))continue
+        const candidate=candidates.get(item.taskId)
+        const state=root.sharedHold||root.deliveryHold?'held':'already-in-review'
+        if(candidate.state!=='held')candidate.state=state
+      }
+    }
+    return items
+  }
   function historicalReviewCounts(items){
     const counts={}
     for(const item of items)counts[item.state]=(counts[item.state]??0)+1
@@ -1126,6 +1167,12 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
     if(root?.kind==='router.self-check'&&root.selfCheck.historicalReview?.digest===marker.digest)return root
   }
   function historicalDispositionCurrent(root,item,task){
+    const authority=root.selfCheck?.historicalReview?.channelReview
+    if(authority){
+      const original=read('sources',authority.sourceId,true)
+      if(original?.version!==authority.version||original.actorId!==authority.actorId
+        ||!activeChannelSource(original,root.conversationId)||!inChannelReviewScope(task,original))return false
+    }
     if(!task||selfScope(task)!==root.conversationId||task.status!=='completed'||task.control!=='active'
       ||!selfCheckReviewCandidate(task)||!task.drained||task.recovering)return false
     const follow=externalProgress.followUp(task,root.conversationId)
@@ -1174,7 +1221,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       if(saved)tasks.push(saved)
       if(!tasks.length)fail('ROUTER_HISTORICAL_REVIEW_TASK_INVALID')
     }
-    return {digest:run.digest,startedAt:run.startedAt,total:run.total,counts,state:counts.pending?'pending':counts.blocked||counts.unavailable||counts.held?'needs-attention':'processed',...taskId!==undefined?{task:tasks[0]}:{}}
+    return {digest:run.digest,startedAt:run.startedAt,total:run.total,counts,state:counts.pending?'pending':counts.blocked||counts.unavailable||counts.held||counts['already-in-review']?'needs-attention':'processed',...taskId!==undefined?{task:tasks[0]}:{}}
   }
   function selfCheckClock() {
     const clock=read('router_upgrade_audit',ROUTER_SELF_CHECK_CLOCK,true)
@@ -1183,21 +1230,33 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
     return {...clock,nextAt:(clock.lastOccurrenceAt??clock.nextAt-2*60*60*1000)+ROUTER_SELF_CHECK_INTERVAL}
   }
   function command(kind, a, commandId) {
-    if(kind.startsWith('router.external-progress.'))return externalProgress.command(kind,a,commandId)
-    if(kind==='router.historical-review.start'){
+    if(kind.startsWith('router.external-progress.')){
+      if(kind==='router.external-progress.follow-up'&&a.selfCheckEventId){
+        const event=read('router_inbox',a.selfCheckEventId,true)
+        if(historicalRoot(event)?.selfCheck?.historicalReview?.channelReview)
+          historicalReviewItem(event,read('tasks',required(a.taskId),true))
+      }
+      return externalProgress.command(kind,a,commandId)
+    }
+    if(kind==='router.historical-review.start'||kind==='router.historical-review.channel-start'){
+      const source=kind==='router.historical-review.channel-start'?channelReviewSource(a,{pending:true}):undefined
+      const requestId=source&&reviewRequestKey(source)
+      const request=requestId&&read('router_upgrade_audit',requestId,true)
+      if(request&&request.digest!==a.digest)fail('ROUTER_HISTORICAL_REVIEW_SOURCE_ALREADY_STARTED')
       if(typeof a.digest!=='string'||!(/^[a-f0-9]{64}$/).test(a.digest))fail('ROUTER_HISTORICAL_REVIEW_DIGEST_INVALID')
       const id=historicalReviewId(a.digest),prior=read('router_upgrade_audit',id,true)
       if(prior){
         if((prior.selectionDigest??null)!==(a.taskIds===undefined?null:digest([...a.taskIds].sort())))fail('ROUTER_HISTORICAL_REVIEW_STALE')
         return changed({...historicalReviewStatus(prior),scopes:[]})
       }
-      const items=historicalReviewPlan(a.taskIds)
-      if(historicalReviewDigest(items,a.taskIds)!==a.digest)fail('ROUTER_HISTORICAL_REVIEW_STALE')
-      if(a.taskIds===undefined){
+      const items=source?channelReviewConflicts(historicalReviewPlan(a.taskIds,source)):historicalReviewPlan(a.taskIds)
+      if(historicalReviewDigest(items,a.taskIds,source)!==a.digest)fail('ROUTER_HISTORICAL_REVIEW_STALE')
+      // Channel starts already excluded every task assigned to another review.
+      if(!source&&a.taskIds===undefined){
         for(const {body} of db.prepare("SELECT body FROM dynamic_router_upgrade_audit WHERE id>='router-historical-review:' AND id<'router-historical-review;'").all()){
           if(historicalReviewStatus(JSON.parse(body)).state==='pending')fail('ROUTER_HISTORICAL_REVIEW_ALREADY_ACTIVE')
         }
-      }else{
+      }else if(!source){
         const selected=new Set(items.filter(item=>item.state==='pending').map(item=>item.taskId))
         const active=db.prepare(`SELECT root.body FROM dynamic_router_inbox root
           WHERE json_extract(root.body,'$.kind')='router.self-check'
@@ -1221,11 +1280,16 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       for(const [scope,group] of scoped)for(let offset=0;offset<group.length;offset+=batchSize){
         const page=group.slice(offset,offset+batchSize)
         const row=enqueue(scope,`${id}:${offset}`,{kind:'router.self-check',suppressChannelOutcome:true,selfCheck:{
-          occurrenceAt:startedAt,taskIds:page.map(item=>item.taskId),historicalReview:{digest:a.digest,items:page}}})
+          occurrenceAt:startedAt,taskIds:page.map(item=>item.taskId),historicalReview:{digest:a.digest,items:page,
+            ...source?{channelReview:{sourceId:source.sourceId,version:source.version,actorId:source.actorId}}:{}}}})
         eventIds.push(row.id)
       }
       const run={id,digest:a.digest,startedAt,total:items.length,retained,eventIds,counts:historicalReviewCounts(retained),
         ...a.taskIds===undefined?{}:{selectionDigest:digest([...a.taskIds].sort())}}
+      if(source){
+        run.channelReview={conversationId:source.groupId,actorId:source.actorId,sourceId:source.sourceId,version:source.version}
+        write('router_upgrade_audit',{id:requestId,digest:a.digest})
+      }
       write('router_upgrade_audit',run)
       return changed({...historicalReviewStatus(run),scopes:[...scoped.keys()]})
     }
@@ -1513,8 +1577,15 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
           const roundId=event.selfCheck.round??event.id
           const reviewOccurrenceAt=event.selfCheck.occurrenceAt??read('router_inbox',roundId,true)?.selfCheck?.occurrenceAt
           const reviewEvidence=a.taskIds.map(id=>reviewSnapshot(read('tasks',id,true),a.conversationId))
+          if(a.methodHints!==undefined){
+            if(!Array.isArray(a.methodHints)||a.methodHints.length<1||a.methodHints.length>5
+              ||a.methodHints.some(h=>!h||!['memory','skill'].includes(h.kind)||typeof h.key!=='string'||!h.key.trim()||h.key.length>140
+                ||typeof h.usage!=='string'||!h.usage.trim()||h.usage.length>250||Object.keys(h).some(k=>!['kind','key','usage'].includes(k))))
+              fail('ROUTER_REVIEW_METHOD_HINT_INVALID')
+            assertNoConversationReplySecrets(JSON.stringify(a.methodHints))
+          }
           return changed({lookup:{id,conversationId:a.conversationId,taskIds:a.taskIds,selfCheckEventId:event.id,state:'pending',
-            reviewOccurrenceAt,reviewEvidence,
+            reviewOccurrenceAt,reviewEvidence,...a.methodHints?{methodHints:a.methodHints}:{},
             ...a.mode?{mode:a.mode}:{},...cursor?{cursor}:{},
             createdAt:new Date().toISOString(),deadlineAt:new Date(Date.now()+ROUTER_SELF_CHECK_TIMEOUT_MS).toISOString()}})
         })
@@ -2558,6 +2629,20 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
     if(q.kind==='triage.pending')return rows('triage').filter(row=>row.state==='pending'&&(!q.conversationId||row.conversationId===q.conversationId)).map(row=>read('sources',row.sourceId)).filter(row=>!row.routed&&!row.authorizationRevoked&&!row.triageHold&&!row.archiveRestoreHold&&latest(row)).slice(0,bounded(q.limit))
     if(q.kind==='router.upgrade-held')return {sources:rows('sources').filter(row=>row.triageHold&&(!q.conversationId||row.groupId===q.conversationId)),audit:rows('router_upgrade_audit').filter(row=>!q.conversationId||row.conversationId===q.conversationId)}
     if(q.kind==='router.source-status')return {triage:read('triage',`triage:${q.sourceId}`,true),event:rows('router_inbox').find(row=>row.sourceId===q.sourceId)??null}
+    if(q.kind==='router.historical-review.channel-check'){
+      const source=channelReviewSource(q,{pending:true})
+      const prior=read('router_upgrade_audit',reviewRequestKey(source),true)
+      if(prior)return historicalReviewStatus(read('router_upgrade_audit',historicalReviewId(prior.digest)))
+      const items=channelReviewConflicts(historicalReviewPlan(q.taskIds,source))
+      return {digest:historicalReviewDigest(items,q.taskIds,source),total:items.length,counts:historicalReviewCounts(items)}
+    }
+    if(q.kind==='router.historical-review.channel-status'){
+      const source=channelReviewSource(q,{pending:true})
+      const run=read('router_upgrade_audit',historicalReviewId(required(q.digest)),true)
+      if(!run?.channelReview||run.channelReview.conversationId!==source.groupId||run.channelReview.actorId!==source.actorId)
+        fail('ROUTER_HISTORICAL_REVIEW_NOT_FOUND')
+      return historicalReviewStatus(run)
+    }
     if(q.kind==='router.historical-review.check'){
       const items=historicalReviewPlan(q.taskIds)
       return {digest:historicalReviewDigest(items,q.taskIds),total:items.length,counts:historicalReviewCounts(items)}

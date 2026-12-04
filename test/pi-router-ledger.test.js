@@ -1953,3 +1953,77 @@ test('legacy consumed reassessment is available to historical review without rep
  assert.equal((await f.query('task.get',{taskId:'a'})).status,'completed','the original task is separate')
  assert.equal((await f.query('notification.list')).length,0)
 })
+
+test('channel review freezes every authorized completed task across batches and restart',async t=>{
+ const f=await fixture(t,{channel:'im'}), ids=Array.from({length:17},(_,i)=>'request-task-'+String(i).padStart(2,'0'))
+ await f.plan({tasks:ids.map(taskId=>({taskId,request:'Check '+taskId,ownerActorId:'alice',groupId:f.conversationId})),dependencies:[]})
+ for(const id of ids)await f.complete(id)
+ const record=async(sourceId,actorId,version=1,messageId=sourceId)=>f.command('source.record-direct',{routeDirect:true,
+  source:{sourceId,groupId:f.conversationId,messageId,actorId,version,text:'Please settle the previously completed work',channel:'im'},
+  conversation:{conversationId:f.conversationId}})
+ await record('review-request','alice')
+ await record('other-review','bob')
+ const auth={conversationId:f.conversationId,generation:f.generation,sourceId:'review-request',messageVersion:1}
+ const preview=await f.query('router.historical-review.channel-check',auth)
+ assert.equal(preview.total,17)
+ const teammate=await f.query('router.historical-review.channel-check',{...auth,sourceId:'other-review'})
+ assert.equal(teammate.total,17,'no second task-owner gate on existing conversation operations')
+ const foreignScope={conversationId:'different-room',generation:1,sourceId:'different-request',messageVersion:1}
+ await f.command('source.record-direct',{routeDirect:true,source:{sourceId:foreignScope.sourceId,groupId:foreignScope.conversationId,
+  messageId:'review-in-another-room',actorId:'alice',version:1,text:'Check existing work',channel:'im'},conversation:{conversationId:foreignScope.conversationId}})
+ await f.command('router.ensure',{conversationId:foreignScope.conversationId,sessionId:'different-router'})
+ await assert.rejects(f.query('router.historical-review.channel-check',{...foreignScope,taskIds:[ids[0]]}),
+  {code:'ROUTER_HISTORICAL_REVIEW_TASK_FORBIDDEN'})
+ const args={...auth,digest:preview.digest}
+ await f.command('router.historical-review.channel-start',args)
+ const duplicate=await f.command('router.historical-review.channel-start',args)
+ assert.deepEqual(duplicate.result.scopes,[])
+ assert.equal((await f.query('task.get',{taskId:ids[0]})).status,'completed')
+ const roots=(await f.query('router.inbox',{conversationId:f.conversationId})).filter(e=>e.selfCheck?.historicalReview?.digest===preview.digest)
+ assert.deepEqual(roots.map(r=>r.selfCheck.taskIds.length).sort((a,b)=>a-b),[2,15])
+ assert.equal(new Set(roots.flatMap(r=>r.selfCheck.taskIds)).size,17)
+ assert.ok(roots.every(r=>r.suppressChannelOutcome))
+ const first=roots[0],firstId=first.selfCheck.taskIds[0]
+ async function readPage(root){await f.command('router.self-check.page',{...auth,eventId:root.id,offset:0})}
+ await readPage(first)
+ const item=await f.query('task.get',{taskId:firstId})
+ await f.command('router.task-close',{...auth,eventId:first.id,taskId:firstId,operationId:'close-first',
+  taskVersion:[item.requirementRevision,item.controlRevision,item.contextRevision??0],reason:'Checked the final evidence; no remaining work.'})
+ await f.reopen()
+ assert.deepEqual((await f.query('router.historical-review.channel-status',args)).counts,{closed:1,pending:16})
+ await assert.rejects(f.query('router.historical-review.channel-status',{...args,sourceId:'other-review'}),
+  {code:'ROUTER_HISTORICAL_REVIEW_NOT_FOUND'})
+ const late=roots[1],lateId=late.selfCheck.taskIds[0]
+ await readPage(late)
+ await record('review-replaced','alice',2,'review-request')
+ const still=await f.query('task.get',{taskId:lateId})
+ await assert.rejects(f.command('router.task-close',{...auth,eventId:late.id,taskId:lateId,operationId:'never-close-after-edit',
+  taskVersion:[still.requirementRevision,still.controlRevision,still.contextRevision??0],reason:'This old review no longer has authority.'}),
+  {code:'ROUTER_HISTORICAL_REVIEW_STALE'})
+ await assert.rejects(f.command('router.external-progress.follow-up',{...auth,selfCheckEventId:late.id,taskId:lateId,taskVersion:[still.requirementRevision,still.controlRevision,still.contextRevision??0],
+  nextStep:{action:'Do not record a plan after the original request was replaced.',owner:'Router',expectedAt:'2099-01-01T00:00:00Z',estimated:true}}),
+  {code:'ROUTER_HISTORICAL_REVIEW_STALE'})
+ assert.equal((await f.query('task.get',{taskId:lateId})).status,'completed')
+ assert.equal((await f.query('notification.list')).length,0)
+})
+
+test('a held historical item does not block admission of other authorized completed tasks',async t=>{
+ const f=await fixture(t,{channel:'im'}),scope={conversationId:f.conversationId,generation:f.generation}
+ await f.plan({dependencies:[]});await f.complete('a');await f.complete('b')
+ const old=await f.query('router.historical-review.check',{taskIds:['a']})
+ await f.command('router.historical-review.start',{digest:old.digest,taskIds:['a']})
+ const prior=(await f.query('router.inbox',scope)).find(e=>e.selfCheck?.historicalReview?.digest===old.digest)
+ const db=new DatabaseSync(f.dbPath)
+ try{db.prepare("UPDATE dynamic_router_inbox SET body=json_set(body,'$.sharedHold',json_object('code','ROUTER_ADMITTED_BATCH_REVIEW_REQUIRED')) WHERE id=?").run(prior.id)}finally{db.close()}
+ await f.command('source.record-direct',{routeDirect:true,source:{sourceId:'channel-resume',groupId:f.conversationId,messageId:'channel-resume',
+  actorId:'alice',version:1,text:'Review all completed cases',channel:'im'},conversation:{conversationId:f.conversationId}})
+ const auth={...scope,sourceId:'channel-resume',messageVersion:1}
+ const next=await f.query('router.historical-review.channel-check',auth)
+ assert.deepEqual(next.counts,{held:1,pending:1})
+ await f.command('router.historical-review.channel-start',{...auth,digest:next.digest})
+ const fresh=(await f.query('router.inbox',scope)).find(e=>e.selfCheck?.historicalReview?.digest===next.digest)
+ assert.deepEqual(fresh.selfCheck.taskIds,['b'])
+ assert.deepEqual((await f.query('router.historical-review.status',{digest:old.digest})).counts,{pending:1})
+ assert.equal((await f.query('task.get',{taskId:'a'})).status,'completed')
+ assert.equal((await f.query('notification.list')).length,0)
+})

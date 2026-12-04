@@ -250,7 +250,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
     if(failure)throw failure
   }
   const workScope=task=>task?.metadata?.routerOwned?query('router.work-scope',{taskId:task.taskId}):Promise.resolve(task?.groupId)
-  const targetCommandKinds=new Set(['source.record','source.record-direct','source.acceptHistory','task.create','task.reopen','task.revise','task.supplement','task.claim','task.dialogue.add','task.peer.send','task.peer.request','router.plan','router.task-action','router.inbox-link','router.materials.submit','router.operator.enqueue','router.operator.reply','router.follow-up.enqueue','router.schedule.bind','router.schedule.revoke','router.schedule.continue','notification.prepare','notification.start'])
+  const targetCommandKinds=new Set(['source.record','source.record-direct','source.acceptHistory','task.create','task.reopen','task.revise','task.supplement','task.claim','task.dialogue.add','task.peer.send','task.peer.request','router.plan','router.task-action','router.inbox-link','router.materials.submit','router.operator.enqueue','router.operator.reply','router.follow-up.enqueue','router.schedule.bind','router.schedule.revoke','router.schedule.continue','router.historical-review.channel-start','notification.prepare','notification.start'])
   const command = async (kind,args,id) => {
     if(!targetCommandKinds.has(kind))return commitCommand(kind,args,id)
     const groupId=args.groupId??args.conversationId??args.source?.groupId??args.conversation?.conversationId??args.payload?.conversationId??(args.binding?.taskId?(await query('task.get',{taskId:args.binding.taskId}))?.groupId:undefined)??taskCache.get(args.taskId)?.groupId??(args.taskId?(await query('task.get',{taskId:args.taskId}))?.groupId:undefined)??(args.notificationId?(notificationCache.get(args.notificationId)??await query('notification.get',{notificationId:args.notificationId}))?.payload?.conversationId:undefined)
@@ -329,6 +329,9 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
     for(const event of settledEvents)if(event.source)observerGroupPage?.sourceChanged(event.source)
     if(receipt.result?.assessmentConversationId)void kickGroup(receipt.result.assessmentConversationId,{foreground:true}).catch(error=>recordRouterFailure(receipt.result.assessmentConversationId,error))
     for(const id of receipt.result?.reuseConversations??[])void kickGroup(id).catch(error=>recordRouterFailure(id,error))
+    if(kind==='router.historical-review.channel-start'){
+      for(const id of receipt.result?.scopes??[])void kickGroup(id).catch(error=>recordRouterFailure(id,error))
+    }
     // 幂等收据保存的是当时快照；通知当前态须独立回读，不能用旧 prepared 覆盖已送达缓存。
     if (receipt.replayed && receipt.result?.notification)
       receipt.result.notification = await query('notification.get', { notificationId: receipt.result.notification.id })

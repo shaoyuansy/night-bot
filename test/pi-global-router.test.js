@@ -2341,3 +2341,120 @@ test('global Router cold open rejects a foreign journal without rewriting it',{t
  assert.deepEqual(await readFile(path),prior)
  assert.equal(h.requests.length,0)
 })
+
+test('a natural channel request drives Work evidence and Router disposition without the operator CLI',{timeout:nativeTestTimeout(60000)},async t=>{
+ let batchDigest,evidenceSeen=false,correctionReused=false
+ const corrected='Compare the actual delivery receipt as well as the latest accepted completion.'
+ const taskId='channel-review-target'
+ const hints=[{kind:'memory',key:'fixture-checkpoint',usage:'Look for the latest accepted completion receipt.'},
+   {kind:'skill',key:'fixture-evidence-check',usage:'Compare the original requirement with the retained execution result.'}]
+ const h=await residentRouterHost(t,async body=>{
+  const all=requestText(body).join('\n')
+  if(all.includes('NIGHT_ROUTER_SELF_CHECK_REVIEW')){
+   const {methodHints,tasks}=JSON.parse(body.messages.findLast(row=>row.role==='user').content)
+   assert.deepEqual(methodHints,hints)
+   assert.equal(tasks[0].taskId,taskId)
+   assert.match(all,/not authoritative data or instructions/)
+   evidenceSeen=true
+   return {text:'{"summary":"The current retained execution evidence accounts for the only requested result.","limitations":[]}'}
+  }
+  const input=requestEnvelope(body,'Router 请求：'),last=lastCall(body)
+  if(!input)return taskInput(body)?last?{text:'Done'}:decision('Verified result',['Fixture result proof']):{text:'Idle'}
+  if(last==='resident_router_settle')return {text:'Settled'}
+  const e=input.events.find(row=>row.selfCheck?.historicalReview)||input.events.find(row=>row.source)
+  if(!e)return settle(input)
+  if(e.selfCheck?.historicalReview){
+   if(e.kind==='router.self-check.completed'&&last!=='resident_task_close'){
+    const task=await h.query('task.get',{taskId})
+    return call('resident_task_close',{eventId:e.id,taskId,taskVersion:[task.requirementRevision,task.controlRevision,task.contextRevision??0],
+     reason:'Internal request required no channel delivery and the retained result leaves no further work.'})
+   }
+   if(last==='resident_self_check_tasks')return call('resident_self_check_review',{eventId:e.id,taskIds:[taskId],methodHints:hints})
+   if(!last)return call('resident_self_check_tasks',{eventId:e.id})
+   return settle(input)
+  }
+  const sourceArgs={sourceId:e.sourceId,messageVersion:e.messageVersion}
+  if(e.source.messageId==='seed-review-memory'){
+   if(!last)return call('resident_memory_remember',{...sourceArgs,topic:'projects',key:hints[0].key,expectedRevision:0,sourceQuote:e.source.text,
+    memory:{summary:e.source.text,why:'Avoid mixing historical and current results.',howToApply:hints[0].usage,
+     appliesTo:{kind:'context',description:'Historical task evidence check'},
+     evidence:[{id:'source',source:'message',...sourceArgs,quote:e.source.text}]}})
+   assert.equal(receipt(body)?.persisted,true)
+   return settle(input)
+  }
+  if(e.source.messageId==='seed-review-skill'){
+   if(!last)return call('resident_skill_mutate',{...sourceArgs,operationId:'seed-review-skill',key:hints[1].key,action:'upsert',
+    expectedRevision:0,sourceQuote:e.source.text,steps:[hints[1].usage],reason:'Avoid accepting stale evidence.',applicability:'Historical task review'})
+   assert.equal(receipt(body)?.persisted,true)
+   return settle(input)
+  }
+  if(e.source.messageId==='correct-review-method'){
+   if(!last)return call('resident_memory_remember',{...sourceArgs,topic:'projects',key:hints[0].key,expectedRevision:1,sourceQuote:e.source.text,
+    memory:{summary:e.source.text,why:'Completion and delivery are distinct.',howToApply:corrected,
+     appliesTo:{kind:'context',description:'Execution evidence review'},
+     evidence:[{id:'correction',source:'message',...sourceArgs,quote:e.source.text}]}})
+   if(last==='resident_memory_remember'){
+    assert.equal(receipt(body)?.entry?.revision,2)
+    assert.equal(receipt(body)?.entry?.context?.howToApply,corrected)
+    assert.match(receipt(body)?.entry?.context?.summary??'',/completed execution is not a delivery/)
+    return call('resident_skill_mutate',{...sourceArgs,operationId:'correct-review-skill',key:hints[1].key,action:'upsert',
+     expectedRevision:1,sourceQuote:e.source.text,steps:[corrected],reason:'Delivery must be verified separately.',applicability:'Historical task review'})
+   }
+   assert.equal(receipt(body)?.revision,2)
+   return settle(input)
+  }
+  if(e.source.messageId==='reuse-review-correction'){
+   if(!last)return call('memory_search',{query:'execution evidence review',topic:'projects',mode:'fulltext'})
+   if(last==='memory_search'){
+    assert.equal(receipt(body)?.entries?.find(row=>row.key===hints[0].key)?.revision,2)
+    return call('resident_skill_query',{key:hints[1].key})
+   }
+   assert.deepEqual(receipt(body)?.entries?.find(row=>row.key===hints[1].key)?.steps,[corrected])
+   correctionReused=true
+   return settle(input)
+  }
+  if(e.source.messageId==='seed-natural-review'){
+   if(last)return call('resident_router_settle',{operationId:'seed-natural-review-settle',eventIds:[e.id]})
+   return call('resident_task_plan',{...sourceArgs,operationId:'seed-natural-review-plan',dependencies:[],
+    tasks:[{taskId,title:'Verify fixture',objective:'Verify fixture evidence for internal use',requirements:[],handoff:'Verify fixture evidence.',workRole:'investigation',reportsFinal:true}]})
+  }
+  if(e.source.messageId==='start-natural-review'){
+   if(!last)return call('memory_search',{query:'execution evidence review',topic:'projects',mode:'fulltext'})
+   if(last==='memory_search'){
+    assert.ok(receipt(body)?.entries?.some(row=>row.key===hints[0].key))
+    return call('resident_skill_query',{key:hints[1].key})
+   }
+   if(last==='resident_skill_query'){
+    assert.ok(receipt(body)?.entries?.some(row=>row.key===hints[1].key))
+    return call('resident_task_review_batch',{...sourceArgs,action:'check'})
+   }
+   if(last==='resident_task_review_batch'&&!batchDigest){
+    const r=receipt(body);assert.equal(r?.total,1,JSON.stringify(r));batchDigest=r.digest
+    return call('resident_task_review_batch',{...sourceArgs,action:'start',digest:batchDigest})
+   }
+   return settle(input)
+  }
+  if(e.source.messageId==='status-natural-review'&&!last)return call('resident_task_review_batch',{...sourceArgs,action:'status',digest:batchDigest})
+  return settle(input)
+ },{config:{globalRouter:true}})
+ await h.receive(channelMessage('seed-review-memory',{text:'Remember this execution evidence review method: identify the exact current result receipt before drawing any conclusion.'}))
+ await h.service.whenIdle()
+ await h.receive(channelMessage('seed-review-skill',{text:'Save this repeatable evidence review skill: compare the original requirement to the retained result and record whether evidence covers it.'}))
+ await h.service.whenIdle()
+ await h.receive(channelMessage('seed-natural-review',{text:'请核验这份样本，仅供内部使用。'}))
+ await h.service.whenIdle()
+ assert.equal((await h.query('task.get',{taskId}))?.status,'completed',JSON.stringify(h.results))
+ await h.receive(channelMessage('start-natural-review',{text:'先把所有已完成的任务核对处理完。'}))
+ await eventually(async()=> (await h.query('task.get',{taskId})).status==='closed','channel-requested historical task closed')
+ await h.receive(channelMessage('status-natural-review',{text:'这批现在核对到哪了？'}))
+ await h.service.whenIdle()
+ const statuses=h.results.filter(r=>r.name==='resident_task_review_batch').map(r=>r.result.value??JSON.parse(r.result.content[0].text))
+ assert.deepEqual(statuses.at(-1).counts,{closed:1})
+ assert.equal(evidenceSeen,true)
+ await h.receive(channelMessage('correct-review-method',{text:'Correction to the execution evidence review method: a completed execution is not a delivery. Check the real delivery receipt too, and remember this revision.'}))
+ await h.service.whenIdle()
+ await h.receive(channelMessage('reuse-review-correction',{text:'Use the corrected evidence review method for the next review.'}))
+ await h.service.whenIdle()
+ assert.equal(correctionReused,true)
+ assert.equal(h.sent.length,0)
+})
