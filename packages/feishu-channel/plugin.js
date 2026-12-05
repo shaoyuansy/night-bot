@@ -45,7 +45,10 @@ function settings(config,env){
   if(!['feishu','lark'].includes(config.feishu_domain??'feishu'))throw failure('FEISHU_CONFIG_INVALID','feishu_domain')
   const appSecret=env[secretEnv]
   if(typeof appSecret!=='string'||!appSecret)throw failure('FEISHU_CREDENTIALS_REQUIRED',secretEnv)
-  return {channelId:identifier(config.channelId,'FEISHU_CHANNEL_ID_INVALID'),appId:identifier(config.feishu_app_id,'FEISHU_APP_ID_REQUIRED'),appSecret,botOpenId:config.feishu_bot_open_id===undefined?undefined:identifier(config.feishu_bot_open_id,'FEISHU_BOT_OPEN_ID_INVALID'),domain:config.feishu_domain??'feishu',listen:config.feishu_listen===true,writesAuthorized:config.feishu_writes_authorized===true}
+  // SDK 对格式不符的 appId 只打日志并直接返回，不触发任何连接回调，因此在配置阶段拒绝。
+  const appId=identifier(config.feishu_app_id,'FEISHU_APP_ID_REQUIRED')
+  if(!/^cli_[0-9a-fA-F]{16}$/.test(appId))throw failure('FEISHU_APP_ID_INVALID')
+  return {channelId:identifier(config.channelId,'FEISHU_CHANNEL_ID_INVALID'),appId,appSecret,botOpenId:config.feishu_bot_open_id===undefined?undefined:identifier(config.feishu_bot_open_id,'FEISHU_BOT_OPEN_ID_INVALID'),domain:config.feishu_domain??'feishu',listen:config.feishu_listen===true,writesAuthorized:config.feishu_writes_authorized===true}
 }
 
 export function apply(ctx,config,dependencies={}){
@@ -95,22 +98,32 @@ export function apply(ctx,config,dependencies={}){
     }
     if(closed)return
     const eventDispatcher=new api.EventDispatcher({}).register({'im.message.receive_v1':onEvent})
-    ws=new api.WSClient({appId:options.appId,appSecret:options.appSecret,domain:options.domain==='lark'?api.Domain.Lark:api.Domain.Feishu})
+    // 状态只跟随 SDK 生命周期：start() 只发起连接、不等握手，首次握手成功以 onReady 为准。
+    // 重连责任：会话内断线由 SDK 自动重连，插件不监听断线自行重连；只有初始化失败，或 SDK
+    // 明确终止（onError，此时它的重连循环已经结束）时，插件才按退避重建会话，两者不会同时进行。
+    ws=new api.WSClient({appId:options.appId,appSecret:options.appSecret,domain:options.domain==='lark'?api.Domain.Lark:api.Domain.Feishu,
+      onReady:()=>{if(!closed){reconnectAttempts=0;state='ready';lastError=undefined}},
+      onReconnecting:()=>{if(!closed)state='reconnecting'},
+      onReconnected:()=>{if(!closed)state='ready'},
+      onError:error=>{if(!closed)rebuild('long connection stopped','FEISHU_WS_FAILED',String(error?.message??error))}})
     await ws.start({eventDispatcher})
     if(closed)await ws.close({force:true})
   }
-  // 连通失败只记录在渠道自身状态并按退避重连，不沿 night/ready 阻断 Router、Web 和其他渠道。
+  const rebuild=(subject,code,detail)=>{
+    const socket=ws;ws=undefined;socket?.close({force:true})
+    state='error';lastError={code,message:detail.slice(0,300)}
+    if(closed)return
+    const delay=Math.min(60000,5000*2**Math.min(4,reconnectAttempts++))
+    ctx.logger?.warn?.(`Feishu channel ${options.channelId} ${subject}: ${lastError.message}; re-establishing in ${delay}ms`)
+    clearTimeout(reconnectTimer)
+    reconnectTimer=setTimeout(()=>{reconnectTimer=undefined;connect().catch(()=>{})},delay)
+  }
+  // 初始化失败只记录在渠道自身状态并按退避重试，不沿 night/ready 阻断 Router、Web 和其他渠道。
   const connect=async()=>{
     if(!options.listen||closed)return
-    try{await start();reconnectAttempts=0;state='ready';lastError=undefined}
-    catch(error){
-      state='error';lastError={code:error?.code??'FEISHU_CONNECT_FAILED',message:String(error?.message??error).slice(0,300)}
-      if(closed)return
-      const delay=Math.min(60000,5000*2**Math.min(4,reconnectAttempts++))
-      ctx.logger?.warn?.(`Feishu channel ${options.channelId} unavailable: ${lastError.code}; reconnecting in ${delay}ms`)
-      clearTimeout(reconnectTimer)
-      reconnectTimer=setTimeout(()=>{reconnectTimer=undefined;connect().catch(()=>{})},delay)
-    }
+    state='connecting'
+    try{await start()}
+    catch(error){rebuild('unavailable',error?.code??'FEISHU_CONNECT_FAILED',String(error?.message??error))}
   }
   const unregister=ctx.channels.registerTransport(options.channelId,{
     capabilities:{conversationTypes:['chat','chat-room'],quotedReplies:['chat','chat-room']},
