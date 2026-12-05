@@ -1065,10 +1065,10 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
   function retireOldPatrol(){
     const id='router-task-reminder-cutover-v1'
     if(read('router_upgrade_audit',id,true))return
-    // Preserve history and all ordinary/channel/schedule messages. Technical
-    // delivery/lookup receipts and explicitly requested historical review keep their original paths.
+    // Preserve ordinary messages, held receipts and explicit historical review.
     db.prepare(`UPDATE dynamic_router_inbox SET body=json_set(body,'$.state','consumed','$.retiredBy',?)
-      WHERE json_extract(body,'$.state')='pending' AND (
+      WHERE json_extract(body,'$.state')='pending'
+        AND json_extract(body,'$.sharedHold') IS NULL AND json_extract(body,'$.deliveryHold') IS NULL AND (
           json_extract(body,'$.kind') IN ('router.self-check','router.self-check.completed')
           AND json_extract(body,'$.selfCheck.historicalReview') IS NULL
           AND json_extract(body,'$.selfCheck.taskReminder') IS NULL

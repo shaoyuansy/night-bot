@@ -2328,3 +2328,32 @@ test('a new authenticated reply can reopen an operator-closed original task with
  const current=await get(); assert.equal(current.status,'active');assert.equal(current.sessionId,prior.sessionId);assert.ok(current.sourceRefs.includes(sourceId))
  assert.equal((await f.query('task.list')).length,1)
 })
+
+test('minute cutover retires only unheld old patrol, preserving uncertain receipts',async t=>{
+ const f=await fixture(t,{channel:'im'}),now=Date.now()+1000
+ const db=new DatabaseSync(f.dbPath)
+ try{
+  db.prepare('DELETE FROM dynamic_router_upgrade_audit WHERE id=?').run('router-task-reminder-cutover-v1')
+  const put=db.prepare('INSERT INTO dynamic_router_inbox(id,body) VALUES (?,?)')
+  const rows=[
+   ['old-unheld','router.self-check',{},{}],
+   ['shared-held','router.self-check.completed',{sharedHold:{code:'ROUTER_PRIOR_SESSION_EFFECT_UNKNOWN'}},{}],
+   ['delivery-held','router.self-check',{deliveryHold:{code:'ROUTER_BATCH_NO_PROGRESS'}},{}],
+   ['historical','router.self-check.completed',{},{historicalReview:{id:'historical'}}],
+   ['normal','source.message',{},{ }]
+  ]
+  for(const [id,kind,fields,selfCheck] of rows)put.run(id,JSON.stringify({id,eventId:id,kind,state:'pending',
+   conversationId:f.conversationId,createdAt:new Date(now-1000).toISOString(),selfCheck,...fields}))
+  await f.command('router.self-check.tick',{now})
+  const get=db.prepare('SELECT body FROM dynamic_router_inbox WHERE id=?')
+  const row=id=>JSON.parse(get.get(id).body)
+  assert.equal(row('old-unheld').state,'consumed')
+  assert.equal(row('old-unheld').retiredBy,'router-task-reminder-cutover-v1')
+  for(const id of ['shared-held','delivery-held','historical','normal']) {
+   assert.equal(row(id).state,'pending',id)
+   assert.equal(row(id).retiredBy,undefined,id)
+  }
+  assert.equal(row('shared-held').sharedHold.code,'ROUTER_PRIOR_SESSION_EFFECT_UNKNOWN')
+  assert.equal(row('delivery-held').deliveryHold.code,'ROUTER_BATCH_NO_PROGRESS')
+ }finally{db.close()}
+})

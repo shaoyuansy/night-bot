@@ -185,8 +185,12 @@ test('migration consumes the previous clock and old automatic inbox events only'
  const {result}=await f.command('router.self-check.tick',{now})
  assert.deepEqual(result,{nextAt:now+minute,conversations:[]})
  const pending=await f.query('router.inbox',f.scope)
- assert.deepEqual(pending.map(row=>row.eventId).sort(),rows.slice(3).map(row=>row.eventId).sort())
- const retired=await f.query('router.batch-events',{...f.scope,eventIds:rows.slice(0,3).map(row=>row.eventId)})
+ assert.deepEqual(pending.map(row=>row.eventId).sort(),[rows[0],...rows.slice(3)].map(row=>row.eventId).sort())
+ const held=pending.find(row=>row.eventId==='old-hourly')
+ assert.deepEqual(held.sharedHold,rows[0].sharedHold)
+ assert.equal(held.state,'pending')
+ assert.equal(held.retiredBy,undefined)
+ const retired=await f.query('router.batch-events',{...f.scope,eventIds:rows.slice(1,3).map(row=>row.eventId)})
  for(const event of retired){assert.equal(event.state,'consumed');assert.equal(event.retiredBy,'router-task-reminder-cutover-v1')}
 })
 
