@@ -62,6 +62,39 @@ test('sending account owner can recall its own DM addressed to a different peer,
  assert.equal((await recall()).state,'recalled')
  assert.deepEqual(calls,['readCorrectionTarget','correctMessage'])
 })
+test('named private batch covers ordinary replies and previously retracted directory sends',async t=>{
+ const stateDirectory=await mkdtemp(join(tmpdir(),'private-batch-recall-'))
+ t.after(()=>rm(stateDirectory,{recursive:true,force:true}))
+ const old={id:'active',kind:'router-reply',state:'delivered',payload:{conversationId:'dm',sourceId:'original'},receipt:{messageId:'m1',conversationId:'thread'}}
+ const other={id:'prior',kind:'cross-channel-reply',state:'delivered',payload:{conversationId:'synthetic',directRecipient:{accountId:'bot',peerId:'person'},channelDestination:{type:'chat',channelId:'dm-channel',conversationId:'thread'}},receipt:{messageId:'m2',conversationId:'thread'}}
+ const group={type:'chat-room',channelId:'group',participants:{requester:'bot',guest:'guest'}}
+ const dm={type:'chat',channelId:'dm-channel',conversationId:'thread',participants:{recipient:'person'}}
+ const transport={correctionIdentity:()=> 'bot',directoryDirectRecallNamespace:'fixture',correctMessage(){},readCorrectionTarget(){}}
+ const calls=[]
+ const channels={groupContext:id=>id==='group'?group:id==='dm'?dm:undefined,transports:new Map([['group',transport],['dm-channel',transport]]),
+  routerDeliveryTargets:()=>[{scopeId:'dm',channelId:'dm-channel',channelName:'Person',conversationId:'thread',conversationType:'chat'}],
+  transportCall:async(method,notification,args)=>{calls.push([method,args.messageId]);assert.equal(notification.id,'active');return method==='readCorrectionTarget'?true:{conversationId:'thread',messageId:'m1',recalled:true}}}
+ const query=async(method,args)=>{
+  if(method==='notification.directory-direct-receipts'){assert.equal(args.scopeId,'dm');assert.equal(args.conversationId,'thread');assert.equal(args.keyword,'catalog');return args.offset?[other]:[old,other]}
+  if(method==='notification.private-retraction'){assert.equal(args.scopeId,'dm');return args.messageId==='m2'}
+  if(method==='notification.get')return args.notificationId==='active'?old:other
+  if(method==='source.get')return {groupId:'dm',actorId:'recipient'}
+  assert.fail(method)
+ }
+ const correct=createMessageCorrection({channels,query,stateDirectory,prepareReply:()=>assert.fail('must not send')})
+ const source={groupId:'group',actorId:'requester',sourceId:'incoming',version:1}
+ await assert.rejects(correct.lookupDirectReceipt({source:{...source,actorId:'guest'},recipient:'Person',keyword:'catalog'}),/SOURCE_MISMATCH/)
+ await assert.rejects(correct.lookupDirectReceipt({source,recipient:'Other',keyword:'catalog'}),/RECIPIENT_UNRESOLVED/)
+ const first=await correct.lookupDirectReceipt({source,recipient:'Person',keyword:'catalog',limit:1})
+ assert.deepEqual(first.rows.map(x=>[x.notificationId,x.state]),[['active','delivered']]);assert.equal(first.nextOffset,1)
+ const second=await correct.lookupDirectReceipt({source,recipient:'Person',keyword:'catalog',limit:1,offset:1})
+ assert.deepEqual(second.rows.map(x=>[x.notificationId,x.state]),[['prior','recalled']])
+ assert.equal((await correct({source,notificationId:'prior',action:'recall'},{},async()=>{})).state,'recalled')
+ assert.equal((await correct({source,notificationId:'active',action:'recall'},{},async()=>{})).state,'recalled')
+ assert.equal((await correct.lookupDirectReceipt({source,recipient:'Person',keyword:'catalog'})).rows[0].state,'recalled')
+ assert.equal((await correct({source:{...source,sourceId:'next'},notificationId:'active',action:'recall'},{},async()=>{})).state,'recalled')
+ assert.deepEqual(calls,[['readCorrectionTarget','m1'],['correctMessage','m1']])
+})
 test('original requester can undo a send to the wrong peer only with an exact receipt',async t=>{
  const {recall,calls,state,record}=await fixture(t)
  state.principal='actual-requester'
