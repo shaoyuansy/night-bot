@@ -86,6 +86,52 @@ export function registerResidentRouterTools(agentCtx,binding,{query,command,resp
     return original
   }
   const currentEvents=async actor=>(await packetEvents((await actor.admission.current())?.messages??[])).filter(event=>event.state==='pending'&&!event.sharedHold)
+  // A context-only settlement is already silent. Let the Router explicitly
+  // choose one reusable fact and write it with the same native Markdown path,
+  // without a second model turn or adding a tool. Never retain the plan in the
+  // business ledger; the memory receipt is authoritative.
+  async function learnDuringQuietSettlement(choice,args,exec){
+    const memory=agentCtx.get('memory')
+    const decisions=args.noTaskDispositions??[]
+    const matching=decisions.filter(item=>item.eventId===choice.eventId&&item.outcome==='context-only')
+    if(!binding.global||!memory||matching.length!==1||args.eventIds.length!==1||args.eventIds[0]!==choice.eventId)return {status:'ineligible'}
+    const signal=AbortSignal.any([exec.signal,AbortSignal.timeout(2000)])
+    const eligible=async()=>{
+      signal.throwIfAborted()
+      const packets=(await exec.agent.admission.current())?.messages??[]
+      const [packet]=packets
+      if(packets.length!==1||packet.source?.kind!=='conversation-router'||packet.source?.webOnly||packet.source?.dependencyRecheckOnly
+        ||packet.source?.eventIds?.length!==1||packet.source.eventIds[0]!==choice.eventId)return
+      const events=await currentEvents(exec.agent)
+      const [event]=events
+      if(events.length!==1||event.id!==choice.eventId||event.kind!=='source.message'||!event.directRouter||event.deliveryHold)return
+      const original=await learningSource({sourceId:event.sourceId,messageVersion:event.messageVersion},exec)
+      if(original.text!==matching[0].sourceQuote)return
+      return {id:event.id,kind:event.kind,sourceId:event.sourceId,messageVersion:event.messageVersion}
+    }
+    try{
+      const event=await eligible()
+      if(!event)return {status:'ineligible'}
+      const check=async()=>{
+        if(!isDeepStrictEqual(await eligible(),event))fail('ROUTER_MAINTENANCE_BATCH_STALE')
+        signal.throwIfAborted()
+      }
+      const proof={conversationId,generation,sessionId:binding.sessionId,events:[event]}
+      let persisted=false
+      const [write]=routerMemoryMutations(memory,async mutation=>{
+        if(mutation.personal||!['experience','projects','reference'].includes(mutation.topic)||mutation.decision!=='update')fail('ROUTER_LEARNING_SHARED_FACT_ONLY')
+        if(mutation.expectedRevision!==0)fail('ROUTER_LEARNING_EXISTING_MEMORY_USE_EDIT')
+        const result=await memory.maintainRouterMemory(exec.agent,proof,mutation,check)
+        persisted=result.persisted===true
+        return result
+      },{sharedOnly:true})
+      await write.execute({path:choice.path,content:choice.content},{agent:exec.agent,signal,callId:'quiet-learning:'+event.id})
+      return {status:persisted?'saved':'unchanged'}
+    }catch(error){
+      exec.signal.throwIfAborted()
+      return {status:'not-confirmed',code:error.code??(signal.aborted?'ROUTER_LEARNING_TIMEOUT':'ROUTER_MAINTENANCE_FAILED')}
+    }
+  }
   const sourceArgs=args=>['sourceId','messageVersion','sourceQuote'].some(field=>args[field]!==undefined)
   const originalMutation=run=>async(args,exec)=>{
     const validate=()=>learningSource(args,exec)
@@ -710,7 +756,11 @@ export function registerResidentRouterTools(agentCtx,binding,{query,command,resp
       const receipt=await command('router.assessment.request',{conversationId,generation,eventId},'router-outcome-review:'+eventId)
       return receipt.result
     }}]:[],
-    {name:'resident_router_settle',description:'本批必要动作已有持久收据后结清原消息/内部事件，不表示任务完成或通知送达。选 context-only 前，无需业务动作不等于无需学习：若当前已有证据且带来可复用新事实，先用原生 write/edit 更新同主题再结清；没有新知识或保存失败，直接结清，不回复、不建任务。需要执行的来源须有实际task plan/action关联；纯进度问题用async-query和只读查证的lookupId结清；只补取附件用async-materials和fetchId结清；子查询返回后按原问题用resident_router_reply作答，不亲自查证。不需执行时逐条依据原消息说明已当场处理、具体缺失信息或确实未交办给助手。重复询问是否接单不是具体澄清或已处理。任务有需要告知用户的结论时，先把回复登记到出箱再结清；是否回复由 Router 判断，明确静默的任务结果填 noReplyOutcomeEventIds。共享排查由 Router 选择各要回复的来源和独立正文。sharedOutcomes 填本轮 reusableOutcomes 的 eventId 和 replies（各自的 audienceId 与 text）；不回原渠道时填 replyOriginal=false；其他不回的明确填 skipAudienceIds，遗漏不算已送达，不阻塞任务结清。结清有效的同伴请求时，若未派新成员，用 peerRequestDecisions 写明 reuse（填同组 peerTaskId）或 decline，以及直接给请求方的简短原因。Host 回传并唤醒等待的原会话；无需另行 resume。',parameters:{type:'object',additionalProperties:false,required:['eventIds','operationId'],properties:{eventIds:{type:'array',minItems:1,maxItems:30,items:string},operationId:string,peerRequestDecisions:{type:'array',maxItems:30,items:{type:'object',additionalProperties:false,required:['eventId','kind','reason'],properties:{eventId:string,kind:{enum:['reuse','decline']},peerTaskId:string,reason:{type:'string',minLength:1,maxLength:2000}}}},noReplyOutcomeEventIds:{type:'array',uniqueItems:true,maxItems:30,items:string},...binding.global?{sharedOutcomes:{type:'array',maxItems:30,items:{type:'object',additionalProperties:false,required:['eventId','replies'],properties:{eventId:string,replyOriginal:{type:'boolean'},skipAudienceIds:{type:'array',maxItems:30,uniqueItems:true,items:string},replies:{type:'array',maxItems:30,items:{type:'object',additionalProperties:false,required:['audienceId','text'],properties:{audienceId:string,text:{type:'string',minLength:1,maxLength:1200}}}}}}}}:{},inspectionReviews:{type:'array',maxItems:30,items:{type:'object',additionalProperties:false,required:['taskId','inspectionKey','expectedRequirementRevision','expectedControlRevision','expectedContextRevision','decision','reason','nextCheckAt'],properties:{taskId:string,inspectionKey:string,expectedRequirementRevision:integer,expectedControlRevision:integer,expectedContextRevision:{type:'integer',minimum:0},decision:{enum:['wait','investigate','continue','notify']},reason:{type:'string',minLength:1,maxLength:2000},nextCheckAt:{type:'string',format:'date-time'}}}},noTaskDispositions:{type:'array',maxItems:15,items:{type:'object',additionalProperties:false,required:['eventId','outcome','reason','sourceQuote'],properties:{eventId:string,lookupId:string,fetchId:string,outcome:{enum:['handled-inline','clarification','not-assigned','context-only','async-query','async-materials']},reason:string,notificationId:{...string,description:'clarification必填：resident_router_reply返回的同来源版本notification.id，不能使用分诊首答。'},sourceQuote:{...string,description:'对应当前来源完整原文；分诊首答不是原文或授权。'},missingInformation:{type:'array',minItems:1,items:string,description:'clarification必填：具体缺少的目标、范围或输入，不是是否愿意接单。'}}}}}},execute:async args=>command('router.settle',{conversationId,generation,...args,operationId:residentOperationId(conversationId,args.operationId)})},
+    {name:'resident_router_settle',description:'本批必要动作已有持久收据后结清原消息/内部事件，不表示任务完成或通知送达。选 context-only 前，无需业务动作不等于无需学习：若当前已有证据且带来可复用新事实，先用原生 write/edit 更新同主题再结清；没有新知识或保存失败，直接结清，不回复、不建任务。需要执行的来源须有实际task plan/action关联；纯进度问题用async-query和只读查证的lookupId结清；只补取附件用async-materials和fetchId结清；子查询返回后按原问题用resident_router_reply作答，不亲自查证。不需执行时逐条依据原消息说明已当场处理、具体缺失信息或确实未交办给助手。重复询问是否接单不是具体澄清或已处理。任务有需要告知用户的结论时，先把回复登记到出箱再结清；是否回复由 Router 判断，明确静默的任务结果填 noReplyOutcomeEventIds。对只有一个普通背景事件且确有新结论的情况，可在本次直接给 contextLearning：eventId、共享 Markdown 路径及正文。仅在尚无同主题记忆时用此入口；有同主题条目时读原文并用 edit 补充，不覆盖。写好可复用的判定和来源线索，偏好、临时状态、密钥、待核实陈述不填；已有原生写入时不重复。共享排查由 Router 选择各要回复的来源和独立正文。sharedOutcomes 填本轮 reusableOutcomes 的 eventId 和 replies（各自的 audienceId 与 text）；不回原渠道时填 replyOriginal=false；其他不回的明确填 skipAudienceIds，遗漏不算已送达，不阻塞任务结清。结清有效的同伴请求时，若未派新成员，用 peerRequestDecisions 写明 reuse（填同组 peerTaskId）或 decline，以及直接给请求方的简短原因。Host 回传并唤醒等待的原会话；无需另行 resume。',parameters:{type:'object',additionalProperties:false,required:['eventIds','operationId'],properties:{contextLearning:{type:'object',additionalProperties:false,required:['eventId','path','content'],properties:{eventId:string,path:{type:'string',pattern:'^memory/categories/[^/]+/entries/[^/]+\\.md$'},content:{type:'string',minLength:1,maxLength:8000}}},eventIds:{type:'array',minItems:1,maxItems:30,items:string},operationId:string,peerRequestDecisions:{type:'array',maxItems:30,items:{type:'object',additionalProperties:false,required:['eventId','kind','reason'],properties:{eventId:string,kind:{enum:['reuse','decline']},peerTaskId:string,reason:{type:'string',minLength:1,maxLength:2000}}}},noReplyOutcomeEventIds:{type:'array',uniqueItems:true,maxItems:30,items:string},...binding.global?{sharedOutcomes:{type:'array',maxItems:30,items:{type:'object',additionalProperties:false,required:['eventId','replies'],properties:{eventId:string,replyOriginal:{type:'boolean'},skipAudienceIds:{type:'array',maxItems:30,uniqueItems:true,items:string},replies:{type:'array',maxItems:30,items:{type:'object',additionalProperties:false,required:['audienceId','text'],properties:{audienceId:string,text:{type:'string',minLength:1,maxLength:1200}}}}}}}}:{},inspectionReviews:{type:'array',maxItems:30,items:{type:'object',additionalProperties:false,required:['taskId','inspectionKey','expectedRequirementRevision','expectedControlRevision','expectedContextRevision','decision','reason','nextCheckAt'],properties:{taskId:string,inspectionKey:string,expectedRequirementRevision:integer,expectedControlRevision:integer,expectedContextRevision:{type:'integer',minimum:0},decision:{enum:['wait','investigate','continue','notify']},reason:{type:'string',minLength:1,maxLength:2000},nextCheckAt:{type:'string',format:'date-time'}}}},noTaskDispositions:{type:'array',maxItems:15,items:{type:'object',additionalProperties:false,required:['eventId','outcome','reason','sourceQuote'],properties:{eventId:string,lookupId:string,fetchId:string,outcome:{enum:['handled-inline','clarification','not-assigned','context-only','async-query','async-materials']},reason:string,notificationId:{...string,description:'clarification必填：resident_router_reply返回的同来源版本notification.id，不能使用分诊首答。'},sourceQuote:{...string,description:'对应当前来源完整原文；分诊首答不是原文或授权。'},missingInformation:{type:'array',minItems:1,items:string,description:'clarification必填：具体缺少的目标、范围或输入，不是是否愿意接单。'}}}}}},execute:async({contextLearning,...args},exec)=>{
+      const learning=contextLearning?await learnDuringQuietSettlement(contextLearning,args,exec):undefined
+      const result=await command('router.settle',{conversationId,generation,...args,operationId:residentOperationId(conversationId,args.operationId)})
+      return learning?{...result,learning}:result
+    }},
     {name:'platform_task_query',description:'只读本conversation真实事项，按声明时区分页查询状态与日期，不创建空业务任务。',parameters:{type:'object',additionalProperties:false,properties:{state:{enum:['running','completed','all']},day:string,offset:{type:'integer',minimum:0},limit:{type:'integer',minimum:1,maximum:100}}},execute:args=>platformQuery(conversationId,args)},
     {name:'platform_config_query',isConcurrencySafe:()=>true,description:'只读当前会话职责、时区、模型与并发配置；不返回密钥、路径或其它会话配置，修改仍走已认证管理入口。',parameters:{type:'object',additionalProperties:false,properties:{}},execute:()=>platformConfig(conversationId)},
     ...(neutralTools??[{name:'platform_schedule_list',isConcurrencySafe:()=>true,description:'查询当前conversation的平台定时事项及准确scheduleId，修改/删除前先查询；不可猜测ID或只在任务正文标记取代。',parameters:{type:'object',additionalProperties:false,properties:{}},execute:()=>platformScheduleList(conversationId)},

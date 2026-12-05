@@ -2028,6 +2028,35 @@ test('autonomous learning and stop scope are part of the live Router contract',(
  assert.match(policy,/不动独立交付或未获授权的其他会话/)
 })
 
+test('silent Router source can choose verified shared memory without a second tool call',{timeout:nativeTestTimeout(45000)},async t=>{
+ const {memoryScope}=await import('../src/memory/scope.js')
+ const h=await residentRouterHost(t,body=>{
+   const input=requestEnvelope(body,'Router 请求：')
+   if(!input||lastCall(body)==='resident_router_settle')return {text:'Done'}
+   const event=input.events.find(row=>row.source)
+   if(!event)return settle(input)
+   const response=settle(input),bad=event.source.text.includes('private')
+   response.args.contextLearning={eventId:event.id,
+     path:'memory/categories/'+(bad?'preferences/entries/private-leak.md':'experience/entries/exact-import-version.md'),
+     content:'Summary: Match the dataset UUID and version separately.\n\n**Why:** They identify different aspects of the import target.\n\n**How to apply:** Check the supplied package manifest first.'}
+   return response
+ },{config:{globalRouter:true}})
+ const scope=memoryScope({actorId:'host'})
+ const good=channelMessage('quiet-learning-good',{text:'Package import note: use exact UUID and version to resolve an exchange reference.'})
+ await h.receive(good);await h.service.whenIdle()
+ const saved=(await h.host.ctx.memory.store.read(scope,{topic:'experience',key:'exact-import-version',includeSources:true})).entries[0]
+ assert.match(saved?.text??'',/Match the dataset UUID and version separately/)
+ const event=saved?.provenance?.routerMaintenance?.events?.[0]
+ assert.ok(event?.sourceId)
+ assert.equal(saved.provenance.routerMaintenance.events.length,1)
+ const bad=channelMessage('quiet-learning-bad',{text:'This private preference is not a shared experience.'})
+ await h.receive(bad);await h.service.whenIdle()
+ assert.equal((await h.host.ctx.memory.store.read(scope,{topic:'preferences',key:'private-leak'})).entries.length,0)
+ assert.equal(await h.query('router.inbox-count',{conversationId:h.host.ctx.channels.identity(good).sessionId}),0)
+ assert.deepEqual(h.sent,[])
+ assert.equal(h.results.filter(x=>x.name==='write').length,0)
+})
+
 test('a silent original outcome preserves independent cross-channel reply candidates',async()=>{
  const tools={register(){},get(){},view:()=>({restrictableNames:new Set()}),restrict(){},guard(){}}
  const binding={conversationId:'room',sessionId:'router',generation:1,global:true}
@@ -2447,7 +2476,7 @@ test('an unsaved verified Work completion gets a separate model review after dra
  t.after(()=>{release.resolve();allowDrain.resolve()})
  const h=await residentRouterHost(t,body=>{
   if(taskInput(body))return decision('Verified a process version reference', ['Source and exact version checked'])
-  const input=requestEnvelope(body,'Router')
+  const input=requestEnvelope(body,'Router 请求：')
   return input&&lastCall(body)!=='resident_router_settle'?settle(input):{text:'Done'}
  },{config:{globalRouter:true},wrapStore:store=>({...store,async command(action){
   if(action.kind==='task.drained'){draining.resolve();await allowDrain.promise}
