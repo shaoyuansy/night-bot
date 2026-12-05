@@ -342,7 +342,7 @@ ${communicationReplyPrinciple}`})
             decision={...decision,limitations:[...new Set([...decision.limitations.map(code=>legacyDiagnostics.get(code)??code),...hold?[hold]:[],...historicalEffect?[oldEffectCode]:[],...historicalJob?[oldJobCode]:[]])],
               evidence:[...decision.evidence,...effectReferences(actor).map(row=>`Unresolved effect: ${row.toolName}; intentEntryId=${row.intentEntryId}`)]}
           }
-          const result=await submit(readOnly||restoreReview?decision:{...decision,workConclusion:decision.action==='complete'?'achieved':'not-achieved'},binding,exec)
+          const result=await submit(readOnly||restoreReview?decision:{...decision,workConclusion:decision.action==='complete'?'achieved':'not-achieved'},binding,exec,{memorySaved:entry.memorySaved===true})
           if(result?.ok===false){entry.reviewFailure=result.code;return result}
           entry.submitted=true;exec.concludeTurn();await finishTaskBusinessInputs(actor);return {received:true,...result}
         }})
@@ -357,7 +357,7 @@ ${communicationReplyPrinciple}`})
           if(!await current()||entry.submitted||entry.peerParked)throw fail('TASK_SESSION_STALE')
           const origin=memoryOrigins.get(exec)
           if(!origin||!await isCurrent({...binding,contextRevision:origin.binding.contextRevision}))throw fail('TASK_CONTEXT_NOT_CONSUMED')
-          return {task:input.task,origin}
+          return {task:input.task,origin,onPersisted:()=>{entry.memorySaved=true}}
         },
         initialReceipts:stored?[]:[{version:1,domain:'task',kind:'identity',payload:{taskId:binding.taskId,sessionId:binding.sessionId}}],
         authorizeInput:async(candidate,actor)=>actor.id===binding.sessionId&&await current()&&isDeepStrictEqual(candidate,packets.get(candidate.id)),

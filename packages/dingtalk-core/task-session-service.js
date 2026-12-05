@@ -1,5 +1,6 @@
 import {routerPreexecutionFailure} from '../../src/runtime/router-preexecution-proof.js'
 import {createExternalProgressJobs} from '../../src/channels/router-external-progress.js'
+import {createWorkLearningQueue,workLearningCandidate} from '../../src/memory/work-learning.js'
 import {withRouterPrinciplesVersion} from '../../src/settings/execution-principles.js'
 import {createRouterOutcomeAssessment} from '../../src/channels/router-outcome-assessment.js'
 import {crossChannelReplyId,reassessedReplyId} from '../../src/channels/router-task-context.js'
@@ -1331,6 +1332,23 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
   const lookupTimezone=groupId=>residentStore.getGroup(groupId)?.timezone??legacy.getAgentConfig().timezone??Intl.DateTimeFormat().resolvedOptions().timeZone
   readonlyLookups=createRouterReadonlyLookups({ctx,query,command,timezone:lookupTimezone,models:()=>roleModels('router'),selfCheckBatchMs:config.selfCheckBatchMs,schedule:(groupId,options)=>kickGroup(groupId,config.globalRouter===true?options:undefined)})
   const dailyReviewEnabled=()=>!closed&&config.globalRouter===true&&reflection&&reflection.config?.enabled!==false
+  const workLearning=createWorkLearningQueue(async({taskId,commandId},signal)=>{
+    if(!dailyReviewEnabled())return
+    const read=()=>query('router.daily-review.completion',{taskId,commandId})
+    const validate=async()=>{
+      if(!dailyReviewEnabled()||signal.aborted)return false
+      const record=await read(),current=await query('task.get',{taskId})
+      return !signal.aborted&&record?.drained===true&&current?.status==='completed'&&current.drained===true
+        &&current.completion?.commandId===commandId
+    }
+    const record=await read()
+    if(!record?.drained||!await validate())return
+    const cutoff=Date.parse(record.event.recordedAt)
+    if(!Number.isFinite(cutoff))return
+    await reflection.review({store,taskSnapshot:record.task,memoryOnly:true,ownerActorId:config.ownerActorId,
+      model:roleModels('task'),signal,validate,
+      acceptTimestamp:value=>(typeof value==='number'?value:Date.parse(value))<=cutoff},record.event)
+  },{onError:error=>ctx.logger?.warn?.('work learning: '+(error.code??'WORK_LEARNING_FAILED'))})
   async function listDailyCompletions({day,timezone,cutoff,after,firstReviewDay,signal}){
     if(!dailyReviewEnabled()||firstReviewDay&&day<firstReviewDay)return []
     const candidates=new Map()
@@ -1834,7 +1852,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
       const dialogueMessage = wakes.find(item => item.kind === 'task.dialogue')?.payload.messageId
       const dialogue = dialogueMessage ? { ...task.dialogue.find(item => item.id === dialogueMessage),
         history: task.dialogue.filter(item => item.reply && item.id !== dialogueMessage).slice(-20) } : null
-      let drained = true, submitted = false, completion, executionStarted=false, runMilestoneParked=false
+      let drained = true, submitted = false, completion, executionStarted=false, runMilestoneParked=false, completionLearning
       const ordinaryRound=!dialogue&&!humanReview&&!task.archiveRestore?.reviewRequired
       try {
         const sources = (await Promise.all(task.sourceRefs.map(sourceId => query('source.get', { sourceId })))).filter(Boolean)
@@ -1888,7 +1906,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
               throw error
             }
           },
-          submit: async (decision,submittedBinding,exec) => {
+          submit: async (decision,submittedBinding,exec,learning) => {
             if(ordinaryRound&&currentTaskMilestone(task)&&decision.action==='complete'){
               const m=await query('task.milestone',{taskId})
               if(m&&(m.state==='not-reached'||m.waitForDelivery&&m.state!=='delivered'))fail('TASK_MILESTONE_REQUIRED')
@@ -1911,7 +1929,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
                 executions: await query('execution.list', { taskId }), directory: await taskWorkspace(root,taskId,task), files: deliveryFiles }) : []
               const replyBindings=await taskReplyBindings(task)
               const topicFacts=!task.conversationId&&(replyBindings.length>0||!!task.replyBindings?.length||!!task.topicRefs?.length)
-              completion={binding:replyBinding,summary:decision.summary,result:artifactFiles.length?{...decision,artifactFiles}:decision,topicFacts,replyBindings}
+              completion={binding:replyBinding,summary:decision.summary,result:artifactFiles.length?{...decision,artifactFiles}:decision,topicFacts,replyBindings,...ordinaryRound?{learning}:{}}
               return {accepted:true}
             } else {
               let humanReply, replyBindings = await taskReplyBindings(task)
@@ -1935,7 +1953,11 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
         if(completion&&(runResult.status==='submitted'||runResult.status==='finished')&&await currentTask(completion.binding)){
           // A result tool accepts the conclusion; only a normally closed producer
           // can make it the business terminal result of this lease.
-          try{await command('task.complete',completion,`complete:${taskId}:${binding.requirementRevision}`)}
+          try{
+            const {learning,...input}=completion
+            const receipt=await command('task.complete',input,`complete:${taskId}:${binding.requirementRevision}`)
+            if(!receipt.replayed&&dailyReviewEnabled())completionLearning=workLearningCandidate(receipt.result?.task,completion.result,learning?.memorySaved)
+          }
           catch(error){
             if(error.code!=='TASK_PEER_INPUT_PENDING')throw error
             // The old owner is drained below; its durable peer wake starts a
@@ -1999,6 +2021,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
           }
         }
         if (!closed) void deliverNotifications()
+        if(drained&&!closed)workLearning.offer(completionLearning)
         // Slot release and queued-work promotion happen after the tracked turn drains.
       }
     })
@@ -2931,6 +2954,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
       await attempt(()=>detachRouterSchedule?.())
       await attempt(()=>detachIngress?.())
       await attempt(()=>Promise.allSettled([dailyMaintenanceFlight,dailyTasksReviewFlight,selfCheckFlight].filter(Boolean)))
+      await attempt(()=>workLearning.close())
       await attempt(()=>reflection?.whenIdle())
       materialShutdown.abort()
       await attempt(()=>Promise.allSettled(materialJobs.values()))

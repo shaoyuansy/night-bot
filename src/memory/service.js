@@ -309,7 +309,7 @@ export default class NativeMemory extends Service {
   }
   async maintainWorkMemory(exec,args,validate){
     const agent=exec.agent
-    const scope=await this.routerWriteScope(agent,args,validate),{task,origin}=await validate()
+    const scope=await this.routerWriteScope(agent,args,validate),{task,origin,onPersisted}=await validate()
     if(args.personal||args.topic===STANDING_TOPIC||args.decision!=='update')throw failure('MEMORY_WORK_SHARED_ONLY')
     const operationId='work-memory:'+origin.invocationKey
     const source={sessionId:this.actorId(agent),messageId:operationId,actor:scope.actor}
@@ -319,7 +319,10 @@ export default class NativeMemory extends Service {
     }}
     const reconciliation={id:hash(operationId),inputHash:hash(JSON.stringify(args))}
     const result=await reconcileMemory(this,scope,args,{check:()=>this.routerWriteScope(agent,args,validate),reconciliation,source,provenance,router:true,sharedOnly:true})
-    if(result.persisted&&!result.duplicate)this.contexts.get(agent)?.memoryChanged.add(args.topic)
+    if(result.persisted){
+      onPersisted?.()
+      if(!result.duplicate)this.contexts.get(agent)?.memoryChanged.add(args.topic)
+    }
     return result
   }
   async maintainRouterSkill(agent,proof,args,validate){

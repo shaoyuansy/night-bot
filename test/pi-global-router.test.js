@@ -2442,6 +2442,38 @@ test('daily review retains a completed task across the cutoff until its session 
  }finally{release.resolve()}
 })
 
+test('an unsaved verified Work completion gets a separate model review after drain',{timeout:nativeTestTimeout(45000)},async t=>{
+ const entered=Promise.withResolvers(),release=Promise.withResolvers(),draining=Promise.withResolvers(),allowDrain=Promise.withResolvers(),seen=[]
+ t.after(()=>{release.resolve();allowDrain.resolve()})
+ const h=await residentRouterHost(t,body=>{
+  if(taskInput(body))return decision('Verified a process version reference', ['Source and exact version checked'])
+  const input=requestEnvelope(body,'Router')
+  return input&&lastCall(body)!=='resident_router_settle'?settle(input):{text:'Done'}
+ },{config:{globalRouter:true},wrapStore:store=>({...store,async command(action){
+  if(action.kind==='task.drained'){draining.resolve();await allowDrain.promise}
+  return store.command(action)
+ }})})
+ h.host.ctx.reflection.review=async (source,event)=>{
+  seen.push({source,event});entered.resolve();await release.promise;return true
+ }
+ const {taskId}=await h.service.createTask({requestId:'work-auto-learning-after-drain',objective:'Verify a process version reference'})
+ try{
+  await draining.promise
+  assert.deepEqual(seen,[])
+  assert.equal((await h.query('task.get',{taskId})).status,'completed')
+  allowDrain.resolve()
+  const wait=AbortSignal.timeout(5000)
+  await Promise.race([entered.promise,new Promise((_r,reject)=>wait.addEventListener('abort',()=>reject(wait.reason),{once:true}))])
+  await h.service.whenIdle()
+  const task=await h.query('task.get',{taskId})
+  assert.equal(task.drained,true)
+  assert.equal(seen.length,1)
+  assert.equal(seen[0].source.memoryOnly,true)
+  assert.equal(seen[0].event.commandId,task.completion.commandId)
+  assert.equal(await seen[0].source.validate(),true)
+ }finally{allowDrain.resolve();release.resolve()}
+})
+
 test('daily evidence reads actual committed Router decisions', {timeout:nativeTestTimeout(45000)},async t=>{
  const {collectRouterDay}=await import('../src/work-log/router-evidence.js')
  const h=await residentRouterHost(t,body=>{

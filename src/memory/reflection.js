@@ -120,6 +120,7 @@ export default class Reflection extends Service {
           const admission=await reflectionAdmission(this,scope,admissionState,input,(value,instructions)=>officialReflectionText(resolved,value,{signal,groupResponsibility:source.responsibilityFor?.(task.groupId)??'',instructions:instructions??ADMISSION_PROMPT}),{fits:reflectionInputFits(resolved,source.responsibilityFor?.(task.groupId)??''),selfCheck:source.selfCheck===true})
           snapshot=admission.index
           const output=JSON.parse(admission.raw)
+          if(source.memoryOnly===true&&Array.isArray(output.lessons))for(const lesson of output.lessons)if(lesson?.skillDecision)lesson.skillDecision={action:'skip'}
           if(source.selfCheck===true){
             reactivations=admitReactivations(output,admission,input)
             reactivationAt=Date.now()
@@ -200,7 +201,7 @@ export default class Reflection extends Service {
           await atomicWrite(join(directory,'state.json'),JSON.stringify(state,null,2)+'\n')
           let result
           const content={summary:lesson.summary,why:lesson.why,howToApply:lesson.howToApply,clues:lesson.clues,reuseCue:lesson.reuseCue}
-          try{result=await this.host.memory.store.remember(scope,{scopeRevision,expectedRevision:lesson.admission?.memory.expectedRevision??0,topic:'experience',key:memoryKey,text:renderMemoryContent(content),content,source:{sessionId:task.sessionId??task.taskId,messageId:event.id,quoteSha256:hash(JSON.stringify(input.facts))},...priorMemory?{originSource:priorMemory.originSource??priorMemory.source}:{},provenance:this.host.memory.provenance({task}),...(lesson.admission?.memory.action==='update'?{validate:async()=>{const prior=snapshot.entries.find(e=>e.topic==='experience'&&e.key===memoryKey);if(!prior||prior.id!==lesson.admission.expectedMemoryId)throw failure('REFLECTION_ADMISSION_TARGET_FORBIDDEN')}}:{})})}
+          try{result=await this.host.memory.store.remember(scope,{scopeRevision,expectedRevision:lesson.admission?.memory.expectedRevision??0,topic:'experience',key:memoryKey,text:renderMemoryContent(content),content,source:{sessionId:task.sessionId??task.taskId,messageId:event.id,quoteSha256:hash(JSON.stringify(input.facts))},...priorMemory?{originSource:priorMemory.originSource??priorMemory.source}:{},provenance:this.host.memory.provenance({task}),...(source.memoryOnly===true||lesson.admission?.memory.action==='update'?{validate:async()=>{if(source.memoryOnly===true&&source.validate&&!await source.validate(task,event))throw failure('REFLECTION_SOURCE_CHANGED');if(lesson.admission?.memory.action==='update'){const prior=snapshot.entries.find(e=>e.topic==='experience'&&e.key===memoryKey);if(!prior||prior.id!==lesson.admission.expectedMemoryId)throw failure('REFLECTION_ADMISSION_TARGET_FORBIDDEN')}}}:{})})}
           catch(error){if(!['committed','uncertain'].includes(previousWrite)&&['MEMORY_SCOPE_CHANGED','MEMORY_REVISION_CONFLICT'].includes(error.code))lesson.memoryWrite='not-applied';throw error}
           if(!result.ok)continue
           lesson.memoryWrite='committed'
