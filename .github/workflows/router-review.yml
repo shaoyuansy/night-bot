@@ -15,6 +15,7 @@ on:
       - 'packages/web-console/test/evolution-inventory.test.js'
       - 'packages/dingtalk-core/**'
       - 'test/pi-global-router.test.js'
+      - 'test/pi-resident-router.test.js'
       - 'test/pi-router-native-steer.test.js'
       - 'test/pi-router-ledger.test.js'
       - 'test/pi-router-model-input.test.js'
@@ -52,6 +53,10 @@ jobs:
           node --experimental-test-module-mocks --test
           --test-name-pattern 'authenticated historical review|minute task reminder in the actual scheduler|a due no-progress reply returns to initiator|only delivered standalone work'
           test/pi-global-router.test.js
+      - run: >-
+          node --experimental-test-module-mocks --test
+          --test-name-pattern 'scheduled self-check continues|mixed Router batch|bot coordination in a private channel'
+          test/pi-global-router.test.js test/pi-resident-router.test.js
       - run: >-
           node --experimental-test-module-mocks --test
           --test-name-pattern 'Router uses review evidence|Router reports a remaining gap|Router checks ordinary Work completion|while self-check inference is waiting'

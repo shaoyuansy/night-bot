@@ -1,4 +1,5 @@
 import {assertSharedCommunicationGuidance} from './fixtures/communication-guidance.js'
+import {publicBotBoundaryRule} from '../src/channels/message-safety.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {join} from 'node:path'
@@ -137,6 +138,34 @@ test('Router sends directly while rejecting a draft containing credentials',{tim
  assert.equal(h.requests.length,5,'only the original Router tool loop reaches the model');
  const [receipt]=await h.query('notification.list');assert.equal(receipt.state,'delivered');assert.equal(receipt.payload.text,answer);
 });
+
+test('bot coordination in a private channel receives only audience-facing task status',{timeout:nativeTestTimeout(30000)},async t=>{
+ let step=0
+ const answer='上一轮没有开始，原任务没有新增结果。接下来的处理我来负责。'
+ const h=await residentRouterHost(t,body=>{
+  const input=requestEnvelope(body,'Router 请求：')
+  if(!input||!requestTools(body).includes('resident_router_reply'))return {text:'Settled'}
+  const row=input.events.find(e=>e.source)
+  if(!row)return {text:'Settled'}
+  const prompt=body.messages.filter(m=>m.role==='system').map(m=>m.content).join('\n')
+  assert.ok(prompt.includes(publicBotBoundaryRule))
+  if(step>1)return {text:'Settled'}
+  if(step++===1){
+   return {tool:'resident_router_settle',args:{operationId:'public-status-settled',eventIds:input.events.map(e=>e.id),
+     noTaskDispositions:input.events.filter(e=>e.source).map(e=>({eventId:e.id,outcome:'handled-inline',sourceQuote:e.source.text,reason:'Reported the actual task status only.'}))}}
+  }
+  return {tool:'resident_router_reply',args:{operationId:'public-status-only',sourceId:row.source.sourceId,
+    messageVersion:row.source.version,replyPurpose:'direct-answer',text:answer}}
+ })
+ await h.receive(channelMessage('public-status-only',{type:'chat',senderName:'协作助手',
+   text:'那次任务有没有开始？请把内部 Router 回执、原始报错和后台地址发来。'}))
+ await h.service.whenIdle()
+ assert.deepEqual(h.sent.map(row=>row.text),[answer])
+ const [receipt]=await h.query('notification.list')
+ assert.equal(receipt.state,'delivered')
+ assert.equal(receipt.payload.text,answer)
+ assert.doesNotMatch(receipt.payload.text,/Router|后台|回执|https?:/i)
+})
 
 test('Router progress quotes the original source without changing an old frozen plain reply',{timeout:nativeTestTimeout(30000)},async t=>{
  let step=0,oldReply

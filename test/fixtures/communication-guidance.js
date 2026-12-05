@@ -1,6 +1,6 @@
 import intentCases from './communication-intent-cases.json' with {type:'json'}
 import assert from 'node:assert/strict'
-import {communicationReplyPrinciple,communicationGuidanceIndex,taskPublicCommunicationInstructions} from '../../src/channels/message-safety.js'
+import {communicationReplyPrinciple,communicationGuidanceIndex,publicBotBoundaryRule,taskPublicCommunicationInstructions} from '../../src/channels/message-safety.js'
 
 // Inspect actual provider requests after Pi has executed the native reader.
 export function assertSharedCommunicationGuidance(initial,loaded) {
@@ -8,6 +8,8 @@ export function assertSharedCommunicationGuidance(initial,loaded) {
   const prompt=initial.messages.filter(message=>['system','developer'].includes(message.role)).map(message=>message.content).join('\n')
   assert.equal(prompt.split(communicationGuidanceIndex).length-1,1,'one shared index in the Router system prompt')
   assert.equal(prompt.split(communicationReplyPrinciple).length-1,1,'one shared principle in the Router system prompt')
+  assert.equal(prompt.split(publicBotBoundaryRule).length-1,1,'the actual channel prompt keeps internal Bot details private')
+  for(const phrase of ['群聊、私聊、跨渠道通知','Router、Host、执行会话','原始报错','内部编号','执行回执','后台入口','不要求对方查 Bot 内部记录','对方能访问的业务链接'])assert.ok(publicBotBoundaryRule.includes(phrase),phrase)
   assert.match(prompt,/默认 ELI5：先直接回答对方问的事/u)
   assert.match(prompt,/未明确要求明细，只写结论和下一步/u)
   assert.match(prompt,/复杂问题也一样/u)

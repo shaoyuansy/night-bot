@@ -1568,6 +1568,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
           fail('ROUTER_SELF_CHECK_CONTINUATION_SCOPE')
         if(external&&!evidence.canContinue)fail('ROUTER_PROGRESS_CONTINUATION_SCOPE')
         if(a.expectedRequirementRevision!==task.requirementRevision||a.expectedControlRevision!==task.controlRevision
+          ||a.expectedContextRevision!==undefined&&a.expectedContextRevision!==(task.contextRevision??0)
           ||!incident&&!external&&!reminder&&(snap.requirementRevision!==task.requirementRevision||snap.controlRevision!==task.controlRevision
           ||snap.contextRevision!==(task.contextRevision??0)||snap.runSequence!==(task.runSequence??0)
           ||snap.status!==task.status||snap.leaseEpoch!==(task.leaseEpoch??0)))fail('DYNAMIC_TASK_REVISION_STALE')
@@ -2326,6 +2327,8 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
         if(!origin||source.sourceId!==origin.sourceId||source.retracted||source.actorId!==task.ownerActorId)
           fail('ROUTER_OUTCOME_CONTINUATION_SCOPE')
         sourceOf(a)
+        if(a.continuation.expectedContextRevision!==undefined&&a.continuation.expectedContextRevision!==(task.contextRevision??0))
+          fail('DYNAMIC_TASK_REVISION_STALE')
         outcomeContinuation=optionalContinuation(a.continuation.text,row.id)
         if(!outcomeContinuation)fail('ROUTER_OUTCOME_CONTINUATION_REQUIRED')
       }

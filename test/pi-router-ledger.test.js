@@ -1634,9 +1634,13 @@ test('one self-check admits more than 24 candidates without reviewing work befor
  for(const taskId of [interruptedId,'extra-6'])assert.ok(check.selfCheck.taskIds.includes(taskId))
  assert.ok(!check.selfCheck.taskIds.includes(pausedId),'an unplanned user pause is not a routine to-do')
  const c=snapshots.find(row=>row.taskId==='extra-2')
- const reopened=await f.command('router.self-check.continue',{conversationId:f.conversationId,generation:f.generation,
-   eventId:event.id,taskId:c.taskId,kind:'reopen',sameGoal:true,operationId:'continue-unfinished-goal',
-   expectedRequirementRevision:c.requirementRevision,expectedControlRevision:c.controlRevision})
+ const continuation={conversationId:f.conversationId,generation:f.generation,eventId:event.id,taskId:c.taskId,kind:'reopen',sameGoal:true,
+   expectedRequirementRevision:c.requirementRevision,expectedControlRevision:c.controlRevision,expectedContextRevision:c.contextRevision}
+ const wakesBefore=await f.query('wake.list',{taskId:c.taskId})
+ await assert.rejects(f.command('router.self-check.continue',{...continuation,expectedContextRevision:c.contextRevision+1,
+   operationId:'must-not-reopen-stale-context'}),/DYNAMIC_TASK_REVISION_STALE/)
+ assert.deepEqual(await f.query('wake.list',{taskId:c.taskId}),wakesBefore)
+ const reopened=await f.command('router.self-check.continue',{...continuation,operationId:'continue-unfinished-goal'})
  assert.equal(reopened.result.task.status,'active')
  assert.equal(reopened.result.task.completion,null)
  await assert.rejects(mark(c.taskId,event.id,'stale-after-reopen'),/DELIVERY_STALE/)

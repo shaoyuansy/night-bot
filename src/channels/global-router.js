@@ -207,7 +207,9 @@ export function openGlobalRouterLifecycle({ctx,store,root,models,setupBusiness,o
     const row=await query('router.get',{conversationId})
     if(row?.sharedSessionId===GLOBAL_ROUTER_SESSION)return row
     let handled=[]
-    if(row?.activeSessionId){
+    // A scope can already point at the reserved shared session before its first packet.
+    // That session is never a legacy per-scope owner to read or wait for.
+    if(row?.activeSessionId&&row.activeSessionId!==GLOBAL_ROUTER_SESSION){
       if(agents.get(row.activeSessionId))throw fail('ROUTER_LEGACY_OWNER_BUSY')
       if(await persistence.stat(row.activeSessionId)){
         const journal=await persistence.readNative(row.activeSessionId,{requireComplete:true})
