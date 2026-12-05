@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {DatabaseSync} from 'node:sqlite'
-import {querySourceHistory,recentSourceBackground,sourceHasNewerVersion,sourceHistorySchema} from '../src/channels/source-history.js'
+import {querySourceHistory,recentSourceBackground,sourceHasNewerVersion,sourceHistorySchema,queryWorkSourceHistory,queryWorkCurrentSource} from '../src/channels/source-history.js'
 
 function fixture(t){
  const db=new DatabaseSync(':memory:');t.after(()=>db.close())
@@ -143,4 +143,43 @@ test('author and keyword together find same-conversation source, never other con
  assert.deepEqual(query({author:'casey',keyword:'release window'}).sources.map(s=>s.sourceId),['found'])
  assert.deepEqual(query({author:'alice',keyword:'approved'}).sources.map(s=>s.sourceId),['found'])
  assert.deepEqual(query({author:'Bob',keyword:'approved'}).sources,[])
+})
+
+test('Work history reads this Bot across Web, groups and direct conversations without changing Router scope',t=>{
+ const {db,put,query}=fixture(t)
+ put('here',{channel:'chat-room',text:'calibration here'})
+ put('elsewhere',{groupId:'other',channel:'chat',messageId:'shared-id',text:'calibration there'})
+ put('web',{groupId:'web',channel:'web',messageId:'shared-id',text:'calibration via web'})
+ put('internal',{channel:'internal',text:'calibration hidden'})
+ put('withdrawn-old',{messageId:'withdrawn',channel:'chat',text:'calibration withdrawn'})
+ put('withdrawn-new',{messageId:'withdrawn',channel:'chat',version:2,retracted:true,text:'calibration withdrawn'})
+ const first=queryWorkSourceHistory(db,{keyword:'calibration',limit:2})
+ assert.deepEqual(first.sources.map(x=>x.sourceId),['web','elsewhere'])
+ assert.deepEqual(queryWorkSourceHistory(db,{keyword:'calibration',cursor:first.nextCursor,limit:2}).sources.map(x=>x.sourceId),['here'])
+ assert.deepEqual(queryWorkSourceHistory(db,{conversationId:'other'}).sources.map(x=>x.sourceId),['elsewhere'])
+ assert.equal(queryWorkCurrentSource(db,{sourceId:'elsewhere'}).text,'calibration there')
+ assert.equal(queryWorkCurrentSource(db,{sourceId:'web'}).text,'calibration via web')
+ assert.equal(queryWorkCurrentSource(db,{sourceId:'internal'}).status,'unavailable')
+ assert.equal(queryWorkCurrentSource(db,{sourceId:'withdrawn-old'}).status,'superseded')
+ assert.deepEqual(queryWorkCurrentSource(db,{sourceId:'withdrawn-new'}),{status:'retracted',sourceId:'withdrawn-new',messageVersion:2})
+ assert.deepEqual(query({keyword:'calibration'}).sources.filter(x=>x.text.includes('here')).map(x=>x.sourceId),['here'])
+ assert.equal(query({keyword:'calibration'}).sources.some(x=>x.sourceId==='elsewhere'),false)
+})
+test('Work sent lookup uses confirmed outward messages, excludes known retractions and returns historical snapshots',t=>{
+ const {db,put}=fixture(t)
+ db.exec('CREATE TABLE dynamic_notifications(id TEXT PRIMARY KEY, body TEXT NOT NULL)')
+ const sent=(id,overrides={})=>db.prepare('INSERT INTO dynamic_notifications VALUES (?,?)').run(id,JSON.stringify({
+  state:'delivered',deliveredAt:'2026-11-01T10:00:00Z',payload:{conversationId:'other',text:'calibration '+id},
+  receipt:{messageId:'receipt-'+id,conversationId:'actual-other'},...overrides,
+ }))
+ sent('old');sent('current');sent('recalled')
+ sent('unsent',{state:'prepared'});sent('operator',{payload:{conversationId:'other',text:'calibration operator',audience:'operator'}})
+ put('remote-retraction',{groupId:'actual-other',messageId:'receipt-recalled',retracted:true})
+ const first=queryWorkSourceHistory(db,{direction:'sent',conversationId:'actual-other',keyword:'calibration',limit:1})
+ assert.deepEqual(first.sources.map(x=>x.notificationId),['current'])
+ assert.equal(first.sources[0].historicalSnapshot,true)
+ assert.equal(queryWorkSourceHistory(db,{direction:'sent',cursor:first.nextCursor}).sources[0].notificationId,'old')
+ assert.equal(queryWorkCurrentSource(db,{notificationId:'current'}).text,'calibration current')
+ assert.deepEqual(queryWorkCurrentSource(db,{notificationId:'recalled'}),{status:'unavailable'})
+ assert.deepEqual(queryWorkCurrentSource(db,{notificationId:'unsent'}),{status:'unavailable'})
 })

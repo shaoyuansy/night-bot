@@ -1756,7 +1756,7 @@ for(const fault of [null,'missing-row','missing-receipt','changed-packet','unkno
   assert.deepEqual(await h.query('router.get',{conversationId}),final)
 })
 
-test('Work reads scoped messages and an explicit achieved result returns to the original message without a review',{timeout:nativeTestTimeout(90000)},async t=>{
+test('Work reads Bot history across conversations and an explicit achieved result returns to the original message without a review',{timeout:nativeTestTimeout(90000)},async t=>{
  let work=0,reply=0
  const h=await residentRouterHost(t,body=>{
   const tools=requestTools(body),last=body.messages.at(-1)
@@ -1767,8 +1767,8 @@ test('Work reads scoped messages and an explicit achieved result returns to the 
     assert.ok(tools.includes('resident_source_query'))
     return {tool:'resident_source_query',args:{keyword:'Official calibration is'}}
    case 1:
-    assert.deepEqual(observed.sources.map(s=>s.messageId),['calibration-record'])
-    return {tool:'resident_source_get',args:{sourceId:observed.sources[0].sourceId}}
+    assert.deepEqual(observed.sources.map(s=>s.messageId),['other-calibration','calibration-record'])
+    return {tool:'resident_source_get',args:{sourceId:observed.sources.find(s=>s.messageId==='calibration-record').sourceId}}
    default:
     assert.equal(observed.text,'Official calibration is 42.')
     return {tool:'task_result',args:{decision:{action:'complete',summary:'Calibration is 42.',evidence:[observed.sourceId],limitations:[]}}}
@@ -1801,6 +1801,29 @@ test('Work reads scoped messages and an explicit achieved result returns to the 
  assert.match(JSON.stringify(h.sent[0]),/check-calibration/)
  assert.match(JSON.stringify(h.sent[0]),/42/)
  assert.ok(!h.results.some(r=>r.name==='resident_task_outcome_review'))
+})
+
+
+test('Web-created Work searches a different Bot conversation without an initiating message grant',{timeout:nativeTestTimeout(90000)},async t=>{
+ let read
+ const h=await residentRouterHost(t,body=>{
+  const last=body.messages.at(-1)
+  if(requestTools(body).includes('task_result')){
+   if(last?.role!=='tool')return {tool:'resident_source_query',args:{keyword:'unique external calibration record'}}
+   read=JSON.parse(last.content).sources.find(item=>item.messageId==='web-history-target')
+   return {tool:'task_result',args:{decision:{action:'complete',summary:'Read the calibration record.',evidence:[read.sourceId],limitations:[]}}}
+  }
+  const batch=router(body)
+  return batch?settle(body,batch):{text:'No other work'}
+ },{config:{globalRouter:true},strictModelDecisions:true})
+ await h.receive(channelMessage('web-history-target',{conversationId:'im-fixture-room',text:'unique external calibration record'}))
+ await h.service.whenIdle()
+ const task=await h.service.createTask({requestId:'web-work-history',groupId:'web-fixture',objective:'Read the prior record, no channel reply.'})
+ await h.service.whenIdle()
+ assert.equal(read?.text,'unique external calibration record')
+ const done=await h.query('task.get',{taskId:task.taskId})
+ assert.equal(done?.completion?.result?.action,'complete')
+ assert.equal(h.sent.length,0)
 })
 
 test('unmet Work result reaches Router with an actionable follow-up, never a delivery',{timeout:nativeTestTimeout(90000)},async t=>{

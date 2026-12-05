@@ -1878,19 +1878,16 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
               `human-review:${taskId}:${humanReview.requestId}:${binding.leaseEpoch}`)).result
           },
           notifyMilestone:ordinaryRound?(args,version,signal)=>notifyTaskMilestone(version,args,signal):undefined,
-          readMessages:sources.some(source=>['im','chat','chat-room'].includes(source.channel))?async(kind,args,current)=>{
-            const conversationId=await query('router.work-scope',{taskId:current.taskId})
-            if(!conversationId||!sources.some(source=>source.groupId===conversationId&&['im','chat','chat-room'].includes(source.channel)))
-              return {status:'unavailable'}
+          readMessages:async(kind,args)=>{
             try{
               return kind==='history'
-                ?await query('router.source-history',{...args,conversationId})
-                :await query('router.source-current',{sourceId:args.sourceId,conversationId})
+                ?await query('work.source-history',args)
+                :await query('work.source-current',args)
             }catch(error){
-              if(error.code==='ROUTER_SOURCE_HISTORY_INVALID')return {status:'unavailable',reason:'Use a sourceId from this conversation and a valid time range.'}
+              if(error.code==='ROUTER_SOURCE_HISTORY_INVALID')return {status:'unavailable',reason:'Use a valid time range or an anchor present in the requested conversation.'}
               throw error
             }
-          }:undefined,
+          },
           submit: async (decision,submittedBinding,exec) => {
             if(ordinaryRound&&currentTaskMilestone(task)&&decision.action==='complete'){
               const m=await query('task.milestone',{taskId})

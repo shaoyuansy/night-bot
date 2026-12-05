@@ -5,7 +5,10 @@ CREATE INDEX IF NOT EXISTS dynamic_source_history_version ON dynamic_sources(jso
 
 const string={type:'string'}
 export const sourceHistoryParameters={type:'object',additionalProperties:false,properties:{keyword:{type:'string',maxLength:200},author:{type:'string',maxLength:200},before:string,after:string,cursor:{type:'integer',minimum:1},anchorSourceId:string,limit:{type:'integer',minimum:1,maximum:20}}}
+export const workSourceHistoryParameters={...sourceHistoryParameters,properties:{...sourceHistoryParameters.properties,conversationId:string,direction:{enum:['received','sent']}}}
 export const currentSourceParameters={type:'object',additionalProperties:false,required:['sourceId'],properties:{sourceId:string}}
+
+export const workCurrentSourceParameters={type:'object',additionalProperties:false,properties:{sourceId:string,notificationId:string}}
 
 const fail=()=>{throw Object.assign(new Error('ROUTER_SOURCE_HISTORY_INVALID'),{code:'ROUTER_SOURCE_HISTORY_INVALID'})}
 const clip=(value,limit)=>typeof value==='string'?value.slice(0,limit):undefined
@@ -19,18 +22,23 @@ export function sourceHasNewerVersion(db,{groupId,messageId,messageVersion}){
 }
 
 /** Read-only keyset page over the existing source ledger. No new history store. */
-export function querySourceHistory(db,{conversationId,keyword,author,before,after,cursor,anchorSourceId,limit=10}) {
-  if(typeof conversationId!=='string'||!conversationId||!Number.isSafeInteger(limit)||limit<1||limit>20)fail()
+export function querySourceHistory(db,{conversationId,keyword,author,before,after,cursor,anchorSourceId,limit=10},allConversations=false) {
+  const scoped=conversationId!==undefined
+  if((!allConversations||scoped)&&(typeof conversationId!=='string'||!conversationId)||!Number.isSafeInteger(limit)||limit<1||limit>20)fail()
   if(keyword!==undefined&&(typeof keyword!=='string'||keyword.length>200))fail()
   if(author!==undefined&&(typeof author!=='string'||!author.trim()||author.length>200))fail()
   if(cursor!==undefined&&(!Number.isSafeInteger(cursor)||cursor<1))fail()
-  const clauses=["json_extract(s.body,'$.groupId')=?", "coalesce(json_extract(s.body,'$.channel'),'')!='internal'",
-    "NOT EXISTS (SELECT 1 FROM dynamic_sources newer WHERE json_extract(newer.body,'$.groupId')=json_extract(s.body,'$.groupId') AND json_extract(newer.body,'$.messageId')=json_extract(s.body,'$.messageId') AND json_extract(newer.body,'$.version')>json_extract(s.body,'$.version'))"], args=[conversationId]
+  const clauses=["coalesce(json_extract(s.body,'$.channel'),'')!='internal'",
+    "NOT EXISTS (SELECT 1 FROM dynamic_sources newer WHERE json_extract(newer.body,'$.groupId')=json_extract(s.body,'$.groupId') AND json_extract(newer.body,'$.messageId')=json_extract(s.body,'$.messageId') AND json_extract(newer.body,'$.version')>json_extract(s.body,'$.version'))"], args=[]
+  if(scoped){clauses.unshift("json_extract(s.body,'$.groupId')=?");args.push(conversationId)}
+  if(allConversations)clauses.push("coalesce(json_extract(s.body,'$.retracted'),0)!=1")
   // Never revive a previous version when the latest is revoked/held.
   for(const flag of ['authorizationRevoked','triageHold','archiveRestoreHold'])clauses.push(`coalesce(json_extract(s.body,'$.${flag}'),0)!=1`)
   if(cursor!==undefined){clauses.push('s.rowid<?');args.push(cursor)}
   if(anchorSourceId!==undefined){
-    const anchor=db.prepare("SELECT rowid FROM dynamic_sources WHERE id=? AND json_extract(body,'$.groupId')=?").get(anchorSourceId,conversationId)
+    const anchor=scoped
+      ?db.prepare("SELECT rowid FROM dynamic_sources WHERE id=? AND json_extract(body,'$.groupId')=?").get(anchorSourceId,conversationId)
+      :db.prepare("SELECT rowid FROM dynamic_sources WHERE id=?").get(anchorSourceId)
     if(!anchor)fail()
     clauses.push('s.rowid<?');args.push(anchor.rowid)
   }
@@ -41,7 +49,7 @@ export function querySourceHistory(db,{conversationId,keyword,author,before,afte
   if(before!==undefined&&after!==undefined&&Date.parse(after)>Date.parse(before))fail()
   if(author){clauses.push("(json_extract(s.body,'$.actorId')=? OR lower(coalesce(json_extract(s.body,'$.senderName'),''))=lower(?))");args.push(author.trim(),author.trim())}
   if(keyword){clauses.push("instr(lower(coalesce(json_extract(s.body,'$.text'),'')),lower(?))>0");args.push(keyword)}
-  const rows=db.prepare(`SELECT s.rowid,s.body FROM dynamic_sources s INDEXED BY dynamic_source_history_conversation WHERE ${clauses.join(' AND ')} ORDER BY s.rowid DESC LIMIT ?`).all(...args,limit+1)
+  const rows=db.prepare(`SELECT s.rowid,s.body FROM dynamic_sources s ${scoped?'INDEXED BY dynamic_source_history_conversation':''} WHERE ${clauses.join(' AND ')} ORDER BY s.rowid DESC LIMIT ?`).all(...args,limit+1)
   const selected=rows.slice(0,limit)
   return {sources:selected.map(row=>sourceHistoryPreview(withCurrentQuote(db,JSON.parse(row.body)))),hasMore:rows.length>limit,nextCursor:rows.length>limit?selected.at(-1).rowid:null,order:'received-desc',backgroundOnly:true}
 }
@@ -52,6 +60,48 @@ export function sourceHistoryPreview(source){
     actorId:value.actorId,senderName:clip(value.senderName,200),timestamp:value.timestamp,text,truncated:text!==value.text,
     quote:value.quote&&(!value.quote.conversationId||value.quote.conversationId===value.conversationId)?{...value.quote,text:clip(value.quote.text,400)}:undefined,
     hasAttachments:Array.isArray(value.resources)&&value.resources.length>0}
+}
+
+const sentMessageId="coalesce(json_extract(n.body,'$.receipt.messageId'),json_extract(n.body,'$.ack.messageId'))"
+const sentConversationId="json_extract(n.body,'$.payload.conversationId')"
+const sentChannelConversationId="coalesce(json_extract(n.body,'$.receipt.conversationId'),json_extract(n.body,'$.payload.channelDestination.conversationId'))"
+const sentAt="coalesce(json_extract(n.body,'$.deliveredAt'),json_extract(n.body,'$.updatedAt'))"
+const sentText="json_extract(n.body,'$.payload.text')"
+
+function queryWorkSentHistory(db,{conversationId,keyword,before,after,cursor,anchorSourceId,author,limit=10,notificationId}){
+ if(!Number.isSafeInteger(limit)||limit<1||limit>20||cursor!==undefined&&(!Number.isSafeInteger(cursor)||cursor<1)||anchorSourceId!==undefined||author!==undefined)fail()
+ if(conversationId!==undefined&&(typeof conversationId!=='string'||!conversationId)||keyword!==undefined&&(typeof keyword!=='string'||keyword.length>200))fail()
+ if(notificationId!==undefined&&(typeof notificationId!=='string'||!notificationId))fail()
+ const clauses=["json_extract(n.body,'$.state')='delivered'",sentMessageId+" IS NOT NULL",sentText+" IS NOT NULL",
+   "coalesce(json_extract(n.body,'$.payload.audience'),'')!='operator'",
+   "NOT EXISTS(SELECT 1 FROM dynamic_sources r WHERE (json_extract(r.body,'$.groupId')="+sentConversationId+" OR json_extract(r.body,'$.groupId')="+sentChannelConversationId+") AND json_extract(r.body,'$.messageId')="+sentMessageId+" AND json_extract(r.body,'$.retracted')=1)"],args=[]
+ if(conversationId!==undefined){clauses.push("("+sentConversationId+"=? OR "+sentChannelConversationId+"=?)");args.push(conversationId,conversationId)}
+ if(keyword){clauses.push("instr(lower("+sentText+"),lower(?))>0");args.push(keyword)}
+ if(cursor!==undefined){clauses.push('n.rowid<?');args.push(cursor)}
+ if(notificationId!==undefined){clauses.push('n.id=?');args.push(notificationId)}
+ for(const [op,value] of [['<=',before],['>=',after]])if(value!==undefined){
+  if(typeof value!=='string'||!Number.isFinite(Date.parse(value)))fail()
+  clauses.push("julianday("+sentAt+")"+op+"julianday(?)");args.push(new Date(value).toISOString())
+ }
+ if(before!==undefined&&after!==undefined&&Date.parse(after)>Date.parse(before))fail()
+ const rows=db.prepare("SELECT n.id,n.rowid,"+sentConversationId+" AS conversationId,"+sentChannelConversationId+" AS channelConversationId,"+sentMessageId+" AS messageId,"+sentAt+" AS timestamp,substr("+sentText+",1,?) AS text,length("+sentText+") AS textLength FROM dynamic_notifications n WHERE "+clauses.join(' AND ')+" ORDER BY n.rowid DESC LIMIT ?").all(notificationId===undefined?1200:32000,...args,limit+1)
+ const selected=rows.slice(0,limit)
+ const sources=selected.map(({id,rowid,textLength,...row})=>({notificationId:id,...row,truncated:Array.from(row.text).length<textLength,direction:'sent',historicalSnapshot:true}))
+ if(notificationId!==undefined)return sources[0]??{status:'unavailable'}
+ return {sources,hasMore:rows.length>limit,nextCursor:rows.length>limit?selected.at(-1).rowid:null,order:'recorded-desc',backgroundOnly:true}
+}
+
+export function queryWorkSourceHistory(db,args){
+ return args.direction==='sent'?queryWorkSentHistory(db,args):querySourceHistory(db,args,true)
+}
+
+export function queryWorkCurrentSource(db,{sourceId,notificationId}){
+  if((sourceId===undefined)===(notificationId===undefined))fail()
+  if(notificationId!==undefined)return queryWorkSentHistory(db,{notificationId})
+  const row=db.prepare("SELECT json_extract(body,'$.groupId') AS conversationId FROM dynamic_sources WHERE id=?").get(sourceId)
+  if(!row?.conversationId)return {status:'unavailable'}
+  const source=queryCurrentSource(db,{sourceId,conversationId:row.conversationId})
+  return source.retracted?{status:'retracted',sourceId,messageVersion:source.version}:source
 }
 
 /** Frozen per-triage background, not new messages or model write authority. */
@@ -104,7 +154,7 @@ function withCurrentQuote(db,source){
  const current=row?JSON.parse(row.body):null
  const quote={messageId:q.messageId,actorId:q.actorId,snapshot:true,status:'unverified'}
  if(current){
-  if(current.authorizationRevoked||current.triageHold||current.archiveRestoreHold||current.channel==='internal')quote.status='unavailable'
+  if(current.retracted||current.authorizationRevoked||current.triageHold||current.archiveRestoreHold||current.channel==='internal')quote.status='unavailable'
   else {quote.currentSourceId=current.sourceId;quote.currentMessageVersion=current.version;quote.status=current.text===q.text?'current':'superseded';if(quote.status==='current')quote.text=q.text}
  }else quote.text=q.text
  return {...value,quote}
