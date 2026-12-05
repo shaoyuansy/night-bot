@@ -141,7 +141,8 @@ export function createSingleTaskSessions({ctx,isCurrent,isOwnerCurrent=isCurrent
       const assertQuiescent=async(actor,{closeHelpers=true}={})=>{
         const jobs=ctx.get('jobs')
         if(typeof jobs?.list!=='function')throw fail('TASK_JOB_DRAIN_UNPROVEN')
-        if(jobs.list(actor.id).some(job=>['running','stopping'].includes(job.status))||unresolvedNativeJobReceipts(await actor.receipts.read(),actor.id).some(job=>!oldJobIds.has(job.jobId)||resourceUnproven(job)))throw fail('TASK_NOT_QUIESCENT')
+        // Registry visibility includes ownerless Host jobs; task drain concerns only this Work session.
+        if(jobs.list(actor.id).some(job=>job.owner===actor.id&&['running','stopping'].includes(job.status))||unresolvedNativeJobReceipts(await actor.receipts.read(),actor.id).some(job=>!oldJobIds.has(job.jobId)||resourceUnproven(job)))throw fail('TASK_NOT_QUIESCENT')
         if(closeHelpers)await entry.subagents?.close()
       }
       // SQL processing stages are Host diagnostics, not user text or authority.

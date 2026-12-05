@@ -117,6 +117,19 @@ test('single task cancellation joins an active official SDK request before dispo
  assert.equal(f.ctx.agents.list().length,0);assert.equal(f.persistence.writers.size,0)
  assert.equal((await f.persistence.list()).length,1)
 })
+test('an unrelated host read must not prevent a Work session from submitting its result',async t=>{
+ const pending=Promise.withResolvers()
+ const f=await fixture(t,(_context,n)=>n===1?{calls:[{name:'task_result',arguments:{decision}}]}:{text:'submission did not succeed'})
+ f.ctx.jobs.attachController('single-fixture')
+ const id=f.ctx.jobs.start({kind:'other-host-read',label:'unrelated read',run:()=>({done:pending.promise,cancel:()=>pending.resolve({status:'killed'})})})
+ try{
+  const result=await run(f,{submit:async()=>{
+   assert.equal(f.ctx.jobs.get(id,undefined).status,'running')
+   return {accepted:true}
+  }})
+  assert.equal(result.status,'submitted')
+ }finally{pending.resolve({status:'completed'});await f.ctx.jobs.wait(id)}
+})
 test('task completion cannot infer a background producer exit and disposal joins the actual producer receipt',async t=>{
  const cancelled=Promise.withResolvers(),producer=Promise.withResolvers();let submissions=0
  const f=await fixture(t,(_context,n)=>n===1?{calls:[{name:'write'}]}:n===2?{calls:[{name:'task_result',arguments:{decision}}]}:{text:'await producer'},
