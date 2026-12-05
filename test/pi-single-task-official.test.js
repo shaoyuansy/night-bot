@@ -7,7 +7,7 @@ import {join} from 'node:path'
 import {setTimeout as delay} from 'node:timers/promises'
 import {Context} from '@deepseek-ai/cordis'
 import {SettingsManager,ModelRuntime} from '@earendil-works/pi-coding-agent'
-import {InMemoryCredentialStore,InMemoryModelsStore,createAssistantMessageEventStream} from '@earendil-works/pi-ai'
+import {InMemoryCredentialStore,InMemoryModelsStore,createAssistantMessageEventStream,getCurrentSystemPrompt} from '@earendil-works/pi-ai'
 import NativeAgents from '../src/native-agents.js'
 import NativeTools from '../src/native-tools.js'
 import NativeJobs from '../src/native-jobs.js'
@@ -116,6 +116,17 @@ test('single task cancellation joins an active official SDK request before dispo
  release.resolve();await cancelling;await running.catch(()=>{})
  assert.equal(f.ctx.agents.list().length,0);assert.equal(f.persistence.writers.size,0)
  assert.equal((await f.persistence.list()).length,1)
+})
+test('ordinary Work considers reusable memory before committing a result without a write gate',async t=>{
+ const f=await fixture(t,context=>{
+  const prompt=getCurrentSystemPrompt(context.messages)
+  assert.match(prompt,/Before submitting this result, check whether this round established something that will change future work/)
+  assert.match(prompt,/keep the entry point and the decisive lesson, not a copy of the source/)
+  assert.match(prompt,/A failed memory write must not block the result/)
+  return {calls:[{name:'task_result',arguments:{decision}}]}
+ })
+ assert.equal((await run(f)).status,'submitted')
+ assert.equal(f.effects,0,'a result without new learning is still accepted')
 })
 test('an unrelated host read must not prevent a Work session from submitting its result',async t=>{
  const pending=Promise.withResolvers()

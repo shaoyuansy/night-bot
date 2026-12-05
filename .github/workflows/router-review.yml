@@ -81,5 +81,5 @@ jobs:
           node --test --test-name-pattern 'A single inbox filter'
           test/pi-router-inbox-history.test.js
       - run: >-
-          node --test --test-name-pattern 'unrelated host read|cannot infer a background producer exit'
+          node --test --test-name-pattern 'unrelated host read|cannot infer a background producer exit|ordinary Work considers reusable memory'
           test/pi-single-task-official.test.js
