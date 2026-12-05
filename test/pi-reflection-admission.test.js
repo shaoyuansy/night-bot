@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import {mkdtemp,rm,mkdir,writeFile,readFile} from 'node:fs/promises'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
-import {reflectionAdmission,admitReflectionLessons,recallReflectionIndex} from '../src/memory/reflection-admission.js'
+import {reflectionAdmission,admitReflectionLessons,recallReflectionIndex,reviewClues} from '../src/memory/reflection-admission.js'
 import {hash} from '../src/memory/format.js'
 import {memoryHost,initializeMemoryTaskWorkspace} from './fixtures/memory-host.js'
 import {openDynamicTaskStore} from '../packages/dingtalk-core/dynamic-task-store.js'
@@ -35,6 +35,15 @@ test('admission distinguishes independent skip/update/new decisions, requires us
  assert.throws(()=>admitReflectionLessons({lessons:[{...base,memory:{...base.memory,changes:' '}}]},admission),error=>error.code==='MEMORY_TEXT_INVALID'&&error.reflectionText?.field==='decision.memory.changes'&&error.reflectionText?.length===1);
 });
 
+test('Clues accepts bounded lists of text pointers but refuses object rows and keeps text validation',()=>{
+ assert.equal(reviewClues(['JRC exchange types',' Unit group schema ']),'JRC exchange types\nUnit group schema');
+ assert.equal(reviewClues(['  ']),undefined);
+ assert.throws(()=>reviewClues([{title:'JRC',url:'https://example.com'}]),error=>error.code==='MEMORY_TEXT_INVALID'&&error.reflectionText?.kind==='array');
+ assert.throws(()=>reviewClues(Array(17).fill('pointer')),{code:'MEMORY_TEXT_INVALID'});
+ assert.throws(()=>reviewClues(['x'.repeat(2049)]),{code:'MEMORY_TEXT_INVALID'});
+ assert.throws(()=>reviewClues(['password: synthetic'] ),{code:'MEMORY_SECRET_REFUSED'});
+});
+
 test('index selection loads only requested details and fails closed on unknown ids, stale revisions or changed installed content',async t=>{
  const root=await mkdtemp(join(tmpdir(),'night-admission-index-'));t.after(()=>rm(root,{recursive:true,force:true}));let reads=0,stage=0;
  const skillPath=join(root,'skills','existing-rule','SKILL.md'),skillText='---\nname: existing-rule\ndescription: Receipt recovery is already covered\n---\nINSTALLED_RULE_BODY';await mkdir(join(root,'skills','existing-rule'),{recursive:true});await writeFile(skillPath,skillText);
@@ -43,7 +52,16 @@ test('index selection loads only requested details and fails closed on unknown i
  const owner={host:{runtimePaths:{skills:join(root,'skills'),installRoot:root},memory:{store:{index:async()=>({revision:4,entries}),read:async()=>{reads++;return {revision:4,entries:[entry]}}}}}};
  const initial={skills:{},reviews:{[hash('event')]:{eventId:'event',taskId:'task',lessons:[{memoryKey:'canonical'}]}}};
  const result=await reflectionAdmission(owner,{},initial,{facts:[]},async(input,prompt)=>{if(prompt.includes('NIGHT_BOT_REFLECTION_SELECT')){assert.equal(reads,0);assert.ok(!JSON.stringify(input).includes('SELECTED_BODY'));assert.ok(!JSON.stringify(input).includes('INSTALLED_RULE_BODY'));assert.equal(input.catalog.installed[0].description,'Receipt recovery is already covered');stage++;return JSON.stringify({refs:[input.catalog.memories[0].ref,input.catalog.installed[0].ref]})}assert.equal(reads,1);assert.equal(input.details.memories[0].writable,true);assert.ok(JSON.stringify(input).includes('SELECTED_BODY'));assert.ok(JSON.stringify(input).includes('INSTALLED_RULE_BODY'));return '{"lessons":[]}'});
- assert.equal(stage,1);assert.equal(result.index.revision,4);assert.equal(await readFile(skillPath,'utf8'),skillText);
+ assert.equal(stage,1);assert.equal(result.index.revision,4);
+ let finalCalls=0
+ const repaired=await reflectionAdmission(owner,{},initial,{facts:[]},async(_input,prompt)=>{
+  if(prompt.includes('NIGHT_BOT_REFLECTION_SELECT'))return '{"refs":[]}'
+  finalCalls++
+  const clues=finalCalls===1?{link:'unsupported object'}:'Verified support link'
+  if(finalCalls===2)assert.match(prompt,/only as one plain string/)
+  return JSON.stringify({lessons:[{...learned({eventId:'e'}),clues,memory:choice('new','useful'),skillDecision:{action:'skip'}}]})
+ },{memoryOnly:true});
+ assert.equal(finalCalls,2);assert.equal(JSON.parse(repaired.raw).lessons[0].clues,'Verified support link');assert.equal(await readFile(skillPath,'utf8'),skillText);
  await assert.rejects(reflectionAdmission(owner,{},initial,{},async(input,prompt)=>{assert.ok(prompt);await writeFile(skillPath,skillText+' changed');return JSON.stringify({refs:[input.catalog.installed[0].ref]})}),{code:'REFLECTION_ADMISSION_INSTALLED_CHANGED'});await writeFile(skillPath,skillText);
  await assert.rejects(reflectionAdmission(owner,{},initial,{},async()=>JSON.stringify({refs:[],deferred:true})),{code:'REFLECTION_ADMISSION_DEFERRED'});
  for(const raw of ['not JSON','{\"refs\":[999]}','{\"refs\":[\"1\"]}','{\"refs\":[1,1]}'])await assert.rejects(reflectionAdmission(owner,{},initial,{},async()=>raw),{code:'REFLECTION_ADMISSION_SELECTION_INVALID'});
@@ -67,12 +85,12 @@ test('real Host updates an alias into original memory/Skill identities, preserve
  let f,store,mode='new';t.after(async()=>{await f?.close();await store?.close()});
  f=await memoryHost(t,body=>{if(!JSON.stringify(body.messages).includes('NIGHT_BOT_TASK_REFLECTION'))return;
   const input=JSON.parse(body.messages.findLast(m=>m.role==='user').content),old=input.details.memories.find(m=>m.key==='receipt-check'),prior=input.details.skills.find(s=>s.key==='receipt-method');
-  const lesson={...learned(input,mode==='new'?'receipt-check':'alias-proposal'),clues:' ',memory:['skip','special'].includes(mode)?{action:'skip',reason:mode==='special'?'Only this task name/path and a temporary result; no transferable conclusion':'Existing coverage is enough'}:choice(old?'update':'new','receipt-check',old?.revision??0),skillDecision:['skip','special'].includes(mode)?{action:'skip'}:choice(prior?'update':'new','receipt-method',prior?.revision??0),skill:{guidance:'Check the original receipt and scope before deciding whether a retry is safe',reason:'Committed task evidence',applicability:'Interrupted writes with retained receipts',evidenceBacked:true}};
+  const lesson={...learned(input,mode==='new'?'receipt-check':'alias-proposal'),clues:mode==='new'?['JRC exchange types','Unit group schema']:' ',memory:['skip','special'].includes(mode)?{action:'skip',reason:mode==='special'?'Only this task name/path and a temporary result; no transferable conclusion':'Existing coverage is enough'}:choice(old?'update':'new','receipt-check',old?.revision??0),skillDecision:['skip','special'].includes(mode)?{action:'skip'}:choice(prior?'update':'new','receipt-method',prior?.revision??0),skill:{guidance:'Check the original receipt and scope before deciding whether a retry is safe',reason:'Committed task evidence',applicability:'Interrupted writes with retained receipts',evidenceBacked:true}};
   return {text:JSON.stringify({lessons:[lesson]})};
  });
  store=await openDynamicTaskStore({dbPath:join(f.host.ctx.runtimePaths.state,'admission.sqlite'),instanceId:'admission',initialize:true});
  await completed(store,f.host.ctx.runtimePaths.workspaces,'first');const detach=f.host.ctx.reflection.attachStore(store,{ownerActorId:'owner',model:f.config.model});t.after(detach);await f.host.ctx.reflection.whenIdle();
- const scope=memoryScope({actorId:'owner'}),original=(await f.host.ctx.memory.store.read(scope,{topic:'experience'})).entries[0];assert.equal(original.revision,1);
+ const scope=memoryScope({actorId:'owner'}),original=(await f.host.ctx.memory.store.read(scope,{topic:'experience'})).entries[0];assert.equal(original.revision,1);assert.match(original.text,/\*\*Clues:\*\* JRC exchange types\nUnit group schema/);
  mode='update';await completed(store,f.host.ctx.runtimePaths.workspaces,'second');f.host.ctx.reflection.scan();await f.host.ctx.reflection.whenIdle();
  const rows=(await f.host.ctx.memory.store.read(scope,{topic:'experience'})).entries;assert.equal(rows.length,1);assert.equal(rows[0].id,original.id);assert.equal(rows[0].revision,2);assert.equal(rows[0].originSource.messageId,original.source.messageId);assert.ok(rows[0].origins.some(origin=>origin.taskId==='first'));
  const state=await f.host.ctx.reflection.state(scope),skill=state.skills['receipt-method'];assert.equal(skill.revision,2);assert.equal(skill.supports.length,2);assert.ok(skill.active);assert.deepEqual(Object.keys(state.skills),['receipt-method']);

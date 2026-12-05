@@ -1,6 +1,6 @@
 import {learnedCreation,reactivateTemperature} from './temperature.js'
 import {installedSkills} from './skill-inventory.js'
-import {reflectionAdmission,admitReflectionLessons,admitReactivations,reviewCheckedText,verifyProblemEvidence,confirmedAdmissionRevision,ADMISSION_PROMPT} from './reflection-admission.js'
+import {reflectionAdmission,admitReflectionLessons,admitReactivations,reviewCheckedText,reviewClues,verifyProblemEvidence,confirmedAdmissionRevision,ADMISSION_PROMPT} from './reflection-admission.js'
 import {MemoryMaintenance} from './maintenance.js'
 import {learningCoverage} from './learning-coverage.js'
 import {contentSnapshot} from './previous.js'
@@ -134,8 +134,8 @@ export default class Reflection extends Service {
             if(lesson.skill&&!validKey(lesson.key))throw failure('REFLECTION_SKILL_KEY_INVALID')
             if(keys.has(lesson.key))throw failure('REFLECTION_DUPLICATE_KEY');keys.add(lesson.key)
             const field=(key)=>reviewCheckedText(lesson[key],2048,'lesson.'+key)
-            const emptyClue=lesson.clues==null||typeof lesson.clues==='string'&&!lesson.clues.trim()
-            const value={...source.selfCheck===true?{problemFactId:lesson.problemFactId,problemQuote:lesson.problemQuote}:{},...lesson.admission?{memoryKey:lesson.memoryKey,admission:lesson.admission,reuseCue:lesson.reuseCue}:{},key:lesson.key,summary:field('summary'),why:field('why'),howToApply:field('howToApply'),...emptyClue?{}:{clues:field('clues')},evidenceIds:lesson.evidenceIds}
+            const clues=reviewClues(lesson.clues)
+            const value={...source.selfCheck===true?{problemFactId:lesson.problemFactId,problemQuote:lesson.problemQuote}:{},...lesson.admission?{memoryKey:lesson.memoryKey,admission:lesson.admission,reuseCue:lesson.reuseCue}:{},key:lesson.key,summary:field('summary'),why:field('why'),howToApply:field('howToApply'),...clues===undefined?{}:{clues},evidenceIds:lesson.evidenceIds}
             if(lesson.skill?.evidenceBacked===true&&typeof lesson.skill.applicability==='string'&&lesson.skill.applicability.trim()&&lesson.skill.applicability!=='Not established'){
               const guidance=lesson.skill.guidance??(Array.isArray(lesson.skill.steps)?lesson.skill.steps.join(String.fromCharCode(10)):undefined)
               value.skill={guidance:checkedTextWithLimit(guidance,12000),reason:brief(lesson.skill.reason),applicability:brief(lesson.skill.applicability),evidenceBacked:true}
