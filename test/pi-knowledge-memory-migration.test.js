@@ -5,8 +5,8 @@ import {mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises'
 import {join} from 'node:path'
 import {tmpdir} from 'node:os'
 import {DatabaseSync} from 'node:sqlite'
-import {hash} from '../src/memory/format.js'
-import {migrateKnowledgeToMemory} from '../src/memory/knowledge-migration.js'
+import {hash,isStructuredMemory} from '../src/memory/format.js'
+import {migrateKnowledgeToMemory,normalizeImportedKnowledge} from '../src/memory/knowledge-migration.js'
 import {MarkdownMemoryStore} from '../src/memory/store.js'
 import {routerMemoryRead} from '../src/memory/router-read.js'
 import {openSharedResources} from '../src/shared-resources/store.js'
@@ -49,6 +49,8 @@ test('dry run leaves sources and memory untouched; apply preserves exact text, b
  const record=(await store.read(scope,{path:migrated.path})).entries[0]
  assert.equal(record.migration.id,result.id)
  assert.match(record.text,/fixture\.md/)
+ assert.equal(isStructuredMemory(record.text),true)
+ assert.match(record.text,/^Summary: /)
  assert.deepEqual(await readFile(join(dir,'materials',hash(original)+'.md')),original)
  const read=routerMemoryRead({store,scope:async()=>scope})
  const view=await read.execute({path:'memory/materials/'+hash(original)+'.md'},{callId:'fixture',agent:{piSession:{model:{input:['text']}}}})
@@ -142,4 +144,44 @@ test('a coupled attachment update verifies the exact linked knowledge version so
  assert.equal(plan.withheldSourceVersions,2)
  assert.equal(plan.memoryEntries,1)
  assert.equal(plan.referencedAndCurrentFiles,0)
+})
+
+test('repairs earlier plain imported entries without touching provenance, text, index or attachments',async t=>{
+ const {root}=await setup(t),first=await migrateKnowledgeToMemory(root)
+ await migrateKnowledgeToMemory(root,{apply:true,expectedDigest:first.sourceDigest})
+ const store=new MarkdownMemoryStore(join(root,'data/memory'))
+ const [descriptor]=(await store.index(scope)).entries
+ const old=(await store.read(scope,{path:descriptor.path})).entries[0]
+ const raw=old.text.slice('Summary: '.length,old.text.indexOf('\n\n**Why:**'))
+ await store.transaction(scope,s=>{s.topics.get(descriptor.topic).entries.find(e=>e.id===old.id).text=raw;s.mark()})
+ const plan=await normalizeImportedKnowledge(store)
+ assert.equal(plan.count,1)
+ await assert.rejects(normalizeImportedKnowledge(store,{apply:true,expectedDigest:'0'.repeat(64)}),/MEMORY_FORMAT_CHANGED/)
+ await normalizeImportedKnowledge(store,{apply:true,expectedDigest:plan.digest})
+ const current=(await store.read(scope,{path:descriptor.path})).entries[0]
+ assert.equal(current.text,old.text)
+ assert.equal(current.revision,old.revision+1)
+ assert.deepEqual(current.migration,old.migration)
+ assert.deepEqual(current.source,old.source)
+ const entry=(await store.index(scope)).entries.find(x=>x.id===old.id)
+ assert.equal(entry.title,descriptor.title)
+ assert.equal(entry.summary,descriptor.summary)
+ assert.equal((await normalizeImportedKnowledge(store)).count,0)
+ assert.equal((await migrateKnowledgeToMemory(root,{apply:true,expectedDigest:first.sourceDigest})).status,'applied')
+})
+
+test('old headings and leading blank lines do not block importing the catalog',async t=>{
+ const {root,path}=await setup(t),old='\nSummary: Existing summary\n\n**Why:** A source heading.'
+ const oldStore=openSharedResources({dbPath:path,instanceId:'fixture'})
+ oldStore.execute({actorId:'operator',conversationId:'scope'},{action:'publish',kind:'knowledge',name:'Headings in legacy text',indexPath:['Engineering'],body:old},{source:{kind:'fixture'},operation:'publish-headings'})
+ oldStore.close()
+ const plan=await migrateKnowledgeToMemory(root)
+ await migrateKnowledgeToMemory(root,{apply:true,expectedDigest:plan.sourceDigest})
+ const store=new MarkdownMemoryStore(join(root,'data/memory'))
+ const row=(await store.index(scope)).entries.find(e=>e.title==='Headings in legacy text')
+ const record=(await store.read(scope,{path:row.path})).entries[0]
+ assert.equal(isStructuredMemory(record.text),true)
+ assert.match(record.text,/^> Summary: Existing summary$/m)
+ assert.match(record.text,/^> \*\*Why:\*\* A source heading\.$/m)
+ assert.equal((await store.index(scope)).entries.length,3)
 })

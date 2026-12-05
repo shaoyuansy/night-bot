@@ -5,7 +5,7 @@ import {mkdir,open,lstat,link,unlink} from 'node:fs/promises'
 import {createHash,randomUUID} from 'node:crypto'
 import {createReadStream} from 'node:fs'
 import {MATERIAL_TEXT_LIMIT} from './previous.js'
-import {hash,containsSecret,label} from './format.js'
+import {hash,containsSecret,label,isStructuredMemory} from './format.js'
 import {MarkdownMemoryStore} from './store.js'
 import {entryPath} from './layered-format.js'
 import {acquireLock,failure} from '../runtime/files.js'
@@ -141,6 +141,34 @@ async function ensureAttachment(db,dir,file,{apply,replay}){
  for await(const chunk of createReadStream(target))check.update(chunk)
  if(check.digest('hex')!==file.sha256)fail('FILE_TARGET_CHANGED')
 }
+function structuredImport(text){
+ if(isStructuredMemory(text))return text
+ const guidance='\n\n**Why:** Imported from an existing knowledge record; no extra factual inference.\n\n**How to apply:** Use within the original subject and scope. Check the current authoritative source before applying time-sensitive information.'
+ const rendered='Summary: '+text+guidance
+ if(isStructuredMemory(rendered))return rendered
+ // Keep literal Markdown readable, but disambiguate headings belonging to the old record.
+ return 'Summary: Original knowledge record.\n\n'+text.split('\n').map(line=>'> '+line).join('\n')+guidance
+}
+
+// Repair only the old knowledge import format; preserve text, evidence and links.
+export async function normalizeImportedKnowledge(store,{apply=false,expectedDigest}={}){
+ return store.transaction(scope,state=>{
+  const updates=[]
+  for(const {entries} of state.topics.values())for(const entry of entries){
+   if(entry.migration?.kind!=='instance-knowledge'||isStructuredMemory(entry.text))continue
+   updates.push({entry,text:structuredImport(entry.text)})
+  }
+  const digest=hash(JSON.stringify(updates.map(({entry})=>[entry.id,entry.revision,hash(entry.text)]).sort(([a],[b])=>a.localeCompare(b))))
+  if(apply&&digest!==expectedDigest)fail('MEMORY_FORMAT_CHANGED')
+  if(apply&&updates.length){
+   const at=new Date(store.now()).toISOString()
+   for(const {entry,text} of updates)Object.assign(entry,{text,revision:entry.revision+1,updatedAt:at})
+   state.mark()
+  }
+  return {count:updates.length,digest}
+ })
+}
+
 export async function migrateKnowledgeToMemory(installRoot,{apply=false,expectedDigest}={}){
  const root=resolve(installRoot)
  const run=async()=>{
@@ -175,6 +203,7 @@ export async function migrateKnowledgeToMemory(installRoot,{apply=false,expected
    }
    const replay=version(JSON.parse(await store.file(dir,'scope.json')??'{}'))
    // Check every source record before writing a single material.
+   for(const item of proposed.items)structuredImport(item.text)
    for(const file of proposed.files)await ensureAttachment(db,dir,file,{apply:false,replay:apply&&replay})
    if(apply)await store.index(scope,{headersOnly:true})
    const result={status:apply?'applied':'ready',ready:true,sourceDigest:proposed.sourceDigest,knowledge:proposed.knowledge,files:proposed.currentFiles,
@@ -187,11 +216,11 @@ export async function migrateKnowledgeToMemory(installRoot,{apply=false,expected
      const key=keyFor(item),current=state.topics.get(item.topic)??{topic:item.topic,entries:[]}
      const existing=current.entries.find(row=>row.key===key)||[...state.topics.entries()].flatMap(([,topic])=>topic.entries).find(row=>row.key===key)
      if(existing){
-      if(existing.text!==item.text||!current.entries.includes(existing))fail('MEMORY_CONFLICT')
+      if(![item.text,structuredImport(item.text)].includes(existing.text)||!current.entries.includes(existing))fail('MEMORY_CONFLICT')
       continue
      }
      const at=item.source.provenance?.recordedAt??'1970-01-01T00:00:00.000Z',id=randomUUID()
-     current.entries.push({id,key,text:item.text,revision:1,scope:scope.kind,createdAt:at,updatedAt:at,
+     current.entries.push({id,key,text:structuredImport(item.text),revision:1,scope:scope.kind,createdAt:at,updatedAt:at,
       source:{sessionId:'knowledge-migration',messageId:item.source.id+':'+item.source.version,observedAt:at,actor:scope.actor},
       migration:{kind:'instance-knowledge',id:item.source.id,version:item.source.version,bodySha256:item.bodyHash,...item.materials.length?{materials:item.materials}:{}}})
      state.indexEntries.push({id,path:entryPath(item.topic,key),title:line(item.source.name,120),summary:line(item.source.body??item.source.fileName,200)})
@@ -203,7 +232,7 @@ export async function migrateKnowledgeToMemory(installRoot,{apply=false,expected
    })
    for(const item of proposed.items){
     const found=await store.read(scope,{path:entryPath(item.topic,keyFor(item))})
-    if(found.entries.length!==1||found.entries[0].text!==item.text||found.entries[0].migration?.bodySha256!==item.bodyHash)fail('MEMORY_READBACK')
+    if(found.entries.length!==1||![item.text,structuredImport(item.text)].includes(found.entries[0].text)||found.entries[0].migration?.bodySha256!==item.bodyHash)fail('MEMORY_READBACK')
    }
    await store.close()
    return result
