@@ -69,3 +69,15 @@ test('only a committed exact not-started proof clears a rejected potentially mut
    assert.equal(noEffectRouterPacket(snapshot(...records),scope),undefined)
  }
 })
+test('completed native memory read does not hold an otherwise untouched Router turn',()=>{
+ const read={...tool('memory','read'),arguments:{path:'memory/categories/reference/entries/example.md'}}
+ const readResult=entry({...result(read.id,read.name).message,details:{nativeResult:{value:{kind:'night-router-memory-file'}}}})
+ assert.equal(noEffectRouterPacket(native(ask(read),readResult),scope),'packet')
+ for(const entries of [[ask(read)],[ask(read),result(read.id,read.name)],
+   [ask(read),entry({...readResult.message,isError:true})],
+   [ask(read),entry({...readResult.message,toolName:'write'})],
+   [ask(read),readResult,readResult],
+   [ask(read,{...tool('write','write'),arguments:read.arguments}),readResult,result('write','write')]]){
+   assert.equal(noEffectRouterPacket(native(...entries),scope),undefined)
+ }
+})

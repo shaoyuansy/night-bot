@@ -35,7 +35,11 @@ export function noEffectRouterPacket(native,scope){
     }else if(message.role==='toolResult'){
       const pending=calls.get(message.toolCallId)
       if(pending||!readOnly.has(message.toolName)){
-        if(!pending||!native.header?.id||!routerCallNotStarted(turn.entries,{sessionId:native.header.id,packetId:turn.id,...pending,result:entry}))return
+        // Pi uses the same name for other readers. Only a matching successful
+        // native memory result proves this invocation was an observation.
+        const memoryRead=pending?.call.name==='read'&&message.toolName==='read'&&message.isError===false
+          &&message.details?.nativeResult?.value?.kind==='night-router-memory-file'
+        if(!memoryRead&&(!pending||!native.header?.id||!routerCallNotStarted(turn.entries,{sessionId:native.header.id,packetId:turn.id,...pending,result:entry})))return
         calls.delete(message.toolCallId)
       }
     }
