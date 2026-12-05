@@ -166,7 +166,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
     if(!grant||grant.revoked)return null
     const task=read('tasks',grant.taskId,true),source=read('sources',grant.sourceId,true)
     const originId=outcomeOriginId(task),origin=originId&&read('sources',originId,true)
-    return task&&taskScope(task)===grant.conversationId&&task.ownerActorId===grant.actorId&&!task.archivedAt
+    return task&&!taskIsClosed(task)&&taskScope(task)===grant.conversationId&&task.ownerActorId===grant.actorId&&!task.archivedAt
       &&!task.archiveRestoreHold&&!task.archiveRestore?.reviewRequired
       &&scheduleAuthority(source,grant.conversationId,grant.actorId,grant.messageVersion)
       &&scheduleAuthority(origin,grant.conversationId,grant.actorId,origin?.version)?task:null

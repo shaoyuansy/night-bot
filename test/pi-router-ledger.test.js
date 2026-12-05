@@ -217,6 +217,24 @@ for (const scheduleFirst of [true,false]) test('schedule and a changed external 
   assert.equal((await f.query('notification.list')).length,0)
 })
 
+test('explicit stop rejects both already queued and later bound reminders without stopping an unrelated task',async t=>{
+  const f=await fixture(t,{channel:'chat-room'})
+  await f.plan()
+  const scope={conversationId:f.conversationId,generation:f.generation}
+  const at=n=>new Date(Date.now()+n).toISOString()
+  const cancelId='a',otherId='b',scheduleId='after-stop-a',otherSchedule='independent-b'
+  for(const [taskId,id] of [[cancelId,scheduleId],[otherId,otherSchedule]])
+    await f.command('router.schedule.bind',{...scope,scheduleId:id,taskId,sourceId:f.sourceId,messageVersion:1,actorId:'alice',operationId:'bind:'+id})
+  const {result:{eventId}}=await f.command('router.schedule.enqueue',{scheduleId,occurrenceAt:at(1000),instruction:'Check again'})
+  const old=await f.query('task.get',{taskId:cancelId})
+  await f.command('task.control',{taskId:cancelId,control:'cancelled',reason:'The user stopped this work',expectedControlRevision:old.controlRevision})
+  const late=await f.command('router.schedule.enqueue',{scheduleId,occurrenceAt:at(2000),instruction:'Check again'})
+  assert.deepEqual(late.result,{status:'not-authorized'})
+  await assert.rejects(f.query('router.schedule-tasks',{...scope,eventId}),/ROUTER_SCHEDULE_GRANT_STALE/)
+  const other=await f.command('router.schedule.enqueue',{scheduleId:otherSchedule,occurrenceAt:at(2000),instruction:'Check independent work'})
+  assert.ok(other.result.eventId)
+})
+
 test('a bound reminder carries the latest task after Router revises its goal',async t=>{
   const f=await fixture(t,{channel:'chat-room'})
   await f.plan()

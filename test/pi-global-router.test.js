@@ -1966,6 +1966,19 @@ test('hourly self-check sends a missed final result to its original channel once
  assert.equal(h.sent.length,1)
 })
 
+test('autonomous learning and stop scope are part of the live Router contract',()=>{
+ const tools={register(){},get(){},view:()=>({restrictableNames:new Set()}),restrict(){},guard(){}}
+ const sections=new Map()
+ registerResidentRouterTools({get:key=>({tools,systemPrompt:{section(spec){sections.set(spec.name,spec.text)},context(){}}})[key]},{
+   conversationId:'room',sessionId:'router',generation:1,global:true,
+ },{})
+ const policy=sections.get('resident-router-duty-boundaries')
+ assert.match(policy,/即使没说“记住”/)
+ assert.match(policy,/不猜接手人/)
+ assert.match(policy,/旧核查、待推进计划和本会话定时安排/)
+ assert.match(policy,/不动独立交付或未获授权的其他会话/)
+})
+
 test('a silent original outcome preserves independent cross-channel reply candidates',async()=>{
  const tools={register(){},get(){},view:()=>({restrictableNames:new Set()}),restrict(){},guard(){}}
  const binding={conversationId:'room',sessionId:'router',generation:1,global:true}

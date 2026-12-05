@@ -59,7 +59,7 @@ jobs:
       - run: node --experimental-test-module-mocks --test test/pi-router-ledger.test.js test/pi-router-model-input.test.js test/router-task-lifecycle-436.test.js test/router-task-collaborators.test.js test/pi-router-external-progress.test.js test/pi-router-native-steer.test.js
       - run: >-
           node --experimental-test-module-mocks --test
-          --test-name-pattern 'authenticated historical review|minute task reminder in the actual scheduler|a due no-progress reply returns to initiator|only delivered standalone work'
+          --test-name-pattern 'autonomous learning and stop scope|authenticated historical review|minute task reminder in the actual scheduler|a due no-progress reply returns to initiator|only delivered standalone work'
           test/pi-global-router.test.js
       - run: >-
           node --experimental-test-module-mocks --test
