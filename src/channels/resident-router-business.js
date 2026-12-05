@@ -217,8 +217,9 @@ export function registerResidentRouterTools(agentCtx,binding,{query,command,resp
     const recheck=events.find(event=>event.kind==='router.dependency-recheck')
     if(recheck)return '这是原依赖的内部复查，不是新交办。用 resident_task_query(detail=full) 查询指定前置结果，按当前依赖条件和证据调用 resident_dependency_evaluate，然后只结清本事件。已提交的核验结果在依赖验收后会直接交给下游；下游尚未启动时不等它接纳同行消息。条件要求汇报结果时，证据支持的无法核实结论可以交接；条件要求事实已核实时仍应等待。不得外发或改变任务。'
     const reminderRule='这些是任务到期提醒，不是用户新消息。只处理对应任务，先核查最新进展；有进展就继续推进，不播报过程。核实仍无进展时，查询该任务的原始来源，通知原发起人（original.actorId，回复应绑定原消息），简述尚未推进的原因、下一步和预计时间；若来源或进展无法核实，不把未知当无进展，不猜收件人。下一步处理人（owner）、协助人和后续回复者都不是默认发起人；确需协助只向对应协助人说明请其做什么及回复时间，不代为转发进度。若任务已经结束，只结清提醒。需要继续跟进时用 resident_progress_follow_up 登记新的下一步、责任人、截止时间；确有协助人才登记其身份和协助事项。用 resident_router_settle 结清所处理提醒。'
-    if(events.length&&events.every(event=>event.selfCheck?.taskReminder))return reminderRule
-    if(events.length&&events.every(event=>event.selfCheck?.taskReminderReview))return reminderRule+' 这是核查回执，先结合 lookupResult 的新证据。失败、超时或证据不足不等于没有进展；按需补证或记下次时间。'
+    const decisionEvidence='从当前任务结果、约定的下一步和上次核查后新增的实际证据判断；能交办一个可执行的下一步就直接推进。已经核实阻塞仍在时，不用读完整历史。只有能说清还缺哪条事实、它会怎样改变决定时，才定向补查；有 nextCursor 只表示还有旧记录可读，翻页不是进展。补查仍不能改变判断时，保留明确的等待条件或下次复查时间，结清本次提醒，不沿旧日志逐页追下去。'
+    if(events.length&&events.every(event=>event.selfCheck?.taskReminder))return reminderRule+decisionEvidence
+    if(events.length&&events.every(event=>event.selfCheck?.taskReminderReview))return reminderRule+decisionEvidence+' 这是核查回执，先结合 lookupResult 的新证据。失败、超时或证据不足不等于没有进展；按需补证或记下次时间。'
     const check=events.find(selfCheckEvent)
     if(check){
       if(check.selfCheck.historicalReview){

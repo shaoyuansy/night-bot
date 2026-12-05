@@ -114,6 +114,7 @@ test('a due no-progress reply returns to initiator A after B supplements, not ne
   if(!plan||lastCall(body)==='resident_router_reply')return settle(input)
   seen=plan
   assert.match(requestText(body).join('\n'),/核实仍无进展时.*通知原发起人/)
+  assert.match(requestText(body).join('\n'),/还缺哪条事实、它会怎样改变决定.*翻页不是进展/)
   return call('resident_router_reply',{operationId:'notify-initiator-only',replyPurpose:'task-update',replyToSource:true,
     selfCheckEventId:event.id,sourceId:plan.original.sourceId,messageVersion:plan.original.messageVersion,
     recipientActorIds:[plan.original.actorId],text:reply})
@@ -144,6 +145,46 @@ test('a due no-progress reply returns to initiator A after B supplements, not ne
  assert.equal(seen.owner,'Carol')
  assert.deepEqual(seen.collaborators,[{name:'Bob',actorId:support.actorId,responsibility:'Supply latest acceptance record'}])
  assert.deepEqual(h.sent.map(row=>[row.text,row.replyToMessageId,row.replyToParticipantId]),[[reply,a.messageId,a.senderId]])
+})
+
+test('a due reminder review returns decision evidence guidance without auto-paging',{timeout:nativeTestTimeout(45000)},async t=>{
+ let reviewed=0
+ const requested=new Set()
+ const h=await residentRouterHost(t,body=>{
+  const text=requestText(body).join('\n')
+  if(text.includes('NIGHT_ROUTER_SELF_CHECK_REVIEW'))return {text:'{"summary":"The required acceptance artifact is still unavailable.","limitations":[]}'}
+  const input=requestEnvelope(body,'Router 请求：')
+  if(!input||lastCall(body)==='resident_router_settle')return {text:'Done'}
+  const event=input.events[0]
+  if(event.selfCheck?.taskReminder&&!requested.has(event.id)){
+   requested.add(event.id)
+   return call('resident_self_check_review',{eventId:event.id,taskIds:event.selfCheck.taskIds,mode:'summary'})
+  }
+  if(event.selfCheck?.taskReminderReview){
+   assert.match(text,/还缺哪条事实、它会怎样改变决定.*翻页不是进展/)
+   assert.match(text,/证据不足不等于没有进展/)
+   reviewed++
+  }
+  return settle(input)
+ },{config:{globalRouter:true},strictModelDecisions:true})
+ const a=channelMessage('deadline-evidence-origin')
+ await h.receive(a);await h.service.whenIdle()
+ const conversationId=h.host.ctx.channels.identity(a).sessionId
+ const origin=(await h.query('source.list')).find(source=>source.messageId===a.messageId)
+ const taskId='deadline-evidence-only'
+ await h.store.command({id:'create-deadline-evidence',kind:'task.create',args:{taskId,request:'Verify acceptance artifact',conversationId,groupId:conversationId,
+   ownerActorId:origin.actorId,sourceRefs:[origin.sourceId],metadata:{authorizationSourceId:origin.sourceId}}})
+ retireSyntheticWorkWake(h,taskId)
+ const task=await h.query('task.get',{taskId})
+ await h.service.routerSelfCheck(Date.now())
+ const {nextAt}=await h.query('router.self-check.clock')
+ await h.store.command({id:'follow-up-deadline-evidence',kind:'router.external-progress.follow-up',args:{conversationId,taskId,
+   taskVersion:[task.requirementRevision,task.controlRevision,task.contextRevision??0],
+   nextStep:{action:'Verify acceptance artifact',owner:'Carol',expectedAt:new Date(nextAt).toISOString(),estimated:false}}})
+ await h.service.routerSelfCheck(nextAt);await h.service.whenIdle()
+ assert.equal(reviewed,1)
+ assert.equal(h.results.filter(row=>row.name==='resident_self_check_review'&&!row.result.isError).length,1)
+ assert.equal(h.sent.length,0)
 })
 
 test('lookup replies rank with user messages and preserve the aged work turn',()=>{
