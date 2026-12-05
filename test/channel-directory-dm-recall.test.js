@@ -26,13 +26,14 @@ async function fixture(t){
   }}
  const query=async(method,args)=>{
   if(method==='source.get'&&args.sourceId==='original')return state.origin
+  if(method==='notification.directory-direct-receipts'){assert.equal(args.accountId,'bot-account');assert.equal(args.peerId,undefined);assert.equal(args.keyword,'catalog');return [record]}
   if(method==='notification.get'&&args.notificationId===record.id)return record
   if(method==='notification.by-message-id'&&args.messageId===record.receipt.messageId)return [record]
   assert.fail('unexpected query '+method)
  }
  const correct=createMessageCorrection({channels,query,stateDirectory,prepareReply:()=>assert.fail('must not resend')})
  const request={source:{groupId:'ingress',actorId:'requester',sourceId:'request',version:1},action:'recall',notificationId:record.id}
- return {record,state,calls,recall:(options={})=>correct({...request,...options},{},async()=>{})}
+ return {record,state,calls,lookup:(options={})=>correct.lookupDirectReceipt({source:request.source,...options}),recall:(options={})=>correct({...request,...options},{},async()=>{})}
 }
 test('directory DM recalls the exact bot-authored receipt without a subscribed destination and deduplicates retries',async t=>{
  const {recall,calls}=await fixture(t)
@@ -52,6 +53,14 @@ test('directory DM rejects other peers, switched accounts, non-private targets a
  record.receipt.conversationId=undefined;await assert.rejects(recall(),/CHANNEL_CORRECTION_RECEIPT_MISMATCH/)
  record.receipt.conversationId='wrong-thread';await assert.rejects(recall(),/CHANNEL_CORRECTION_RECEIPT_MISMATCH/)
  assert.deepEqual(calls,[])
+})
+test('sending account owner can recall its own DM addressed to a different peer, from its verified group',async t=>{
+ const {state,lookup,recall,calls}=await fixture(t)
+ state.principal='bot-account'
+ assert.deepEqual(await lookup(),{rows:[]})
+ assert.equal((await lookup({keyword:'catalog'})).rows[0].messageId,'sent-message')
+ assert.equal((await recall()).state,'recalled')
+ assert.deepEqual(calls,['readCorrectionTarget','correctMessage'])
 })
 test('original requester can undo a send to the wrong peer only with an exact receipt',async t=>{
  const {recall,calls,state,record}=await fixture(t)
@@ -95,7 +104,7 @@ test('Router discovers and recalls only an authenticated peer’s own directory 
    if(!fix)return {tool:'resident_channel_send',args:{eventId:event.id,destination:'person',destinationType:'chat',destinationBy:'id',text:'private initial catalog'}}
    return {tool:'resident_reply_query',args:{directoryDirect:{...identity,keyword:'catalog'}}}
   }
-  if(last.name==='resident_reply_query'&&last.result.value?.rows?.length===1)
+  if(last.name==='resident_reply_query'&&last.result.value?.rows?.length===1&&source.messageId!=='sending-owner-probe')
    return {tool:'resident_router_correct_message',args:{...identity,notificationId:last.result.value.rows[0].notificationId,action:'recall'}}
   return {tool:'resident_router_settle',args:{operationId:'settle:'+event.id,eventIds:[event.id],noTaskDispositions:[{eventId:event.id,sourceQuote:source.text,outcome:fix?'context-only':'handled-inline',reason:'Finished the requested action.'}]}}
  },{config:{globalRouter:true},correctionTransport:{
@@ -112,6 +121,10 @@ test('Router discovers and recalls only an authenticated peer’s own directory 
  assert.equal(old.state,'delivered');assert.equal(old.receipt.conversationId,'native-dm')
  await h.receive(channelMessage('foreign',{senderId:'different-person',text:'Recall the last catalog message'}));await h.service.whenIdle()
  assert.deepEqual(h.results.filter(r=>r.name==='resident_reply_query').at(-1)?.result.value,{rows:[]})
+ assert.equal(recalled.length,0)
+ await h.receive(channelMessage('sending-owner-probe',{senderId:'test-bot',text:'Find the catalog that I sent to the other person'}));await h.service.whenIdle()
+ const own=h.results.filter(r=>r.name==='resident_reply_query').at(-1)?.result.value.rows
+ assert.equal(own?.[0]?.notificationId,old.id)
  assert.equal(recalled.length,0)
  await h.receive(channelMessage('authorized',{senderId:'person',text:'Recall the last catalog message'}));await h.service.whenIdle()
  const rows=h.results.filter(r=>r.name==='resident_reply_query').at(-1)?.result.value.rows

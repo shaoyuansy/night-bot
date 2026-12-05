@@ -31,7 +31,7 @@ export function createMessageCorrection({channels,query,prepareReply,stateDirect
     throw failure('CHANNEL_CORRECTION_RECEIPT_MISMATCH')
    const from=ready(destination)
    if(!from.directoryDirectRecallNamespace||from.directoryDirectRecallNamespace!==to.directoryDirectRecallNamespace||
-      !principal||!direct.peerId||(!originalRequester&&principal!==direct.peerId)||!direct.accountId||direct.accountId!==from.identity||from.identity!==to.identity)
+      !principal||!direct.peerId||(!originalRequester&&principal!==to.identity&&principal!==direct.peerId)||!direct.accountId||direct.accountId!==from.identity||from.identity!==to.identity)
     throw failure('CHANNEL_CORRECTION_SOURCE_MISMATCH')
    return from
  }
@@ -134,13 +134,16 @@ export function createMessageCorrection({channels,query,prepareReply,stateDirect
   if(notificationId!==undefined||messageId!==undefined)return project(await find({notificationId,messageId}))
   if(keyword!==undefined&&(typeof keyword!=='string'||!keyword.trim()||keyword.length>160)||
      !Number.isSafeInteger(limit)||limit<1||limit>10)throw failure('CHANNEL_CORRECTION_LOOKUP_INVALID')
+  // A verified sender can search their own sent receipts by an explicit keyword.
+  const senderAccount=requester.principal===requester.to.identity
+  if(senderAccount&&!keyword?.trim())return {rows:[]}
   const channelIds=[]
   for(const [channelId,transport] of channels.transports){
    if(transport.directoryDirectRecallNamespace===requester.to.directoryDirectRecallNamespace&&
       transport.correctionIdentity?.()===requester.to.identity&&transport.canSend?.()!==false)
     channelIds.push(channelId)
   }
-  const rows=await query('notification.directory-direct-receipts',{channelIds,accountId:requester.to.identity,peerId:requester.principal,keyword:keyword?.trim(),limit})
+  const rows=await query('notification.directory-direct-receipts',{channelIds,accountId:requester.to.identity,...senderAccount?{}:{peerId:requester.principal},keyword:keyword?.trim(),limit})
   return {rows:rows.map(project).filter(Boolean)}
  }
  return correct
