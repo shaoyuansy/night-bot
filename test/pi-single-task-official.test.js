@@ -121,8 +121,11 @@ test('ordinary Work considers reusable memory before committing a result without
  const f=await fixture(t,context=>{
   const prompt=getCurrentSystemPrompt(context.messages)
   assert.match(prompt,/Before submitting this result, check whether this round established something that will change future work/)
-  assert.match(prompt,/a reply alone is not learning/)
-  assert.match(prompt,/keep the entry point and the decisive lesson, not a copy of the source/)
+  assert.match(prompt,/A reply alone is not learning/)
+  assert.match(prompt,/Keep each materially distinct verified conclusion and its scope in the body/)
+  assert.match(prompt,/even if the request never mentions memory/)
+  assert.match(prompt,/put useful source pointers in Clues/)
+  assert.match(prompt,/include a short reference to the saved memory in the internal evidence/)
   assert.match(prompt,/A failed memory write must not block the result/)
   return {calls:[{name:'task_result',arguments:{decision}}]}
  })
