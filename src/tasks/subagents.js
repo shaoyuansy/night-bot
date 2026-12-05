@@ -94,7 +94,9 @@ export function createTaskSubagents({ctx,parent,signal,identifyInput}){
  }
  function start(assignment,signal,assignmentCurrent){
   const job={id:'task-sub-'+randomUUID()};jobs.set(job.id,job);active++
-  job.promise=run(job,assignment,signal,assignmentCurrent).finally(()=>{active--})
+  // Parent admission authorizes the assignment, not the helper's model/tool calls.
+  // Enter the separate Pi actor without inheriting the parent tool credentials.
+  job.promise=ctx.agents.withoutInitiator(()=>ctx.tools.withoutPermissionExecution(()=>run(job,assignment,signal,assignmentCurrent))).finally(()=>{active--})
   return job
  }
  const tool={name:taskSubagentToolName,description,timeoutMs:maxMs+15_000,isConcurrencySafe:()=>true,

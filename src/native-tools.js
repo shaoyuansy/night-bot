@@ -150,6 +150,7 @@ export default class NativeTools extends Service {
   return Object.freeze({callId:identity.callId,rootCallId:identity.rootCallId,name:identity.name,owner:identity.agent?.id})
  }
  currentPermissionExecution(){const exec=this.permissionExecutions.getStore();return exec&&(this.admissionIdentity(exec)||this.executionIdentity(exec))?exec:undefined}
+ withoutPermissionExecution(operation){return this.permissionExecutions.run(undefined,operation)}
  inspectProcessAuthorization(request){return this.ctx.get('toolPermissions')?.inspectProcessAuthorization(request)}
  resolveProcessAuthorization(request){return this.ctx.get('toolPermissions')?.resolveProcessAuthorization(request)}
  resolveFileAuthorization(request){return this.ctx.get('toolPermissions')?.resolveFileAuthorization(request)}

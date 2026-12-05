@@ -102,7 +102,8 @@ export function topicTaskCalls(request, { title = '原消息交办', objective, 
     if(calls.some(call=>call.name==='resident_router_settle'))return []
     const sourceEvents=input.events.filter(event=>event.source)
     const state=getCurrentSystemMessage(request.messages)?.sections?.[conversationStateSection]
-    const {taskOutcomeReplies=[]}=state?JSON.parse(state.slice(state.indexOf(String.fromCharCode(10))+1)):{}
+    const stateJson=state?.split(String.fromCharCode(10)).find(line=>line.startsWith('{'))
+    const {taskOutcomeReplies=[]}=stateJson?JSON.parse(stateJson):{}
     const binding=taskOutcomeReplies.find(value=>!calls.some(call=>call.name==='resident_router_reply'&&call.arguments.operationId===value.operationId)
       &&input.events.some(event=>event.taskEvent?.kind==='task.completed'&&event.taskEventId===value.outcomeEventId))
     if(!sourceEvents.length&&binding){

@@ -53,7 +53,7 @@ test('real Pi execution can start two scoped helpers, work independently, then j
   const results=modelToolValues(request).findLast(value=>value.results)?.results
   assert.deepEqual(results?.map(x=>x.summary),['verified check-1','verified check-2'],JSON.stringify(request.messages))
   return conclude('execution owner finished')
- })
+ },{contextWindow:128000})
  const created=await h.service.createTask({groupId:'native-group',requestId:'subagent-batch',objective:'PARENT_HIDDEN_OBJECTIVE'})
  await h.service.whenIdle()
  const task=await h.query('task.get',{taskId:created.taskId})
@@ -81,7 +81,7 @@ test('finishing a task cancels and physically drains an unused helper before com
   if(!modelToolValues(request).findLast(value=>value.ids))return [delegate({action:'start',assignments:[{goal:'hold until cancellation'}]})]
   await Promise.race([started.promise,delay(5000,undefined,{signal}).then(()=>{throw Error('helper never started')})])
   return conclude('unused helper not needed')
- })
+ },{contextWindow:128000})
  const created=await h.service.createTask({groupId:'native-group',requestId:'subagent-drain',objective:'Verify the final result is not delegated'})
  await h.service.whenIdle()
  const task=await h.query('task.get',{taskId:created.taskId})
@@ -117,7 +117,7 @@ test('foreground helper reads assigned task files but cannot read a sibling, a s
   await writeFile(join(actor.metadata.cwd,'work/visible.txt'),'LOCAL_PROOF')
   await symlink(root,join(actor.metadata.cwd,'work/escape'),process.platform==='win32'?'junction':'dir')
   return [delegate({action:'run',assignments:[{goal:'Review visible files'}]})]
- })
+ },{contextWindow:128000})
  const created=await h.service.createTask({groupId:'native-group',requestId:'subagent-fence',objective:'Check task access boundary'})
  await h.service.whenIdle()
  const task=await h.query('task.get',{taskId:created.taskId})
