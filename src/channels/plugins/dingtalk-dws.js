@@ -69,6 +69,18 @@ export async function apply(ctx,config={},dependencies={}){
   const privatePeers=config.operatorNotifications===true?config.operatorPeers:[]
   const normalize=(raw,fallback)=>{const value=normalizeHistoryMessage({...raw,conversationId:raw.conversationId??raw.groupId,createTime:raw.createTime??raw.occurredAt},fallback);if(value.quotedMessage){value.quotedMessage.text=value.quotedMessage.content??'';const sender=raw.quotedMessage?.senderOpenDingTalkId??raw.quotedMessage?.senderId;if(sender)value.quotedMessage.senderOpenDingTalkId=sender}return value}
   const assertTarget=(conversationId,type=config.conversationType)=>{if(closed)throw failure('DINGTALK_CHANNEL_DISABLED');if(!readyBound)throw failure('DINGTALK_CHANNEL_NOT_READY');if(conversationId!==config.binding.conversationId||type!==config.conversationType)throw failure('DINGTALK_TARGET_NOT_BOUND')}
+  const assertCorrectionTarget=(envelope,notification,messageId,action)=>{
+    if(!envelope.directRecipient)return assertTarget(envelope.conversationId,envelope.type)
+    const {directRecipient,channelDestination}=notification.payload??{}
+    const receipt=notification.receipt
+    if(action!=='recall'||notification.kind!=='cross-channel-reply'||notification.state!=='delivered'||
+      envelope.type!=='chat'||channelDestination?.type!=='chat'||channelDestination.channelId!==envelope.channelId||
+      channelDestination.conversationId!==envelope.conversationId||!directRecipient?.peerId||
+      directRecipient.peerId!==envelope.directRecipient.peerId||directRecipient.accountId!==config.binding.actorId||
+      envelope.directRecipient.accountId!==config.binding.actorId||!messageId||
+      receipt?.messageId!==messageId||receipt.conversationId!==envelope.conversationId)
+      throw failure('DINGTALK_TARGET_NOT_BOUND')
+  }
   const requireSend=()=>{if(!readyBound||!config.enabled||closed)throw failure('DINGTALK_CHANNEL_DISABLED')}
   const typed=(notification,envelope)=>({...notification,payload:{...notification.payload,conversationId:envelope.conversationId,sourceMessageId:envelope.replyToMessageId,replyToMessageId:envelope.replyToMessageId,actorId:envelope.senderId,replyToSenderOpenDingTalkId:envelope.replyToParticipantId,atOpenDingTalkIds:envelope.recipientIds,text:envelope.text}})
   const notifications={canDisclose:()=>readyBound&&!closed&&config.enabled&&config.writesAuthorized===true,
@@ -113,16 +125,17 @@ export async function apply(ctx,config={},dependencies={}){
       if(status.result?.sendStatus!=='SUCCESS'||conversationId!==envelope.conversationId||!messageId)return undefined
       return {messageId,conversationId,identity:'send-receipt',mentionVerification:'unavailable',observedAt:new Date().toISOString()}
     },
+    directoryDirectRecallNamespace:'dingtalk-dws',
     correctionIdentity:()=>readyBound&&!closed?config.binding.actorId:undefined,
-    readCorrectionTarget:async(envelope,_notification,{messageId})=>{
-      requireSend();assertTarget(envelope.conversationId,envelope.type)
+    readCorrectionTarget:async(envelope,notification,{messageId})=>{
+      requireSend();assertCorrectionTarget(envelope,notification,messageId,'recall')
       if(config.writesAuthorized!==true)throw failure('DINGTALK_CHANNEL_DISABLED')
       const current=await adapter.readMessage(envelope.conversationId,messageId)
       if((current.senderOpenDingTalkId??current.senderId)!==config.binding.actorId)throw failure('DINGTALK_CORRECTION_AUTHOR_MISMATCH')
       return true
     },
-    correctMessage:async(envelope,_notification,{action,messageId,text})=>{
-      requireSend();assertTarget(envelope.conversationId,envelope.type)
+    correctMessage:async(envelope,notification,{action,messageId,text})=>{
+      requireSend();assertCorrectionTarget(envelope,notification,messageId,action)
       if(config.writesAuthorized!==true)throw failure('DINGTALK_CHANNEL_DISABLED')
       if(action==='edit')return adapter.editMessage({groupId:envelope.conversationId,messageId,text,atOpenDingTalkIds:envelope.recipientIds,atAll:envelope.atAll})
       const response=await adapter.recallMessage(messageId),ack=response.data??response

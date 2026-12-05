@@ -2722,6 +2722,21 @@ export async function openDynamicTaskStore({ dbPath, instanceId, initialize = fa
       else if (q.kind === 'notification.by-message-id') value = all('dynamic_notifications',
         "WHERE json_extract(body,'$.receipt.messageId')=? AND json_extract(body,'$.state')='delivered' LIMIT 2",
         [text(q.messageId,'messageId')])
+      else if (q.kind === 'notification.directory-direct-receipts') value = all('dynamic_notifications',
+        `WHERE json_extract(body,'$.kind')='cross-channel-reply' AND json_extract(body,'$.state')='delivered'
+          AND json_extract(body,'$.payload.channelDestination.type')='chat'
+          AND json_extract(body,'$.payload.channelDestination.channelId') IN (SELECT value FROM json_each(?))
+          AND json_extract(body,'$.payload.directRecipient.accountId')=? AND json_extract(body,'$.payload.directRecipient.peerId')=?
+          AND json_extract(body,'$.receipt.conversationId')=json_extract(body,'$.payload.channelDestination.conversationId')
+          AND length(json_extract(body,'$.receipt.messageId'))>0
+          AND COALESCE(json_extract(body,'$.payload.audience'),'')<>'operator'
+          AND json_extract(body,'$.payload.artifact') IS NULL
+          AND COALESCE(json_array_length(body,'$.payload.artifactFiles'),0)=0
+          AND json_extract(body,'$.payload.taskDelivery') IS NULL
+          AND (? = '' OR instr(json_extract(body,'$.payload.text'),?)>0)
+          ORDER BY COALESCE(json_extract(body,'$.receipt.sentAt'),json_extract(body,'$.receipt.observedAt'),json_extract(body,'$.updatedAt')) DESC, id
+          LIMIT ?`,
+        [JSON.stringify(q.channelIds??[]),text(q.accountId,'accountId'),text(q.peerId,'peerId'),q.keyword??'',q.keyword??'',Math.min(10,Math.max(1,q.limit??5))])
       else if (q.kind === 'notification.list') value = (q.taskId ? taskRows('dynamic_notifications', q.taskId) : all('dynamic_notifications')).filter(item => (!q.taskId || item.taskId === q.taskId) && (!q.groupId || item.payload?.conversationId === q.groupId) && (!q.state || item.state === q.state))
       else if (q.kind === 'legacy.list') value = all('dynamic_legacy_blockers')
       else if (q.kind === 'resource.list') value = db.prepare('SELECT resource_key AS resourceKey,holder FROM dynamic_resource_locks ORDER BY resource_key').all()

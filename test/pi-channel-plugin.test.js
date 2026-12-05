@@ -1839,3 +1839,33 @@ test('撤回尚未提交时，消费旧正文不能清除原游标待完成撤�
   await eventually(()=>h.f.requests.length>requests,'Router receives recovered retraction',t.signal);await h.app.tasks.whenIdle();assert.equal(h.sent.length,0)
  }finally{h.release();await h.f.close()}
 })
+
+test('DingTalk correction transport verifies native directory DM author and receipt before recall',async t=>{
+ const f=await memoryHost(t),calls=[]
+ let sender='different-author'
+ const runner={cwd:f.root,async run(args){
+  if(args.includes('+messages-mget')){
+   calls.push('read');assert.equal(args[args.indexOf('--msg-ids')+1],'dm-message')
+   return {exitCode:0,stdout:JSON.stringify({complete:true,hasMore:false,failedCount:0,failures:[],foundCount:1,notFoundMessageIds:[],
+    messages:[{messageId:'dm-message',conversationId:'directory-dm',senderOpenDingTalkId:sender}]}),stderr:''}
+  }
+  if(args.includes('+messages-recall')){
+   calls.push('recall');assert.equal(args[args.indexOf('--msg-id')+1],'dm-message')
+   return {exitCode:0,stdout:JSON.stringify({recallStatus:'SUCCESS'}),stderr:''}
+  }
+  throw Error('unexpected command in isolated test')
+ }}
+ await f.host.ctx.plugin({inject:['channels','runtimePaths'],apply:ctx=>applyDws(ctx,pluginConfig('dingtalk-dws',{dingtalk_writes_authorized:true}),pluginDependencies(f,runner))})
+ await f.host.ctx.parallel('night/ready',{config:{resident:{taskSessions:{ingressEpoch:'2026-01-01T00:00:00Z'}}},runtime:{},tasks:{isOwnNotification:()=>false}})
+ const transport=f.host.ctx.channels.transports.get('dingtalk-dws')
+ const envelope={channelId:'dingtalk-dws',conversationId:'directory-dm',type:'chat',directRecipient:{accountId:'self',peerId:'other-peer'}}
+ const notice={kind:'cross-channel-reply',state:'delivered',payload:{channelDestination:envelope,directRecipient:envelope.directRecipient},receipt:{messageId:'dm-message',conversationId:'directory-dm'}}
+ await assert.rejects(transport.readCorrectionTarget(envelope,notice,{messageId:'dm-message'}),/DINGTALK_CORRECTION_AUTHOR_MISMATCH/)
+ await assert.rejects(transport.correctMessage(envelope,notice,{action:'edit',messageId:'dm-message',text:'no'}),/DINGTALK_TARGET_NOT_BOUND/)
+ await assert.rejects(transport.correctMessage(envelope,{...notice,receipt:{...notice.receipt,conversationId:'not-this-dm'}},{action:'recall',messageId:'dm-message'}),/DINGTALK_TARGET_NOT_BOUND/)
+ assert.deepEqual(calls,['read'])
+ sender='self'
+ assert.equal(await transport.readCorrectionTarget(envelope,notice,{messageId:'dm-message'}),true)
+ assert.deepEqual(await transport.correctMessage(envelope,notice,{action:'recall',messageId:'dm-message'}),{messageId:'dm-message',conversationId:'directory-dm',recalled:true})
+ assert.deepEqual(calls,['read','read','recall'])
+})
