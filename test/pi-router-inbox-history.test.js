@@ -314,3 +314,28 @@ test('shareable progress filters before paging, even after twenty private items'
   assert.deepEqual(queryRouterInboxHistory(db,{...args,progressCursor:page.nextProgressCursor}).shareableProgress,[])
  }finally{db.close()}
 })
+
+test('A single inbox filter stays in the request conversation instead of failing or widening scope', {timeout:nativeTestTimeout(35000)},async t=>{
+ let matched=false
+ const h=await residentRouterHost(t,body=>{
+  const batch=requestEnvelope(body,'Router 请求：')
+  if(!batch||lastTool(body)==='resident_router_settle')return {text:'Done'}
+  const source=batch.events.find(e=>e.source)?.source
+  if(source?.messageId!=='scope-search')return settle(batch)
+  if(lastTool(body)==='resident_inbox_query'){
+   const result=JSON.parse(body.messages.at(-1).content)
+   assert.equal(result.status,'found')
+   assert.deepEqual(result.sources.map(row=>row.messageId),['current-checklist'])
+   assert.match(requestText(body).join('\n'),/参数错误不是零命中/)
+   matched=true
+   return settle(batch)
+  }
+  return call('resident_inbox_query',{requestSourceId:source.sourceId,requestMessageVersion:source.version,keyword:'背景清单'})
+ },{config:{globalRouter:true},strictModelDecisions:true})
+ for(const [id,conversationId,text] of [['current-checklist','current-room','背景清单：当前会话已知版本。'],['outside-checklist','other-room','背景清单：另一会话版本。'],['scope-search','current-room','只按关键词查一下原记录。']]){
+  await h.receive(channelMessage(id,{conversationId,text}))
+  await h.service.whenIdle()
+ }
+ assert.equal(matched,true)
+ assert.equal(h.sent.length,0)
+})

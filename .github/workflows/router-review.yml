@@ -26,6 +26,7 @@ on:
       - 'test/pi-router-ledger.test.js'
       - 'test/pi-router-model-input.test.js'
       - 'test/pi-router-cross-channel.test.js'
+      - 'test/pi-router-inbox-history.test.js'
       - 'test/pi-router-outcome-assessment.test.js'
       - 'test/pi-router-external-progress.test.js'
       - 'test/router-task-lifecycle-436.test.js'
@@ -74,3 +75,6 @@ jobs:
           node --experimental-test-module-mocks --test
           --test-name-pattern 'explicit immediate text'
           test/pi-router-cross-channel.test.js
+      - run: >-
+          node --test --test-name-pattern 'A single inbox filter'
+          test/pi-router-inbox-history.test.js
