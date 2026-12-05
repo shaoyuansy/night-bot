@@ -102,7 +102,7 @@ export function routerMemoryMutations(memory,persist,{sharedOnly=false}={}){
     const text=result.content.filter(block=>block.type==='text').map(block=>block.text.replaceAll(token,args.path)).join('\n')
     return changed?reportToolEffect({text:forgotten?'Forgot '+args.path+'.':text},'confirmed'):{text:'No change: '+args.path+' already has that content.'}
    }catch(error){
-    if(sharedOnly&&error instanceof Error&&(!attempted||(!error.committed&&['MEMORY_REVISION_CONFLICT','MEMORY_WORK_SHARED_ONLY','MEMORY_READ_ONLY','TASK_SESSION_STALE','TASK_CONTEXT_NOT_CONSUMED'].includes(error.code)))){
+    if(error instanceof Error&&(!attempted||sharedOnly&&(!error.committed&&['MEMORY_REVISION_CONFLICT','MEMORY_WORK_SHARED_ONLY','MEMORY_READ_ONLY','TASK_SESSION_STALE','TASK_CONTEXT_NOT_CONSUMED'].includes(error.code)))){
      if(error.code==='MEMORY_REVISION_CONFLICT')error.message='Memory changed in another session. Read the same entry and apply only the new evidence.'
      if(error.code==='MEMORY_WORK_SHARED_ONLY')error.message='Work can save or update shared experience. Let Router handle any change to a user preference or a request to forget an entry.'
      throw reportToolEffect(error,'not-executed')

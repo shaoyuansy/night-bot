@@ -125,3 +125,18 @@ test('optional Clues survive native edits without entering the index or changing
  }
  assert.equal((await store.read(scope,{topic:'preference',key:'report'})).entries[0].text,withClues)
 })
+
+test('native Router memory reports a rejected edit without claiming unknown persistence',async t=>{
+ const {memory,execute}=await setup(t)
+ const {reportedToolEffect}=await import('../src/runtime/tool-effect-feedback.js')
+ const {routerMemoryRead}=await import('../src/memory/router-read.js')
+ const verify=(code,effect)=>error=>error.code===code&&reportedToolEffect(error)===effect
+ let attempts=0
+ const [write]=routerMemoryMutations(memory,async()=>{attempts++;throw Object.assign(new Error('write response lost'),{code:'MEMORY_WRITE_UNCONFIRMED'})})
+ await assert.rejects(execute(write,{path:entry,content:'plain'}),verify('MEMORY_STRUCTURE_INVALID','not-executed'))
+ await assert.rejects(execute(write,{path:'memory/index.md',content:body}),verify('MEMORY_INDEX_LINK_INVALID','not-executed'))
+ await assert.rejects(execute(routerMemoryRead(memory),{path:'unlinked.txt'}),verify('MEMORY_INDEX_LINK_INVALID','not-executed'))
+ assert.equal(attempts,0)
+ await assert.rejects(execute(write,{path:entry,content:body}),verify('MEMORY_WRITE_UNCONFIRMED',undefined))
+ assert.equal(attempts,1)
+})

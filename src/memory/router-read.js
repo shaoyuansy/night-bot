@@ -1,11 +1,12 @@
 import {createReadTool} from '@earendil-works/pi-coding-agent'
 import {categoryPath} from './layered-format.js'
 import {renderMemoryIndex} from './tools.js'
+import {reportToolEffect} from '../runtime/tool-effect-feedback.js'
 
 const ROOT='memory/index.md',PAGE=16
 const link=path=>path.split('/').map(encodeURIComponent).join('/')
 const line=text=>String(text??'').replace(/[\r\n]+/g,' ').replace(/[\\\[\]<>]/g,'\\$&')
-const bad=()=>Object.assign(new Error('Use a current link from memory/index.md.'),{code:'MEMORY_INDEX_LINK_INVALID'})
+const bad=()=>reportToolEffect(Object.assign(new Error('Use a current link from memory/index.md and valid positive offsets and limits.'),{code:'MEMORY_INDEX_LINK_INVALID'}),'not-executed')
 
 export function routerMemoryRead(memory){
  const parameters=JSON.parse(JSON.stringify(createReadTool(process.cwd()).parameters))
