@@ -21,6 +21,7 @@ on:
       - 'packages/dingtalk-core/**'
       - 'test/pi-global-router.test.js'
       - 'test/pi-resident-router.test.js'
+      - 'test/router-held-proof.test.js'
       - 'test/pi-router-native-steer.test.js'
       - 'test/pi-router-ledger.test.js'
       - 'test/pi-router-model-input.test.js'
@@ -49,6 +50,7 @@ jobs:
       - run: npm install --global pnpm@11.25.0
       - run: pnpm install --frozen-lockfile
       - run: pnpm check
+      - run: node --test test/router-held-proof.test.js test/router-preexecution-proof.test.js
       - run: node --experimental-test-module-mocks --test test/pi-native-store.test.js test/pi-session-names.test.js
       - run: >-
           node --experimental-test-module-mocks --test test/pi-knowledge-memory-migration.test.js
@@ -61,7 +63,7 @@ jobs:
           test/pi-global-router.test.js
       - run: >-
           node --experimental-test-module-mocks --test
-          --test-name-pattern 'scheduled self-check continues|mixed Router batch|bot coordination in a private channel'
+          --test-name-pattern 'scheduled self-check continues|mixed Router batch|bot coordination in a private channel|shared Router can recover a no-effect message|Router sends directly while rejecting a draft'
           test/pi-global-router.test.js test/pi-resident-router.test.js
       - run: >-
           node --experimental-test-module-mocks --test

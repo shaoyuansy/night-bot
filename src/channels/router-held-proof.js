@@ -1,4 +1,7 @@
-const readOnly=new Set(['resident_task_query','resident_task_lookup_context','resident_source_query','resident_source_get','resident_inbox_query','resident_reply_query','platform_task_query','platform_config_query','platform_schedule_list','communication_guidance_read','resident_self_check_tasks','resident_external_progress_readers','resident_external_progress_query'])
+import {ROUTER_TOOL_SEARCH} from '../runtime/pi-router-tool-loadout.js'
+import {routerCallNotStarted} from '../runtime/router-preexecution-proof.js'
+
+const readOnly=new Set([ROUTER_TOOL_SEARCH,'resident_task_query','resident_task_lookup_context','resident_source_query','resident_source_get','resident_inbox_query','resident_reply_query','platform_task_query','platform_config_query','platform_schedule_list','communication_guidance_read','resident_self_check_tasks','resident_external_progress_readers','resident_external_progress_query'])
 function committedRouterTurn(native,{conversationId,generation,eventId,packetId}){
   const entries=native.entries
   const inputs=entries.filter(entry=>entry.type==='custom_message'&&entry.customType==='night.business-input'
@@ -18,13 +21,26 @@ function committedRouterTurn(native,{conversationId,generation,eventId,packetId}
 export function noEffectRouterPacket(native,scope){
   const turn=committedRouterTurn(native,scope)
   if(!turn)return
+  const calls=new Map(),seen=new Set()
   for(const entry of turn.entries){
-    if(entry.type==='message'&&entry.message.role==='assistant'
-      &&entry.message.content.some(block=>block.type==='toolCall'&&!readOnly.has(block.name)))return
-    if(entry.type==='message'&&entry.message.role==='toolResult'&&!readOnly.has(entry.message.toolName))return
     if(entry.type==='custom'&&entry.customType==='night.audit'&&['task','job'].includes(entry.data?.domain))return
+    if(entry.type!=='message')continue
+    const message=entry.message
+    if(message.role==='assistant'){
+      for(const call of message.content.filter(block=>block.type==='toolCall')){
+        if(seen.has(call.id))return
+        seen.add(call.id)
+        if(!readOnly.has(call.name))calls.set(call.id,{assistant:entry,call})
+      }
+    }else if(message.role==='toolResult'){
+      const pending=calls.get(message.toolCallId)
+      if(pending||!readOnly.has(message.toolName)){
+        if(!pending||!native.header?.id||!routerCallNotStarted(turn.entries,{sessionId:native.header.id,packetId:turn.id,...pending,result:entry}))return
+        calls.delete(message.toolCallId)
+      }
+    }
   }
-  return turn.id
+  if(!calls.size)return turn.id
 }
 
 // These tools synchronously return the durable action/outbox receipt or

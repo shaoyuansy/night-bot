@@ -1,3 +1,4 @@
+import {routerPreexecutionFailure} from '../../src/runtime/router-preexecution-proof.js'
 import {createExternalProgressJobs} from '../../src/channels/router-external-progress.js'
 import {withRouterPrinciplesVersion} from '../../src/settings/execution-principles.js'
 import {createRouterOutcomeAssessment} from '../../src/channels/router-outcome-assessment.js'
@@ -1226,13 +1227,21 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
     const maxAttachmentSendBytes=artifactFiles.length?channels.attachmentSendLimit(source.groupId):undefined
     const presented=exec&&transport?.formatNewReplyText?transport.formatNewReplyText(args.text):args.text
     const replyText=attachmentDeliveryUnsupported?withoutAttachmentPromise(presented):presented
-    const text=finalReply?prepareConversationNotification({conversationId:source.groupId,text:replyText,replyToMessageId,replyToActorId,
-      recipientActorIds:recipients,atAll:args.atAll,artifactFiles,signature:legacy.getAgentConfig().replySignature,internalIds}).text:replyText
-    assertConversationReply(text,internalIds)
-    if(exec||args.milestoneBinding){
-      assertNoConversationReplySecrets(args.text)
-      exec?.signal.throwIfAborted()
+    let text
+    try{
+      text=finalReply?prepareConversationNotification({conversationId:source.groupId,text:replyText,replyToMessageId,replyToActorId,
+        recipientActorIds:recipients,atAll:args.atAll,artifactFiles,signature:legacy.getAgentConfig().replySignature,internalIds}).text:replyText
+      assertConversationReply(text,internalIds)
+      if(exec||args.milestoneBinding)assertNoConversationReplySecrets(args.text)
+    }catch(error){
+      // These local checks run before the outbox write. Only the trusted
+      // pre-execution marker, not the error text, can permit later recovery.
+      if(exec&&['GROUP_REPLY_INTERNAL_DETAILS','GROUP_REPLY_SENSITIVE_DETAILS'].includes(error.code)){
+        const rejected=routerPreexecutionFailure(error.code);rejected.message=error.message;throw rejected
+      }
+      throw error
     }
+    if(exec||args.milestoneBinding)exec?.signal.throwIfAborted()
     const receipt=await measure('router-reply-register',()=>command('notification.prepare',{notificationId,...args.assessmentRef?{assessmentRef:args.assessmentRef}:{},...args.teamReview!==undefined?{teamReview:args.teamReview}:{},...attachmentDeliveryUnsupported?{attachmentDeliveryUnsupported:true}:{},...maxAttachmentSendBytes?{maxAttachmentSendBytes}:{},...args.milestoneBinding?{milestoneBinding:args.milestoneBinding}:{},...exec?{routerGeneration:args.generation}:{},taskId:selection?.taskId??null,requirementRevision:selection?.requirementRevision??1,kind,
       payload:{text,...args.backgroundSelfCheck?{backgroundSelfCheck:true}:{},...standaloneMarkdown?{textFormat:'markdown'}:{},...bindings,conversationId:source.groupId,sourceId:source.sourceId,sourceVersion:source.version,sourceMessageId:replyToMessageId,actorId:replyToActorId,
         sourceRef:{messageId:source.messageId,messageVersion:source.version,actorId:source.actorId},replyToMessageId,replyToActorId,

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import {createHash} from 'node:crypto'
 import {noEffectRouterPacket,settledSelfCheckPacket} from '../src/channels/router-held-proof.js'
 
 const scope={conversationId:'test',generation:1,eventId:'event',packetId:'packet'}
@@ -43,4 +44,28 @@ test('read-only task candidates and receipted historical decisions do not falsel
  assert.equal(settledSelfCheckPacket(native(ask(search,decision),result(search.id,search.name),result(decision.id,decision.name)),scope),'packet')
  assert.equal(settledSelfCheckPacket(native(ask(search,decision),result(search.id,search.name)),scope),undefined)
  assert.equal(settledSelfCheckPacket(native(ask(search,decision),result(search.id,search.name),result(decision.id,decision.name,true)),scope),undefined)
+})
+test('native discovery remains read-only, but discovering a write does not authorize replay of that write',()=>{
+ const search=tool('discover','tool_search'), read=tool('read','resident_source_query'), write=tool('send','resident_router_reply')
+ const reads=[ask(search),result(search.id,search.name),ask(read),result(read.id,read.name)]
+ assert.equal(noEffectRouterPacket(native(...reads,entry({role:'assistant',stopReason:'error',content:[]})),scope),'packet')
+ assert.equal(noEffectRouterPacket(native(...reads,ask(write),result(write.id,write.name,true)),scope),undefined)
+ assert.equal(noEffectRouterPacket(native(...reads,ask(write),result(write.id,write.name)),scope),undefined)
+ assert.equal(noEffectRouterPacket(native(...reads),{...scope,packetId:'other-packet'}),undefined)
+})
+test('only a committed exact not-started proof clears a rejected potentially mutating call',()=>{
+ const hash=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex')
+ const send=tool('rejected','resident_router_reply')
+ const assistant={id:'assistant',...ask(send)}
+ const rejected=entry({role:'toolResult',toolCallId:send.id,toolName:send.name,isError:true,content:[{type:'text',text:'Rejected before sending'}]})
+ const proof={type:'custom',customType:'night.audit',data:{domain:'router-tool',kind:'not-started',payload:{
+  version:1,sessionId:'router',packetId:scope.packetId,assistantEntryId:assistant.id,callId:send.id,toolName:send.name,
+  argsHash:hash(send.arguments),contentHash:hash(rejected.message.content),stage:'router-guard'}}}
+ const snapshot=(...records)=>({...native(assistant,...records),header:{id:'router'}})
+ assert.equal(noEffectRouterPacket(snapshot(proof,rejected),scope),'packet')
+ for(const records of [[rejected],[rejected,proof],[proof],[proof,proof,rejected],[proof,{...rejected,message:{...rejected.message,isError:false}}],
+  [proof,{...rejected,message:{...rejected.message,content:[]}}],[proof,rejected,result(send.id,send.name)],
+  [proof,rejected,{type:'custom',customType:'night.audit',data:{domain:'job'}}]]){
+   assert.equal(noEffectRouterPacket(snapshot(...records),scope),undefined)
+ }
 })

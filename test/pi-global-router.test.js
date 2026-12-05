@@ -1417,7 +1417,18 @@ test('the shared Router can recover a no-effect message after a different channe
    }
    const input=requestEnvelope(body,'Router 请求：')
    if(!input||lastCall(body)==='resident_router_settle')return {text:'Settled'}
-   if(input.events.some(event=>event.source?.text==='needs recovery')&&calls++===0)return {text:'Stop without effect'}
+   const recoveringSource=input.events.find(event=>event.source?.text==='needs recovery')?.source
+   if(recoveringSource){
+     if(calls===0&&lastCall(body)==='resident_router_reply'){
+       assert.match(JSON.stringify(body.messages.filter(row=>row.role==='tool')),/GROUP_REPLY_INTERNAL_DETAILS/)
+       calls++;return {text:'Stop after the reply was refused before sending'}
+     }
+     if(calls===0&&lastCall(body)==='tool_search')return call('resident_router_reply',{operationId:'no-effect-rejected',sourceId:recoveringSource.sourceId,messageVersion:recoveringSource.version,text:'Internal marker: '+recoveringSource.sourceId})
+     if(calls===0)return call('tool_search',{query:'resident_task_query',limit:1})
+     if(lastCall(body)!=='resident_router_reply'){
+       calls++;return call('resident_router_reply',{operationId:'no-effect-recovered',sourceId:recoveringSource.sourceId,messageVersion:recoveringSource.version,replyPurpose:'direct-answer',text:'The original request is now answered.'})
+     }
+   }
    if(input.events.some(event=>event.source?.text==='fresh second channel'))other=true
    return settle(input)
  },{config:{globalRouter:true},channelIds:['resident-fixture','another']})
@@ -1435,6 +1446,7 @@ test('the shared Router can recover a no-effect message after a different channe
  const [recovered]=await h.query('router.batch-events',{conversationId:id,eventIds:[heldId]})
  assert.equal(recovered.state,'consumed')
  assert.deepEqual(recovered.reviewedPacketIds,[held.sharedHold.packetId])
+ assert.deepEqual(h.sent.map(reply=>reply.text),['The original request is now answered.'])
 })
 
 test('operator may explicitly resume the exact committed global checkpoint, not replay another batch',{timeout:nativeTestTimeout(35000)},async t=>{
