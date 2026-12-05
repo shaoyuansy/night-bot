@@ -44,3 +44,24 @@ export function relatedMemoryHints(entries,texts,limit=3){
  }
  return out
 }
+
+// Imported index descriptions can be excerpts from the old document. Offer only
+// a link, and only when a unique whole title is present in the current request.
+export function exactImportedMemoryLinks(entries,texts,limit=3){
+ const normalize=value=>String(value??'').normalize('NFKC').toLowerCase().replace(/(?:\u8fd9\u4e2a\u7fa4|\u5f53\u524d\u7fa4|\u672c\u7fa4)(?:\u7684)?/gu,'\u672c\u7fa4').replace(/[^\p{L}\p{N}]+/gu,' ').trim()
+ const clauses=texts.slice(0,8).flatMap(text=>String(text??'').slice(0,1200).split(/[\n!?;。！？；]/u)).map(normalize).filter(Boolean).slice(0,12)
+ const rows=entries.flatMap(row=>{
+  const title=normalize(row.title)
+  return title.replaceAll(' ','').length>=4?[{row,title,han:/\p{Script=Han}/u.test(title)}]:[]
+ })
+ const links=new Map()
+ for(const clause of clauses){
+  const matches=rows.filter(({title,han})=>han?clause.includes(title):(' '+clause+' ').includes(' '+title+' '))
+  const best=matches.filter(({title})=>!matches.some(other=>other.title!==title&&other.title.includes(title)))
+  if(best.length!==1)continue
+  const row=best[0].row
+  links.set(row.path,{...row,summary:'Reference only. Read this file to verify.'})
+  if(links.size>=limit)break
+ }
+ return [...links.values()]
+}

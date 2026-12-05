@@ -58,7 +58,7 @@ test('Router and Work use the same canonical memory with ordinary Pi files',{tim
     case 4:assert.ok(last.includes(after),last);return result
     }
    }
-   if(phase==='consumer'){if(step++===0)return {tool:'read',args:{path}};assert.ok(last.includes(corrected),last)}
+   if(phase==='consumer'){if(step++===0){assert.ok(taskSystemPrompt(request).includes(path),'independent Work receives the direct hint before its first tool call');return {tool:'read',args:{path}}}assert.ok(last.includes(corrected),last)}
    if(phase==='write')assert.match(last,/Successfully wrote/i)
    return result
   }

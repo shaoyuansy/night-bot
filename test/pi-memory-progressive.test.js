@@ -219,3 +219,45 @@ test('a Router memory read does not wait for delayed usage bookkeeping',async t=
  await memory.whenIdle()
  assert.equal(memory.background.size,0)
 })
+
+test('resumed Work uses the admitted Router continuation when the compact packet omits the goal text',async()=>{
+ const {memory,actor}=fixture(),createdAt=new Date().toISOString()
+ const wanted={id:'fresh',key:'fresh',topic:'experience',title:'Dual-entry import verification',
+   summary:'Check isolated non-empty samples for both entrances with a clean retry.',path:'categories/experience/entries/fresh.md',createdAt}
+ const distractor={...wanted,id:'other',key:'other',title:'Coordinate dictionary reports',
+   summary:'Write a note for the recipient.',path:'categories/experience/entries/other.md'}
+ memory.notices=new Map();memory.actorId=()=> 'actor'
+ memory.provenance=({task})=>({taskId:task.taskId})
+ memory.store={directory:()=>'.',now:Date.now,index:async()=>({revision:1,entries:[wanted,distractor]})}
+ actor.piSession={sessionManager:{getEntries:()=>[{customType:'night.header',data:{header:{agentPreset:'night-bot-task'}}}]}}
+ const run=async(taskId,routerContinuation)=>{
+  const data={task:{taskId,inputPolicy:'faithful-handoff-v1',contextRevision:3},handoffs:[],updates:[],sources:[],
+    routerContinuation:[{eventId:'resume-3',text:routerContinuation}]}
+  await memory.prepareRun(actor,[{id:'work',source:{kind:'task-input',taskSession:{taskId:'same-work'}},content:[{type:'text',text:JSON.stringify(data)}]}],taskId,{executeCommands:false})
+  return memory.contexts.get(actor).prompt
+ }
+ const matching=await run('same-work','Continue the same goal: dual-entry import verification with a non-empty sample.')
+ assert.match(matching,/memory\/categories\/experience\/entries\/fresh\.md/)
+ assert.doesNotMatch(matching,/experience\/entries\/other|Continue the same goal/)
+ const noMatch=await run('same-work','Continue glyph whispering among comet showers.')
+ assert.match(noMatch,/memory\/index\.md/)
+ assert.doesNotMatch(noMatch,/experience\/entries\//)
+ const wrongTask=await run('another-task','Continue dual-entry import verification.')
+ assert.doesNotMatch(wrongTask,/experience\/entries\//)
+})
+
+test('Router promotes only an exact imported link, never its legacy excerpt',async()=>{
+ const {memory,actor}=fixture()
+ const wanted={id:'company',key:'company',topic:'reference',title:'Company contact directory',summary:'PRIVATE_LEGACY_EXCERPT',path:'categories/reference/entries/company.md',migration:{kind:'instance-knowledge'},createdAt:new Date().toISOString()}
+ const other={...wanted,id:'group',key:'group',title:'Group contact directory',path:'categories/reference/entries/group.md'}
+ memory.notices=new Map();memory.actorId=()=> 'actor'
+ memory.store={directory:()=>'.',now:Date.now,index:async()=>({revision:1,entries:[wanted,other]})}
+ actor.piSession={sessionManager:{getEntries:()=>[{customType:'night.header',data:{header:{runtimeOwner:'conversation-router'}}}]}}
+ for(const [text,matched] of [['Please open the company contact directory.','company'],['Please open the group contact directory.','group'],['Is there a contact directory?',null]]){
+  memory.recallSubjects=async()=>[{text}]
+  await memory.prepareRun(actor,[],'router',{executeCommands:false})
+  const prompt=memory.contexts.get(actor).prompt
+  assert.doesNotMatch(prompt,/PRIVATE_LEGACY_EXCERPT/)
+  for(const key of ['company','group'])assert.equal(prompt.includes('entries/'+key+'.md'),key===matched)
+ }
+})
