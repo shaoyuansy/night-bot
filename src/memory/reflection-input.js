@@ -2,7 +2,7 @@ import {checkedTextWithLimit,containsSecret} from './format.js'
 
 // Only committed ledger facts enter this input. No transcript expansion, tool
 // argument scraping, or inference of missing evidence from task status.
-export function reflectionInput(task,event,executions=[],operations=[],progress,acceptTimestamp){
+export function reflectionInput(task,event,executions=[],operations=[],progress,acceptTimestamp,learningSource){
  if(acceptTimestamp){
   executions=executions.filter(row=>acceptTimestamp(row.updatedAt??row.completedAt??row.stageProgress?.recordedAt??row.createdAt))
   operations=operations.filter(row=>acceptTimestamp(row.updatedAt??row.recordedAt??row.createdAt))
@@ -33,6 +33,11 @@ export function reflectionInput(task,event,executions=[],operations=[],progress,
  if(sameVersion){
   if(!acceptTimestamp||acceptTimestamp(task.createdAt)){completed.request=field(task.request,'task.request');completed.objective=field(task.objective,'task.objective');completed.requirements=list(task.requirements,'task.requirements')}
   if(!acceptTimestamp||acceptTimestamp(task.currentInput?.receivedAt??task.currentInput?.createdAt??task.currentInput?.recordedAt))completed.latestInstruction=field(task.currentInput?.text,'task.currentInput.text')
+  if(learningSource&&learningSource.sourceId===task.currentInput?.sourceId&&learningSource.version===task.currentInput?.messageVersion
+     &&typeof learningSource.text==='string'&&(!acceptTimestamp||acceptTimestamp(learningSource.receivedAt))&&!containsSecret(learningSource.text)){
+    const summary=field(learningSource.text,'task.learningSource.text')
+    if(summary)facts.push({id:'source:'+learningSource.sourceId,kind:'recorded-task-source',summary,verification:'recorded-user-input-not-independent-verification'})
+  }
   coverage.taskContext='matching-completion-version'
  }
  for(const row of executions.slice(-12)){

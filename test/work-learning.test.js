@@ -2,11 +2,12 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {createWorkLearningQueue,workLearningCandidate} from '../src/memory/work-learning.js'
 
-test('post-work learning only considers a confirmed unsaved success with evidence',()=>{
+test('post-work learning covers both an unsaved success and a success with a partial native save',()=>{
   const task={status:'completed',taskId:'w',completion:{commandId:'c'}}
   const decision={workConclusion:'achieved',evidence:['observed exact behavior']}
   assert.deepEqual(workLearningCandidate(task,decision,false),{taskId:'w',commandId:'c'})
-  for(const saved of [true,undefined,null])assert.equal(workLearningCandidate(task,decision,saved),undefined)
+  assert.deepEqual(workLearningCandidate(task,decision,true),{taskId:'w',commandId:'c'})
+  for(const saved of [undefined,null])assert.equal(workLearningCandidate(task,decision,saved),undefined)
   for(const ignored of [
     {...task,status:'active'},{...task,metadata:{internalReview:true}},{...task,metadata:{progressReassessment:true}},
     {...task,metadata:{work:{parentTaskId:'parent'}}},{...task,completion:undefined},

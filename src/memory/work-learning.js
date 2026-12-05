@@ -1,6 +1,6 @@
 /** Reuse committed evidence; eligibility requests model review, not publication. */
 export function workLearningCandidate(task,decision,memorySaved){
-  if(memorySaved!==false||task?.status!=='completed'||!task.completion?.commandId||!task.taskId
+  if(typeof memorySaved!=='boolean'||task?.status!=='completed'||!task.completion?.commandId||!task.taskId
     ||task.metadata?.internalReview||task.metadata?.progressReassessment||task.metadata?.work?.parentTaskId
     ||decision?.workConclusion!=='achieved'||!decision.evidence?.some(x=>typeof x==='string'&&x.trim()))return
   return {taskId:task.taskId,commandId:task.completion.commandId}

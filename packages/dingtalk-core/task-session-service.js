@@ -1334,18 +1334,18 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
   const dailyReviewEnabled=()=>!closed&&config.globalRouter===true&&reflection&&reflection.config?.enabled!==false
   const workLearning=createWorkLearningQueue(async({taskId,commandId},signal)=>{
     if(!dailyReviewEnabled())return
-    const read=()=>query('router.daily-review.completion',{taskId,commandId})
+    const read=(includeLearningSource=false)=>query('router.daily-review.completion',{taskId,commandId,includeLearningSource})
     const validate=async()=>{
       if(!dailyReviewEnabled()||signal.aborted)return false
       const record=await read(),current=await query('task.get',{taskId})
       return !signal.aborted&&record?.drained===true&&current?.status==='completed'&&current.drained===true
         &&current.completion?.commandId===commandId
     }
-    const record=await read()
+    const record=await read(true)
     if(!record?.drained||!await validate())return
     const cutoff=Date.parse(record.event.recordedAt)
     if(!Number.isFinite(cutoff))return
-    await reflection.review({store,taskSnapshot:record.task,memoryOnly:true,ownerActorId:config.ownerActorId,
+    await reflection.review({store,taskSnapshot:record.task,memoryOnly:true,learningSource:record.learningSource,ownerActorId:config.ownerActorId,
       model:roleModels('task'),signal,validate,
       acceptTimestamp:value=>(typeof value==='number'?value:Date.parse(value))<=cutoff},record.event)
   },{onError:error=>ctx.logger?.warn?.('work learning: '+(error.code??'WORK_LEARNING_FAILED'))})

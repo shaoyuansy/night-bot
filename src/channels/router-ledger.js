@@ -2897,7 +2897,9 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       if(!sources.length||sources.some(source=>!source||!sourceInScope(source)||!latest(source)||source.retracted
         ||source.authorizationRevoked||source.triageHold||source.archiveRestoreHold))return null
       const drain=read('receipts',`task-drained:${task.taskId}:${task.completion.leaseEpoch}`,true)?.result?.task
-      return {event,task,drained:drain?.taskId===task.taskId&&drain.drained===true
+      const currentSource=q.includeLearningSource===true?sources.find(source=>source.sourceId===task.currentInput?.sourceId&&source.version===task.currentInput?.messageVersion):undefined
+      const learningSource=currentSource?{sourceId:currentSource.sourceId,version:currentSource.version,receivedAt:currentSource.receivedAt??currentSource.timestamp,text:currentSource.text}:undefined
+      return {event,task,...learningSource?{learningSource}:{},drained:drain?.taskId===task.taskId&&drain.drained===true
         ||current.completion?.commandId===commandId&&current.drained===true}
     }
     if(q.kind==='router.reuse-delivery')return reuseDelivery(q)

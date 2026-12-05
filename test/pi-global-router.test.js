@@ -2471,11 +2471,15 @@ test('daily review retains a completed task across the cutoff until its session 
  }finally{release.resolve()}
 })
 
-test('an unsaved verified Work completion gets a separate model review after drain',{timeout:nativeTestTimeout(45000)},async t=>{
+for(const saved of [false,true])test('verified Work completion gets separate review after drain (native write: '+saved+')',{timeout:nativeTestTimeout(45000)},async t=>{
  const entered=Promise.withResolvers(),release=Promise.withResolvers(),draining=Promise.withResolvers(),allowDrain=Promise.withResolvers(),seen=[]
  t.after(()=>{release.resolve();allowDrain.resolve()})
  const h=await residentRouterHost(t,body=>{
-  if(taskInput(body))return decision('Verified a process version reference', ['Source and exact version checked'])
+  if(taskInput(body)){
+   if(saved&&!lastCall(body))return call('write',{path:'memory/categories/experience/entries/verified-version-reference.md',
+    content:'Summary: Compare the exact process version.\n\n**Why:** The source version determines the result.\n\n**How to apply:** Read the version from its published manifest.'})
+   return decision('Verified a process version reference', ['Source and exact version checked','A distinct alternative path produced a reproducible failure'])
+  }
   const input=requestEnvelope(body,'Router 请求：')
   return input&&lastCall(body)!=='resident_router_settle'?settle(input):{text:'Done'}
  },{config:{globalRouter:true},wrapStore:store=>({...store,async command(action){
@@ -2498,6 +2502,8 @@ test('an unsaved verified Work completion gets a separate model review after dra
   assert.equal(task.drained,true)
   assert.equal(seen.length,1)
   assert.equal(seen[0].source.memoryOnly,true)
+  assert.equal(h.results.filter(x=>x.name==='write').length,saved?1:0)
+  assert.match(seen[0].event.result.evidence[1],/distinct alternative path/)
   assert.equal(seen[0].event.commandId,task.completion.commandId)
   assert.equal(await seen[0].source.validate(),true)
  }finally{allowDrain.resolve();release.resolve()}

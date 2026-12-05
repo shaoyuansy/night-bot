@@ -280,3 +280,17 @@ test('memory index excerpts are short and non-redundant without changing the sou
  assert.match(rendered,/仅供参考/)
  assert.match(renderMemoryIndex({entries:[restricted]},{legacy:true}),/不要把历史权限当现状/)
 })
+
+test('background memory review sees the exact original user source separately from observed results',()=>{
+ const source={sourceId:'source-a',version:3,receivedAt:'2026-12-05T15:21:00Z',text:'Use UAT2 by default. The four environments share data services, per the requester.'}
+ const version={requirementRevision:3,controlRevision:1,contextRevision:0,runSequence:3}
+ const task={taskId:'work',...version,currentInput:{sourceId:source.sourceId,messageVersion:3,text:'Test the admin API.'}}
+ const event={id:'event',...version,result:{summary:'Inspected UAT2 only.',evidence:['The role association persisted.','The server reported success but the saved identifier differed.'],limitations:['Other environments and end-user enforcement were not tested.']}}
+ const read=(candidate,overrides={})=>reflectionInput({...task,...overrides},event,[],[],undefined,at=>Date.parse(at)<=Date.parse('2026-12-05T15:34:00Z'),candidate)
+ const [result,report]=read(source).facts
+ assert.equal(result.evidence.length,2)
+ assert.equal(result.limitations.length,1)
+ assert.deepEqual(report,{id:'source:source-a',kind:'recorded-task-source',summary:source.text,verification:'recorded-user-input-not-independent-verification'})
+ for(const invalid of [{...source,version:4},{...source,sourceId:'unrelated'},{...source,receivedAt:'2026-12-05T15:35:00Z'},{...source,text:'password: hidden'}])assert.equal(read(invalid).facts.length,1)
+ assert.equal(read(source,{requirementRevision:4}).facts.length,1)
+})

@@ -106,7 +106,7 @@ export default class Reflection extends Service {
       if(!revoked)try{
         const executions=await source.store.query({kind:'execution.list',taskId:task.taskId}),operations=await source.store.query({kind:'operation.list',taskId:task.taskId})
         const progress=source.selfCheck&&source.readProgress?await source.readProgress(task):undefined
-        input=reflectionInput(task,event,executions,operations,progress,source.acceptTimestamp);const known=new Set(input.facts.map(f=>f.id))
+        input=reflectionInput(task,event,executions,operations,progress,source.acceptTimestamp,source.learningSource);const known=new Set(input.facts.map(f=>f.id))
         if(!lessons)inputRecord={sha256:hash(JSON.stringify(input)),coverage:input.coverage}
         snapshot=await this.host.memory.store.index(scope,{topic:'experience',includeExpired:true})
         if(!lessons){
