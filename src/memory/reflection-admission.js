@@ -96,14 +96,14 @@ export async function reflectionAdmission(owner,scope,initial,input,infer,{fits=
  const store=owner.host.memory.store,index=await store.index(scope),installedBodies=new Map()
  const installed=await installedSkills(owner.host.runtimePaths,owner.host.memory.config?.skillDirs??[],{onContent:(item,loaded)=>{if(!['applied','disabled'].includes(item.status))return;const parsed=parseSkillFrontmatter(loaded.text);installedBodies.set(item.id,{id:item.id,name:item.name,revision:item.revision,active:item.status==='applied',description:parsed.description??'',path:loaded.path})}})
  if(!installed.complete)throw failure('REFLECTION_ADMISSION_CATALOG_INCOMPLETE')
- const safeText=value=>value?checkedTextWithLimit(value,value.length):''
+ const safeText=(value,field)=>value?reviewCheckedText(value,typeof value==='string'?value.length:0,field):''
  const temperature=selfCheck?await readTemperature(store):null
  const status=(id,dates)=>selfCheck?{temperature:resourceTemperature(temperature,id,dates)}:{}
  const installedStatus=new Map(installed.items.map(item=>[item.id,status(installedTemperatureId(item.id),[item.createdAt])]))
  const memories=index.entries??[],experience=memories.filter(row=>row.topic==='experience')
  const activeLearned=(key,value)=>value.active&&learnedSkillSupported(value,experience)&&!installed.items.some(item=>item.name===key&&item.status==='applied')
- const skills=Object.entries(initial.skills).map(([key,value])=>({key,revision:value.revision,active:activeLearned(key,value),origin:value.origin??'task-reflection',...status(learnedTemperatureId(key,value),[learnedCreation(value)]),applicability:safeText(value.applicability)}))
- const catalog={reservedSkillNames:[...await owner.reservedSkillNames?.(installed.items)??[],...Object.values(initial.skills).map(value=>value.publicName).filter(Boolean)],reservedMemoryKeys:[...new Set(Object.values(initial.reviews).flatMap(reviewMemoryKeys))],memories:memories.map(({id,topic,key,revision,summary,createdAt})=>({id,topic,key,revision,summary:safeText(summary),...status(memoryTemperatureId(id),[createdAt])})),skills,reservedSkillKeys:Object.keys(initial.skillRevisions??{}).filter(key=>!initial.skills[key]),installed:[...installedBodies.values()].map(({id,name,revision,description})=>({id,name:safeText(name),revision,description:safeText(description),...installedStatus.get(id)}))}
+ const skills=Object.entries(initial.skills).map(([key,value])=>({key,revision:value.revision,active:activeLearned(key,value),origin:value.origin??'task-reflection',...status(learnedTemperatureId(key,value),[learnedCreation(value)]),applicability:safeText(value.applicability,'catalog.skill.applicability')}))
+ const catalog={reservedSkillNames:[...await owner.reservedSkillNames?.(installed.items)??[],...Object.values(initial.skills).map(value=>value.publicName).filter(Boolean)],reservedMemoryKeys:[...new Set(Object.values(initial.reviews).flatMap(reviewMemoryKeys))],memories:memories.map(({id,topic,key,revision,summary,createdAt})=>({id,topic,key,revision,summary:safeText(summary,'catalog.memory.summary'),...status(memoryTemperatureId(id),[createdAt])})),skills,reservedSkillKeys:Object.keys(initial.skillRevisions??{}).filter(key=>!initial.skills[key]),installed:[...installedBodies.values()].map(({id,name,revision,description})=>({id,name:safeText(name,'catalog.installed.name'),revision,description:safeText(description,'catalog.installed.description'),...installedStatus.get(id)}))}
  const selected=await recallReflectionIndex(catalog,input,infer,fits)
  const details={memories:[],skills:[],installed:[]}
  for(const id of selected.memoryIds){
@@ -114,12 +114,12 @@ export async function reflectionAdmission(owner,scope,initial,input,infer,{fits=
   const writable=row.topic==='experience'&&!entry.context&&!!review&&review.eventId===entry.source?.messageId&&review.taskId===entry.provenance?.taskId&&reviewMemoryKeys(review).includes(entry.key)
   details.memories.push({...entry,topic:row.topic,writable,...status(memoryTemperatureId(id),[entry.createdAt])})
  }
- for(const key of selected.skillKeys){const value=initial.skills[key];if(!value)throw failure('REFLECTION_ADMISSION_SELECTION_INVALID');details.skills.push({key,applicability:value.applicability,revision:value.revision,origin:value.origin??'task-reflection',active:activeLearned(key,value),temperatureKey:value.temperatureKey,body:safeText(skillBody(value)),supports:value.supports??[],...status(learnedTemperatureId(key,value),[learnedCreation(value)])})}
+ for(const key of selected.skillKeys){const value=initial.skills[key];if(!value)throw failure('REFLECTION_ADMISSION_SELECTION_INVALID');details.skills.push({key,applicability:value.applicability,revision:value.revision,origin:value.origin??'task-reflection',active:activeLearned(key,value),temperatureKey:value.temperatureKey,body:safeText(skillBody(value),'detail.skill.body'),supports:value.supports??[],...status(learnedTemperatureId(key,value),[learnedCreation(value)])})}
  for(const id of selected.installedIds){
   const value=installedBodies.get(id);if(!value)throw failure('REFLECTION_ADMISSION_SELECTION_INVALID')
   const loaded=await boundedRead(value.path,undefined,{root:owner.host.runtimePaths.installRoot})
   if(!loaded||hash(loaded.text)!==value.revision)throw failure('REFLECTION_ADMISSION_INSTALLED_CHANGED')
-  const {path,description,...descriptor}=value;details.installed.push({...descriptor,body:safeText(loaded.text),...installedStatus.get(id)})
+  const {path,description,...descriptor}=value;details.installed.push({...descriptor,body:safeText(loaded.text,'detail.installed.body'),...installedStatus.get(id)})
  }
  const existing={memories:details.memories.map(({id,topic,key,revision})=>({id,topic,key,revision})),skills:details.skills.map(({key,revision,origin})=>({key,revision,origin})),installed:details.installed.map(({id,name,revision})=>({id,name,revision}))}
  const raw=await detailAdmission(input,details,existing,infer,fits,selfCheck?SELF_CHECK_ADMISSION_PROMPT:memoryOnly?WORK_MEMORY_ADMISSION_PROMPT:ADMISSION_PROMPT)
@@ -151,6 +151,13 @@ export function admitReactivations(output,admission,input){
  })
 }
 
+export function reviewCheckedText(value,limit,field){
+ try{return checkedTextWithLimit(value,limit)}catch(error){
+  if(error?.code==='MEMORY_TEXT_INVALID')error.reflectionText={field,length:typeof value==='string'?value.length:null,limit}
+  throw error
+ }
+}
+
 /** Identity/revision checks do not certify semantic novelty or factual truth. */
 export function admitReflectionLessons(output,admission){
  if(!Array.isArray(output.lessons)||output.lessons.length>3)throw failure('REFLECTION_INVALID')
@@ -158,7 +165,14 @@ export function admitReflectionLessons(output,admission){
  return output.lessons.flatMap(lesson=>{
   const memory=lesson.memory,skill=lesson.skillDecision
   if(!memory||!skill||![memory,skill].every(d=>d&&Object.keys(d).every(k=>['action','key','expectedRevision','category','when','changes','boundaries','reason'].includes(k))&&['skip','new','update'].includes(d.action)))throw failure('REFLECTION_ADMISSION_INVALID')
-  for(const d of [memory,skill]){for(const k of ['category','when','changes','boundaries','reason'])if(d[k]!==undefined)checkedTextWithLimit(d[k],typeof d[k]==='string'?d[k].length:0);if(d.action!=='skip'&&(!Number.isSafeInteger(d.expectedRevision)||d.expectedRevision<0))throw failure('REFLECTION_ADMISSION_INVALID')}
+  for(const [kind,d] of [['memory',memory],['skill',skill]]){
+   for(const k of ['category','when','changes','boundaries','reason']){
+    const value=d[k]
+    if(value===undefined||d.action==='skip'&&(value===null||typeof value==='string'&&!value.trim()))continue
+    reviewCheckedText(value,typeof value==='string'?value.length:0,'decision.'+kind+'.'+k)
+   }
+   if(d.action!=='skip'&&(!Number.isSafeInteger(d.expectedRevision)||d.expectedRevision<0))throw failure('REFLECTION_ADMISSION_INVALID')
+  }
   if(memory.action==='skip')return [] // Existing learned lifecycle requires genuine experience support.
   for(const d of [memory,...skill.action==='skip'?[]:[skill]])if(!['category','when','changes','boundaries','reason'].every(key=>typeof d[key]==='string'&&d[key].trim()))throw failure('REFLECTION_ADMISSION_USE_REQUIRED')
   const old=admission.details.memories.find(e=>e.topic==='experience'&&e.key===memory.key)

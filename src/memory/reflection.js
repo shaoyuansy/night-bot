@@ -1,6 +1,6 @@
 import {learnedCreation,reactivateTemperature} from './temperature.js'
 import {installedSkills} from './skill-inventory.js'
-import {reflectionAdmission,admitReflectionLessons,admitReactivations,verifyProblemEvidence,confirmedAdmissionRevision,ADMISSION_PROMPT} from './reflection-admission.js'
+import {reflectionAdmission,admitReflectionLessons,admitReactivations,reviewCheckedText,verifyProblemEvidence,confirmedAdmissionRevision,ADMISSION_PROMPT} from './reflection-admission.js'
 import {MemoryMaintenance} from './maintenance.js'
 import {learningCoverage} from './learning-coverage.js'
 import {contentSnapshot} from './previous.js'
@@ -133,7 +133,9 @@ export default class Reflection extends Service {
             if(!validKey(lesson.memoryKey))throw failure('REFLECTION_MEMORY_KEY_INVALID')
             if(lesson.skill&&!validKey(lesson.key))throw failure('REFLECTION_SKILL_KEY_INVALID')
             if(keys.has(lesson.key))throw failure('REFLECTION_DUPLICATE_KEY');keys.add(lesson.key)
-            const value={...source.selfCheck===true?{problemFactId:lesson.problemFactId,problemQuote:lesson.problemQuote}:{},...lesson.admission?{memoryKey:lesson.memoryKey,admission:lesson.admission,reuseCue:lesson.reuseCue}:{},key:lesson.key,summary:checkedText(lesson.summary),why:checkedText(lesson.why),howToApply:checkedText(lesson.howToApply),...lesson.clues===undefined?{}:{clues:checkedText(lesson.clues)},evidenceIds:lesson.evidenceIds}
+            const field=(key)=>reviewCheckedText(lesson[key],2048,'lesson.'+key)
+            const emptyClue=lesson.clues==null||typeof lesson.clues==='string'&&!lesson.clues.trim()
+            const value={...source.selfCheck===true?{problemFactId:lesson.problemFactId,problemQuote:lesson.problemQuote}:{},...lesson.admission?{memoryKey:lesson.memoryKey,admission:lesson.admission,reuseCue:lesson.reuseCue}:{},key:lesson.key,summary:field('summary'),why:field('why'),howToApply:field('howToApply'),...emptyClue?{}:{clues:field('clues')},evidenceIds:lesson.evidenceIds}
             if(lesson.skill?.evidenceBacked===true&&typeof lesson.skill.applicability==='string'&&lesson.skill.applicability.trim()&&lesson.skill.applicability!=='Not established'){
               const guidance=lesson.skill.guidance??(Array.isArray(lesson.skill.steps)?lesson.skill.steps.join(String.fromCharCode(10)):undefined)
               value.skill={guidance:checkedTextWithLimit(guidance,12000),reason:brief(lesson.skill.reason),applicability:brief(lesson.skill.applicability),evidenceBacked:true}
@@ -233,7 +235,7 @@ export default class Reflection extends Service {
         }
         state.reviews[id]={memoryKeyVersion:1,input:inputRecord,status:lessons.length||reactivations?.length?'done':'skipped',attempts,eventId:event.id,taskId:task.taskId,recordedAt:new Date().toISOString(),lessons,...reactivations?.length?{reactivations,reactivationAt}:{}}
         this.host.skills.invalidateCache()
-      }catch(error){const code=typeof error.code==='string'?error.code:error.name==='TimeoutError'?'REFLECTION_MODEL_TIMEOUT':'REFLECTION_MODEL_FAILED';state.reviews[id]={...state.reviews[id],lessons,memoryKeyVersion:1,forgetGeneration,input:inputRecord,status:'failed',attempts,eventId:event.id,taskId:task.taskId,code,retryAt:Date.now()+30000};this.lastError=code;this.host.logger.warn('reflection: '+code)}
+      }catch(error){const code=typeof error.code==='string'?error.code:error.name==='TimeoutError'?'REFLECTION_MODEL_TIMEOUT':'REFLECTION_MODEL_FAILED';state.reviews[id]={...state.reviews[id],lessons,memoryKeyVersion:1,forgetGeneration,input:inputRecord,status:'failed',attempts,eventId:event.id,taskId:task.taskId,code,...error.reflectionText?{textValidation:error.reflectionText}:{},retryAt:Date.now()+30000};this.lastError=code;this.host.logger.warn('reflection: '+code)}
       const report={...state.reviews[id],destinations:(state.reviews[id].lessons??[]).map(lesson=>({memory:{scope,topic:'experience',key:reflectionMemoryKey(lesson)},...lesson.skill&&state.skills[lesson.key]?.active?{skill:{scope,key:lesson.key,revision:state.skills[lesson.key].revision}}:{}}))};state.reviews[id]=report;await atomicWrite(join(directory,'reviews',id+'.json'),JSON.stringify(report,null,2)+'\n');await atomicWrite(join(directory,'state.json'),JSON.stringify(state,null,2)+'\n');return report
       })
       if(!report)return false

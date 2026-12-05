@@ -30,6 +30,9 @@ test('admission distinguishes independent skip/update/new decisions, requires us
  assert.throws(()=>admitReflectionLessons({lessons:[{...base,memory:{...base.memory,category:undefined}}]},admission),{code:'REFLECTION_ADMISSION_USE_REQUIRED'});
  assert.throws(()=>admitReflectionLessons({lessons:[{...base,memory:{...base.memory,boundaries:undefined}}]},admission),{code:'REFLECTION_ADMISSION_USE_REQUIRED'});
  assert.deepEqual(admitReflectionLessons({lessons:[]},admission),[]);
+ const skipped={...base,memory:{action:'skip',category:'',when:null,reason:'Already covered'}};
+ assert.equal(admitReflectionLessons({lessons:[skipped,base]},admission).length,1,'an empty optional field in a skipped item must not poison an independent reusable lesson');
+ assert.throws(()=>admitReflectionLessons({lessons:[{...base,memory:{...base.memory,changes:' '}}]},admission),error=>error.code==='MEMORY_TEXT_INVALID'&&error.reflectionText?.field==='decision.memory.changes'&&error.reflectionText?.length===1);
 });
 
 test('index selection loads only requested details and fails closed on unknown ids, stale revisions or changed installed content',async t=>{
@@ -64,7 +67,7 @@ test('real Host updates an alias into original memory/Skill identities, preserve
  let f,store,mode='new';t.after(async()=>{await f?.close();await store?.close()});
  f=await memoryHost(t,body=>{if(!JSON.stringify(body.messages).includes('NIGHT_BOT_TASK_REFLECTION'))return;
   const input=JSON.parse(body.messages.findLast(m=>m.role==='user').content),old=input.details.memories.find(m=>m.key==='receipt-check'),prior=input.details.skills.find(s=>s.key==='receipt-method');
-  const lesson={...learned(input,mode==='new'?'receipt-check':'alias-proposal'),memory:['skip','special'].includes(mode)?{action:'skip',reason:mode==='special'?'Only this task name/path and a temporary result; no transferable conclusion':'Existing coverage is enough'}:choice(old?'update':'new','receipt-check',old?.revision??0),skillDecision:['skip','special'].includes(mode)?{action:'skip'}:choice(prior?'update':'new','receipt-method',prior?.revision??0),skill:{guidance:'Check the original receipt and scope before deciding whether a retry is safe',reason:'Committed task evidence',applicability:'Interrupted writes with retained receipts',evidenceBacked:true}};
+  const lesson={...learned(input,mode==='new'?'receipt-check':'alias-proposal'),clues:' ',memory:['skip','special'].includes(mode)?{action:'skip',reason:mode==='special'?'Only this task name/path and a temporary result; no transferable conclusion':'Existing coverage is enough'}:choice(old?'update':'new','receipt-check',old?.revision??0),skillDecision:['skip','special'].includes(mode)?{action:'skip'}:choice(prior?'update':'new','receipt-method',prior?.revision??0),skill:{guidance:'Check the original receipt and scope before deciding whether a retry is safe',reason:'Committed task evidence',applicability:'Interrupted writes with retained receipts',evidenceBacked:true}};
   return {text:JSON.stringify({lessons:[lesson]})};
  });
  store=await openDynamicTaskStore({dbPath:join(f.host.ctx.runtimePaths.state,'admission.sqlite'),instanceId:'admission',initialize:true});
