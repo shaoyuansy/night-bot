@@ -18,7 +18,7 @@ export async function reconcileCompletion(memory,agent,proof,args,validate){
  }
  await check()
  const scope=memoryScope({...binding,actorId:memory.actorId(agent)},{},true)
- const reconciliation={id:hash(JSON.stringify([task.sessionId??task.taskId,event.id,args.topic,args.key])),inputHash:hash(JSON.stringify({taskId:args.taskId,completionEventId:args.completionEventId,topic:args.topic,key:args.key,expectedRevision:args.expectedRevision,decision:args.decision,reason,content:args.content?{summary:args.content.summary,why:args.content.why,howToApply:args.content.howToApply}:null,title:args.title,indexSummary:args.indexSummary}))}
+ const reconciliation={id:hash(JSON.stringify([task.sessionId??task.taskId,event.id,args.topic,args.key])),inputHash:hash(JSON.stringify({taskId:args.taskId,completionEventId:args.completionEventId,topic:args.topic,key:args.key,expectedRevision:args.expectedRevision,decision:args.decision,reason,content:args.content?{summary:args.content.summary,why:args.content.why,howToApply:args.content.howToApply,clues:args.content.clues}:null,title:args.title,indexSummary:args.indexSummary}))}
  const source=args.decision==='keep'?undefined:{sessionId:task.sessionId??task.taskId,messageId:event.id,quoteSha256:hash(JSON.stringify(event.result??null)),observedAt:event.recordedAt}
  const provenance=args.decision==='keep'?undefined:{...memory.provenance({task}),memoryReview:{kind:'task-completion',completionEventId:event.id,requirementRevision:task.requirementRevision,controlRevision:task.controlRevision,sourceRefs:proof.sources.map(source=>({sourceId:source.sourceId,messageVersion:source.version})),resultSha256:hash(JSON.stringify(event.result??null)),reason}}
  return reconcileMemory(memory,scope,args,{check,reconciliation,source,provenance})
@@ -43,7 +43,7 @@ export async function reconcileMemory(memory,scope,args,{check,reconciliation,so
    text=checkedMemoryContent(args.content)
    // Completion evidence must not masquerade as a human quote or widen scope.
    const priorContext=prior?.context
-   const content={summary:args.content.summary,why:args.content.why,howToApply:args.content.howToApply}
+   const content={summary:args.content.summary,why:args.content.why,howToApply:args.content.howToApply,...args.content.clues===undefined?{}:{clues:args.content.clues}}
    context=priorContext?.version===3||router&&priorContext?.version===2
     ?{version:3,subject:priorContext.subject,evidence:priorContext.evidence,...content}
     :router?priorContext:undefined

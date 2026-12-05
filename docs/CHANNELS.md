@@ -144,7 +144,7 @@ Router 的业务工具按实际职责区分：
 - `resident_task_query`、`resident_source_get`：按当前 conversation 查询任务/依赖与完整原始来源；不能跨群读取。
 - `resident_task_plan`：依据当前来源原子保存新任务和依赖；`resident_task_action`：按要求/控制版本补充、修订、重开、暂停/恢复、取消原任务，或经安排版本 CAS 重安排。
 - `resident_dependency_evaluate`：绑定完成事件、前后置版本、安排版本和证据，提交 `satisfied`、`continue` 或 `wait`，不能以通知送达替代业务评估。
-- `resident_memory_remember` / `resident_memory_forget`：Router 在当前认证消息或完成结果中直接维护普通共享记忆，按目标和当前修订提交，不要求新人工授权。已保存偏好的原话证据及主体照旧保留。正文由 Host 渲染为 `Summary:`、`**Why:**`、`**How to apply:**`。只在 `ok:true,persisted:true` 后确认保存。
+- `resident_memory_remember` / `resident_memory_forget`：Router 在当前认证消息或完成结果中直接维护普通共享记忆，按目标和当前修订提交，不要求新人工授权。已保存偏好的原话证据及主体照旧保留。正文由 Host 渲染为 `Summary:`、`**Why:**`、`**How to apply:**`，可选 `**Clues:**`。只在 `ok:true,persisted:true` 后确认保存。
 - `resident_skill_query` / `resident_skill_mutate`：Router 直接维护 Bot 共享 learned Skill，无需空任务、先写经验或另设授权模型。查询目标及版本，按稳定 operationId 和 expectedRevision 新增、更新或删除；Host 保留完整来源、秘密拒绝、受管名称、版本、持久回执及旧操作不重放，派生文件失败如实反馈。不能改安装模板、写任意路径或执行脚本。
 - 长期事实和可复用资料统一由 Router 或 Work 保存为共享记忆，存入记忆不是向其他人披露的授权。
 - `resident_router_reply`：冻结和可靠发送有来源的回复，可用 `taskDelivery` 显式选择当前已完成单任务的冻结文件；`resident_router_settle`：必要动作已有收据后结清本批事件，不表示任务或发送已完成。

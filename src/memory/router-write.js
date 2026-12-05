@@ -25,10 +25,10 @@ function tryNewEntry(inner,match){
 
 function parseBody(input){
  const text=String(input).replace(/\r\n/g,'\n').trim()
- const sections=text.match(/^Summary:\s+([\s\S]+?)\n\n\*\*Why:\*\*\s+([\s\S]+?)\n\n\*\*How to apply:\*\*\s+([\s\S]+)$/u)
- if(!sections)throw Object.assign(failure('MEMORY_STRUCTURE_INVALID'),{message:'Keep the three existing Markdown sections: Summary:, **Why:** and **How to apply:**.'})
- const [,summary,why,howToApply]=sections
- const content={summary,why,howToApply}
+ const sections=text.match(/^Summary:\s+([\s\S]+?)\n\n\*\*Why:\*\*\s+([\s\S]+?)\n\n\*\*How to apply:\*\*\s+([\s\S]+?)(?:\n\n\*\*Clues:\*\*\s+([\s\S]+))?$/u)
+ if(!sections)throw Object.assign(failure('MEMORY_STRUCTURE_INVALID'),{message:'Keep the three existing Markdown sections: Summary:, **Why:** and **How to apply:**; **Clues:** is optional.'})
+ const [,summary,why,howToApply,clues]=sections
+ const content={summary,why,howToApply,...clues===undefined?{}:{clues}}
  return {content,text:checkedMemoryContent(content)}
 }
 
@@ -36,9 +36,9 @@ function parseBody(input){
 export function explicitPersonalMemoryArgs(original,args){
  const quote=original?.text?.trim()
  if(!quote||!original.actorId||!original.sourceId||!Number.isSafeInteger(original.version)||original.version<1)throw failure('MEMORY_CHANNEL_SOURCE_INVALID')
- const {summary,why,howToApply}=args.content
+ const {summary,why,howToApply,clues}=args.content
  return {operationId:args.operationId,topic:args.topic,key:args.key,expectedRevision:0,sourceId:original.sourceId,messageVersion:original.version,sourceQuote:quote,
-  memory:{summary,why,howToApply,appliesTo:{kind:'actor',description:summary},evidence:[{id:'current',source:'message',sourceId:original.sourceId,messageVersion:original.version,quote}]}}
+  memory:{summary,why,howToApply,...clues===undefined?{}:{clues},appliesTo:{kind:'actor',description:summary},evidence:[{id:'current',source:'message',sourceId:original.sourceId,messageVersion:original.version,quote}]}}
 }
 
 /** Native Pi edit matching and write syntax; the canonical store owns the atomic
@@ -46,8 +46,8 @@ export function explicitPersonalMemoryArgs(original,args){
  */
 export function routerMemoryMutations(memory,persist,{sharedOnly=false}={}){
  const make=(name,factory)=>({
-  name,description:sharedOnly?(name==='write'?'Save verified shared experience under memory/categories/<topic>/entries/<key>.md using Summary:, **Why:** and **How to apply:**. The index updates automatically.':'Use exact text edits to update the same linked shared memory; the index updates automatically.'):name==='write'
-   ?'Write the Markdown body of a memory, preserving Summary:, **Why:** and **How to apply:**. Use a linked path when updating and memory/categories/<topic>/entries/<key>.md for a new shared entry. Start a new personal entry with <!-- memory: personal --> on its own first line; it binds to the current speaker. Indexes update automatically.'
+  name,description:sharedOnly?(name==='write'?'Save verified shared experience under memory/categories/<topic>/entries/<key>.md using Summary:, **Why:** and **How to apply:**, optionally followed by **Clues:** for where to find or verify details. The index updates automatically.':'Use exact text edits to update the same linked shared memory; the index updates automatically.'):name==='write'
+   ?'Write the Markdown body of a memory, preserving Summary:, **Why:** and **How to apply:**, with optional final **Clues:** for source links, identifiers or search terms. Use a linked path when updating and memory/categories/<topic>/entries/<key>.md for a new shared entry. Start a new personal entry with <!-- memory: personal --> on its own first line; it binds to the current speaker. Indexes update automatically.'
    :'Edit a linked memory Markdown body by exact text replacement. Use normal Pi edits; the catalog and original source are retained. To forget an entry, append <!-- memory: forget --> as its own final paragraph without changing its body.',
   parameters:JSON.parse(JSON.stringify(factory(process.cwd()).parameters)),
   output:{schema:{type:'object',required:['text'],properties:{text:{type:'string'}},additionalProperties:false},render:(_args,value)=>[{type:'text',text:value.text}]},

@@ -107,7 +107,7 @@ const evidenceRef=z.object({
   id:evidenceId,source:z.enum(['message','quote']),sourceId:contextText,
   messageVersion:z.number().int().positive(),quote:contextText,
 }).strict()
-const memoryContent={summary:contextText,why:contextText,howToApply:contextText}
+const memoryContent={summary:contextText,why:contextText,howToApply:contextText,clues:contextText.optional()}
 const routerMemoryInput=z.object({
   ...memoryContent,
   appliesTo:z.object({kind:z.enum(['actor','context']),description:contextText}).strict(),
@@ -138,7 +138,7 @@ function checkedRouterContext(value){
     if(new Set(item.evidenceIds).size!==item.evidenceIds.length||item.evidenceIds.some(id=>!ids.has(id)))throw failure('MEMORY_EVIDENCE_INVALID')
     if(!item.evidenceIds.some(id=>ids.get(id).source===(item.kind==='quoted-statement'?'quote':'message')))throw failure('MEMORY_EVIDENCE_KIND_INVALID')
   }
-  for(const text of [context.hypothesis,context.directPath,context.summary,context.why,context.howToApply].filter(value=>value!==undefined))checkedText(text)
+  for(const text of [context.hypothesis,context.directPath,context.summary,context.why,context.howToApply,context.clues].filter(value=>value!==undefined))checkedText(text)
   return context
 }
 export function buildRouterMemory(value,{actor,message,sources}={}){
@@ -152,7 +152,7 @@ export function buildRouterMemory(value,{actor,message,sources}={}){
   })
   // 背景仅证明语义来源；本批维护来源始终单独绑定当前认证原消息。
   if(!evidence.some(item=>item.source==='message'&&item.sourceId===message.id&&item.quote===message.content.trim()))throw failure('MEMORY_SOURCE_QUOTE_REQUIRED')
-  const context=checkedRouterContext({version:3,subject:{kind:input.appliesTo.kind,...input.appliesTo.kind==='actor'?{actor}:{},description:input.appliesTo.description},summary:input.summary,why:input.why,howToApply:input.howToApply,evidence})
+  const context=checkedRouterContext({version:3,subject:{kind:input.appliesTo.kind,...input.appliesTo.kind==='actor'?{actor}:{},description:input.appliesTo.description},summary:input.summary,why:input.why,howToApply:input.howToApply,...input.clues===undefined?{}:{clues:input.clues},evidence})
   return {context,text:checkedMemoryContent(context)}
 }
 // Keep both the trigger and the distinguishing action in a bounded index line.
@@ -163,17 +163,18 @@ export function reuseIndexCue({when,changes}){
 export function preserveReuseGuidance(text,decision){
   return typeof text!=='string'?text:text+Object.entries({category:'适用类别',when:'触发条件',changes:'改变的判断/动作',boundaries:'必要边界'}).filter(([key])=>!text.includes(decision[key])).map(([key,label])=>'\n'+label+'：'+decision[key]).join('')
 }
-export function renderMemoryContent({summary,why,howToApply,reuseCue}){
+export function renderMemoryContent({summary,why,howToApply,clues,reuseCue}){
   const conclusion=checkedText(summary)
   // The ordinary index derives from the first paragraph; corrections replace it with the body.
   const lead=reuseCue===undefined?conclusion:checkedTextWithLimit(reuseCue,240)+'\n\n'+conclusion
-  return ['Summary: '+lead,'**Why:** '+checkedText(why),'**How to apply:** '+checkedText(howToApply)].join('\n\n')
+  return ['Summary: '+lead,'**Why:** '+checkedText(why),'**How to apply:** '+checkedText(howToApply),...clues===undefined?[]:['**Clues:** '+checkedText(clues)]].join('\n\n')
 }
-const sectionNames=['Summary:','**Why:**','**How to apply:**']
+const requiredSections=['Summary:','**Why:**','**How to apply:**']
+const sectionNames=[...requiredSections,'**Clues:**']
 function hasLearningSections(text){
  const lines=text.split(String.fromCharCode(10)).map(line=>line.trim())
  const sections=lines.filter(line=>sectionNames.some(heading=>line.startsWith(heading)))
- return lines[0].startsWith(sectionNames[0])&&sections.length===sectionNames.length&&sectionNames.every((heading,index)=>sections[index].startsWith(heading)&&sections[index].slice(heading.length).trim())
+ return lines[0].startsWith(sectionNames[0])&&(sections.length===requiredSections.length||sections.length===sectionNames.length)&&sectionNames.slice(0,sections.length).every((heading,index)=>sections[index].startsWith(heading)&&sections[index].slice(heading.length).trim())
 }
 // Imported facts can have verified provenance without a recorded rationale.
 export function isStructuredMemory(text){

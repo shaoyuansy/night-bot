@@ -164,6 +164,7 @@ Router 用 `resident_memory_remember` 新增或更新，使用 `resident_memory_
 - **Summary**（summary）：写同类任务认得出的场景和具体结论、动作或偏好，消解指代，保留必要对象与链接。
 - **Why**（why）：仅写来源支持的原因；没有说明原因就如实写未说明，不编造解释或推测。
 - **How to apply**（howToApply）：写未来何时、如何使用，以及必要条件与范围，不堆通用免责声明。
+- **Clues**（可选）：在正文末尾写回查入口，如权威链接、对象标识或检索词。把可复用的结论留在 Summary，同一线索只写一次；没有有用线索就省略，不增加索引层或索引字段。
 
 不再展开 Model observation、Hypothesis、Possible direct path、Evidence 四个正文标题，也不保存新的推测字段。证据仍由 evidence 提供 id、source（message/quote）、承载消息 sourceId/messageVersion 与逐字 quote；Host 回查同会话来源，绑定原生消息 ID、可取得的作者和摘录哈希。必须有一项 message 证据保留当前完整原话；历史和引用仅作背景，不成为维护授权。证据保存在 context 元数据中，不在正文重复展示原话或内部 ID。
 

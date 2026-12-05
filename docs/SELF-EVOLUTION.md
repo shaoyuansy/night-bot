@@ -13,7 +13,7 @@ model without tools. Candidates remain separate until explicitly accepted; an
 inference cannot silently become a personal preference. Router and Work use Pi `read` for matching links or the paginated `memory/index.md`; only a few related links are shown automatically. Either may save verified reusable experience through Pi `write` and update the same entry through `edit`. Work writes are attributed to its current task and do not create or rewrite personal preferences. This is on-demand retrieval, not semantic
 recall or proof that the model will always choose the right note.
 
-Router 是 Bot 的语义决策核心，依据当前认证消息判断记忆或学习 Skill 的增改删并直接执行短维护。Host 不用话术正则再次判断授权，也不增加授权模型、空任务或先写 experience 的门槛。普通对话候选、任务复盘和会话主动沉淀互相独立。Router 和 Work 自己决定是否沉淀，任务完成不强制再跑一轮模型。记忆从上下文提炼，正文固定为 Summary、Why、How to apply，三项必填且不写推测；原因必须有来源支持，原话留在证据元数据中。个人偏好按原提出者判断适用性，项目背景按当前场景判断，不把来源作者等同于适用对象。来源、权限与失败合同见 [MEMORY](MEMORY.md#渠道长期偏好)。
+Router 是 Bot 的语义决策核心，依据当前认证消息判断记忆或学习 Skill 的增改删并直接执行短维护。Host 不用话术正则再次判断授权，也不增加授权模型、空任务或先写 experience 的门槛。普通对话候选、任务复盘和会话主动沉淀互相独立。Router 和 Work 自己决定是否沉淀，任务完成不强制再跑一轮模型。记忆从上下文提炼，正文要求 Summary、Why、How to apply，必要时末尾追加 Clues 作为回查线索，三项必填且不写推测；原因必须有来源支持，原话留在证据元数据中。个人偏好按原提出者判断适用性，项目背景按当前场景判断，不把来源作者等同于适用对象。来源、权限与失败合同见 [MEMORY](MEMORY.md#渠道长期偏好)。
 
 默认任务服务不在任务结束时触发自动复盘，也不在开机补扫全部完成事件。任务跟进由新证据或约定时间触发；每小时只对漏项兜底，没有要处理的事项不唤醒 Router。经验复盘改用每日工作日志的同一时间和时区，在后台逐日核对当天的 Router 与任务证据；不用日报模型的摘要当证据，不改变任务状态或授予新权限。
 
@@ -155,7 +155,7 @@ control and run versions match; a later reopened objective cannot be borrowed fo
 older review. Input records retain their ledger IDs and are described as recorded
 results, not independent verification. Field/item budgets and omissions are explicit.
 
-Summary, Why and How to apply remain the three content sections. Include supported
+Summary, Why and How to apply remain required. Add Clues only when a specific pointer helps verification. Include supported
 objects, outcomes, reasons, conditions, steps, commands and verification limits as
 needed for standalone reuse. Missing reasons remain unspecified. Each section keeps
 its 2048-character bound; validated structured lesson bodies can exceed 2048 characters

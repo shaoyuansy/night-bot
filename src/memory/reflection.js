@@ -132,7 +132,7 @@ export default class Reflection extends Service {
             if(!validKey(lesson.memoryKey))throw failure('REFLECTION_MEMORY_KEY_INVALID')
             if(lesson.skill&&!validKey(lesson.key))throw failure('REFLECTION_SKILL_KEY_INVALID')
             if(keys.has(lesson.key))throw failure('REFLECTION_DUPLICATE_KEY');keys.add(lesson.key)
-            const value={...source.selfCheck===true?{problemFactId:lesson.problemFactId,problemQuote:lesson.problemQuote}:{},...lesson.admission?{memoryKey:lesson.memoryKey,admission:lesson.admission,reuseCue:lesson.reuseCue}:{},key:lesson.key,summary:checkedText(lesson.summary),why:checkedText(lesson.why),howToApply:checkedText(lesson.howToApply),evidenceIds:lesson.evidenceIds}
+            const value={...source.selfCheck===true?{problemFactId:lesson.problemFactId,problemQuote:lesson.problemQuote}:{},...lesson.admission?{memoryKey:lesson.memoryKey,admission:lesson.admission,reuseCue:lesson.reuseCue}:{},key:lesson.key,summary:checkedText(lesson.summary),why:checkedText(lesson.why),howToApply:checkedText(lesson.howToApply),...lesson.clues===undefined?{}:{clues:checkedText(lesson.clues)},evidenceIds:lesson.evidenceIds}
             if(lesson.skill?.evidenceBacked===true&&typeof lesson.skill.applicability==='string'&&lesson.skill.applicability.trim()&&lesson.skill.applicability!=='Not established'){
               const guidance=lesson.skill.guidance??(Array.isArray(lesson.skill.steps)?lesson.skill.steps.join(String.fromCharCode(10)):undefined)
               value.skill={guidance:checkedTextWithLimit(guidance,12000),reason:brief(lesson.skill.reason),applicability:brief(lesson.skill.applicability),evidenceBacked:true}
@@ -199,7 +199,7 @@ export default class Reflection extends Service {
           lesson.memoryWrite='uncertain'
           await atomicWrite(join(directory,'state.json'),JSON.stringify(state,null,2)+'\n')
           let result
-          const content={summary:lesson.summary,why:lesson.why,howToApply:lesson.howToApply,reuseCue:lesson.reuseCue}
+          const content={summary:lesson.summary,why:lesson.why,howToApply:lesson.howToApply,clues:lesson.clues,reuseCue:lesson.reuseCue}
           try{result=await this.host.memory.store.remember(scope,{scopeRevision,expectedRevision:lesson.admission?.memory.expectedRevision??0,topic:'experience',key:memoryKey,text:renderMemoryContent(content),content,source:{sessionId:task.sessionId??task.taskId,messageId:event.id,quoteSha256:hash(JSON.stringify(input.facts))},...priorMemory?{originSource:priorMemory.originSource??priorMemory.source}:{},provenance:this.host.memory.provenance({task}),...(lesson.admission?.memory.action==='update'?{validate:async()=>{const prior=snapshot.entries.find(e=>e.topic==='experience'&&e.key===memoryKey);if(!prior||prior.id!==lesson.admission.expectedMemoryId)throw failure('REFLECTION_ADMISSION_TARGET_FORBIDDEN')}}:{})})}
           catch(error){if(!['committed','uncertain'].includes(previousWrite)&&['MEMORY_SCOPE_CHANGED','MEMORY_REVISION_CONFLICT'].includes(error.code))lesson.memoryWrite='not-applied';throw error}
           if(!result.ok)continue

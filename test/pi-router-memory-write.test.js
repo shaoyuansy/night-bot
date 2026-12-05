@@ -6,7 +6,7 @@ import {join} from 'node:path'
 import Memory from '../src/memory/service.js'
 import {MarkdownMemoryStore} from '../src/memory/store.js'
 import {memoryScope} from '../src/memory/scope.js'
-import {buildRouterMemory,hash,renderMemoryContent} from '../src/memory/format.js'
+import {buildRouterMemory,hash,isStructuredMemory,renderMemoryContent} from '../src/memory/format.js'
 import {explicitPersonalMemoryArgs,routerMemoryMutations} from '../src/memory/router-write.js'
 
 const content={summary:'Use concise reports.',why:'The requester confirmed the preference.',howToApply:'Summarize before details.'}
@@ -75,7 +75,8 @@ test('new personal write is bound to current verified message; subsequent edits 
   return {...result,persisted:true}
  })
  assert.throws(()=>explicitPersonalMemoryArgs(undefined,{content}),{code:'MEMORY_CHANNEL_SOURCE_INVALID'})
- const text='<!-- memory: personal -->\n\n'+body
+ const clue='Company style guide.'
+ const text='<!-- memory: personal -->\n\n'+renderMemoryContent({...content,clues:clue})
  await execute(write,{path:entry,content:text})
  await assert.rejects(execute(write,{path:entry,content:text}),{code:'MEMORY_PERSONAL_SCOPE_CHANGE_INVALID'})
  const before=(await store.read(scope,{topic:'preference',key:'report'})).entries[0]
@@ -84,6 +85,9 @@ test('new personal write is bound to current verified message; subsequent edits 
  const after=(await store.read(scope,{topic:'preference',key:'report'})).entries[0]
  assert.deepEqual(after.context.subject,before.context.subject)
  assert.deepEqual(after.context.evidence,before.context.evidence)
+ assert.equal(before.context.clues,clue)
+ assert.equal(after.context.clues,clue)
+ assert.match(after.text,/\*\*Clues:\*\* Company style guide\./)
  assert.equal(after.originSource.messageId,source.sourceId)
 })
 
@@ -98,4 +102,26 @@ test('Pi abort after persistence reports a confirmed mutation, not a safe retry'
  const exec={signal:control.signal,agent:(()=>{const actor={piSession:{}};memory.officialActors.set(actor,{authorizeWrite:()=>true});return actor})(),callId:'abort-after-write'}
  await assert.rejects(write.execute({path:entry,content:body},exec),{code:'MEMORY_WRITE_UNCONFIRMED',committed:true})
  assert.equal((await store.read(scope,{topic:'preference',key:'report'})).entries[0].text,body)
+})
+
+test('optional Clues survive native edits without entering the index or changing the original entry',async t=>{
+ const {store,scope,tools:[write,edit],execute}=await setup(t)
+ await execute(write,{path:entry,content:body})
+ const prior=(await store.read(scope,{topic:'preference',key:'report'})).entries[0]
+ const clues='[Examples](https://example.com/style)\n- Search: concise reports'
+ const withClues=renderMemoryContent({...content,clues})
+ await execute(edit,{path:entry,edits:[{oldText:body,newText:withClues}]})
+ const {entries:[saved]}=await store.read(scope,{topic:'preference',key:'report'})
+ assert.equal(saved.text,withClues)
+ assert.equal(saved.id,prior.id)
+ assert.equal(saved.originSource.messageId,prior.source.messageId)
+ const {entries:[indexEntry]}=await store.index(scope)
+ assert.equal(indexEntry.summary,content.summary)
+ assert.ok(isStructuredMemory(saved.text))
+ assert.ok(isStructuredMemory(body))
+ const heading='\n\n**Clues:**'
+ for(const invalid of [body+heading,withClues+heading+' duplicate',body+'\n\n**Why:** duplicate'+heading+' clue']){
+  await assert.rejects(execute(write,{path:entry,content:invalid}),{code:'MEMORY_STRUCTURE_INVALID'})
+ }
+ assert.equal((await store.read(scope,{topic:'preference',key:'report'})).entries[0].text,withClues)
 })
