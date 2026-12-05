@@ -11,13 +11,13 @@ export const sessionNameAuditKinds=Object.freeze({'session-name/set':value=>keys
  * durability acknowledgement. No conversation messages are read by this service. */
 export default class PiSessionNames {
  constructor({readCommitted}={}){if(typeof readCommitted!=='function')throw fail('PI_SESSION_NAME_READ_REQUIRED');this.readCommitted=readCommitted;this.states=new WeakMap();this.owned=new Set();this.closed=false}
- async bind(actor,{automatic=false,readPublicSubject,resolveModel}={}){
+ async bind(actor,{automatic=false,readPublicSubject,resolveModel}={},readInitialCommittedName){
   if(this.closed)throw fail('PI_SESSION_NAMES_CLOSED')
   if(!(actor?.piSession instanceof AgentSession)||actor.ctx?.get?.('agents')?.get(actor.id)!==actor||actor.metadata?.id!==actor.id||!actor.receipts?.append||!actor.receipts?.commit||!actor.receipts?.read||!actor.lifecycle?.isLive?.())throw fail('PI_SESSION_NAME_ACTOR_REQUIRED')
   if(this.states.has(actor))throw fail('PI_SESSION_NAME_ALREADY_BOUND')
   if(typeof automatic!=='boolean'||(automatic&&(typeof readPublicSubject!=='function'||typeof resolveModel!=='function')))throw fail('PI_SESSION_NAME_CONFIGURATION_INVALID')
-  const snapshot=await this.readCommitted(actor)
-  const state={actor,automatic,readPublicSubject,resolveModel,descriptor:structuredClone(snapshot.sessionName??{}),revision:0,tail:Promise.resolve(),jobs:new Set(),controllers:new Set(),closed:false}
+  const descriptor=readInitialCommittedName?await readInitialCommittedName():(await this.readCommitted(actor)).sessionName
+  const state={actor,automatic,readPublicSubject,resolveModel,descriptor:structuredClone(descriptor??{}),revision:0,tail:Promise.resolve(),jobs:new Set(),controllers:new Set(),closed:false}
   const receipts=await actor.receipts.read(),last=receipts.filter(r=>r.domain==='session-name'&&r.kind==='set'&&r.payload.nameEntryId===state.descriptor.nameEntryId).at(-1)
   state.pinned=last?.payload.pinned??!!state.descriptor.nameEntryId
   if(this.closed||!actor.lifecycle.isLive()||actor.lifecycle.signal?.aborted)throw fail('PI_SESSION_NAMES_CLOSED')

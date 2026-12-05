@@ -19,9 +19,11 @@ export function nativeStore({backend,path,header,initial,lease,data,options={}})
   // 锁定版 Pi 在预加载数组尾部追加。每次检查该合同，不读取 SDK 私有字段。
   const manager=SessionManager.inMemory(header.cwd,undefined,initial)
   let committedCount=data?.entries.length??0,lastCommit=data?.entries.at(-1)
+  let committedNameEntry
   const seen=new Set(),audits=[]
   for(const entry of data?.entries??[]){
     deepFreeze(entry);seen.add(entry.id)
+    if(entry.type==='session_info')committedNameEntry=entry
     if(entry.type==='custom'&&entry.customType==='night.audit')audits.push(entry)
   }
   let stamp=data?.fileStamp,closed=false,closing,poisoned,chain=Promise.resolve()
@@ -92,7 +94,7 @@ export function nativeStore({backend,path,header,initial,lease,data,options={}})
       if(published.dev!==written.dev||published.ino!==written.ino||published.size!==written.size)throw fail('PI_SESSION_PREFIX_CHANGED')
       const previousStamp=stamp
       stamp=fileStamp(published);committedCount=entryCount+1;lastCommit=commit
-      for(const entry of suffix)seen.add(entry.id)
+      for(const entry of suffix){seen.add(entry.id);if(entry.type==='session_info')committedNameEntry=entry}
       seen.add(marker);for(const entry of batchAudits)audits.push(entry)
       // Publishing the first hard link changes ctime, but not the written mtime.
       if(observed&&(newFile?published.mtimeMs===written.mtimeMs:stamp===fileStamp(written))){
@@ -116,6 +118,7 @@ export function nativeStore({backend,path,header,initial,lease,data,options={}})
     commit({signal}={}){if(closing||backend.closed)return Promise.reject(fail('PI_SESSION_HANDLE_CLOSED'));const operation=chain.then(()=>persist(signal));chain=operation.catch(()=>{});return operation},
     flush(options){return handle.commit(options)},
     reader(){throw fail('PI_SESSION_NATIVE_AUDIT_API_REQUIRED')},
+    async readCommittedSessionName(){await chain;assertOpen();return {name:committedNameEntry?.name?.trim()||undefined,nameEntryId:committedNameEntry?.id}},
     async readAudit(){await chain;assertOpen();return clone(audits.map(e=>logicalReceipt(e.data)))},
     async readAuditEntries(){await chain;assertOpen();return clone(audits.map(e=>({entryId:e.id,parentId:e.parentId,receipt:logicalReceipt(e.data)})))},
     close(){return closing??=(async()=>{try{await chain;await persist()}finally{closed=true;backend.handles.delete(handle);if(backend.writers.get(id)===handle)backend.writers.delete(id);unregister?.();await lease.close()}})()},
