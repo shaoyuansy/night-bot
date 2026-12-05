@@ -1,15 +1,17 @@
-import {renderIndex} from './layered-format.js'
+import {renderIndex,compactMemoryIndexSummary} from './layered-format.js'
 import {memoryContextParameters} from './format.js'
 import {reportToolEffect} from '../runtime/tool-effect-feedback.js'
 import {memoryToolFailure} from './tool-feedback.js'
 import {defineTool} from '../native-tool-protocol.js'
 // Model-facing index text is Markdown; the canonical tool value retains its
 // revision/scope in Pi's private nativeResult details for revocation.
-export function renderMemoryIndex(value){
+export function renderMemoryIndex(value,{legacy=false}={}){
   if(!Array.isArray(value.entries))return value.markdown??'# Memory index\n'
   return renderIndex(value.entries.map(entry=>{
     const applicability=entry.applicability?.status==='reference-only'?'此偏好不适用于当前消息对象，仅供参考。':entry.applicability?.status==='context-dependent'?'仅在正文所述场景匹配时适用。':entry.applicability?.status==='matching-subject'?'仅适用于已匹配的消息对象。':''
-    return {...entry,summary:entry.summary+(applicability?' '+applicability:'')}
+    const summary=legacy?entry.summary:compactMemoryIndexSummary(entry.summary,applicability?2:3)
+    const separator=legacy||!summary||/[。！？.!?…]$/u.test(summary)?' ':'；'
+    return {...entry,summary:summary+(applicability?separator+applicability:'')}
   }))
 }
 export const name='night-memory-tools',inject=['tools','memory']

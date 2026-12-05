@@ -14,8 +14,22 @@ const sameScope=(a,b)=>a?.kind===b?.kind&&a?.id===b?.id
 const escape=value=>String(value).replace(/[\\\[\]<>]/g,'\\$&').replace(/[\r\n]+/g,' ')
 const linkPath=value=>value.split('/').map(encodeURIComponent).join('/')
 const line=value=>String(value??'').replace(/\s+/g,' ').trim()
-const short=(value,max=240)=>{const text=line(value);return text.length>max?text.slice(0,max-1)+'…':text}
-export const entrySummary=entry=>{const conclusion=entry.context?.summary??entry.text.replace(/^Summary:\s*/,'').split(/\n\s*\n/)[0],scenario=entry.context?.subject?.description??entry.context?.interpretation?.scenario;return short(scenario&&!conclusion.includes(scenario)?scenario+'：'+conclusion:conclusion)}
+const indexSentences=new Intl.Segmenter('zh',{granularity:'sentence'})
+/** Keep index cues scannable; canonical memory bodies are never shortened. */
+export function compactMemoryIndexSummary(value,maxSentences=3){
+  const seen=new Set(),parts=[]
+  for(const {segment} of indexSentences.segment(line(value))){
+    const text=segment.trim(),key=text.normalize('NFKC').replace(/[\p{P}\p{Z}]/gu,'').toLowerCase()
+    if(!key||seen.has(key))continue
+    if(parts.length===maxSentences)break
+    seen.add(key);parts.push(text)
+  }
+  const limit=160
+  while(parts.length>1&&Array.from(parts.join(' ')).length>limit)parts.pop()
+  const chars=Array.from(parts.join(' '))
+  return chars.length>limit?chars.slice(0,limit-1).join('')+'…':chars.join('')
+}
+export const entrySummary=entry=>{const conclusion=entry.context?.summary??entry.text.replace(/^Summary:\s*/,'').split(/\n\s*\n/)[0],scenario=entry.context?.subject?.description??entry.context?.interpretation?.scenario;return compactMemoryIndexSummary(scenario&&!conclusion.includes(scenario)?scenario+'：'+conclusion:conclusion)}
 const envelope=(meta,body)=>'---\n'+JSON.stringify({...meta,metadataSha256:hash(JSON.stringify(meta)),bodySha256:hash(body)},null,2)+'\n---\n\n'+body
 function decodeEnvelope(text,format){
   const match=/^---\n([\s\S]*?)\n---\n\n([\s\S]*)$/.exec(text??'')
@@ -54,8 +68,8 @@ export function decodeCategoryIndex(text,scope,topic){
 }
 /** The visible index is Markdown, never a JSON envelope. Transaction metadata
  * is joined by canonical path from scope.json; titles and summaries live only here. */
-export function renderIndex(entries){
-  return '# Memory index\n\n'+entries.map(row=>`- [${escape(row.title)}](${linkPath(row.path)}) — ${escape(row.summary)}`).join('\n')+'\n'
+export function renderIndex(entries,{compact=false}={}){
+  return '# Memory index\n\n'+entries.map(row=>`- [${escape(row.title)}](${linkPath(row.path)}) — ${escape(compact?compactMemoryIndexSummary(row.summary):row.summary)}`).join('\n')+'\n'
 }
 function decodeFlatIndex(text,scope,meta){
   if(typeof text!=='string'||text.startsWith('---')||!meta||![4,LAYOUT_VERSION].includes(meta.layoutVersion)||!Array.isArray(meta.entryDescriptors))throw failure('MEMORY_INDEX_INVALID')

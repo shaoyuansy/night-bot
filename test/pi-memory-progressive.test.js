@@ -261,3 +261,22 @@ test('Router promotes only an exact imported link, never its legacy excerpt',asy
   for(const key of ['company','group'])assert.equal(prompt.includes('entries/'+key+'.md'),key===matched)
  }
 })
+
+test('memory index excerpts are short and non-redundant without changing the source',async()=>{
+ const {entrySummary,compactMemoryIndexSummary,renderIndex}=await import('../src/memory/layered-format.js')
+ const {renderMemoryIndex}=await import('../src/memory/tools.js')
+ const summary='查应用部署。查应用部署！查数据库入口。核对当前权限。不要把历史权限当现状。'
+ const row={title:'联调环境',path:'entries/guide.md',summary}
+ assert.equal(compactMemoryIndexSummary(summary),'查应用部署。 查数据库入口。 核对当前权限。')
+ assert.equal(entrySummary({text:'Summary: '+summary+'\n\n**Why:** 正文细节'}),'查应用部署。 查数据库入口。 核对当前权限。')
+ assert.match(renderIndex([row]),/不要把历史权限当现状/,'older canonical index metadata stays readable')
+ assert.doesNotMatch(renderIndex([row],{compact:true}),/不要把历史权限当现状/)
+ assert.equal(row.summary,summary)
+ assert.equal(Array.from(compactMemoryIndexSummary('很'.repeat(200))).length,160)
+ assert.match(compactMemoryIndexSummary('Version 1.5 is current. Read the lookup guide.'),/Version 1\.5/)
+ const restricted={...row,applicability:{status:'reference-only'}}
+ const rendered=renderMemoryIndex({entries:[restricted]})
+ assert.doesNotMatch(rendered,/核对当前权限/)
+ assert.match(rendered,/仅供参考/)
+ assert.match(renderMemoryIndex({entries:[restricted]},{legacy:true}),/不要把历史权限当现状/)
+})

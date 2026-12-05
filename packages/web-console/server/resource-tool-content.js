@@ -46,7 +46,7 @@ export function resourceReadCandidate(name, args, message, sourceEntry) {
   if (args.key === undefined && args.path === undefined) {
     if (value.stage !== (args.topic === undefined ? 'root-index' : 'filtered-index') || value.topic !== args.topic
       || (args.topic !== undefined && !label(args.topic)) || value.markdown !== rendered
-      || value.entries.some(row => !row || typeof row.summary !== 'string') || renderMemoryIndex(value) !== rendered) return null
+      || value.entries.some(row => !row || typeof row.summary !== 'string') || (renderMemoryIndex(value) !== rendered && renderMemoryIndex(value,{legacy:true}) !== rendered)) return null
     return {kind:'memory-index',topic:args.topic,value:{scopeToken:value.scopeToken,revision:value.revision,rowsHash:digest(JSON.stringify(value.entries.map(noEvidence)))}}
   }
   if (value.stage !== undefined || value.entries.length !== 1 || JSON.stringify(value) !== rendered) return null
@@ -128,7 +128,7 @@ export async function readResourceToolContents(candidates, {memory, reflection, 
           const rows = current.entries.filter(row => candidate.topic === undefined || row.topic === candidate.topic).map(noEvidence)
           if (digest(JSON.stringify(rows))!==value.rowsHash) continue
           // Keep real Markdown and omit caller-specific applicability/context.
-          text = renderIndex(rows)
+          text = renderIndex(rows,{compact:true})
         } else {
           const fact = current.facts.get(id)
           if (typeof fact?.text !== 'string' || textHash(fact.text) !== candidate.row.hash) continue

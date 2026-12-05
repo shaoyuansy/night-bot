@@ -4,7 +4,7 @@ import {join, dirname} from 'node:path'
 import {setTimeout as delay} from 'node:timers/promises'
 import {bindingSchema, readableScopes, memoryDirectory} from '../../../src/memory/scope.js'
 import {decodeTopic, hash, label} from '../../../src/memory/format.js'
-import {loadMemoryIndex} from '../../../src/memory/layered-format.js'
+import {loadMemoryIndex,compactMemoryIndexSummary} from '../../../src/memory/layered-format.js'
 import {boundedRead} from '../../../src/memory/previous.js'
 import {learnedSkillSupported} from '../../../src/memory/evolution.js'
 import {installedSkills, contentVersion, pathSafe} from '../../../src/memory/skill-inventory.js'
@@ -89,7 +89,7 @@ async function readScopeSnapshot(memory, scope) {
 // case promote its useful one-line summary instead of repeating a technical slug.
 export function memoryDisplayLabel(entry) {
   const title = typeof entry.title === 'string' ? entry.title.trim() : ''
-  const summary = typeof entry.summary === 'string' ? entry.summary.trim() : ''
+  const summary = compactMemoryIndexSummary(entry.summary)
   const fallback = entry.topic + '/' + entry.key
   const name = title && title !== entry.key && title !== fallback ? title : summary || title || fallback
   return {name, ...(summary && summary !== name ? {summary} : {})}
