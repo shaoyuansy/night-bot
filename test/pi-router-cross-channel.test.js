@@ -19,7 +19,13 @@ test('explicit immediate text goes to a connected group with no inbound source a
   const h=await residentRouterHost(t,body=>{
     const event=requestEnvelope(body,'Router 请求：')?.events[0]
     if(!event||lastCall(body)==='resident_router_settle')return {text:'Done'}
-    if(steps++===0)return send(event,'示例&验证进度…')
+    if(steps++===0){
+      const prompt=requestText(body).join('\n')
+      assert.match(prompt,/没有就继续处理或静默记录/)
+      assert.match(prompt,/什么时间前做什么或回什么/)
+      assert.match(prompt,/名称、版本或可访问链接/)
+      return send(event,'示例&验证进度…')
+    }
     first.push(lastResult(body).notification)
     if(steps===2)return send(event,'示例＆验证进度...','不得覆盖第一次冻结的正文。')
     return settle(event,'handled-inline')
