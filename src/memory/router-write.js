@@ -45,11 +45,17 @@ export function explicitPersonalMemoryArgs(original,args){
  * body/index update and authenticated provenance. This never opens an OS path.
  */
 export function routerMemoryMutations(memory,persist,{sharedOnly=false}={}){
- const make=(name,factory)=>({
-  name,description:sharedOnly?(name==='write'?'Save verified shared experience under memory/categories/<topic>/entries/<key>.md using Summary:, **Why:** and **How to apply:**, optionally followed by **Clues:** for where to find or verify details. The index updates automatically.':'Use exact text edits to update the same linked shared memory; the index updates automatically.'):name==='write'
+ const make=(name,factory)=>{
+ const parameters=JSON.parse(JSON.stringify(factory(process.cwd()).parameters))
+ if(name==='edit'){
+  parameters.properties.indexSummary={type:'string',minLength:1,maxLength:240,description:'One-line category index summary for the linked entry. Omit edits to change only the summary.'}
+  parameters.required=parameters.required.filter(key=>key!=='edits')
+ }
+ return {
+  name,description:sharedOnly?(name==='write'?'Save verified shared experience under memory/categories/<topic>/entries/<key>.md using Summary:, **Why:** and **How to apply:**, optionally followed by **Clues:** for where to find or verify details. The index updates automatically.':'Edit the linked shared memory. To revise an existing custom index summary, supply indexSummary on the linked entry instead of editing index.md.'):name==='write'
    ?'Write the Markdown body of a memory, preserving Summary:, **Why:** and **How to apply:**, with optional final **Clues:** for source links, identifiers or search terms. Use a linked path when updating and memory/categories/<topic>/entries/<key>.md for a new shared entry. Start a new personal entry with <!-- memory: personal --> on its own first line; it binds to the current speaker. Indexes update automatically.'
-   :'Edit a linked memory Markdown body by exact text replacement. Use normal Pi edits; the catalog and original source are retained. To forget an entry, append <!-- memory: forget --> as its own final paragraph without changing its body.',
-  parameters:JSON.parse(JSON.stringify(factory(process.cwd()).parameters)),
+   :'Edit a linked memory Markdown body by exact text replacement. To revise an existing custom index summary, supply indexSummary on the linked entry instead of editing index.md. The original source is retained. To forget an entry, append <!-- memory: forget --> as its own final paragraph without changing its body.',
+  parameters,
   output:{schema:{type:'object',required:['text'],properties:{text:{type:'string'}},additionalProperties:false},render:(_args,value)=>[{type:'text',text:value.text}]},
   async execute(args,exec){
    let attempted=false
@@ -68,6 +74,20 @@ export function routerMemoryMutations(memory,persist,{sharedOnly=false}={}){
      prior=(await memory.store.read(scope,{path:target.inner,includeSources:false})).entries[0]
     }
     if(!targetTopic||!targetKey||!prior&&(name==='edit'||target.topic===undefined))throw failure('MEMORY_NOT_FOUND')
+    const indexSummary=name==='edit'?args.indexSummary:undefined
+    const save=async fields=>{
+      attempted=true
+      const result=await persist({topic:targetTopic,key:targetKey,expectedRevision:prior?.revision??0,...fields,operationId:'memory-file:'+hash(JSON.stringify([exec.callId,target.inner]))},exec)
+      if(result?.ok!==true||result.persisted!==true){
+       const error=Object.assign(failure(result?.code??'MEMORY_WRITE_UNCONFIRMED'),{...result?.committed?{committed:result.committed}:{}})
+       const effect=result&&reportedToolEffect(result)
+       throw effect?reportToolEffect(error,effect):result?.committed===true?reportToolEffect(error,'confirmed'):error
+      }
+    }
+    if(indexSummary!==undefined&&args.edits===undefined){
+     await save({decision:'update',indexSummary})
+     return reportToolEffect({text:'Updated index summary for '+args.path+'.'},'confirmed')
+    }
     const token='night-memory-body.md'
     let changed=false,forgotten=false
     const operations={
@@ -82,19 +102,14 @@ export function routerMemoryMutations(memory,persist,{sharedOnly=false}={}){
       if(forget&&(name!=='edit'||!prior||markdown.slice(0,-deleteSuffix.length)!==prior.text.trim()))throw failure('MEMORY_FORGET_MARKER_INVALID')
       if(personal&&(prior||name!=='write'||forget))throw failure('MEMORY_PERSONAL_SCOPE_CHANGE_INVALID')
       const content=forget?undefined:parseBody(personal?markdown.slice(personalMarker.length).trimStart():markdown)
-      if(!forget&&prior?.text===content.text)return
-      attempted=true
-      const result=await persist({topic:targetTopic,key:targetKey,expectedRevision:prior?.revision??0,decision:forget?'delete':'update',...content?{content:content.content}:{},...personal?{personal:true}:{},operationId:'memory-file:'+hash(JSON.stringify([exec.callId,target.inner]))},exec)
-      if(result?.ok!==true||result.persisted!==true){
-       const error=Object.assign(failure(result?.code??'MEMORY_WRITE_UNCONFIRMED'),{...result?.committed?{committed:result.committed}:{}})
-       const effect=result&&reportedToolEffect(result)
-       throw effect?reportToolEffect(error,effect):result?.committed===true?reportToolEffect(error,'confirmed'):error
-      }
+      if(forget&&indexSummary!==undefined)throw failure('MEMORY_FORGET_MARKER_INVALID')
+      if(!forget&&prior?.text===content.text&&indexSummary===undefined)return
+      await save({decision:forget?'delete':'update',...content?{content:content.content}:{},...personal?{personal:true}:{},...indexSummary===undefined?{}:{indexSummary}})
       changed=true;forgotten=forget
      }
     }
     let result
-    try{result=await factory(process.cwd(),{operations}).execute(exec.callId,{...args,path:token},exec.signal,undefined,{cwd:process.cwd(),model:exec.agent.piSession.model})}
+    try{const {indexSummary:_indexSummary,...nativeArgs}=args;result=await factory(process.cwd(),{operations}).execute(exec.callId,{...nativeArgs,path:token},exec.signal,undefined,{cwd:process.cwd(),model:exec.agent.piSession.model})}
     catch(cause){
      if(changed)throw reportToolEffect(Object.assign(failure('MEMORY_WRITE_UNCONFIRMED'),{cause,committed:true}),'confirmed')
      throw cause
@@ -103,6 +118,7 @@ export function routerMemoryMutations(memory,persist,{sharedOnly=false}={}){
     return changed?reportToolEffect({text:forgotten?'Forgot '+args.path+'.':text},'confirmed'):{text:'No change: '+args.path+' already has that content.'}
    }catch(error){
     if(error instanceof Error&&(!attempted||sharedOnly&&(!error.committed&&['MEMORY_REVISION_CONFLICT','MEMORY_WORK_SHARED_ONLY','MEMORY_READ_ONLY','TASK_SESSION_STALE','TASK_CONTEXT_NOT_CONSUMED'].includes(error.code)))){
+     if(error.code==='MEMORY_INDEX_LINK_INVALID'&&name==='edit')error.message='Use the linked entry path, not index.md. Set indexSummary on that entry.'
      if(error.code==='MEMORY_REVISION_CONFLICT')error.message='Memory changed in another session. Read the same entry and apply only the new evidence.'
      if(error.code==='MEMORY_WORK_SHARED_ONLY')error.message='Work can save or update shared experience. Let Router handle any change to a user preference or a request to forget an entry.'
      throw reportToolEffect(error,'not-executed')
@@ -110,6 +126,7 @@ export function routerMemoryMutations(memory,persist,{sharedOnly=false}={}){
     throw error
    }
   }
- })
+ }
+ }
  return [make('write',createWriteTool),make('edit',createEditTool)]
 }

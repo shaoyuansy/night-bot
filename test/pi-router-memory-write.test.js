@@ -140,3 +140,26 @@ test('native Router memory reports a rejected edit without claiming unknown pers
  await assert.rejects(execute(write,{path:entry,content:body}),verify('MEMORY_WRITE_UNCONFIRMED',undefined))
  assert.equal(attempts,1)
 })
+
+test('native edit updates a migrated-style custom index summary with the entry, or on its own',async t=>{
+ const {store,scope,tools:[write,edit],execute}=await setup(t)
+ await execute(write,{path:entry,content:body})
+ assert.ok(edit.parameters.properties.indexSummary)
+ await execute(edit,{path:entry,indexSummary:'Locate the delivery checklist.'})
+ const first=(await store.read(scope,{topic:'preference',key:'report'})).entries[0]
+ assert.equal(first.text,body)
+ assert.equal((await store.index(scope)).entries[0].summary,'Locate the delivery checklist.')
+ await execute(edit,{path:entry,edits:[{oldText:'Use concise reports.',newText:'Use short reports.'}]})
+ assert.equal((await store.index(scope)).entries[0].summary,'Locate the delivery checklist.')
+ await assert.rejects(execute(edit,{path:'memory/categories/preference/index.md',indexSummary:'Wrong target.'}),{code:'MEMORY_INDEX_LINK_INVALID'})
+ await assert.rejects(execute(edit,{path:entry,edits:[{oldText:'missing',newText:'replacement'}],indexSummary:'Must not commit.'}))
+ await execute(edit,{path:entry,edits:[{oldText:'Use short reports.',newText:'Use a short verified report.'}],indexSummary:'Find the delivery checklist and evidence limit.'})
+ const saved=(await store.read(scope,{topic:'preference',key:'report'})).entries[0]
+ assert.match(saved.text,/Use a short verified report/)
+ assert.equal(saved.id,first.id)
+ assert.equal(saved.originSource.messageId,first.originSource.messageId)
+ assert.equal(saved.revision,first.revision+2)
+ const index=await store.index(scope)
+ assert.equal(index.entries.length,1)
+ assert.equal(index.entries[0].summary,'Find the delivery checklist and evidence limit.')
+})

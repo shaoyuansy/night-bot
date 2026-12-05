@@ -53,9 +53,10 @@ test('Router and Work use the same canonical memory with ordinary Pi files',{tim
     switch(step++){
     case 0:return {tool:'read',args:{path}}
     case 1:assert.ok(last.includes(prior),last);return {tool:'edit',args:{path,edits:[{oldText:'this text does not exist',newText:after}]}}
-    case 2:assert.ok(last.includes('Not executed'),last);return {tool:'edit',args:{path,edits:[{oldText:prior,newText:after}]}}
-    case 3:return {tool:'read',args:{path}}
-    case 4:assert.ok(last.includes(after),last);return result
+    case 2:assert.ok(last.includes('Not executed'),last);return {tool:'edit',args:{path,edits:[{oldText:prior,newText:after}],indexSummary:after}}
+    case 3:return {tool:'edit',args:{path,indexSummary:'Find the calibration receipt and verified fixture revision.'}}
+    case 4:assert.match(last,/Updated index summary/);return {tool:'read',args:{path}}
+    case 5:assert.ok(last.includes(after),last);return result
     }
    }
    if(phase==='consumer'){if(step++===0){assert.ok(taskSystemPrompt(request).includes(path),'independent Work receives the direct hint before its first tool call');return {tool:'read',args:{path}}}assert.ok(last.includes(corrected),last)}
@@ -85,10 +86,11 @@ test('Router and Work use the same canonical memory with ordinary Pi files',{tim
  const scope=memoryScope({actorId:'fixture'})
  const {memory}=h.host.ctx
  const workEntry=(await memory.store.read(scope,{topic:'experience',key:'fixture-calibration',includeSources:true})).entries[0]
- assert.equal(workEntry.revision,2)
+ assert.equal(workEntry.revision,3)
  assert.equal(workEntry.source.sessionId,second.sessionId)
  assert.equal(workEntry.originSource.sessionId,first.sessionId)
  assert.equal(workEntry.provenance.workMemory.taskId,update.taskId)
+ assert.equal((await memory.store.index(scope,{topic:'experience'})).entries.find(e=>e.id===workEntry.id).summary,'Find the calibration receipt and verified fixture revision.')
  phase='router';step=0
  await h.receive(channelMessage('recall-from-work',{text:'Recall the calibration receipt fixture revision.'}))
  await h.service.whenIdle()
@@ -101,7 +103,7 @@ test('Router and Work use the same canonical memory with ordinary Pi files',{tim
  assert.equal(third.completion?.result?.summary,result.args.decision.summary,JSON.stringify(third.lastDecision))
  const entries=(await memory.store.read(scope,{topic:'experience',key:'fixture-calibration',includeSources:true})).entries
  assert.equal(entries.length,1)
- assert.equal(entries[0].revision,3)
+ assert.equal(entries[0].revision,4)
  assert.equal(entries[0].originSource.sessionId,first.sessionId)
 })
 

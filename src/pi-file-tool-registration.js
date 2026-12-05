@@ -26,6 +26,7 @@ export async function preflightPiFileMutation(exec,definition){
  if(!port)return
  if(exec.agent!==port.actor||exec.name!==definition.name||port.registry.get(exec.name,exec.agent)!==definition)throw fail('PI_FILE_DEFINITION_REQUIRED')
  if(!['write','edit'].includes(exec.name)||port.memoryTool&&isSharedMemoryPath(exec.arguments.path))return
+ if(exec.arguments.indexSummary!==undefined)throw reportToolEffect(fail('MEMORY_INDEX_SUMMARY_REQUIRES_MEMORY_ENTRY'),'not-executed')
  await port.bundle.preflightMutation(port.native,exec.arguments,exec.signal,exec)
 }
 
@@ -56,6 +57,10 @@ export function registerPiFileTools({ctx,actor,sourceConfig,services,imageBudget
   // official schema once before the strict business registry admission.
   const parameters=JSON.parse(JSON.stringify(native.parameters))
   const memoryTool=memoryTools.find(tool=>tool.name===native.name),memoryNotStarted=new WeakSet()
+  if(memoryTool?.parameters.properties?.indexSummary){
+   parameters.properties.indexSummary=memoryTool.parameters.properties.indexSummary
+   parameters.required=memoryTool.parameters.required
+  }
   const definition={name:native.name,description:native.description+(memoryTool?' '+memoryTool.description:''),parameters,
    ...timeoutMs===undefined?{}:{timeoutMs},
    isConcurrencySafe:()=>!['write','edit'].includes(native.name),

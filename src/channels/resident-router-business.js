@@ -776,7 +776,7 @@ export function registerResidentRouterTools(agentCtx,binding,{query,command,resp
       const learned=routerLearnedSkillFiles(memory,maintenance((actor,proof,args,validate)=>memory.maintainRouterSkill(actor,proof,args,validate)))
       const skillAware=(tool,runSkill)=>( {...tool,
         description:tool.description+' Installed skills use the catalog filePath. Learned skills start at skills/learned/index.md.',
-        execute:(args,exec)=>learned.matches(args.path)?learned[tool.name](args,exec):installed?.matches(args.path)?runSkill(args,exec):tool.execute(args,exec),
+        execute:(args,exec)=>args.indexSummary!==undefined?tool.execute(args,exec):learned.matches(args.path)?learned[tool.name](args,exec):installed?.matches(args.path)?runSkill(args,exec):tool.execute(args,exec),
       })
       const persist=maintenance((actor,proof,args,validate)=>memory.maintainRouterMemory(actor,proof,args,validate))
       const persistMemory=async(args,exec)=>{
