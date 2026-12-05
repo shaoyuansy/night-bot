@@ -51,6 +51,8 @@ test('dry run leaves sources and memory untouched; apply preserves exact text, b
  assert.match(record.text,/fixture\.md/)
  assert.equal(isStructuredMemory(record.text),true)
  assert.match(record.text,/^Summary: /)
+ assert.match(record.text,/^\*\*Source:\*\*/m)
+ assert.doesNotMatch(record.text,/Imported from an existing|Use within the original/);
  assert.deepEqual(await readFile(join(dir,'materials',hash(original)+'.md')),original)
  const read=routerMemoryRead({store,scope:async()=>scope})
  const view=await read.execute({path:'memory/materials/'+hash(original)+'.md'},{callId:'fixture',agent:{piSession:{model:{input:['text']}}}})
@@ -152,7 +154,7 @@ test('repairs earlier plain imported entries without touching provenance, text, 
  const store=new MarkdownMemoryStore(join(root,'data/memory'))
  const [descriptor]=(await store.index(scope)).entries
  const old=(await store.read(scope,{path:descriptor.path})).entries[0]
- const raw=old.text.slice('Summary: '.length,old.text.indexOf('\n\n**Why:**'))
+ const raw=old.text.slice('Summary: '.length).replace('**Source:** ','来源：')
  await store.transaction(scope,s=>{s.topics.get(descriptor.topic).entries.find(e=>e.id===old.id).text=raw;s.mark()})
  const plan=await normalizeImportedKnowledge(store)
  assert.equal(plan.count,1)
@@ -184,4 +186,22 @@ test('old headings and leading blank lines do not block importing the catalog',a
  assert.match(record.text,/^> Summary: Existing summary$/m)
  assert.match(record.text,/^> \*\*Why:\*\* A source heading\.$/m)
  assert.equal((await store.index(scope)).entries.length,3)
+})
+
+test('verified legacy placeholder form is preserved on replay, not emitted for a fresh import',async t=>{
+ const {root}=await setup(t),plan=await migrateKnowledgeToMemory(root)
+ await migrateKnowledgeToMemory(root,{apply:true,expectedDigest:plan.sourceDigest})
+ const store=new MarkdownMemoryStore(join(root,'data/memory'))
+ const [desc]=(await store.index(scope)).entries
+ const current=(await store.read(scope,{path:desc.path})).entries[0]
+ const guidance='\n\n**Why:** Imported from an existing knowledge record; no extra factual inference.\n\n**How to apply:** Use within the original subject and scope. Check the current authoritative source before applying time-sensitive information.'
+ const legacy=current.text.replace('**Source:** ','来源：')+guidance
+ await store.transaction(scope,state=>{
+  state.topics.get(desc.topic).entries.find(e=>e.id===current.id).text=legacy
+  delete state.meta.knowledgeImport
+  state.mark()
+ })
+ assert.equal((await migrateKnowledgeToMemory(root,{apply:true,expectedDigest:plan.sourceDigest})).status,'applied')
+ assert.equal((await store.read(scope,{path:desc.path})).entries[0].text,legacy)
+ assert.equal(isStructuredMemory('Summary: One fact\n\n**Source:** unspecified'),false)
 })

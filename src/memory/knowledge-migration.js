@@ -141,13 +141,31 @@ async function ensureAttachment(db,dir,file,{apply,replay}){
  for await(const chunk of createReadStream(target))check.update(chunk)
  if(check.digest('hex')!==file.sha256)fail('FILE_TARGET_CHANGED')
 }
-function structuredImport(text){
+const legacyGuidance='\n\n**Why:** Imported from an existing knowledge record; no extra factual inference.\n\n**How to apply:** Use within the original subject and scope. Check the current authoritative source before applying time-sensitive information.'
+function legacyStructuredImport(text){
  if(isStructuredMemory(text))return text
- const guidance='\n\n**Why:** Imported from an existing knowledge record; no extra factual inference.\n\n**How to apply:** Use within the original subject and scope. Check the current authoritative source before applying time-sensitive information.'
+ const guidance=legacyGuidance
  const rendered='Summary: '+text+guidance
  if(isStructuredMemory(rendered))return rendered
  // Keep literal Markdown readable, but disambiguate headings belonging to the old record.
  return 'Summary: Original knowledge record.\n\n'+text.split('\n').map(line=>'> '+line).join('\n')+guidance
+}
+
+function structuredImport(text){
+ const originMarker='\n\n来源：'
+ const originAt=text.lastIndexOf(originMarker)
+ if(originAt<0)fail('MEMORY_IMPORT_SOURCE_MISSING')
+ const original=text.slice(0,originAt)
+ const origin=text.slice(originAt+originMarker.length)
+ const body=/^\s*(?:Summary:|\*\*(?:Why|How to apply|Source):\*\*)/mu.test(original)||original.trimStart()!==original
+  ?'Summary: Original knowledge record.\n\n'+original.split('\n').map(line=>'> '+line).join('\n')
+  :'Summary: '+original
+ const rendered=body+'\n\n**Source:** '+origin
+ if(!isStructuredMemory(rendered))fail('MEMORY_IMPORT_SOURCE_MISSING')
+ return rendered
+}
+function matchesImport(text,item){
+ return [item.text,structuredImport(item.text),legacyStructuredImport(item.text)].includes(text)
 }
 
 // Repair only the old knowledge import format; preserve text, evidence and links.
@@ -216,7 +234,7 @@ export async function migrateKnowledgeToMemory(installRoot,{apply=false,expected
      const key=keyFor(item),current=state.topics.get(item.topic)??{topic:item.topic,entries:[]}
      const existing=current.entries.find(row=>row.key===key)||[...state.topics.entries()].flatMap(([,topic])=>topic.entries).find(row=>row.key===key)
      if(existing){
-      if(![item.text,structuredImport(item.text)].includes(existing.text)||!current.entries.includes(existing))fail('MEMORY_CONFLICT')
+      if(!matchesImport(existing.text,item)||!current.entries.includes(existing))fail('MEMORY_CONFLICT')
       continue
      }
      const at=item.source.provenance?.recordedAt??'1970-01-01T00:00:00.000Z',id=randomUUID()
@@ -232,7 +250,7 @@ export async function migrateKnowledgeToMemory(installRoot,{apply=false,expected
    })
    for(const item of proposed.items){
     const found=await store.read(scope,{path:entryPath(item.topic,keyFor(item))})
-    if(found.entries.length!==1||![item.text,structuredImport(item.text)].includes(found.entries[0].text)||found.entries[0].migration?.bodySha256!==item.bodyHash)fail('MEMORY_READBACK')
+    if(found.entries.length!==1||!matchesImport(found.entries[0].text,item)||found.entries[0].migration?.bodySha256!==item.bodyHash)fail('MEMORY_READBACK')
    }
    await store.close()
    return result

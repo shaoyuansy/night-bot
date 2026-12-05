@@ -170,14 +170,22 @@ export function renderMemoryContent({summary,why,howToApply,reuseCue}){
   return ['Summary: '+lead,'**Why:** '+checkedText(why),'**How to apply:** '+checkedText(howToApply)].join('\n\n')
 }
 const sectionNames=['Summary:','**Why:**','**How to apply:**']
-export function isStructuredMemory(text){
+function hasLearningSections(text){
  const lines=text.split(String.fromCharCode(10)).map(line=>line.trim())
  const sections=lines.filter(line=>sectionNames.some(heading=>line.startsWith(heading)))
  return lines[0].startsWith(sectionNames[0])&&sections.length===sectionNames.length&&sectionNames.every((heading,index)=>sections[index].startsWith(heading)&&sections[index].slice(heading.length).trim())
 }
+// Imported facts can have verified provenance without a recorded rationale.
+export function isStructuredMemory(text){
+ if(hasLearningSections(text))return true
+ const lines=text.split(String.fromCharCode(10))
+ const source=lines.filter(line=>line.startsWith('**Source:** '))
+ return /^Summary: .+/u.test(lines[0])&&source.length===1&&source[0]===lines.at(-1)
+  &&/^\*\*Source:\*\* (?:旧知识条目|旧资料) [a-f0-9-]{36}，版本 [1-9]\d*，(?:正文 )?SHA-256 [a-f0-9]{64}$/u.test(source[0])
+}
 export function checkedMemoryContent(content){
  const result=renderMemoryContent(content)
- if(!isStructuredMemory(result))throw failure('MEMORY_STRUCTURE_INVALID')
+ if(!hasLearningSections(result))throw failure('MEMORY_STRUCTURE_INVALID')
  return result
 }
 const literalWhy='来源是已核对的原话，未另行推断原因。'
