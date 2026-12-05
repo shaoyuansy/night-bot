@@ -2013,6 +2013,8 @@ test('autonomous learning and stop scope are part of the live Router contract',(
  registerResidentRouterTools({get:key=>({tools,systemPrompt:{section(spec){sections.set(spec.name,spec.text)},context(){}}})[key]},{
    conversationId:'room',sessionId:'router',generation:1,global:true,
  },{})
+ assert.match(sections.get('resident-router-memory'),/不把结论回复当成已经学会/)
+ assert.match(sections.get('resident-router-memory'),/先答复，后做短维护/)
  const policy=sections.get('resident-router-duty-boundaries')
  assert.match(policy,/即使没说“记住”/)
  assert.match(policy,/不猜接手人/)
