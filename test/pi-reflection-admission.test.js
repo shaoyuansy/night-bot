@@ -39,7 +39,7 @@ test('index selection loads only requested details and fails closed on unknown i
  const entry={...entries[0],text:'SELECTED_BODY',source:{messageId:'event'},provenance:{taskId:'task'}};
  const owner={host:{runtimePaths:{skills:join(root,'skills'),installRoot:root},memory:{store:{index:async()=>({revision:4,entries}),read:async()=>{reads++;return {revision:4,entries:[entry]}}}}}};
  const initial={skills:{},reviews:{[hash('event')]:{eventId:'event',taskId:'task',lessons:[{memoryKey:'canonical'}]}}};
- const result=await reflectionAdmission(owner,{},initial,{facts:[]},async(input,prompt)=>{if(prompt){assert.equal(reads,0);assert.ok(!JSON.stringify(input).includes('SELECTED_BODY'));assert.ok(!JSON.stringify(input).includes('INSTALLED_RULE_BODY'));assert.equal(input.catalog.installed[0].description,'Receipt recovery is already covered');stage++;return JSON.stringify({refs:[input.catalog.memories[0].ref,input.catalog.installed[0].ref]})}assert.equal(reads,1);assert.equal(input.details.memories[0].writable,true);assert.ok(JSON.stringify(input).includes('SELECTED_BODY'));assert.ok(JSON.stringify(input).includes('INSTALLED_RULE_BODY'));return '{"lessons":[]}'});
+ const result=await reflectionAdmission(owner,{},initial,{facts:[]},async(input,prompt)=>{if(prompt.includes('NIGHT_BOT_REFLECTION_SELECT')){assert.equal(reads,0);assert.ok(!JSON.stringify(input).includes('SELECTED_BODY'));assert.ok(!JSON.stringify(input).includes('INSTALLED_RULE_BODY'));assert.equal(input.catalog.installed[0].description,'Receipt recovery is already covered');stage++;return JSON.stringify({refs:[input.catalog.memories[0].ref,input.catalog.installed[0].ref]})}assert.equal(reads,1);assert.equal(input.details.memories[0].writable,true);assert.ok(JSON.stringify(input).includes('SELECTED_BODY'));assert.ok(JSON.stringify(input).includes('INSTALLED_RULE_BODY'));return '{"lessons":[]}'});
  assert.equal(stage,1);assert.equal(result.index.revision,4);assert.equal(await readFile(skillPath,'utf8'),skillText);
  await assert.rejects(reflectionAdmission(owner,{},initial,{},async(input,prompt)=>{assert.ok(prompt);await writeFile(skillPath,skillText+' changed');return JSON.stringify({refs:[input.catalog.installed[0].ref]})}),{code:'REFLECTION_ADMISSION_INSTALLED_CHANGED'});await writeFile(skillPath,skillText);
  await assert.rejects(reflectionAdmission(owner,{},initial,{},async()=>JSON.stringify({refs:[],deferred:true})),{code:'REFLECTION_ADMISSION_DEFERRED'});
@@ -115,7 +115,7 @@ test('large indexes and long descriptors are fully scanned; late matches update 
  const initial={skills:{},reviews:{[hash('prior-event')]:{eventId:'prior-event',taskId:'prior-task',lessons:entries.map(e=>({memoryKey:e.key}))}}};
  const view=await reflectionAdmission(owner,{},initial,{eventId:'new-event',facts:[{id:'new-event',summary:'Receipt verified a committed effect after interruption'}]},async(input,prompt)=>{
   assert.ok(JSON.stringify(input).length<=18000);
-  if(prompt){
+  if(prompt.includes('NIGHT_BOT_REFLECTION_SELECT')){
    pages++;assert.equal(detailReads,0);
    for(const row of input.catalog.memories)seen.set(row.id,(seen.get(row.id)??'')+row.summary)
    const ids=[...new Set(input.catalog.memories.filter(row=>row.summary.includes('TARGET_RECEIPT')||row.summary.includes('TAIL_MATCH')).map(row=>row.ref))];
@@ -158,4 +158,20 @@ test('uncertain detail reduction fails closed rather than inferring novelty from
  const row={id:'m',topic:'experience',key:'receipt',revision:1,summary:'Related'};
  const owner={host:{runtimePaths:{skills:join(root,'skills'),installRoot:root},memory:{store:{index:async()=>({revision:1,entries:[row]}),read:async()=>({revision:1,entries:[{...row,text:'Boundary '.repeat(2000)}]})}}}};
  for(const reduction of [{notes:'Cannot retain required boundary',uncertain:true},{notes:'same '.repeat(800),uncertain:false}])await assert.rejects(reflectionAdmission(owner,{},{skills:{},reviews:{}},{},async(input,prompt)=>prompt.includes('NIGHT_BOT_REFLECTION_SELECT')?JSON.stringify({refs:[input.catalog.memories[0].ref]}):JSON.stringify(reduction),{fits:input=>JSON.stringify(input).length<8000}),{code:'REFLECTION_ADMISSION_DEFERRED'});
+});
+
+test('Work learning admits reusable findings from successful investigation without changing daily self-check',async()=>{
+ const root=await mkdtemp(join(tmpdir(),'night-admission-work-'));
+ try{
+  const owner={host:{runtimePaths:{skills:join(root,'skills'),installRoot:root},memory:{store:{index:async()=>({revision:1,entries:[]})}}}};
+  const review=(options)=>reflectionAdmission(owner,{}, {skills:{},reviews:{}},
+   {eventId:'e',facts:[{id:'e',summary:'Successful investigation verified the service dependency and the authoritative discovery source.'}]},
+   async(_input,prompt)=>prompt.includes('NIGHT_BOT_REFLECTION_SELECT')?'{"refs":[]}':
+    JSON.stringify({lessons:prompt.includes('新核实且下次会用到')?[{...learned({eventId:'e'},'environment-discovery'),memory:choice('new','environment-discovery'),skillDecision:{action:'skip'},clues:'Use the verified environment inventory source before planning work.'}]:[]}),options);
+  for(const options of [{},{selfCheck:true},{selfCheck:true,memoryOnly:true}])assert.deepEqual(JSON.parse((await review(options)).raw).lessons,[]);
+  const result=await review({memoryOnly:true}),admitted=admitReflectionLessons(JSON.parse(result.raw),result);
+  assert.equal(admitted[0].memoryKey,'environment-discovery');
+  assert.equal(admitted[0].skill,undefined);
+  assert.match(admitted[0].clues,/verified environment inventory/);
+ }finally{await rm(root,{recursive:true,force:true})}
 });

@@ -117,7 +117,7 @@ export default class Reflection extends Service {
           // total deadline here also aborts healthy, progressing inference.
           // Drop only this event's proven-unused reservations for fresh admission.
           const admissionState=refresh?{...initial,reviews:Object.fromEntries(Object.entries(initial.reviews).filter(([key])=>key!==id))}:initial
-          const admission=await reflectionAdmission(this,scope,admissionState,input,(value,instructions)=>officialReflectionText(resolved,value,{signal,groupResponsibility:source.responsibilityFor?.(task.groupId)??'',instructions:instructions??ADMISSION_PROMPT}),{fits:reflectionInputFits(resolved,source.responsibilityFor?.(task.groupId)??''),selfCheck:source.selfCheck===true})
+          const admission=await reflectionAdmission(this,scope,admissionState,input,(value,instructions)=>officialReflectionText(resolved,value,{signal,groupResponsibility:source.responsibilityFor?.(task.groupId)??'',instructions:instructions??ADMISSION_PROMPT}),{fits:reflectionInputFits(resolved,source.responsibilityFor?.(task.groupId)??''),selfCheck:source.selfCheck===true,memoryOnly:source.memoryOnly===true})
           snapshot=admission.index
           const output=JSON.parse(admission.raw)
           if(source.memoryOnly===true&&Array.isArray(output.lessons))for(const lesson of output.lessons)if(lesson?.skillDecision)lesson.skillDecision={action:'skip'}
