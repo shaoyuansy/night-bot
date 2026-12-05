@@ -2008,7 +2008,8 @@ test('hourly self-check sends a missed final result to its original channel once
 })
 
 test('autonomous learning and stop scope are part of the live Router contract',()=>{
- const tools={register(){},get(){},view:()=>({restrictableNames:new Set()}),restrict(){},guard(){}}
+ const registered=new Map()
+ const tools={register(spec){registered.set(spec.name,spec)},get(){},view:()=>({restrictableNames:new Set()}),restrict(){},guard(){}}
  const sections=new Map()
  registerResidentRouterTools({get:key=>({tools,systemPrompt:{section(spec){sections.set(spec.name,spec.text)},context(){}}})[key]},{
    conversationId:'room',sessionId:'router',generation:1,global:true,
@@ -2018,6 +2019,8 @@ test('autonomous learning and stop scope are part of the live Router contract',(
  assert.match(sections.get('resident-router-memory'),/无需回复、无需派任务的背景，也主动维护共享记忆/)
  assert.match(sections.get('resident-router-memory'),/正文覆盖的内容跳过，缺哪条已核实结论才补哪条/)
  assert.match(sections.get('resident-router-memory'),/Clues 只放回查入口/)
+ assert.match(sections.get('resident-router-ingress'),/先用原生 write\/edit 做短更新，再结清/)
+ assert.match(registered.get('resident_router_settle').description,/没有新知识或保存失败，直接结清，不回复、不建任务/)
  const policy=sections.get('resident-router-duty-boundaries')
  assert.match(policy,/即使没说“记住”/)
  assert.match(policy,/不猜接手人/)
