@@ -38,7 +38,7 @@ function sampleTasks() {
   ]
   return samples.map(([taskId, title, state, objective, age]) => ({
     taskId, title, state, objective, ...(state === 'completed' && taskId !== 'task-history-17' ? {pendingFollowUp:true} : {}), controlState: state === 'delivered' ? 'completed' : state === 'completed' || state === 'paused' ? state : 'active',
-    ...(taskId === 'task-inventory' ? {followUpPlan:{action:'复核目录中的交付记录',owner:'资料复核人',expectedAt:'2026-12-10T01:00:00.000Z',estimated:false}} : {}),
+    ...(taskId === 'task-inventory' ? {followUpPlan:{action:'复核目录中的交付记录',owner:'资料复核人',expectedAt:'2026-12-09T16:00:00.456Z',estimated:false}} : {}),
     ...(taskId === 'task-review' ? {closeReason:'已改为审阅合并后的说明。'} : {}),
     groupId: 'room-product', createdAt: at(Number(age) + 45), updatedAt: at(Number(age)),
     session: {role: 'execution', sessionId: `fixture-pi-${taskId}`, status: state === 'running' ? 'running' : state === 'interrupted' ? 'failed' : 'idle'},

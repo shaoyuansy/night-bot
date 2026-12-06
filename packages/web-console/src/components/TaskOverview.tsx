@@ -9,10 +9,18 @@ import { workRoleLabels } from './WorkOrigin';
 
 const ObjectiveMarkdown = memo(Markdown);
 
+const followUpBeijingTime = new Intl.DateTimeFormat('en-GB', {
+  timeZone: 'Asia/Shanghai', calendar: 'gregory', numberingSystem: 'latn', hourCycle: 'h23',
+  year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit',
+});
+
 export function TaskFollowUpTime({ plan }: { plan?: TaskFollowUpPlan }) {
   const at = plan?.expectedAt;
-  if (!at || !Number.isFinite(Date.parse(at))) return <>未记录</>;
-  return <><time dateTime={at}>{dateTime(at, true, true)}</time>{plan?.estimated ? '（预计）' : ''}{Date.parse(at) <= Date.now() ? '（已到）' : ''}</>;
+  const timestamp = at ? Date.parse(at) : NaN;
+  if (!at || !Number.isFinite(timestamp)) return <>未记录</>;
+  const part = Object.fromEntries(followUpBeijingTime.formatToParts(timestamp).map(({ type, value }) => [type, value]));
+  const text = `${part.year}/${part.month}/${part.day} ${part.hour}:${part.minute}:${part.second}`;
+  return <><time dateTime={at}>{text}</time>{plan?.estimated ? '（预计）' : ''}{timestamp <= Date.now() ? '（已到）' : ''}</>;
 }
 
 /** Read-only inspector: duration values are supplied by the task API. */
