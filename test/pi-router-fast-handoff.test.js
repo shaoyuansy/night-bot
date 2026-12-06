@@ -29,9 +29,11 @@ async function runHandoff(t,baseline){
   const taskRelease=Promise.withResolvers(),freezeRelease=Promise.withResolvers()
   t.after(()=>{taskRelease.resolve();freezeRelease.resolve()})
   let h,planned=false,reopenStep=0,completionStep=0,reopenTask,source,completedEvent,queued=false,dispatchAt,arrangedAt,completeAt,sendAt,queueAt,queueStartedAt,followRequests=0,completionRequests=0,followToAction,completionToReply,freezeCount=0
-  const observations=[],opens={create:0,resume:0}
+  const observations=[],opens={create:0,resume:0},guidePhases=new Set()
   h=await make(t,async body=>{
-   const names=requestTools(body)
+   const names=requestTools(body),providerText=requestText(body).join('\n')
+   const guideTitle='Router 工作路径 v1（内部导航）'
+   if(!baseline&&names.includes('task_result'))assert.ok(!providerText.includes(guideTitle),'Work receives bounded handoff, not the Router guide')
    if(requestText(body).some(text=>text.includes('NIGHT_BOT_TASK_REFLECTION')))return {text:'{"lessons":[]}'}
    if(names.includes('task_result')){const task=taskOf(body);if(task.requirementRevision>1){dispatchAt=Date.now();await taskRelease.promise}return call('task_result',{decision:{action:'complete',summary:'Synthetic read-only verification completed',evidence:['fixture:verified'],limitations:['No live system accessed']}})}
    if(!names.includes('resident_router_settle'))return {text:'No work'}
@@ -39,6 +41,13 @@ async function runHandoff(t,baseline){
    if(event?.source.messageId==='continue')followRequests++
    const done=input.events.find(e=>e.kind==='task.completed'&&e.taskEvent.requirementRevision>1)
    if(done)completionRequests++
+   const guidePhase=done?'result':event?.source.messageId
+   if(!baseline&&['start','continue','result','after-restart'].includes(guidePhase)){
+    const system=body.messages.filter(message=>message.role==='system').map(message=>message.content).join('\n')
+    assert.equal(system.split(guideTitle).length-1,1,'one runtime Router guide, not persisted copies')
+    for(const rule of [/业务取证即使只读也交 Work/,/以真实送达回执为准/,/具体下一步、可核实的责任人和检查时间/,/memory\/index\.md 到分类索引，再到正文/,/不当当前事实或授权/])assert.match(system,rule)
+    guidePhases.add(guidePhase)
+   }
    if(settled(h,body))return {text:'Settled'}
    if(event?.source.messageId==='start'&&!planned){planned=true;return call('resident_task_plan',{operationId:'start',sourceId:event.sourceId,messageVersion:event.messageVersion,tasks:[{taskId:'original',title:'Read-only verification',objective:'Check synthetic evidence',requirements:['Read only; do not modify or deploy'],...baseline?{}:{handoff:'Verify the synthetic evidence without modifying or deploying anything.'}}],dependencies:[]})}
    if(event?.source.messageId==='continue'){
@@ -112,6 +121,7 @@ async function runHandoff(t,baseline){
   }
   await h.restart();watch();await h.receive(channelMessage('after-restart',{text:'Background after restart; no action.'}));await h.service.whenIdle();assert.equal(h.sent.length,1)
   assert.equal((await h.query('router.get',{conversationId})).activeSessionId,row.activeSessionId)
+  if(!baseline)assert.deepEqual([...guidePhases].sort(),['after-restart','continue','result','start'],'same runtime guide is available on cold, warm, result and resumed Router turns')
   const sources=await h.query('source.list'),continued=sources.find(row=>row.messageId==='continue'),queuedSource=sources.find(row=>row.messageId==='queued')
   const notification=(await h.query('notification.list'))[0];assert.equal(notification.state,'delivered')
   const queueStart=queuedSource.stages?.filter(stage=>stage.stage==='router'&&!stage.phase).map(stage=>Date.parse(stage.startedAt)).find(Number.isFinite)

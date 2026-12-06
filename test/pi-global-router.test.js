@@ -2090,6 +2090,14 @@ test('autonomous learning and stop scope are part of the live Router contract',(
  registerResidentRouterTools({get:key=>({tools,systemPrompt:{section(spec){sections.set(spec.name,spec.text)},context(){}}})[key]},{
    conversationId:'room',sessionId:'router',generation:1,global:true,
  },{})
+ const guide=sections.get('resident-router-integrated-work')
+ assert.match(guide,/^Router 工作路径 v1（内部导航）/)
+ assert.ok(Buffer.byteLength(guide,'utf8')<=2500,'the always-on section is a short map, not a handbook')
+ assert.match(guide,/渠道插件只提供认证入口和发送能力，不决定谁负责或任务是否完成/)
+ assert.match(guide,/按已授权的原会话或经核实有权接收的受众发送/)
+ assert.match(guide,/当前有 resident_task_review_batch 才用/)
+ assert.match(guide,/Skill 是已知做法.*skills\/learned\/index\.md.*当前 Host 工具、授权和回执/)
+ assert.match(guide,/只读复核不写/)
  assert.match(sections.get('resident-router-memory'),/不把结论回复当成已经学会/)
  assert.match(sections.get('resident-router-memory'),/先答复，后做短维护/)
  assert.match(sections.get('resident-router-memory'),/无需回复、无需派任务的背景，也主动维护共享记忆/)
