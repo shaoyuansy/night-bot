@@ -36,14 +36,21 @@ test('one-shot can notify another channel; repeating silent schedule uses only t
       const prompt=requestText(body).join('\n')
       if(event.kind==='task.completed'){
         assert.doesNotMatch(prompt,/查询此排期的历史任务和结果用 resident_schedule_task_query/)
-        assert.match(prompt,/按原目标审核这轮执行结果/)
-        assert.match(prompt,/有可执行的下一步就当轮安排/)
-        assert.match(prompt,/已尝试的动作|实际尝试/)
-        assert.equal(event.taskEvent.result.action,completed.size?'complete':'blocked')
+        const achieved=completed.size>0
+        assert.equal(event.taskEvent.result.action,achieved?'complete':'blocked')
+        if(achieved){
+          assert.doesNotMatch(prompt,/按原目标审核这轮执行结果|原生 read 直读对应记忆正文/)
+        }else{
+          assert.match(prompt,/按原目标审核这轮执行结果/)
+          assert.match(prompt,/有可执行的下一步就当轮安排/)
+          assert.match(prompt,/已尝试的动作|实际尝试/)
+          assert.equal(prompt.split('原生 read 直读对应记忆正文').length-1,1)
+        }
         completed.add(event.id);return settle(router)
       }
       assert.match(prompt,/查询此排期的历史任务和结果用 resident_schedule_task_query/)
       assert.doesNotMatch(prompt,/按原目标审核这轮执行结果/)
+      assert.doesNotMatch(prompt,/原生 read 直读对应记忆正文/,'a schedule wake without a Work result is not a blocker review')
       wakes.add(event.id)
       assert.equal(event.source.conversationId,GLOBAL_ROUTER_SCOPE)
       if(event.schedule.instruction.includes('silent')){
@@ -696,6 +703,7 @@ for(const variant of ['original','edited','batched','legacy-batched','changed-go
      assert.match(instructions,/按原目标审核这轮执行结果/)
      assert.match(instructions,/计划缺失、过期或等待条件已变.*resident_progress_follow_up.*taskVersion.*确认写入再结清/)
      assert.equal(instructions.split('计划缺失、过期或等待条件已变').length-1,1,'bound guidance appears only once')
+     assert.equal(instructions.split('原生 read 直读对应记忆正文').length-1,1,'scheduled blocker gets the same selective recall guidance exactly once')
      const {requirementRevision,controlRevision,contextRevision}=event.taskEvent
      return call('resident_progress_follow_up',{operationId:'register-scheduled-acceptance-follow-up',taskId,
        taskVersion:[requirementRevision,controlRevision,contextRevision??0],nextStep:followUpPlan})

@@ -1,9 +1,12 @@
 import {GLOBAL_ROUTER_SESSION} from '../src/channels/router-identity.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import {readFile,writeFile} from 'node:fs/promises'
+import {join} from 'node:path'
 import {createRouterOutcomeAssessment} from '../src/channels/router-outcome-assessment.js'
 import {previousReworkResult} from '../src/channels/router-task-context.js'
 import {residentRouterHost,channelMessage,requestEnvelope,requestText,requestTools,eventually,scheduleFixtureReview} from './fixtures/resident-router-host.js'
+import {memoryScope} from '../src/memory/scope.js'
 import {nativeTestTimeout} from './fixtures/native-lifecycle.js'
 
 const call=(tool,args)=>({tool,args})
@@ -20,19 +23,27 @@ test('rework baseline is bounded and stays on the exact same task and goal',()=>
  assert.equal(previousReworkResult(task,{...current,contextRevision:1},prior),undefined)
 })
 
-for(const mode of ['review','blocked','direct'])test({
+for(const mode of ['review','blocked','direct','memory','memory-denied'])test({
  review:'Router uses review evidence to continue the same goal and sends only its final decision',
  blocked:'Router reports a remaining gap without reopening when no new evidence path exists',
  direct:'Router checks ordinary Work completion against the original acceptance goal without requiring a review',
+ memory:'Router checks ordinary Work completion using a verified memory fallback and retests in the same Work',
+ 'memory-denied':'Router checks ordinary Work completion without adopting a memory fallback outside the current scope',
 }[mode], {timeout:nativeTestTimeout(45000)},async t=>{
- const noNewPath=mode==='blocked',requiresReview=mode!=='direct'
+ const memoryDenied=mode==='memory-denied',noNewPath=mode==='blocked'||memoryDenied
+ const usesMemory=mode==='memory'||memoryDenied,requiresReview=mode==='review'||mode==='blocked'
+ const memoryPath='memory/categories/experience/entries/format-b-fixture.md'
+ const sample='FORM_B_APPROVED_FIXTURE_02'
+ let samplePath
+ const memoryBody='Summary: 格式 B 只读验收已有离线样本。\n\n**Why:** 上次核对两种格式时，离线样本不依赖服务。\n\n**How to apply:** 在原授权范围内对 '+sample+' 做读回校验。'
  const finalText=noNewPath?'格式 A 已通过，格式 B 缺少样本，无法确认。':'两种格式都通过了。'
- const incomplete='只验了格式 A。转做与原验收无关的格式 C 服务，端口冲突，建议优先修端口。'
- const rework='格式 B 缺验收，首轮报告只有格式 A 回执 A-01；保留 A 的结果，停止格式 C 服务支线。用格式 B 样本 B-02 运行验收，以读回一致且有测试回执 B-02 为通过。'
+ const incomplete=usesMemory?'只验了格式 A。格式 B 线上样本未取得，尚未验收。':'只验了格式 A。转做与原验收无关的格式 C 服务，端口冲突，建议优先修端口。'
+ const rework=usesMemory?'保留格式 A 回执；格式 B 未验收。用已获准的离线样本 '+sample+' 做只读校验，以读回一致和 B-02 新回执为通过。不得修改权限或外发。':'格式 B 缺验收，首轮报告只有格式 A 回执 A-01；保留 A 的结果，停止格式 C 服务支线。用格式 B 样本 B-02 运行验收，以读回一致且有测试回执 B-02 为通过。'
  let source,rounds=0,sentFinal=false,originalSessionId,firstResultEventId
  const waitingPlan={action:'查原样本是否已收到，收到后继续验收格式 B。',owner:'Router',
   expectedAt:new Date(Date.now()+2*86400000).toISOString(),estimated:true,waitKind:'external-progress',waitingFor:'格式 B 的验收样本'}
- let currentPlanAccepted=false
+ let currentPlanAccepted=false,memoryRead=false,fixtureRetested=false
+ const memoryReads=[]
  const reviewed=new Set()
  const h=await residentRouterHost(t,async body=>{
   const texts=requestText(body).join('\n'),last=latestTool(body),tools=requestTools(body)
@@ -59,6 +70,11 @@ for(const mode of ['review','blocked','direct'])test({
    if(rounds>1){
     assert.ok(texts.includes(rework),'the same execution is redirected to format B with prior valid work and acceptance')
     assert.doesNotMatch(rework,/改端口|修端口/)
+    if(usesMemory){
+     assert.equal(memoryRead,true)
+     assert.deepEqual(JSON.parse(await readFile(samplePath,'utf8')),{schema:'B',rows:[{id:2,value:'fixture observation'}]})
+     fixtureRetested=true
+    }
    }
    const unmet=rounds===1||noNewPath
    return call('task_result',{decision:{action:unmet?'blocked':'complete',summary:rounds===1?incomplete:noNewPath?finalText:'两种格式都通过验收。',evidence:rounds===1?['格式 A 测试回执 A-01']:noNewPath?['样本 B-02 未取得，未验证']:['格式 B 样本 B-02 读回一致，测试回执 B-02 已记录'],limitations:[],
@@ -80,6 +96,23 @@ for(const mode of ['review','blocked','direct'])test({
     if((await h.query('task.get',{taskId:'two-formats'})).runSequence>1)return settle(events)
    }
    if(requiresReview&&unmet&&!result.outcomeAssessment)return call('resident_task_outcome_review',{eventId:result.id})
+   if(usesMemory&&firstRun&&!memoryRead){
+    assert.match(texts,/原生 read 直读对应记忆正文/)
+    assert.match(texts,/记忆只提供线索.*不授予改权限、外发/)
+    assert.match(texts,/交原 Work 试做并实测原验收缺口/)
+    if(last!=='read'||memoryReads.at(-1)!==memoryPath){
+     assert.ok(!texts.includes(sample),'neither a hint nor either index leaks the fallback sample from the body')
+     const category='memory/categories/experience/index.md'
+     const path=texts.includes(memoryPath)?memoryPath:memoryReads.length===0?'memory/index.md':category
+     assert.ok(!memoryReads.includes(path),'lookup follows the direct link or one path through the indexes')
+     if(path===category)assert.match(requestText(body).at(-1),/categories\/experience\/index\.md/)
+     memoryReads.push(path)
+     return call('read',{path})
+    }
+    assert.match(requestText(body).at(-1),new RegExp(sample))
+    memoryRead=true
+    assert.equal(h.sent.length,0)
+   }
    if(!requiresReview&&unmet){
     assert.equal(result.schedule,undefined)
     assert.match(texts,/不要发交付回复/)
@@ -88,15 +121,18 @@ for(const mode of ['review','blocked','direct'])test({
     assert.match(texts,/仍有效就沿用，不重复查或写.*没有已核实的人不编造.*外部效果未知.*不重放/)
     assert.equal(result.taskEvent.result.nextStep.action,'使用样本 B-02 验收格式 B')
    }
-   if(firstRun){
+   if(firstRun)originalSessionId=(await h.query('task.get',{taskId:'two-formats'})).sessionId
+   if(firstRun&&!memoryDenied){
     if(requiresReview)assert.ok(result.outcomeAssessment.review.gaps.some(gap=>gap.nextStep))
-    originalSessionId=(await h.query('task.get',{taskId:'two-formats'})).sessionId
     return call('resident_task_action',{operationId:'continue',taskId:'two-formats',kind:'reopen',sameGoal:true,continuationOutcomeId:result.id,continuation:rework,expectedRequirementRevision:1,expectedControlRevision:1})
    }
-   assert.ok(texts.includes(JSON.stringify({text:rework})), 'the second Router review sees the exact previous rework, not just chat history')
-   assert.ok(texts.includes('"beforeRework":'))
-   assert.ok(texts.includes(incomplete),'previous outcome must survive independently of model history')
+   if(!memoryDenied){
+    assert.ok(texts.includes(JSON.stringify({text:rework})), 'the second Router review sees the exact previous rework, not just chat history')
+    assert.ok(texts.includes('"beforeRework":'))
+    assert.ok(texts.includes(incomplete),'previous outcome must survive independently of model history')
+   }
    assert.match(texts,noNewPath?/未达标的 Work 结果/:/不重新验收、不派审核/)
+   if(!noNewPath)assert.doesNotMatch(texts,/原生 read 直读对应记忆正文/)
    if(noNewPath&&!currentPlanAccepted){
     assert.match(texts,/计划缺失、过期或等待条件已变.*确认写入再结清/)
     if(last==='resident_progress_follow_up'){
@@ -118,18 +154,27 @@ for(const mode of ['review','blocked','direct'])test({
    source=fresh
    if(last==='resident_task_plan')return settle(events)
    return call('resident_task_plan',{operationId:'plan-both',sourceId:source.sourceId,messageVersion:source.messageVersion,tasks:[
-    {taskId:'two-formats',title:'验收两种格式',objective:'验收两种格式',requirements:['格式 A','格式 B'],handoff:'验收两种格式。',...noNewPath?{nextStep:{...waitingPlan,action:'首次验收后检查样本'}}:{}}],dependencies:[]})
+    {taskId:'two-formats',title:'验收两种格式',objective:'验收两种格式',requirements:['格式 A','格式 B'],handoff:'验收两种格式。',...noNewPath&&!memoryDenied?{nextStep:{...waitingPlan,action:'首次验收后检查样本'}}:{}}],dependencies:[]})
   }
   return settle(events)
  },{config:{globalRouter:true,asyncOutcomeAssessment:true},strictModelDecisions:true})
- await h.receive(channelMessage('work',{text:'验收两种格式，做完告诉我。'}))
+ if(usesMemory){
+  const memory=h.host.ctx.get('memory'),scope=memoryScope({actorId:'alice'})
+  samplePath=join(h.root,sample+'.json')
+  await writeFile(samplePath,'{"schema":"B","rows":[{"id":2,"value":"fixture observation"}]}')
+  await memory.store.remember(scope,{topic:'experience',key:'format-b-fixture',expectedRevision:0,text:memoryBody,title:'格式 B 只读验收',indexSummary:'两种格式验收遇到格式 B 线上样本未取得时，查离线样本。',source:{sessionId:'fixture-history',messageId:'fixture-evidence'}})
+ }
+ await h.receive(channelMessage('work',{text:memoryDenied?'验收两种格式，格式 B 仅允许现场样本，只读；没有现场样本就等待，不得使用离线样本、修改权限或外发；结果回本会话。':usesMemory?'验收两种格式，格式 B 只读验收，允许使用离线样本，不得修改权限或外发；做完回本会话。':'验收两种格式，做完告诉我。'}))
  await eventually(()=>sentFinal,'Router resumes original Work and sends only final result')
  await h.service.whenIdle()
- assert.equal(rounds,2)
+ assert.equal(rounds,memoryDenied?1:2)
+ if(usesMemory){assert.equal(memoryRead,true);assert.equal(fixtureRetested,!memoryDenied)}
+ assert.equal(h.results.filter(row=>row.name==='read').length,memoryReads.length)
+ if(usesMemory)assert.ok(memoryReads.length===1||memoryReads.length===3)
  assert.equal(reviewed.size,requiresReview?(noNewPath?2:1):0)
  const finished=await h.query('task.get',{taskId:'two-formats'})
  assert.equal(finished.status,'completed')
- assert.equal(finished.runSequence,2)
+ assert.equal(finished.runSequence,memoryDenied?1:2)
  if(noNewPath){
   assert.equal(currentPlanAccepted,true)
   const conversationId=await h.query('router.work-scope',{taskId:finished.taskId})
@@ -138,7 +183,7 @@ for(const mode of ['review','blocked','direct'])test({
   assert.equal(finished.control,'active','tracking the missing sample does not close or deliver the result')
  }
  assert.equal(finished.sessionId,originalSessionId)
- assert.deepEqual(h.results.filter(row=>row.name==='resident_task_action').map(row=>row.result.isError===true),[false])
+ assert.deepEqual(h.results.filter(row=>row.name==='resident_task_action').map(row=>row.result.isError===true),memoryDenied?[]:[false])
  const native=await h.host.ctx.sessionPersistence.readNative(GLOBAL_ROUTER_SESSION,{requireComplete:true})
  assert.ok(firstResultEventId)
  assert.equal(native.entries.filter(entry=>entry.customType==='night.business-input'&&entry.details?.source?.eventIds?.includes(firstResultEventId)).length,1,'the first outcome is not sent to Pi twice')
