@@ -109,11 +109,11 @@ test('default Router creates A then B, rejects preliminary completion, reworks o
 for(const continueTask of [true,false,'router-outage','router-busy','self-check'])test('an unexpected task turn exit reaches the existing Router once; continuation='+continueTask,{timeout:nativeTestTimeout(60000)},async t=>{
   const scheduled=continueTask==='self-check'
   let h,turns=0,incidents=0,originalSession,arranged=false,handledIncident=false,outage=continueTask==='router-outage'
-  let reviewRequested=false,resumeRequested=false
+  let resumeRequested=false
+  const admittedReminders=new Set()
   const entered=Promise.withResolvers(),release=Promise.withResolvers();let held=false;t.after(()=>release.resolve())
   h=await residentRouterHost(t,async body=>{
     const text=requestText(body)
-    if(text.some(value=>value.includes('NIGHT_ROUTER_SELF_CHECK_REVIEW')))return {text:'{"summary":"Check the saved result, then finish the original task.","limitations":[]}'}
     if(text.some(value=>value.includes('NIGHT_BOT_TASK_REFLECTION')))return {text:'{"lessons":[]}'}
     const names=requestTools(body)
     if(names.includes('channel_triage_submit')){
@@ -138,14 +138,14 @@ for(const continueTask of [true,false,'router-outage','router-busy','self-check'
         assert.equal(task.inspection.pending,true)
         if(continueTask&&!scheduled)return call('resident_task_action',{operationId:'inspection-continue',kind:'resume',taskId:task.taskId,expectedRequirementRevision:task.requirementRevision,expectedControlRevision:task.controlRevision})
       }
-      const audit=input.events.find(event=>event.kind==='router.self-check'&&event.selfCheck.taskIds.includes('inspect-e2e'))
-      if(scheduled&&audit&&!reviewRequested){reviewRequested=true;return call('resident_self_check_review',{eventId:audit.id,taskIds:['inspect-e2e']})}
-      const receipt=input.events.find(event=>event.kind==='router.self-check.completed')
-      if(scheduled&&receipt&&!resumeRequested){
+      const reminder=input.events.find(event=>event.kind==='router.self-check'&&event.taskId==='inspect-e2e'&&event.selfCheck?.taskReminder)
+      if(scheduled&&reminder)admittedReminders.add(reminder.id)
+      if(scheduled&&reminder&&!resumeRequested){
         resumeRequested=true
-        const snap=receipt.lookupResult.snapshots?.find(row=>row.taskId==='inspect-e2e')
-        assert.ok(snap,'successful read-only review contains the original task')
-        return call('resident_task_action',{operationId:'self-check-continue',kind:'resume',taskId:snap.taskId,selfCheckEventId:receipt.id,expectedRequirementRevision:snap.requirementRevision,expectedControlRevision:snap.controlRevision})
+        const {action,version}=reminder.selfCheck.taskReminder
+        const [expectedRequirementRevision,expectedControlRevision,expectedContextRevision]=version
+        return call('resident_task_action',{operationId:'due-reminder-continue',kind:'resume',taskId:reminder.taskId,selfCheckEventId:reminder.id,
+          expectedRequirementRevision,expectedControlRevision,expectedContextRevision,continuation:action})
       }
       return call('resident_router_settle',{operationId:'settle-'+input.events.map(event=>event.id).join('|'),eventIds:input.events.map(event=>event.id)})
     }
@@ -180,9 +180,26 @@ for(const continueTask of [true,false,'router-outage','router-busy','self-check'
     assert.equal(stopped.inspection.pending,true)
     assert.equal(stopped.drained,true)
     assert.equal(turns,1)
-    await h.service.routerSelfCheck(Date.now())
-    await h.service.routerSelfCheck((await h.query('router.self-check.clock')).nextAt)
-    const action=await eventually(()=>h.results.find(row=>row.name==='resident_task_action'),'hourly review attempts to resume the stopped task')
+    const conversationId=await h.query('router.work-scope',{taskId:stopped.taskId})
+    const reminders=async()=> (await h.query('router.inbox',{conversationId})).filter(event=>event.kind==='router.self-check'&&event.taskId===stopped.taskId)
+    const tick=async now=>{await h.service.routerSelfCheck(now);await h.service.whenIdle()}
+    await tick(Date.now())
+    await tick((await h.query('router.self-check.clock')).nextAt)
+    assert.deepEqual(await reminders(),[],'an unscheduled failure does not generate a reminder')
+    assert.equal(turns,1)
+    const {nextAt,intervalMs}=await h.query('router.self-check.clock')
+    const dueAt=nextAt+intervalMs
+    const {generation}=await h.query('router.get',{conversationId})
+    const actionText='Resume the stopped original work and verify the result.'
+    const plan=await h.store.command({id:'record-recovery-next-step',kind:'router.external-progress.follow-up',args:{conversationId,generation,taskId:stopped.taskId,
+      taskVersion:[stopped.requirementRevision,stopped.controlRevision,stopped.contextRevision??0],
+      nextStep:{action:actionText,owner:'Router',expectedAt:new Date(dueAt).toISOString(),estimated:false}}})
+    assert.equal(plan.result.nextStep.expectedAt,new Date(dueAt).toISOString())
+    await tick(nextAt)
+    assert.deepEqual(await reminders(),[],'a saved future plan does not generate an early reminder')
+    assert.equal(turns,1)
+    await tick(dueAt)
+    const action=await eventually(()=>h.results.find(row=>row.name==='resident_task_action'),'due reminder resumes the stopped task')
     assert.equal(action.result.isError,false,JSON.stringify(action.result))
     await eventually(async()=> (await h.query('task.get',{taskId:'inspect-e2e'})).status==='completed','original task reaches completion without a new message')
     await h.service.whenIdle()
@@ -191,6 +208,12 @@ for(const continueTask of [true,false,'router-outage','router-busy','self-check'
     assert.equal(finished.controlRevision,stopped.controlRevision,'resume must not invalidate accepted dependency evidence')
     assert.equal(finished.inspection.pending,false)
     assert.equal(finished.leaseEpoch,stopped.leaseEpoch+1)
+    await tick(dueAt+intervalMs)
+    assert.deepEqual(await reminders(),[],'no reminder remains pending after recovery')
+    assert.equal(admittedReminders.size,1,'only one due reminder is admitted')
+    const [reminder]=await h.query('router.batch-events',{conversationId,eventIds:[...admittedReminders]})
+    assert.equal(reminder.selfCheck.plannedAt,new Date(dueAt).toISOString())
+    assert.equal(reminder.state,'consumed')
   }
   for(let i=0;i<3;i++){await h.service.recover();await h.service.whenIdle()}
   const task=await h.query('task.get',{taskId:'inspect-e2e'})
