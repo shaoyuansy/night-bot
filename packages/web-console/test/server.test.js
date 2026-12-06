@@ -1917,3 +1917,18 @@ test('the default Web conversation can be renamed before the first message witho
   const recent=(await f.fetchApi('/api/recent-conversations')).body.items.find(row=>row.kind==='web')
   assert.equal(recent.title,'我的 Web 对话')
 });
+
+test('task view exposes only the current follow-up fields, with normal redaction',async()=>{
+ const {taskView}=await import('../server/views.js')
+ const expectedAt='2026-12-10T01:00:00.000Z',secret='PRIVATE_FOLLOW_UP_SECRET'
+ const task={taskId:'follow-up',state:'completed',pendingFollowUp:true,
+  followUpPlan:{action:'核对 '+secret,owner:'复核人',expectedAt,estimated:false,nextAt:'2027-01-01',actorId:'internal'}}
+ const result=taskView(task,[secret])
+ assert.deepEqual(Object.keys(result.followUpPlan),['action','owner','expectedAt','estimated'])
+ assert.equal(result.followUpPlan.owner,'复核人')
+ assert.equal(result.followUpPlan.expectedAt,expectedAt)
+ assert.equal(result.followUpPlan.estimated,false)
+ assert.equal(JSON.stringify(result).includes(secret),false)
+ assert.equal(taskView({...task,pendingFollowUp:false}).followUpPlan,undefined)
+ assert.equal(taskView({...task,followUpPlan:undefined}).followUpPlan,undefined)
+})

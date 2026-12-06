@@ -159,7 +159,7 @@ export function installObserverPagination(db, { migrate = false } = {}) {
 // Use the Router's current plan without writing a second lifecycle state. The
 // count and page use the same predicate; ordinary pages only project selected IDs.
 function pendingTaskFollowUp(db) {
- if(!tableExists(db,'dynamic_task_progress_followup'))return '0'
+ if(!tableExists(db,'dynamic_task_progress_followup'))return {matches:'0', plan:'NULL'}
  const field=name=>"json_extract(t.body,'$."+name+"')"
  const plan=name=>"json_extract(f.body,'$."+name+"')"
  const scope=tableExists(db,'dynamic_router_work_routes')
@@ -173,8 +173,8 @@ function pendingTaskFollowUp(db) {
     AND json_extract(w.body,'$.taskVersion[0]')=${field('requirementRevision')}
     AND json_extract(w.body,'$.taskVersion[1]')=${field('controlRevision')}
     AND json_extract(w.body,'$.taskVersion[2]')=coalesce(${field('contextRevision')},0))` : '0'
- return `(i.archived=0 AND i.state IN ('inactive','queued','interrupted','completed')
-  AND EXISTS(SELECT 1 FROM dynamic_task_progress_followup f JOIN dynamic_tasks t ON t.id=f.task_id
+ const taskState=`i.archived=0 AND i.state IN ('inactive','queued','interrupted','completed')`
+ const currentPlan=`FROM dynamic_task_progress_followup f JOIN dynamic_tasks t ON t.id=f.task_id
    WHERE f.task_id=i.id AND ${field('control')}='active' AND ${field('drained')}=1 AND ${field('recovering')} IS NOT 1
     AND ${field('archiveRestoreHold')} IS NOT 1 AND ${field('archiveRestore.reviewRequired')} IS NOT 1
     AND ${field('metadata.internalReview')} IS NOT 1 AND ${field('metadata.progressReassessment')} IS NULL
@@ -191,7 +191,13 @@ function pendingTaskFollowUp(db) {
     AND json_type(f.body,'$.nextStep.expectedAt')='text' AND julianday(${plan('nextStep.expectedAt')}) IS NOT NULL
     AND (${plan('nextStep.expectedAt')} > ${reviewed} OR
       (${plan('nextStep.waitKind')} IS NOT 'reply' AND json_type(f.body,'$.nextAt')='text' AND julianday(${plan('nextAt')}) IS NOT NULL AND ${plan('nextAt')} > ${reviewed})
-      OR (${plan('nextStep.waitKind')}='external-progress' AND ${activeWatch}))))`
+      OR (${plan('nextStep.waitKind')}='external-progress' AND ${activeWatch}))`
+ return {
+  matches:`(${taskState} AND EXISTS(SELECT 1 ${currentPlan}))`,
+  plan:`(SELECT json_object('action',trim(${plan('nextStep.action')}),'owner',trim(${plan('nextStep.owner')}),
+    'expectedAt',${plan('nextStep.expectedAt')},'estimated',json(CASE WHEN ${plan('nextStep.estimated')}=1 THEN 'true' ELSE 'false' END))
+    ${currentPlan} AND ${taskState})`,
+ }
 }
 
 export function observerPage(db, q, instance) {
@@ -201,16 +207,16 @@ export function observerPage(db, q, instance) {
  const currentRevision = `${instance}:${db.prepare('SELECT total_changes() AS n').get().n}`
  if (revision && revision !== currentRevision) throw error('OBSERVER_PAGE_STALE')
  const args = [], conditions = []
- let from, order, body, pendingFollowUp = '0'
+ let from, order, body, pendingFollowUp
  const taskArchive=tableExists(db,'dynamic_archived_tasks'), executionArchive=tableExists(db,'dynamic_archived_executions')
  const taskBody=taskArchive?'coalesce(d.body,a.body)':'d.body', executionBody=executionArchive?'coalesce(d.body,a.body)':'d.body'
  if (q.collection === 'tasks') {
-  from = taskArchive?'observer_task_index i LEFT JOIN dynamic_tasks d ON d.id=i.id LEFT JOIN dynamic_archived_tasks a ON a.id=i.id':'observer_task_index i JOIN dynamic_tasks d ON d.id=i.id'; order = 'i.sort_key DESC,i.id'; body = `json_remove(${taskBody},'$.dialogue')`
+  from = taskArchive?'observer_task_index i LEFT JOIN dynamic_tasks d ON d.id=i.id LEFT JOIN dynamic_archived_tasks a ON a.id=i.id':'observer_task_index i JOIN dynamic_tasks d ON d.id=i.id'; order = 'i.sort_key DESC,i.id'; body = `json_remove(${taskBody},'$.dialogue','$.pendingFollowUp','$.followUpPlan')`
   if (q.summary) body = `json_object('taskId',i.id,'title',json_extract(${taskBody},'$.title'),'state',i.state,'archivedAt',json_extract(${taskBody},'$.archivedAt'),'updatedAt',i.sort_key)`
   if(q.archived!=='all'){conditions.push('i.archived=?');args.push(q.archived?1:0)}
   if(q.taskId){conditions.push('i.id=?');args.push(q.taskId)}
   if (!q.summary || q.state === 'follow-up') pendingFollowUp = pendingTaskFollowUp(db)
-  if (q.state === 'follow-up') conditions.push(pendingFollowUp)
+  if (q.state === 'follow-up') conditions.push(pendingFollowUp.matches)
   else if (q.state === 'not-running') conditions.push("i.state IN ('inactive','queued','paused','interrupted')")
   else if (q.state==='closed'||q.state==='cancelled') conditions.push("i.state IN ('closed','cancelled')")
   else if (q.state) { conditions.push('i.state=?'); args.push(q.state) }
@@ -241,9 +247,9 @@ export function observerPage(db, q, instance) {
  // Historical cards have no execution panel. Mixed task pages only count sessions for unarchived rows.
  const executionCounts = q.collection === 'tasks' && !q.summary && q.archived !== true
   ? ",CASE WHEN i.archived=0 THEN (SELECT count(*) FROM observer_execution_index e WHERE e.task_id=i.id) END AS execution_count,CASE WHEN i.archived=0 THEN (SELECT count(*) FROM observer_execution_index e WHERE e.task_id=i.id AND e.state IN ('succeeded','completed')) END AS completed_count" : ''
- const rows = db.prepare(`${prefix}SELECT ${body} AS body${q.collection === 'tasks' && !q.summary ? ',i.state AS board_state,' + (q.state==='follow-up' ? '1' : pendingFollowUp) + ' AS pending_follow_up' : ''}${executionCounts} FROM ${pageFrom} ${suffix}`).all(...args,limit,offset)
+ const rows = db.prepare(`${prefix}SELECT ${body} AS body${q.collection === 'tasks' && !q.summary ? ',i.state AS board_state,' + pendingFollowUp.plan + ' AS follow_up_plan' : ''}${executionCounts} FROM ${pageFrom} ${suffix}`).all(...args,limit,offset)
  if(rows.some(row=>row.body==null))throw error('OBSERVER_PAGE_DATA_MISSING')
- const items = rows.map(row => ({...JSON.parse(row.body), ...(q.summary && q.collection === 'executions' ? {drained:!!JSON.parse(row.body).drained,recovering:!!JSON.parse(row.body).recovering} : row.board_state ? {state:row.board_state,...(row.pending_follow_up ? {pendingFollowUp:true} : {}),...(row.execution_count == null ? {} : {executionCount:row.execution_count,completedExecutionCount:row.completed_count})} : {})}))
+ const items = rows.map(row => ({...JSON.parse(row.body), ...(q.summary && q.collection === 'executions' ? {drained:!!JSON.parse(row.body).drained,recovering:!!JSON.parse(row.body).recovering} : row.board_state ? {state:row.board_state,...(row.follow_up_plan ? {pendingFollowUp:true,followUpPlan:JSON.parse(row.follow_up_plan)} : {}),...(row.execution_count == null ? {} : {executionCount:row.execution_count,completedExecutionCount:row.completed_count})} : {})}))
  const taskItems=q.collection==='tasks'?items.map(task=>{
   const value=projectTaskClosure(task)
   return value.state==='cancelled'||value.status==='closed'?{...value,state:'closed'}:value

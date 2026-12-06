@@ -671,8 +671,8 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
     if (!task) return null
     const wakes = await query('wake.list', { taskId })
     const lifecycle = await readTaskLifecycle(task, wakes, id => query('receipt.get', { id }))
-    const timing = await query('observer.page', {collection: 'tasks', taskId, archived: 'all', limit: 1})
-    return { ...await taskDTO(task), ...currentTaskMilestone(task)?{milestone:await query('task.milestone',{taskId})}:{}, durations: timing.items[0]?.durations, ...timing.items[0]?.pendingFollowUp?{pendingFollowUp:true}:{}, executions: (await taskExecutions(taskId)).executions,
+    const {items:[timing]} = await query('observer.page', {collection: 'tasks', taskId, archived: 'all', limit: 1})
+    return { ...await taskDTO(task), ...currentTaskMilestone(task)?{milestone:await query('task.milestone',{taskId})}:{}, durations: timing?.durations, ...timing?.pendingFollowUp?{pendingFollowUp:true,followUpPlan:timing.followUpPlan}:{}, executions: (await taskExecutions(taskId)).executions,
       timeline: projectTaskTimeline(task, await query('execution.list', { taskId }), wakes, lifecycle),
       blockers: await query('task.blockers', { taskId }), notifications: await query('notification.list', { taskId }),
       }

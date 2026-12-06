@@ -10,7 +10,7 @@ import { ExecutionSearchToolbar } from './components/ExecutionSearch';
 import { taskDurationText } from './task-duration';
 import { taskConclusion, taskConclusionDuration } from './task-conclusion';
 import { ContextWindow, type ContextWindowSnapshot } from './components/ContextWindow';
-import { TaskOverview } from './components/TaskOverview';
+import { TaskFollowUpTime, TaskOverview } from './components/TaskOverview';
 import { TASK_SIDEBAR_REFRESH_MS } from './task-sidebar-refresh';
 import { TaskInputComposer } from './components/TaskInputComposer';
 import type {TaskInputDrafts} from './task-input-drafts';
@@ -47,7 +47,7 @@ export function TaskList({ route }: { route: URL }) {
         <tbody>{items.map(task => {
           const displayState = taskPageState(task.state, task.pendingFollowUp);
           const state = isTaskState(displayState) ? displayState : 'not-running';
-          return <tr key={task.taskId}><td><div className="task-name"><TaskStateGlyph state={state} /><div><a href={`#/tasks/${encodeURIComponent(task.taskId)}`}>{task.title || task.objective || '未命名任务'}</a>{(task.objective && task.objective !== task.title || textOf(task.result)) && <p>{task.objective && task.objective !== task.title ? task.objective : textOf(task.result)}</p>}</div></div></td><td className="task-status"><TaskStateBadge state={state} /></td><td className="task-duration">{taskDurationText(task.durations?.total, task.durations?.observedAt, elapsed)}</td><td className="task-duration">{taskDurationText(task.durations?.execution, task.durations?.observedAt, elapsed)}</td><td className="task-updated"><time dateTime={task.updatedAt}>{dateTime(task.updatedAt || task.createdAt)}</time></td><td className="task-action"><a className="row-link" aria-label={`查看任务：${task.title || '未命名任务'}`} href={`#/tasks/${encodeURIComponent(task.taskId)}`}><RiArrowRightLine size={18} /></a></td></tr>;
+          return <tr key={task.taskId}><td><div className="task-name"><TaskStateGlyph state={state} /><div><a href={`#/tasks/${encodeURIComponent(task.taskId)}`}>{task.title || task.objective || '未命名任务'}</a>{(task.objective && task.objective !== task.title || textOf(task.result)) && <p>{task.objective && task.objective !== task.title ? task.objective : textOf(task.result)}</p>}{displayState === 'follow-up' && <div className="task-follow-up-inline" role="group" aria-label="跟进计划"><span className="task-follow-up-action">下一步：{task.followUpPlan?.action || '未记录'}</span><span>跟进人：{task.followUpPlan?.owner || '未记录'}</span><span>检查时间：<TaskFollowUpTime plan={task.followUpPlan} /></span></div>}</div></div></td><td className="task-status"><TaskStateBadge state={state} /></td><td className="task-duration">{taskDurationText(task.durations?.total, task.durations?.observedAt, elapsed)}</td><td className="task-duration">{taskDurationText(task.durations?.execution, task.durations?.observedAt, elapsed)}</td><td className="task-updated"><time dateTime={task.updatedAt}>{dateTime(task.updatedAt || task.createdAt)}</time></td><td className="task-action"><a className="row-link" aria-label={`查看任务：${task.title || '未命名任务'}`} href={`#/tasks/${encodeURIComponent(task.taskId)}`}><RiArrowRightLine size={18} /></a></td></tr>;
         })}</tbody></table>}
     </div>
     {query.data && <Pagination offset={offset} total={query.data.total} pageSize={10} nextOffset={query.data.nextOffset} onPage={changePage} loading={query.loading} showPageNumbers />}

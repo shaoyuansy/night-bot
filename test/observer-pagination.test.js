@@ -124,7 +124,7 @@ test('follow-up counts and pages only current outstanding Router self-check step
   if(follow!==null)saved.run(id,JSON.stringify({conversationId:'scope',taskVersion:[1,2,0],nextStep,...follow}))
  }
  add('a-past',{}, {nextStep:{...nextStep,expectedAt:old,waitKind:'reply',waitingFor:'等对方回复'}})
- add('b-current',{}, {})
+ add('b-current',{ownerActorId:'original-requester'}, {nextStep:{...nextStep,owner:'验收跟进人',estimated:true},deliveryAt:'2027-03-01T00:00:00.000Z',nextAt:'2027-02-01T00:00:00.000Z'})
  add('c-routed',{groupId:'work-group',metadata:{routerOwned:true}}, {})
  put('router_work_routes','c-routed',{conversationId:'scope'})
  add('d-future',{status:'active'}, {})
@@ -163,7 +163,16 @@ test('follow-up counts and pages only current outstanding Router self-check step
  assert.equal(last.nextOffset,null)
  for(const item of [...first.items,...second.items,...last.items])assert.equal(item.pendingFollowUp,true)
  assert.equal(first.items[0].state,'completed')
+ assert.deepEqual(first.items[0].followUpPlan,{action:nextStep.action,owner:nextStep.owner,expectedAt:old,estimated:false})
+ assert.deepEqual(first.items[1].followUpPlan,{action:nextStep.action,owner:'验收跟进人',expectedAt:future,estimated:true})
+ assert.equal(last.items[1].followUpPlan.expectedAt,old,'a watched task still shows the actual recorded reminder, not a substitute or future timestamp')
+ assert.deepEqual(page({collection:'tasks',taskId:'b-current',archived:'all',limit:1}).items[0].followUpPlan,first.items[1].followUpPlan)
  assert.equal(page({collection:'tasks',taskId:'a-past',archived:'all',limit:1}).items[0].pendingFollowUp,true)
+ for(const taskId of ['x-stale','x-unrelated','x-blank','x-time-only','x-delivered']){
+  const item=page({collection:'tasks',taskId,archived:'all',limit:1}).items[0]
+  assert.ok(item)
+  assert.equal(item.followUpPlan,undefined,taskId)
+ }
  const plain=page({collection:'tasks',state:'completed',taskId:'x-no-plan'}).items[0]
  assert.equal(plain.state,'completed')
  assert.equal(plain.pendingFollowUp,undefined)

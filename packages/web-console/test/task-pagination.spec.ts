@@ -72,3 +72,27 @@ test('a long numbered pager keeps its endpoints and fits a narrow viewport', asy
  await expect(pagination.getByText('…')).toBeVisible();
  expect(await pagination.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
 });
+
+test('task follow-up details come from the same authenticated list and detail API',async({page})=>{
+ await page.goto('/#/tasks');
+ await page.getByLabel('访问令牌',{exact:true}).fill(FIXTURE_TOKEN);
+ await page.getByRole('button',{name:'连接工作空间',exact:true}).click();
+ const inventory=page.getByRole('row').filter({hasText:'整理资料目录'});
+ await expect(inventory.getByLabel('跟进计划')).toContainText('下一步：复核目录中的交付记录');
+ await expect(inventory.getByLabel('跟进计划')).toContainText('跟进人：资料复核人');
+ await expect(inventory.locator('.task-follow-up-inline time')).toHaveAttribute('datetime','2026-12-10T01:00:00.000Z');
+ await expect(page.getByRole('row').filter({hasText:'整理本周产品调研'}).getByLabel('跟进计划')).toHaveCount(0);
+ await page.getByRole('navigation',{name:'任务状态'}).getByRole('link',{name:'待跟进'}).click();
+ await expect(inventory.getByLabel('跟进计划')).toContainText('复核目录中的交付记录');
+ await expect(inventory.getByLabel('跟进计划')).toContainText('资料复核人');
+ await expect(inventory.locator('.task-follow-up-inline time')).toHaveAttribute('datetime','2026-12-10T01:00:00.000Z');
+ await inventory.getByRole('link',{name:'整理资料目录',exact:true}).click();
+ const overview=page.getByRole('complementary',{name:'任务详情'}).locator('.task-summary-card');
+ await expect(overview).toContainText('下一步');
+ await expect(overview).toContainText('复核目录中的交付记录');
+ await expect(overview).toContainText('跟进人');
+ await expect(overview).toContainText('资料复核人');
+ await expect(overview.locator('dt').filter({hasText:'检查时间'}).locator('..').locator('time')).toHaveAttribute('datetime','2026-12-10T01:00:00.000Z');
+ await page.goto('/#/tasks/task-history-5');
+ await expect(overview.getByText('未记录',{exact:true})).toHaveCount(3);
+});

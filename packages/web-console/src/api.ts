@@ -20,11 +20,13 @@ export interface TimelineEvent { id?: string; at?: string; createdAt?: string; s
 export interface TimelineTrack { events?: TimelineEvent[]; segments?: TimelineEvent[]; milestones?: TimelineEvent[] }
 export interface TaskBlocker { kind: 'execution' | 'operation' | 'legacy' | 'session'; id: string; title: string; status: string | null; toolName?: string; drained?: boolean; recovering?: boolean }
 export interface TaskDuration { milliseconds: number | null; activeSince: string | null; estimated?: boolean }
+export interface TaskFollowUpPlan { action?: string; owner?: string; expectedAt?: string; estimated?: boolean }
 export interface Task {
   taskId: string; title?: string; objective?: string; state: string; controlState?: string; archivedAt?: string;
   createdAt?: string; updatedAt?: string; result?: unknown; closeReason?: string; closeKind?: string; closedAt?: string;
   work?: {role:WorkRole; reportsFinal:boolean};
   pendingFollowUp?: boolean;
+  followUpPlan?: TaskFollowUpPlan;
   durations?: { total: TaskDuration; execution: TaskDuration; observedAt: string };
   session?: { sessionId?: string; role?: string; status?: string };
   timeline?: { task?: TimelineTrack; executions?: TimelineTrack[]; human?: TimelineTrack; version?: number }; blockers?: TaskBlocker[];
