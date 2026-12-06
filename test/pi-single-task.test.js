@@ -107,6 +107,57 @@ test('Router and Work use the same canonical memory with ordinary Pi files',{tim
  assert.equal(entries[0].originSource.sessionId,first.sessionId)
 })
 
+
+test('Work reuses a fitting recovery clue, verifies the result, and preserves a reusable method without granting access',{timeout:nativeTestTimeout(60000)},async t=>{
+ const prior='memory/categories/experience/entries/fixture-isolated-recovery.md'
+ const learned='memory/categories/experience/entries/fixture-isolated-readback.md'
+ const seed='Summary: Fixture isolated recovery applies only with the current writable local fixture.\n\n**Why:** Previous fixture test proved a local recovery path.\n\n**How to apply:** Check the current scratch fixture, write the test result, then read it back independently.\n'
+ const recorded='Summary: Fixture isolated recovery succeeds only when the fresh readback matches the expected value.\n\n**Why:** A native fixture write and later independent read returned the same value.\n\n**How to apply:** In an authorized writable local fixture, apply the recovery and independently read the result; elsewhere do not write.\n\n**Clues:** First fixture Work acceptance receipt.\n'
+ let stage=0,phase='recovery'
+ const scope=memoryScope({actorId:'fixture'})
+ const h=await residentRouterHost(t,request=>{
+  if(!requestTools(request).includes('task_result'))return {text:'Done'}
+  const system=taskSystemPrompt(request),last=String(request.messages.at(-1)?.content??'')
+  assert.match(system,/Before reporting a material blocker/)
+  assert.match(system,/matches the current environment, scope and authorization/)
+  assert.match(system,/retest the actual unmet acceptance point/)
+  assert.match(system,/not a mandatory preflight/)
+  assert.match(system,/record how to verify the outcome and when the method does not apply/)
+  if(phase==='recovery')switch(stage++){
+   case 0:assert.ok(system.includes(prior));return {tool:'read',args:{path:prior}}
+   case 1:assert.match(last,/writable local fixture/);return {tool:'write',args:{path:'work/isolated-result.txt',content:'verified fixture value'}}
+   case 2:assert.match(last,/successfully wrote/i);return {tool:'read',args:{path:'work/isolated-result.txt'}}
+   case 3:assert.match(last,/verified fixture value/);return {tool:'write',args:{path:learned,content:recorded}}
+   case 4:assert.match(last,/successfully wrote/i);return {tool:'task_result',args:{decision:{action:'complete',summary:'Verified fixture recovery via independent readback.',evidence:['Verified fixture value',learned],limitations:[]}}}
+  }
+  if(phase==='blocked'){
+   if(stage++===0)return {tool:'read',args:{path:prior}}
+   assert.match(last,/writable local fixture/)
+   return {tool:'task_result',args:{decision:{action:'blocked',summary:'Current target is read-only; local recovery does not apply.',evidence:['The method requires a writable local fixture.'],limitations:['Current scope does not authorize modifying the target.']}}}
+  }
+  if(stage++===0){assert.ok(system.includes(learned));return {tool:'read',args:{path:learned}}}
+  assert.match(last,/fresh readback matches the expected value/)
+  return result
+ },{config:{globalRouter:true},strictModelDecisions:true})
+ const store=h.host.ctx.memory.store
+ await store.remember(scope,{topic:'experience',key:'fixture-isolated-recovery',title:'Fixture isolated recovery',indexSummary:'Fixture isolated recovery in a writable local fixture.',text:seed,expectedRevision:0,source:{sessionId:'fixture',messageId:'prior'}})
+ const begin=async (key,objective)=>{const task=await h.service.createTask({requestId:key,objective});await h.service.whenIdle();return h.store.query({kind:'task.get',taskId:task.taskId})}
+ const done=await begin('fixture-recovery','Check fixture isolated recovery in this explicitly authorized writable local fixture, and verify the result.')
+ assert.equal(done.completion?.result?.action,'complete');assert.equal(stage,5)
+ const entries=(await store.read(scope,{topic:'experience',key:'fixture-isolated-readback',includeSources:true})).entries
+ assert.equal(entries.length,1);assert.equal(entries[0].revision,1);assert.equal(entries[0].provenance.workMemory.taskId,done.taskId)
+ assert.ok((await store.index(scope,{topic:'experience'})).entries.some(x=>x.id===entries[0].id))
+ assert.match(await readFile(join(store.directory(scope),'index.md'),'utf8'),/categories\/experience\/index\.md/)
+ assert.match(await readFile(join(store.directory(scope),'categories','experience','index.md'),'utf8'),/entries\/fixture-isolated-readback\.md/)
+ phase='blocked';stage=0
+ const blocked=await begin('fixture-recovery-denied','Check fixture isolated recovery in this different read-only target. Do not write.')
+ assert.equal(blocked.completion?.result?.action,'blocked');assert.equal(stage,2)
+ phase='consumer';stage=0
+ const next=await begin('fixture-recovery-reuse','Check the fixture isolated recovery by independently reading the result after the authorized action; explain the procedure only.')
+ assert.equal(next.completion?.result?.action,'complete');assert.equal(stage,2)
+ assert.equal((await store.read(scope,{topic:'experience',key:'fixture-isolated-readback'})).entries[0].revision,1,'reuse must not create a duplicate or modify the existing note')
+})
+
 test('authorized Work edits the original installed Skill and a fresh Work loads that version',{timeout:nativeTestTimeout(45000)},async t=>{
  t=cleanupContext(t)
  let h,file,step=0,verified=false,editing=true

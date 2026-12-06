@@ -25,6 +25,7 @@ on:
       - 'test/pi-router-native-steer.test.js'
       - 'src/tasks/single-session.js'
       - 'test/pi-single-task-official.test.js'
+      - 'test/pi-single-task.test.js'
       - 'test/pi-router-ledger.test.js'
       - 'test/pi-router-model-input.test.js'
       - 'test/pi-router-cross-channel.test.js'
@@ -81,5 +82,5 @@ jobs:
           node --test --test-name-pattern 'A single inbox filter'
           test/pi-router-inbox-history.test.js
       - run: >-
-          node --test --test-name-pattern 'unrelated host read|cannot infer a background producer exit|ordinary Work considers reusable memory'
-          test/pi-single-task-official.test.js
+          node --test --test-name-pattern 'unrelated host read|cannot infer a background producer exit|ordinary Work considers reusable memory|Work reuses a fitting recovery clue'
+          test/pi-single-task-official.test.js test/pi-single-task.test.js
