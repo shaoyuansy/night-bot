@@ -2037,6 +2037,49 @@ test('Router can start with a scoped ledger summary and selectively request a si
  assert.equal((await submit(event,['b'],'evidence-page','selected-page')).lookup.id,page.id)
 })
 
+test('two completed siblings cannot borrow each other’s delivery or closure event',async t=>{
+ const f=await fixture(t,{channel:'im'}),scope={conversationId:f.conversationId,generation:f.generation}
+ await f.plan({dependencies:[]})
+ await f.complete('a');await f.complete('b')
+ const current=taskId=>f.query('task.get',{taskId})
+ const version=task=>[task.requirementRevision,task.controlRevision,task.contextRevision??0]
+ const a=await current('a'),b=await current('b')
+ const rows=await f.query('router.inbox',scope)
+ const eventId=taskId=>rows.find(row=>row.kind==='task.completed'&&row.taskId===taskId).id
+ const existingWakes=await f.query('wake.list')
+ const deliver=(operationId,fields)=>f.command('router.task-delivered',{...scope,operationId,taskId:'a',...fields})
+ const close=(operationId,fields)=>f.command('router.task-close',{...scope,operationId,taskId:'b',taskVersion:version(b),
+   reason:'The internal preparation result was incorporated; no remaining work.',...fields})
+ const now=Date.now()+60000
+ await f.command('router.external-progress.follow-up',{...scope,taskId:'b',taskVersion:version(b),nextStep:{action:'Review whether preparation still needs work',owner:'Router',expectedAt:new Date(now).toISOString(),estimated:false}})
+ await f.command('router.self-check.tick',{now})
+ const reminder=(await f.query('router.inbox',scope)).find(row=>row.kind==='router.self-check'&&row.taskId==='b')
+ assert.ok(reminder?.selfCheck.taskReminder)
+ await assert.rejects(deliver('borrow-completion',{eventId:eventId('b')}),/ROUTER_TASK_DELIVERY_STALE/)
+ await assert.rejects(deliver('borrow-reminder',{eventId:reminder.id,completionCommandId:a.completion.commandId}),/ROUTER_TASK_DELIVERY_STALE/)
+ await assert.rejects(close('wrong-close-event',{eventId:eventId('a')}),/ROUTER_TASK_CLOSE_STALE/)
+ await assert.rejects(close('unreviewed-reminder',{eventId:reminder.id}),/ROUTER_TASK_CLOSE_STALE/)
+ await assert.rejects(close('wrong-close-version',{eventId:eventId('b'),taskVersion:[b.requirementRevision,b.controlRevision,(b.contextRevision??0)+1]}),/ROUTER_TASK_CLOSE_STALE/)
+ assert.equal((await current('a')).completion.goalDeliveredAt,undefined)
+ assert.equal((await current('b')).control,'active')
+ assert.deepEqual(await f.query('notification.list'),[])
+ assert.deepEqual(await f.query('wake.list'),existingWakes)
+ await deliver('deliver-a',{eventId:eventId('a')})
+ await close('close-b',{eventId:eventId('b')})
+ assert.ok((await current('a')).completion.goalDeliveredAt)
+ assert.equal((await current('a')).control,'active')
+ assert.equal((await current('b')).status,'closed')
+ assert.equal((await current('b')).completion.goalDeliveredAt,undefined)
+ assert.deepEqual(await f.query('notification.list'),[])
+ const addedWakes=(await f.query('wake.list')).slice(existingWakes.length)
+ assert.deepEqual(addedWakes.map(wake=>[wake.taskId,wake.kind]),[['b','task.control']],'only the expected closure control receipt is published')
+ for(const task of [a,b]){
+   const after=await current(task.taskId)
+   assert.equal(after.runSequence,task.runSequence)
+   assert.equal(after.leaseEpoch,task.leaseEpoch)
+ }
+})
+
 test('silent team completion reaches Router for explicit disposition without a notification',async t=>{
  const f=await fixture(t,{channel:'im'}),scope={conversationId:f.conversationId,generation:f.generation}
  await f.plan({tasks:[
