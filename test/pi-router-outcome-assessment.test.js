@@ -30,6 +30,9 @@ for(const mode of ['review','blocked','direct'])test({
  const incomplete='只验了格式 A。转做与原验收无关的格式 C 服务，端口冲突，建议优先修端口。'
  const rework='格式 B 缺验收，首轮报告只有格式 A 回执 A-01；保留 A 的结果，停止格式 C 服务支线。用格式 B 样本 B-02 运行验收，以读回一致且有测试回执 B-02 为通过。'
  let source,rounds=0,sentFinal=false,originalSessionId,firstResultEventId
+ const waitingPlan={action:'查原样本是否已收到，收到后继续验收格式 B。',owner:'Router',
+  expectedAt:new Date(Date.now()+2*86400000).toISOString(),estimated:true,waitKind:'external-progress',waitingFor:'格式 B 的验收样本'}
+ let currentPlanAccepted=false
  const reviewed=new Set()
  const h=await residentRouterHost(t,async body=>{
   const texts=requestText(body).join('\n'),last=latestTool(body),tools=requestTools(body)
@@ -81,6 +84,8 @@ for(const mode of ['review','blocked','direct'])test({
     assert.equal(result.schedule,undefined)
     assert.match(texts,/不要发交付回复/)
     assert.match(texts,/打回原 Work.*推进原目标/)
+    assert.match(texts,/计划缺失、过期或等待条件已变.*resident_progress_follow_up.*taskVersion.*确认写入再结清/)
+    assert.match(texts,/仍有效就沿用，不重复查或写.*没有已核实的人不编造.*外部效果未知.*不重放/)
     assert.equal(result.taskEvent.result.nextStep.action,'使用样本 B-02 验收格式 B')
    }
    if(firstRun){
@@ -92,6 +97,19 @@ for(const mode of ['review','blocked','direct'])test({
    assert.ok(texts.includes('"beforeRework":'))
    assert.ok(texts.includes(incomplete),'previous outcome must survive independently of model history')
    assert.match(texts,noNewPath?/未达标的 Work 结果/:/不重新验收、不派审核/)
+   if(noNewPath&&!currentPlanAccepted){
+    assert.match(texts,/计划缺失、过期或等待条件已变.*确认写入再结清/)
+    if(last==='resident_progress_follow_up'){
+     const saved=h.results.findLast(row=>row.name==='resident_progress_follow_up')
+     assert.equal(saved.result.isError,false,JSON.stringify(saved.result))
+     currentPlanAccepted=true
+    }else if(last==='resident_task_query'){
+     const {task,timing}=h.results.findLast(row=>row.name==='resident_task_query').result.value
+     assert.equal(timing.nextStep,undefined,'the first-run plan is not current after rework')
+     return call('resident_progress_follow_up',{operationId:'register-missing-sample',taskId:task.taskId,
+      taskVersion:[task.requirementRevision,task.controlRevision,task.contextRevision??0],nextStep:waitingPlan})
+    }else return call('resident_task_query',{taskId:result.taskId,detail:'full'})
+   }
    if(last==='resident_router_reply'){sentFinal=true;return settle(events)}
    return call('resident_router_reply',{operationId:'reply-'+result.id,sourceId:source.sourceId,messageVersion:source.messageVersion,outcomeEventId:result.taskEventId,text:finalText})
   }
@@ -100,7 +118,7 @@ for(const mode of ['review','blocked','direct'])test({
    source=fresh
    if(last==='resident_task_plan')return settle(events)
    return call('resident_task_plan',{operationId:'plan-both',sourceId:source.sourceId,messageVersion:source.messageVersion,tasks:[
-    {taskId:'two-formats',title:'验收两种格式',objective:'验收两种格式',requirements:['格式 A','格式 B'],handoff:'验收两种格式。'}],dependencies:[]})
+    {taskId:'two-formats',title:'验收两种格式',objective:'验收两种格式',requirements:['格式 A','格式 B'],handoff:'验收两种格式。',...noNewPath?{nextStep:{...waitingPlan,action:'首次验收后检查样本'}}:{}}],dependencies:[]})
   }
   return settle(events)
  },{config:{globalRouter:true,asyncOutcomeAssessment:true},strictModelDecisions:true})
@@ -112,6 +130,13 @@ for(const mode of ['review','blocked','direct'])test({
  const finished=await h.query('task.get',{taskId:'two-formats'})
  assert.equal(finished.status,'completed')
  assert.equal(finished.runSequence,2)
+ if(noNewPath){
+  assert.equal(currentPlanAccepted,true)
+  const conversationId=await h.query('router.work-scope',{taskId:finished.taskId})
+  assert.deepEqual((await h.query('router.external-progress.timing',{conversationId,taskId:finished.taskId})).nextStep,waitingPlan)
+  assert.equal(finished.completion.goalDeliveredAt,undefined)
+  assert.equal(finished.control,'active','tracking the missing sample does not close or deliver the result')
+ }
  assert.equal(finished.sessionId,originalSessionId)
  assert.deepEqual(h.results.filter(row=>row.name==='resident_task_action').map(row=>row.result.isError===true),[false])
  const native=await h.host.ctx.sessionPersistence.readNative(GLOBAL_ROUTER_SESSION,{requireComplete:true})

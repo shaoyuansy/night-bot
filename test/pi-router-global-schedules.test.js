@@ -576,7 +576,7 @@ test('scheduled progress uses actual past receipts, not a consumed reminder, for
  assert.deepEqual(h.sent.map(row=>row.text),[blocker,progress,uncertain])
 })
 
-for(const variant of ['original','edited','batched','legacy-batched','changed-goal','slow-history','recover-history','lost-start-ack','lost-finish-write','lost-finish-ack','start-not-committed','continue-outcome','reply-after-lookup'])test('an unbound legacy reminder continues the original Work: '+variant,{timeout:nativeTestTimeout(45000)},async t=>{
+for(const variant of ['original','edited','batched','legacy-batched','changed-goal','slow-history','recover-history','lost-start-ack','lost-finish-write','lost-finish-ack','start-not-committed','continue-outcome','follow-up-outcome','reply-after-lookup'])test('an unbound legacy reminder continues the original Work: '+variant,{timeout:nativeTestTimeout(45000)},async t=>{
  const taskId='release-alpha',keyword='release-alpha',origin=channelMessage('start-release'),reminder=channelMessage('request-old-reminder')
  const proof='Prepare the verified candidate in the original task.'
  const sameRoomOtherActor=channelMessage('release-other-actor',{senderId:'bob'})
@@ -594,7 +594,8 @@ for(const variant of ['original','edited','batched','legacy-batched','changed-go
  let foregroundHandled=false,originEventId, faultSeen=false, backgroundReads=0, originResults=new Set()
  const nextAcceptance='Verify the remaining acceptance case without rerunning the initial check.'
  const scheduledRuns=[]
- let replyAttempts=0,notificationId,continuationReceipt,continuationReplay,duplicateContinuation,continuationArgs,firstOutcome,secondOutcome
+ let replyAttempts=0,notificationId,continuationReceipt,continuationReplay,duplicateContinuation,continuationArgs,firstOutcome,secondOutcome,followUpSaved
+ const followUpPlan={action:nextAcceptance,owner:'Router',expectedAt:new Date(Date.now()+86400000).toISOString(),estimated:true}
  let timer,creationEventIds,scope,continued=false,candidates,forwarded
  const h=await residentRouterHost(t,async body=>{
    const input=requestEnvelope(body,'Router 请求：'),last=lastCall(body)
@@ -604,6 +605,12 @@ for(const variant of ['original','edited','batched','legacy-batched','changed-go
      if(!work||last==='task_result')return {text:'Done'}
      const continuation=work.routerContinuation?.[0]?.text
      if(work.task.taskId===taskId&&continuation===proof)continued=true
+     if(variant==='follow-up-outcome'&&work.task.taskId===taskId&&continuation===proof){
+       scheduledRuns.push({continuation,sessionId:work.task.sessionId})
+       return call('task_result',{decision:{action:'blocked',summary:'Acceptance is waiting on the sample',
+         evidence:['local check'],limitations:['acceptance case not run'],
+         nextStep:{action:nextAcceptance,owner:'Router',deadline:followUpPlan.expectedAt,deadlineEstimated:true}}})
+     }
      if(variant==='continue-outcome'&&work.task.taskId===taskId&&continuation){
        assert.ok([proof,nextAcceptance].includes(continuation),continuation)
        scheduledRuns.push({continuation,sessionId:work.task.sessionId})
@@ -682,6 +689,16 @@ for(const variant of ['original','edited','batched','legacy-batched','changed-go
        return call('resident_task_action',{operationId:'continue-legacy-occurrence',taskId,kind:'reopen',sameGoal:true,
          expectedRequirementRevision:requirementRevision,expectedControlRevision:controlRevision,continuation:proof})
      }
+   }
+   if(variant==='follow-up-outcome'&&event.kind==='task.completed'&&event.schedule?.targetTaskId===taskId){
+     if(last==='resident_progress_follow_up'){followUpSaved=result();return settle(input)}
+     const instructions=requestText(body).join(' ')
+     assert.match(instructions,/按原目标审核这轮执行结果/)
+     assert.match(instructions,/计划缺失、过期或等待条件已变.*resident_progress_follow_up.*taskVersion.*确认写入再结清/)
+     assert.equal(instructions.split('计划缺失、过期或等待条件已变').length-1,1,'bound guidance appears only once')
+     const {requirementRevision,controlRevision,contextRevision}=event.taskEvent
+     return call('resident_progress_follow_up',{operationId:'register-scheduled-acceptance-follow-up',taskId,
+       taskVersion:[requirementRevision,controlRevision,contextRevision??0],nextStep:followUpPlan})
    }
    if(variant==='continue-outcome'&&event.kind==='task.completed'&&event.schedule?.targetTaskId===taskId){
      assert.equal(input.conversationId,scope)
@@ -823,6 +840,18 @@ for(const variant of ['original','edited','batched','legacy-batched','changed-go
    assert.equal(h.sent.length,1)
    assert.equal(h.sent[0].text,'Fixture scheduled notice.')
    assert.equal((await h.query('notification.get',{notificationId})).state,'delivered')
+   return
+ }
+ if(variant==='follow-up-outcome'){
+   await eventually(()=>followUpSaved,'Router records the genuine blocked result with a current plan')
+   await h.service.whenIdle()
+   assert.deepEqual((await h.query('router.external-progress.timing',{conversationId:scope,taskId})).nextStep,followUpPlan)
+   const after=await h.query('task.get',{taskId})
+   assert.equal(after.sessionId,before.sessionId)
+   assert.equal(after.completion.goalDeliveredAt,undefined)
+   assert.equal(after.control,'active')
+   assert.equal(scheduledRuns.length,1)
+   assert.equal(h.sent.length,0)
    return
  }
  if(variant==='continue-outcome'){
