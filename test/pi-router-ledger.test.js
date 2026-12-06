@@ -64,6 +64,30 @@ async function fixture(t,{channel}={}) {
     async reopen(){await store.close();store=await openDynamicTaskStore({...config,initialize:false})}}
 }
 
+test('dependency completion readback preserves canonical references without accepting lookalikes or artifacts',async t=>{
+  const f=await fixture(t);await f.plan()
+  const refs=['Full original sentence: two available source rows were checked.', 'proof:exact', 'work/note.md', 'proof:id']
+  const artifacts=['work/delivery.md']
+  const {event}=await f.complete('a',{result:{evidence:[refs[0],{ref:refs[1],path:'work/noncanonical.md',id:'shadow-id'},
+    {path:refs[2],id:'shadow-path-id'},{id:refs[3]}],artifacts}})
+  const dependencies=taskId=>f.query('router.dependencies',{conversationId:f.conversationId,taskId,includeCompletionEvidence:true})
+  const prior=await dependencies('a')
+  assert.deepEqual(prior.dependencyCompletion,{completionEventId:event.id,prerequisiteRequirementRevision:1,evidenceRefs:refs})
+  assert.equal((await dependencies('b')).dependencyCompletion,undefined)
+  assert.deepEqual(await f.query('router.dependencies',{conversationId:'other-room',taskId:'a',includeCompletionEvidence:true}),{dependencies:[]})
+  const evaluation=await f.evaluation()
+  for(const [i,evidence] of [[refs[0],artifacts[0]],['Two rows checked.'],['work/noncanonical.md'],['shadow-path-id'],[event.id]].entries()){
+    await assert.rejects(f.command('router.evaluate',{...evaluation,operationId:'invalid-ref-'+i,evidence}),/ROUTER_EVIDENCE_REFERENCE_INVALID/)
+  }
+  await assert.rejects(f.command('router.evaluate',{...evaluation,operationId:'wrong-event',completionEventId:'router-event:not-a-completion',evidence:refs}),/ROUTER_EVALUATION_STALE/)
+  assert.deepEqual(await f.query('router.evaluations',{taskId:'b'}),[])
+  await assert.rejects(f.command('task.claim',{taskId:'b'}),/DEPENDENC/)
+  const {completionEventId,prerequisiteRequirementRevision,evidenceRefs}=prior.dependencyCompletion
+  await f.command('router.evaluate',{...evaluation,completionEventId,prerequisiteRequirementRevision,evidence:evidenceRefs})
+  assert.equal((await f.command('task.claim',{taskId:'b'})).result.task.taskId,'b')
+  assert.equal((await dependencies('a')).dependencyCompletion,undefined)
+})
+
 test('A completion is not dependency acceptance; evidence and the current Router decision release B once even when notification is unknown',async t=>{
   const f=await fixture(t);await f.plan()
   await assert.rejects(f.command('task.claim',{taskId:'b'}),/DEPENDENC/)
@@ -330,7 +354,10 @@ test('late dependency pairs two independently authorized owners without widening
   assert.equal((await f.query('task.get',{taskId:'a'})).ownerActorId,'alice')
   assert.equal((await f.query('task.get',{taskId:'b'})).ownerActorId,'bob')
   const read=taskId=>f.query('router.dependency-recheck.task',{...scope,eventId:review.id,taskId})
-  assert.deepEqual((await read('a')).task.completion.result.evidence,['proof:a'])
+  const prior=await read('a')
+  assert.deepEqual(prior.task.completion.result.evidence,['proof:a'])
+  assert.deepEqual(prior.dependencyCompletion,{completionEventId:event.id,prerequisiteRequirementRevision:1,evidenceRefs:['proof:a']})
+  assert.equal((await read('b')).dependencyCompletion,undefined)
   await assert.rejects(read('reporter'),/ROUTER_DEPENDENCY_RECHECK_SCOPE/)
   await assert.rejects(f.query('router.dependency-recheck.task',{conversationId:'other-room',eventId:review.id,taskId:'a'}),/ROUTER_DEPENDENCY_RECHECK_SCOPE/)
   const evaluation=await f.evaluation({recheckEventId:review.id})

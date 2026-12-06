@@ -52,9 +52,13 @@ test('default Router creates A then B, rejects preliminary completion, reworks o
           const previous=await h.query('router.evaluations',{taskId:'b-e2e'})
           if(!previous.some(row=>row.completionEventId===event.taskEventId)){
             const decision=revision===1?'continue':'satisfied';evaluations.push({revision,decision})
+            const {dependencyCompletion}=h.results.findLast(row=>row.name==='resident_task_query'&&!row.result.isError).result.value
+            assert.equal(dependencyCompletion.completionEventId,event.taskEventId)
+            assert.equal(dependencyCompletion.prerequisiteRequirementRevision,revision)
             return call('resident_dependency_evaluate',{operationId:'evaluate-a-'+revision,dependencyId:dependency.id,
-              completionEventId:event.taskEventId,prerequisiteRequirementRevision:revision,requirementRevision:b.requirementRevision,
-              controlRevision:b.controlRevision,arrangementRevision:dependency.arrangementRevision,decision,evidence:[revision===1?'proof:preliminary':'proof:verified']})
+              completionEventId:dependencyCompletion.completionEventId,prerequisiteRequirementRevision:dependencyCompletion.prerequisiteRequirementRevision,
+              requirementRevision:b.requirementRevision,controlRevision:b.controlRevision,arrangementRevision:dependency.arrangementRevision,
+              decision,evidence:dependencyCompletion.evidenceRefs})
           }
           if(revision===1)return call('resident_task_action',{operationId:'rework-a',continuationOutcomeId:event.id,
             kind:'reopen',taskId:'a-e2e',expectedRequirementRevision:a.requirementRevision,expectedControlRevision:a.controlRevision,sameGoal:true,continuation:recheckHandoff})
