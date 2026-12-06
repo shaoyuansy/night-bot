@@ -266,7 +266,7 @@ export function registerResidentRouterTools(agentCtx,binding,{query,command,resp
     const reminderRule='这些是任务到期提醒，不是用户新消息。只处理对应任务，先核查最新进展；有进展就继续推进，不播报过程。核实仍无进展时，查询该任务的原始来源，通知原发起人（original.actorId，回复应绑定原消息），简述尚未推进的原因、下一步和预计时间；若来源或进展无法核实，不把未知当无进展，不猜收件人。下一步处理人（owner）、协助人和后续回复者都不是默认发起人；确需协助只向对应协助人说明请其做什么及回复时间，不代为转发进度。若任务已经结束，只结清提醒。需要继续跟进时用 resident_progress_follow_up 登记新的下一步、责任人、截止时间；确有协助人才登记其身份和协助事项。用 resident_router_settle 结清所处理提醒。'
     const decisionEvidence='从当前任务结果、约定的下一步和上次核查后新增的实际证据判断；能交办一个可执行的下一步就直接推进。已经核实阻塞仍在时，不用读完整历史。只有能说清还缺哪条事实、它会怎样改变决定时，才定向补查；有 nextCursor 只表示还有旧记录可读，翻页不是进展。补查仍不能改变判断时，保留明确的等待条件或下次复查时间，结清本次提醒，不沿旧日志逐页追下去。'
     if(events.length&&events.every(event=>event.selfCheck?.taskReminder))return reminderRule+decisionEvidence
-    if(events.length&&events.every(event=>event.selfCheck?.taskReminderReview))return reminderRule+decisionEvidence+' 这是核查回执，先结合 lookupResult 的新证据。失败、超时或证据不足不等于没有进展；按需补证或记下次时间。'
+    if(events.length&&events.every(event=>event.selfCheck?.taskReminderReview))return reminderRule+decisionEvidence+' 这是核查回执，先结合 lookupResult 的新证据。失败、超时或证据不足不等于没有进展；按需补证或记下次时间。 能立即安全推进就先续办原 Work，不先改原提醒计划：resident_task_action 的 selfCheckEventId 填本条核查回执的入箱 id（不是原提醒或 lookupId），用同一任务的当前修订；活动任务用 resume，已完成未交付用 reopen、sameGoal=true。若决定留待下次核查，登记新计划后只结清本条回执；原计划已变，不再凭旧回执续办，也不结清挂起的原提醒。'
     const check=events.find(selfCheckEvent)
     if(check){
       if(check.selfCheck.historicalReview){

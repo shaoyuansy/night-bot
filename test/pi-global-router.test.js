@@ -187,6 +187,82 @@ test('a due reminder review returns decision evidence guidance without auto-pagi
  assert.equal(h.sent.length,0)
 })
 
+for(const replan of [false,true])test('a due review callback chooses continuation or a new plan: replan='+replan,{timeout:nativeTestTimeout(45000)},async t=>{
+ const taskId='callback-recheck',requested=new Set()
+ let h,callbackId,reminderId,nextPlan,workRuns=0
+ h=await residentRouterHost(t,body=>{
+  const text=requestText(body).join(' ')
+  if(text.includes('NIGHT_ROUTER_SELF_CHECK_REVIEW'))return {text:'{"summary":"The original task has a verified sample to check.","limitations":[]}'}
+  const input=requestEnvelope(body,'Router 请求：'),last=lastCall(body)
+  if(!input){
+   if(!requestTools(body).includes('task_result')||last==='task_result')return {text:'Done'}
+   workRuns++
+   return call('task_result',{decision:{action:'complete',summary:'Original check completed',evidence:['Checked the original sample'],limitations:[]}})
+  }
+  if(last==='resident_router_settle')return {text:'Done'}
+  const event=input.events[0]
+  if(event.selfCheck?.taskReminder&&!requested.has(event.id)){
+   reminderId=event.id;requested.add(event.id)
+   return call('resident_self_check_review',{eventId:event.id,taskIds:[taskId],mode:'summary'})
+  }
+  if(event.selfCheck?.taskReminderReview){
+   callbackId=event.id
+   assert.notEqual(event.id,reminderId)
+   assert.equal(event.selfCheck.requestEventId,reminderId)
+   assert.match(text,/先续办原 Work，不先改原提醒计划.*本条核查回执的入箱 id.*不是原提醒或 lookupId/)
+   assert.match(text,/留待下次核查.*只结清本条回执.*不再凭旧回执续办/)
+   if(last==='resident_task_action')return settle(input)
+   const snap=event.lookupResult.snapshots.find(row=>row.taskId===taskId)
+   const {requirementRevision,controlRevision,contextRevision}=snap
+   assert.equal(snap.status,'completed')
+   if(replan&&last!=='resident_progress_follow_up')return call('resident_progress_follow_up',{operationId:'defer-with-new-plan',taskId,
+    taskVersion:[requirementRevision,controlRevision,contextRevision],nextStep:nextPlan})
+   return call('resident_task_action',{operationId:'continue-from-callback',kind:'reopen',sameGoal:true,taskId,selfCheckEventId:event.id,
+    expectedRequirementRevision:requirementRevision,expectedControlRevision:controlRevision,expectedContextRevision:contextRevision,
+    continuation:'Verify the sample already referenced by the original task.'})
+  }
+  return settle(input)
+ },{config:{globalRouter:true},strictModelDecisions:true})
+ const seed=channelMessage('callback-choice-origin')
+ await h.receive(seed);await h.service.whenIdle()
+ const conversationId=h.host.ctx.channels.identity(seed).sessionId
+ const source=(await h.query('source.list')).find(row=>row.messageId===seed.messageId)
+ const command=(kind,args)=>h.store.command({id:'setup:'+kind,kind,args})
+ await command('task.create',{taskId,request:'Verify the original sample',conversationId,groupId:conversationId,
+  ownerActorId:source.actorId,sourceRefs:[source.sourceId],metadata:{authorizationSourceId:source.sourceId}})
+ const {binding,wakeIds}=(await command('task.claim',{taskId})).result
+ await command('task.complete',{binding,summary:'Sample still needed',result:{action:'blocked',summary:'Sample still needed',evidence:[],limitations:[]}})
+ await command('wake.ack',{binding,wakeIds});await command('task.drained',{binding})
+ const original=await h.query('task.get',{taskId})
+ await h.service.routerSelfCheck(Date.now())
+ const {nextAt}=await h.query('router.self-check.clock')
+ const step={action:'Check for the original sample',owner:'Router',expectedAt:new Date(nextAt).toISOString(),estimated:false}
+ nextPlan={...step,expectedAt:new Date(nextAt+90*60000).toISOString()}
+ await command('router.external-progress.follow-up',{conversationId,taskId,
+   taskVersion:[original.requirementRevision,original.controlRevision,original.contextRevision??0],nextStep:step})
+ await h.service.routerSelfCheck(nextAt);await h.service.whenIdle()
+ await eventually(()=>callbackId,'the real due reminder produces a callback');await h.service.whenIdle()
+ const actions=h.results.filter(row=>row.name==='resident_task_action')
+ assert.equal(actions.length,1)
+ const after=await h.query('task.get',{taskId})
+ assert.equal(after.sessionId,original.sessionId)
+ const [callback]=await h.query('router.batch-events',{conversationId,eventIds:[callbackId]})
+ assert.equal(callback.state,'consumed')
+ if(replan){
+  assert.equal(h.results.find(row=>row.name==='resident_progress_follow_up').result.isError,false)
+  assert.equal(actions[0].result.isError,true)
+  assert.match(JSON.stringify(actions[0].result),/ROUTER_SELF_CHECK_CONTINUATION_SCOPE/)
+  assert.deepEqual((await h.query('router.external-progress.timing',{conversationId,taskId})).nextStep,nextPlan)
+  assert.equal(after.leaseEpoch,original.leaseEpoch)
+  assert.equal(workRuns,0)
+ }else{
+  assert.equal(actions[0].result.isError,false,JSON.stringify(actions[0].result))
+  assert.equal(after.leaseEpoch,original.leaseEpoch+1)
+  assert.equal(workRuns,1)
+ }
+ assert.equal(h.sent.length,0)
+})
+
 test('lookup replies rank with user messages and preserve the aged work turn',()=>{
  const stamp=ms=>new Date(ms).toISOString(),now=120000
  const lookup={id:'lookup',lookupAt:stamp(115000)},correction={id:'correction',userAt:stamp(114000)}
