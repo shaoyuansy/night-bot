@@ -17,7 +17,7 @@ test('real Pi execution can start two scoped helpers, work independently, then j
  const root=await mkdtemp(join(tmpdir(),'night-task-subagent-'))
  let h; t.after(async()=>{try{await h?.close()}finally{await rm(root,{recursive:true,force:true})}})
  const both=Promise.withResolvers(),independent=Promise.withResolvers()
- const helperCalls=new Set(),helperIds=new Set();let parentCalls=0
+ const helperCalls=new Set(),helperIds=new Set();let parentCalls=0,delegationDescription
  h=await nativeTaskHost(root,async(request,_,signal)=>{
   const input=latestInput(request)
   if(input.kind==='task-subagent'){
@@ -38,7 +38,10 @@ test('real Pi execution can start two scoped helpers, work independently, then j
    return {text:'verified '+input.goal}
   }
   if(!request.tools.some(tool=>tool.name==='task_result'))return []
-  if(++parentCalls===1)return [delegate({action:'start',assignments:[{goal:'check-1'},{goal:'check-2',context:'inspect task material'}]})]
+  if(++parentCalls===1){
+   delegationDescription=request.tools.find(tool=>tool.name==='task_subagent')?.description
+   return [delegate({action:'start',assignments:[{goal:'check-1'},{goal:'check-2',context:'inspect task material'}]})]
+  }
   if(parentCalls===2){
    const ids=modelToolValues(request).findLast(value=>value.ids)?.ids
    assert.equal(ids.length,2,JSON.stringify(request.messages));ids.forEach(id=>helperIds.add(id))
@@ -59,6 +62,8 @@ test('real Pi execution can start two scoped helpers, work independently, then j
  const task=await h.query('task.get',{taskId:created.taskId})
  assert.equal(task.status,'completed',JSON.stringify(h.service.listAlerts()))
  assert.equal(parentCalls,4)
+ assert.match(delegationDescription??'',/cannot run commands, use network or API tools, or inherit earlier messages/)
+ assert.match(delegationDescription??'',/give the helper the relevant readable task-local paths or enough evidence in its assignment/)
  assert.deepEqual(await h.query('execution.list',{taskId:created.taskId}),[])
  const logs=await h.ctx.sessionPersistence.list()
  assert.ok(!logs.some(item=>item.header.parentSession===task.sessionId))
