@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {createHash} from 'node:crypto'
-import {routerModelEvent,routerModelBody,routerModelBatch} from '../src/channels/router-model-input.js'
+import {routerModelEvent,routerModelBody,routerModelBatch,redactHistoricalRouterLookups,refreshActiveRouterLookups} from '../src/channels/router-model-input.js'
 import {sameRouterPacket,routerPacketViews} from '../src/channels/router-lifecycle.js'
 
 const row={id:'room',generation:2}
@@ -114,4 +114,30 @@ test('legacy progress-only packets must still match the full ledger identity',()
   [row,{...marked,source:{...source,routeReceipt:{decisionId:'changed-hidden-field'}}}]]){
   assert.equal(accepts(legacy,routerPacketViews(nextRow,[nextEvent])),false)
  }
+})
+
+test('active lookup reports incomplete history without exposing continuation targets or changing the saved packet',async()=>{
+ const event={id:'lookup-event',kind:'router.lookup.completed',state:'pending',lookupResult:{
+  lookupId:'lookup',sourceId:'source',messageVersion:1,state:'completed',completedAt:'2026-01-01',summary:'Known portion',
+  history:[{taskId:'task',nextCursor:'opaque-position'}],
+ }}
+ const prefix='Router 请求：'
+ const packet=routerPacketViews(row,[event])[0]
+ const message={role:'custom',customType:'night.business-input',details:{packetId:packet.id,source:packet.source},content:packet.content}
+ const result=message=>JSON.parse(message.content[0].text.slice(prefix.length)).events[0].lookupResult
+ assert.deepEqual(result(message).olderEvidenceTaskIds,['task'],'a pre-upgrade durable packet remains reconstructable')
+ const [live]=await refreshActiveRouterLookups([message],()=>true,async()=>[event])
+ assert.equal(result(live).historyNotExhausted,true)
+ assert.equal(result(live).olderEvidenceTaskIds,undefined)
+ assert.equal(result(live).summary,'Known portion')
+ assert.equal(live.content[0].text.includes('opaque-position'),false)
+ const [historical]=redactHistoricalRouterLookups([message],()=>false)
+ assert.equal(result(historical).state,'historical')
+ assert.equal(result(historical).olderEvidenceTaskIds,undefined)
+ assert.equal(result(historical).historyNotExhausted,undefined)
+ const [stale]=await refreshActiveRouterLookups([message],()=>true,async()=>[{...event,lookupResult:{...event.lookupResult,state:'stale'}}])
+ assert.equal(result(stale).state,'stale')
+ assert.equal(result(stale).historyNotExhausted,undefined)
+ assert.deepEqual(result(message).olderEvidenceTaskIds,['task'])
+ assert.ok(sameRouterPacket(packet,routerPacketViews(row,[event])[0]))
 })

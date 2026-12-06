@@ -884,12 +884,14 @@ test('one ordinary lookup covers all requested task IDs across bounded model pag
  assert.equal((await h.query('execution.list')).length,0)
 })
 
-for(const scenario of ['recent','earlier round','end of a long receipt'])test('Router corrects an unquoted historical question without replay: '+scenario,{timeout:nativeTestTimeout(45000)},async t=>{
- const previous=scenario==='earlier round',long=scenario==='end of a long receipt',paginated=previous||long
+for(const scenario of ['recent','earlier status without evidence','earlier investigation handoff','long receipt status without evidence'])test('Router corrects an unquoted historical question without replay: '+scenario,{timeout:nativeTestTimeout(45000)},async t=>{
+ const investigate=scenario==='earlier investigation handoff',previous=scenario.startsWith('earlier'),long=scenario.startsWith('long'),insufficient=previous||long
  const taskId='prior-synthetic-report', original='之前是怎么从测试环境查到正式环境的报表的？',
-  correction='我问的是从测试环境查正式环境', focus=original+' '+correction+'；查对应的已记录调用与结果。',
-  answer='当时从测试环境发起，查的是正式环境的报表。'
- let h,workRuns=0,lookupResult,filler=0,lookupPages=0
+  correction=investigate?'我问的是从测试环境查正式环境。请继续查原任务留存的报表证据，不重跑。':'我问的是从测试环境查正式环境',
+  focus=original+' '+correction+'；查对应的已记录调用与结果。',
+  known='当时从测试环境发起，查的是正式环境的报表。',unknown='已核对最近记录，仍不能确认当时的查询目标。',
+  handoff='沿用原任务，只读核对本工作区留存的报表证据和对应调用。不重跑，不写业务数据。'
+ let h,workRuns=0,lookupResult,filler=0,lookupPages=0,priorTask,readOriginal,workHandoffAccepted=false
  const steps=new Map()
  h=await residentRouterHost(t,body=>{
   const tools=requestTools(body),last=body.messages.findLast(row=>row.role==='assistant')?.tool_calls?.at(-1)?.function?.name
@@ -902,17 +904,27 @@ for(const scenario of ['recent','earlier round','end of a long receipt'])test('R
    lookupPages++
    const output=activities.find(row=>row.kind==='toolResult'&&row.toolName==='bash'&&row.textPreview.includes('report-fixture'))
    if(!output){
-    assert.equal(paginated,true)
-    return {text:JSON.stringify({summary:'这页没有对应的查询回执。',limitations:[]})}
+    assert.equal(insufficient,true)
+    return {text:JSON.stringify({summary:unknown,limitations:[]})}
    }
    assert.match(output.textPreview,/source=test target=production result=report-fixture/)
    assert.equal(output.run.requirementRevision,1)
-   if(long)assert.ok(output.textOffset>=1024)
-   return {text:JSON.stringify({summary:answer,limitations:[]})}
+   assert.equal(insufficient,false)
+   return {text:JSON.stringify({summary:known,limitations:[]})}
   }
   if(tools.includes('task_result')){
    if(body.messages.at(-1)?.role==='tool'&&last==='task_result')return {text:'Done'}
    const current=requestText(body).map(text=>{try{return JSON.parse(text)}catch{return null}}).findLast(row=>row?.task?.taskId===taskId)?.task
+   if(investigate&&current?.requirementRevision===3){
+    if(last!=='read'){
+     assert.ok(requestText(body).some(text=>text.includes(handoff)))
+     workRuns++;return call('read',{path:'retained-report-fixture.txt'})
+    }
+    readOriginal=h.results.findLast(row=>row.name==='read')?.result
+    assert.equal(readOriginal?.isError,false)
+    assert.match(JSON.stringify(readOriginal),/recorded-report-proof/)
+    return call('task_result',{decision:{action:'complete',summary:known,evidence:['recorded-report-proof'],limitations:[]}})
+   }
    if(previous&&current?.requirementRevision===2){
     if(filler===0)workRuns++
     if(filler++<4)return call('bash',{description:'输出另一次合成样本',command:"printf '%s\\n' 'unrelated-next-round'"})
@@ -920,20 +932,28 @@ for(const scenario of ['recent','earlier round','end of a long receipt'])test('R
    }
    if(last==='bash')return call('task_result',{decision:{action:'complete',summary:'已记录报表结果。',evidence:[],limitations:[]}})
    workRuns++
+   if(investigate)return call('bash',{description:'保存合成报表证据并记录回执',command:"printf '%s\\n' 'recorded-report-proof' > retained-report-fixture.txt; printf '%s\\n' 'source=test target=production result=report-fixture'"})
    return call('bash',{description:'输出合成回执',command:`printf '%s\\n' '${long?'x'.repeat(1100)+' ':''}source=test target=production result=report-fixture'`})
   }
   if(!tools.includes('resident_router_settle')||done(body))return {text:'Done'}
   const packet=input(body),e=packet.events[0],id=e.source?.messageId
   const settle=(extra={})=>call('resident_router_settle',{operationId:'settle:'+e.id,eventIds:[e.id],...extra})
   if(e.lookupResult){
-   lookupResult=e.lookupResult
-   if(paginated&&e.lookupResult.summary!==answer){
-    assert.deepEqual(e.lookupResult.olderEvidenceTaskIds,[taskId])
-    if(last==='resident_task_lookup_async'&&body.messages.at(-1)?.role==='tool'){
-     assert.equal(JSON.parse(body.messages.at(-1).content).readOnly,true,body.messages.at(-1).content)
+   if(e.lookupResult.state==='completed')lookupResult=e.lookupResult
+   const spec=body.tools.find(tool=>tool.function.name==='resident_task_lookup_async').function.parameters
+   assert.equal(spec.properties.historyEventId,undefined,'fresh Router tools do not offer history paging')
+   assert.equal(e.lookupResult.olderEvidenceTaskIds,undefined,'continuation targets stay out of the model input')
+   if(insufficient&&e.lookupResult.state==='completed')assert.equal(e.lookupResult.historyNotExhausted,true)
+   if(investigate){
+    if(last==='resident_task_action'&&body.messages.at(-1)?.role==='tool'){
+     assert.equal(h.results.findLast(row=>row.name==='resident_task_action').result.isError,false)
+     workHandoffAccepted=true
      return settle()
     }
-    return call('resident_task_lookup_async',{historyEventId:e.id,operationId:'older-'+e.id,sourceId:e.lookupResult.sourceId,messageVersion:e.lookupResult.messageVersion,taskIds:[taskId]})
+    return call('resident_task_action',{operationId:'continue-original-readonly',kind:'reopen',sameGoal:true,taskId,
+      sourceId:e.lookupResult.sourceId,messageVersion:e.lookupResult.messageVersion,
+      expectedRequirementRevision:priorTask.requirementRevision,expectedControlRevision:priorTask.controlRevision,
+      expectedContextRevision:priorTask.contextRevision??0,handoff})
    }
    if(last!=='resident_router_reply')return call('resident_router_reply',{operationId:'correction-reply',sourceId:e.lookupResult.sourceId,messageVersion:e.lookupResult.messageVersion,text:e.lookupResult.summary})
    return settle()
@@ -961,7 +981,7 @@ for(const scenario of ['recent','earlier round','end of a long receipt'])test('R
    }
    if(step===2){
     assert.match(JSON.stringify(h.results.findLast(row=>row.name==='resident_task_lookup_context').result.value),new RegExp(taskId))
-    return call('resident_task_lookup_async',{operationId:'lookup-corrected-report',sourceId:e.sourceId,messageVersion:e.messageVersion,taskIds:[taskId],lookupFocus:focus})
+    return call('resident_task_lookup_async',{operationId:'lookup-corrected-report',sourceId:e.sourceId,messageVersion:e.messageVersion,taskIds:[taskId],lookupFocus:focus,...investigate?{alongsideWork:true}:{}})
    }
    const receipt=h.results.findLast(row=>row.name==='resident_task_lookup_async').result
    assert.equal(receipt.isError,false)
@@ -974,18 +994,30 @@ for(const scenario of ['recent','earlier round','end of a long receipt'])test('R
  if(previous){
   await h.receive(channelMessage('report-fixture-refresh',{text:'继续记录之后的合成样本。'}));await h.service.whenIdle()
  }
- const task=await h.query('task.get',{taskId})
+ const task=priorTask=await h.query('task.get',{taskId})
  assert.equal(task.status,'completed')
  assert.equal(task.requirementRevision,previous?2:1)
  await h.receive(channelMessage('report-fixture-original',{text:original}));await h.service.whenIdle()
  await h.receive(channelMessage('report-fixture-correction',{text:correction}))
- await eventually(()=>h.sent.some(row=>row.text===answer),'corrected answer is delivered')
+ if(investigate)await eventually(()=>workHandoffAccepted&&readOriginal,'original Work reads retained evidence')
+ else await eventually(()=>h.sent.some(row=>row.text===(insufficient?unknown:known)),'corrected answer is delivered')
  await h.service.whenIdle()
  assert.equal(lookupResult.state,'completed')
- assert.deepEqual(await h.query('task.get',{taskId}),task)
- assert.equal(workRuns,previous?2:1)
- assert.equal(lookupPages>=2,paginated)
- assert.equal(h.sent.filter(row=>row.text===answer).length,1)
+ const final=await h.query('task.get',{taskId})
+ if(investigate){
+  assert.equal(final.sessionId,task.sessionId)
+  assert.equal(final.requirementRevision,3)
+  assert.equal(final.status,'completed')
+  assert.equal(final.completion.summary,known)
+  assert.equal(workRuns,3)
+  assert.equal(h.results.filter(row=>row.name==='bash').length,5,'Work did not replay the original operation')
+ }else{
+  assert.deepEqual(final,task)
+  assert.equal(workRuns,previous?2:1)
+  assert.equal(h.sent.filter(row=>row.text===(insufficient?unknown:known)).length,1)
+ }
+ assert.equal(lookupPages,1,'Router does not launch a second historical lookup')
+ assert.equal(h.results.filter(row=>row.name==='resident_task_lookup_async').length,1)
  assert.equal(h.sent.filter(row=>row.text==='以为你问的是测试报表。').length,1)
 })
 
