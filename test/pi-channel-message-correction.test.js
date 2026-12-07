@@ -13,6 +13,13 @@ for(const mode of ['edit','recall','recall-and-resend','unknown-recall','other-a
   if(body.messages.at(-1)?.role==='tool'&&last?.name==='resident_router_settle')return {text:'Settled'}
   const toolArgs={sourceId:source.sourceId,messageVersion:source.version}
   const correction=source.messageId==='fix'
+  if(correction&&mode==='recall'&&body.messages.at(-1)?.role!=='tool')return {tool:'resident_reply_query',args:{keyword:'旧数字是 9'}}
+  if(correction&&mode==='recall'&&last?.name==='resident_reply_query'){
+   const [reply]=last.result.value.replies
+   assert.equal(reply.notificationId,oldId)
+   attempts++
+   return {tool:'resident_router_correct_message',args:{...toolArgs,notificationId:reply.notificationId,action:'recall'}}
+  }
   if(body.messages.at(-1)?.role!=='tool'&&(!correction||attempts===0)){
    if(!correction)return {tool:'resident_router_reply',args:{...toolArgs,operationId:'old-outbound',text:'旧数字是 9。'}}
    attempts++
@@ -36,7 +43,7 @@ for(const mode of ['edit','recall','recall-and-resend','unknown-recall','other-a
  const [old]=await h.query('notification.list');oldId=old.id
  assert.equal(old.state,'delivered')
  const different=mode==='recall-and-resend'
- await h.receive(channelMessage('fix',{text:'更正这条消息，正确数字是 6。',...different?{channelId:'other-fixture',conversationId:'correct-room'}:{},...mode==='other-actor'?{senderId:'bob'}:{}}))
+ await h.receive(channelMessage('fix',{text:mode==='recall'?'把你之前说旧数字是 9 的消息撤回，不用补发。':'更正这条消息，正确数字是 6。',...different?{channelId:'other-fixture',conversationId:'correct-room'}:{},...mode==='other-actor'?{senderId:'bob'}:{}}))
  await h.service.whenIdle()
  const results=h.results.filter(row=>row.name==='resident_router_correct_message')
  assert.equal(results.length,2)

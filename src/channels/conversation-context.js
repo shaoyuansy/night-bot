@@ -38,10 +38,15 @@ export function queryTaskIndex(db,{conversationId,sourceIds=[],taskIds=[],includ
  }),total,hasMore:offset+rows.length<total,nextOffset:offset+rows.length}
 }
 
-export function queryReplyHistory(db,{conversationId,sourceId,taskId,notificationId,cursor,limit=10}){
- if([sourceId,taskId,notificationId].filter(value=>value!==undefined).length!==1)fail('ROUTER_REPLY_SELECTOR_REQUIRED')
+export function queryReplyHistory(db,{conversationId,sourceId,taskId,notificationId,keyword,cursor,limit=10}){
+ if([sourceId,taskId,notificationId,keyword].filter(value=>value!==undefined).length!==1)fail('ROUTER_REPLY_SELECTOR_REQUIRED')
  if(!Number.isSafeInteger(limit)||limit<1||limit>100||cursor!==undefined&&(!Number.isSafeInteger(cursor)||cursor<1))fail('ROUTER_CONTEXT_PAGE_INVALID')
  const clauses=["json_extract(n.body,'$.payload.conversationId')=?","json_extract(n.body,'$.kind') IN ('triage-reply','router-reply','schedule-reply','cross-channel-reply','platform-reply','fixed-topic-reply','question','status')"],args=[conversationId]
+ if(keyword!==undefined){
+  if(typeof keyword!=='string'||!keyword.trim()||keyword.length>160)fail('ROUTER_REPLY_KEYWORD_INVALID')
+  clauses.push("json_extract(n.body,'$.state')='delivered' AND json_type(n.body,'$.payload.text')='text' AND json_type(n.body,'$.payload.artifact') IS NULL AND instr(lower(json_extract(n.body,'$.payload.text')),lower(?))>0")
+  args.push(keyword.trim())
+ }
  if(sourceId!==undefined){clauses.push("json_extract(n.body,'$.payload.sourceId')=?");args.push(sourceId)}
  if(taskId!==undefined){clauses.push("(json_extract(n.body,'$.taskId')=? OR json_extract(n.body,'$.payload.completionBinding.taskId')=? OR json_extract(n.body,'$.payload.blockedBinding.taskId')=? OR EXISTS (SELECT 1 FROM json_each(n.body,'$.payload.taskIds') WHERE value=?))");args.push(taskId,taskId,taskId,taskId)}
  if(notificationId!==undefined){
