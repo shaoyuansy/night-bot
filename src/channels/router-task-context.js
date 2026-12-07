@@ -77,6 +77,17 @@ async function outcomeSourceUpdates(query,conversationId,refs,max){
  }
  return updates
 }
+// Internal review must receive accepted scope updates even if no channel reply is allowed.
+async function reviewRequirementUpdates(query,conversationId,task,event){
+ const refs=outcomeHandoffSources(task,event,outcomeOriginId(task))
+ const recent=refs.slice(-3).reverse()
+ const updates=await outcomeSourceUpdates(query,conversationId,recent,OUTCOME_SOURCE_PREVIEW_BYTES)
+ return updates.map(update=>{
+  const ref=recent.find(item=>item.sourceId===update.sourceId)
+  const handoff=typeof ref.text==='string'?outcomeSourceExcerpt(ref.text):undefined
+  return {...update,requirementRevision:ref.requirementRevision,...handoff?{acceptedHandoff:handoff}:{}}
+ })
+}
 export async function outcomeReplyScope(query,conversationId,task,event,original,{maxPreviewBytes=OUTCOME_SOURCE_PREVIEW_BYTES}={}){
  const refs=outcomeHandoffSources(task,event,original.sourceId),sample=outcomeOverviewRefs(refs)
  const updates=await outcomeSourceUpdates(query,conversationId,sample,maxPreviewBytes)
@@ -162,7 +173,8 @@ export async function routerTaskContext(query,conversationId,taskId,{completionE
     }catch(error){if(error.code!=='ROUTER_EVENT_SCOPE')throw error}
    }
   }
-  value.completion={...reviewHandoff?{reviewHandoff:outcomeSourceExcerpt(reviewHandoff)}:{},...beforeRework?{beforeRework}:{},status:'current',eventId:proof.id,commandId:proof.commandId,summary:clip(task.completion.summary),summaryTruncated:typeof task.completion.summary==='string'&&task.completion.summary.length>2048,
+  const requirementUpdates=isAchievedWorkOutcome(proof)?[]:await reviewRequirementUpdates(query,conversationId,task,proof)
+  value.completion={...requirementUpdates.length?{requirementUpdates}:{},...reviewHandoff?{reviewHandoff:outcomeSourceExcerpt(reviewHandoff)}:{},...beforeRework?{beforeRework}:{},status:'current',eventId:proof.id,commandId:proof.commandId,summary:clip(task.completion.summary),summaryTruncated:typeof task.completion.summary==='string'&&task.completion.summary.length>2048,
    result:completionResultView(task.completion.result),sources:sourceViews,sourcesTruncated:sources.truncated,at:task.completion.at,
    evidenceStatus:'recorded-task-result-not-independent-verification'}
   value.completion.requiresFullRead=value.completion.summaryTruncated||value.completion.result.truncated||!!value.completion.result.omittedFields.length

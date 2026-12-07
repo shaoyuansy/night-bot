@@ -42,3 +42,37 @@ test('new completion packets are bounded projections; old v1 remains reconstruct
  assert.equal(sameRouterPacket(views[0],routerPacketViews({id:'room',generation:1},[changed])[0]),false)
  assert.deepEqual(event.taskEvent.result,task.completion.result)
 })
+
+test('silent incomplete review receives verified scope correction without granting a reply',async()=>{
+ const original='原稿：按旧稿验收位置导入导出。'
+ const correction='没有这两种逐位置权限设计，只按现有功能权限，继续验证事务回滚。'
+ const handoff='排除逐条查看和仅披露编码，保持原任务继续。'
+ const taskWithUpdates={...task,contextRevision:4,sourceRefs:['source','correct','obsolete','foreign','retracted','version-changed'],
+  metadata:{routerReplyScopeSince:2,routerHandoffs:[
+   {sourceId:'obsolete',messageVersion:1,requirementRevision:1,contextRevision:0,text:'旧任务范围'},
+   {sourceId:'correct',messageVersion:2,requirementRevision:2,contextRevision:3,text:handoff},
+   {sourceId:'unbound',messageVersion:1,requirementRevision:2,contextRevision:3,text:'未绑定的要求'},
+   {sourceId:'foreign',messageVersion:1,requirementRevision:2,contextRevision:4,text:'不属于本会话'},
+   {sourceId:'version-changed',messageVersion:1,requirementRevision:2,contextRevision:4,text:'外部已编辑版本'},
+   {sourceId:'retracted',messageVersion:1,requirementRevision:2,contextRevision:5,text:'尚未进入该轮的消息'},
+  ]}}
+ const table={source:{version:1,text:original},correct:{version:2,text:correction},obsolete:{version:1,text:'旧目标'},
+  foreign:{conversationId:'elsewhere',version:1,text:'另一受众的材料'},
+  'version-changed':{version:2,text:'未接纳的新版本'},retracted:{version:1,retracted:true,text:'已撤回的内容'}}
+ const read=fixture({patch:taskWithUpdates}),query=async(kind,args)=>{
+  if(kind==='router.source-current')return {sourceId:args.sourceId,conversationId:'room',...table[args.sourceId]}
+  return read(kind,args)
+ }
+ const input={...event,state:'pending',suppressChannelOutcome:true,taskEvent:{...event.taskEvent,contextRevision:4,result:{action:'blocked',workConclusion:'not-achieved',summary:'旧稿的逐位置权限缺失'}}}
+ const inContext=await conversationContext(query,'room',{router:true,events:[input]})
+ assert.deepEqual(inContext.completionContexts[0].completion.requirementUpdates,[
+  {sourceId:'correct',messageVersion:2,text:correction,requirementRevision:2,acceptedHandoff:{text:handoff}},
+ ])
+ const keep=JSON.stringify(inContext.completionContexts[0].completion.requirementUpdates)
+ for(const disallowed of ['另一受众','未接纳','已撤回','未绑定','旧目标'])assert.ok(!keep.includes(disallowed))
+ assert.equal(inContext.taskOutcomeReplies,undefined)
+ const stale=await routerTaskContext(query,'room','task',{completionEvent:{...input,taskEvent:{...input.taskEvent,commandId:'not-current'}}})
+ assert.equal(stale.completion.status,'stale');assert.equal(stale.completion.requirementUpdates,undefined)
+ const achieved=await routerTaskContext(query,'room','task',{completionEvent:{...input,taskEvent:{...input.taskEvent,result:{action:'complete',workConclusion:'achieved'}}}})
+ assert.equal(achieved.completion.requirementUpdates,undefined)
+})
