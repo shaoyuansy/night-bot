@@ -246,7 +246,7 @@ export function observerPage(db, q, instance) {
     WHEN i.state NOT IN ('closed','cancelled','delivered') THEN 'attention' ELSE NULL END`
   const nonterminal="i.state NOT IN ('closed','cancelled','delivered')"
   const attention=`(${nonterminal} AND NOT ${progressing} AND NOT ${pendingFollowUp?.matches??'0'})`
-  if (q.state === 'follow-up') conditions.push('i.archived=0',nonterminal,`(${pendingFollowUp.matches} OR ${attention})`)
+  if (q.state === 'follow-up') conditions.push('i.archived=0',nonterminal,pendingFollowUp.matches)
   else if (q.state === 'progressing') conditions.push(progressing,`NOT ${pendingFollowUp.matches}`)
   else if (q.state === 'attention') conditions.push(attention)
   else if (q.state === 'not-running') conditions.push("i.state IN ('inactive','queued','paused','interrupted')")

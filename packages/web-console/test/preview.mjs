@@ -215,7 +215,7 @@ export async function startPreview({port = 3080, empty = false, replyDelayMs = 5
           if (!query.state) return true
           if (query.state === 'progressing') return progressing && !followUp
           if (query.state === 'attention') return !progressing && !followUp && !closed && task.state !== 'delivered'
-          if (query.state === 'follow-up') return !closed && task.state !== 'delivered' && (followUp || !progressing)
+          if (query.state === 'follow-up') return !closed && task.state !== 'delivered' && followUp
           if (query.state === 'not-running') return ['inactive','queued','paused','interrupted'].includes(task.state)
           if (query.state === 'closed') return closed
           return task.state === query.state

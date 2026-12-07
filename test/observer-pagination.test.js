@@ -112,7 +112,7 @@ test('page materialization is bounded, ordered and count uses metadata, not hist
  const plan=db.prepare('EXPLAIN QUERY PLAN SELECT count(*) FROM observer_task_index WHERE archived=0 AND state=?').all('inactive')
  assert(plan.some(row=>row.detail.includes('COVERING INDEX')))
 })
-test('follow-up pages current plans and attention without treating stale plans as current', t => {
+test('follow-up pages only current plans and leaves exceptions visible in all tasks', t => {
  const {db,put,page}=fixture(t,{archives:true})
  db.exec("CREATE TABLE dynamic_task_progress_followup(task_id TEXT PRIMARY KEY,body TEXT); CREATE TABLE dynamic_task_routine_review(task_id TEXT PRIMARY KEY,reviewed_at TEXT); CREATE TABLE dynamic_router_work_routes(id TEXT PRIMARY KEY,body TEXT); CREATE TABLE dynamic_external_progress(id TEXT PRIMARY KEY,scope TEXT,body TEXT)")
  const saved=db.prepare('INSERT INTO dynamic_task_progress_followup VALUES (?,?)')
@@ -156,13 +156,16 @@ test('follow-up pages current plans and attention without treating stale plans a
  const args={collection:'tasks',state:'follow-up',limit:2}
  const first=page(args), second=page({...args,offset:2,revision:first.revision}), last=page({...args,offset:4})
  const all=page({...args,limit:100});const attention=page({...args,state:'attention',limit:100})
- assert.equal(first.total,6+attention.total)
- assert.deepEqual(all.items.filter(x=>!x.pendingFollowUp).map(x=>x.taskId),attention.items.map(x=>x.taskId))
+ assert.equal(first.total,6)
+ assert.equal(all.items.length,6)
+ assert.ok(attention.total>0)
+ const allTasks=page({collection:'tasks',limit:100}).items
+ assert.ok(attention.items.every(item=>allTasks.some(task=>task.taskId===item.taskId)&&!all.items.some(task=>task.taskId===item.taskId)))
  assert.deepEqual(first.items.map(x=>x.taskId),['a-past','b-current'])
  assert.equal(first.nextOffset,2)
  assert.deepEqual(second.items.map(x=>x.taskId),['c-routed','d-future'])
  assert.deepEqual(last.items.map(x=>x.taskId),['e-standalone','f-watch'])
- assert.equal(last.nextOffset,6)
+ assert.equal(last.nextOffset,null)
  for(const item of [...first.items,...second.items,...last.items])assert.equal(item.pendingFollowUp,true)
  assert.equal(first.items[0].state,'completed')
  assert.deepEqual(first.items[0].followUpPlan,{action:nextStep.action,owner:nextStep.owner,expectedAt:old,estimated:false,waitingFor:'等对方回复'})
@@ -206,7 +209,7 @@ test('lifecycle categories page real progress, current plans and exceptions with
   .map(v=>[v.taskId,v.lifecycleStage]),[['executing','executing'],['queue-ready','queued'],['recovery','recovering']])
  const attention=page({collection:'tasks',state:'attention'})
  assert.deepEqual(attention.items.map(v=>[v.taskId,v.lifecycleStage]),[['completed-pencil','attention'],['failed-recovery','attention'],['paused','attention'],['queued-dependency','attention']])
- assert.deepEqual(page({collection:'tasks',state:'follow-up'}).items.map(v=>[v.taskId,v.followUpPlan?.expectedAt]),[['completed-pencil',undefined],['failed-recovery',undefined],['paused',undefined],['queued-dependency',undefined],['with-plan',expectedAt]])
+ assert.deepEqual(page({collection:'tasks',state:'follow-up'}).items.map(v=>[v.taskId,v.followUpPlan?.expectedAt]),[['with-plan',expectedAt]])
  assert.equal(page({collection:'tasks',state:'not-running'}).items.find(v=>v.taskId==='queued-dependency').state,'queued','legacy filter remains compatible')
 })
 
