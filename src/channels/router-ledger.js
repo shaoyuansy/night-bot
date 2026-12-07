@@ -92,6 +92,10 @@ CREATE INDEX IF NOT EXISTS dynamic_router_self_check_recent
  ON dynamic_router_inbox(${selfCheckCreatedAt},id) WHERE ${selfCheckRecentCandidate};
 CREATE INDEX IF NOT EXISTS dynamic_router_self_check_scope_recent
  ON dynamic_router_inbox(json_extract(body,'$.conversationId'),${selfCheckCreatedAt} DESC,id) WHERE ${selfCheckRecentCandidate};
+CREATE INDEX IF NOT EXISTS dynamic_assistance_gap_inbox ON dynamic_router_inbox(id)
+  WHERE json_extract(body,'$.state')='pending' AND json_type(body,'$.selfCheck.taskReminder.assistanceGap')='object';
+CREATE INDEX IF NOT EXISTS dynamic_assistance_send_due ON dynamic_task_progress_followup(json_extract(body,'$.assistanceRegisteredAt'),task_id)
+  WHERE json_type(body,'$.assistanceRegisteredAt')='text' AND json_type(body,'$.assistanceNoticeId') IS NULL;
 CREATE INDEX IF NOT EXISTS dynamic_task_next_step_due
  ON dynamic_task_progress_followup(json_extract(body,'$.nextStep.expectedAt'),task_id)
  WHERE json_type(body,'$.nextStep.expectedAt')='text' AND json_extract(body,'$.reminderSent') IS NOT 1;
@@ -128,7 +132,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
     if(!source||(scope===STANDALONE_SELF_CHECK_SCOPE?source.channel!=='web':source.groupId!==scope)||source.actorId!==task.ownerActorId||source.retracted||source.authorizationRevoked||source.triageHold||source.archiveRestoreHold||!latest(source))return
     return task
   }
-  const externalProgress=createExternalProgressLedger({db,changed,conversationOf,taskFor:viewExternalTask,viewTask:viewExternalTask,enqueue,reviewEvidenceKey:routineReviewKey,
+  const externalProgress=createExternalProgressLedger({db,changed,conversationOf,taskFor:viewExternalTask,viewTask:viewExternalTask,enqueue,reviewEvidenceKey:routineReviewKey,assistanceReceiptValid,assistanceIntentValid,
     deliveryWindow:(scope,round,now)=>{
       const event=read('router_inbox',round,true),root=dueFollowUpRoot(event)
       return selfCheckDeliveryWindow({conversationId:scope,selfCheckEventId:root?.id??round},now,150,true)
@@ -1210,6 +1214,11 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
     const reminder=event.selfCheck?.taskReminder
     if(reminder){
       const step=reminderStep(task,follow)
+      if(reminder.assistanceGap){
+        const intent=follow?.nextStep?.assistanceIntent,binding=intent&&assistanceIntentBinding(task,event.conversationId,intent)
+        if(!binding||binding.notificationId!==reminder.assistanceGap.expectedNotificationId||followUpStepId(follow.nextStep)!==event.selfCheck.followUpPlanId)return false
+        if(assistanceSendGapReason(task,event.conversationId,intent,binding)!==reminder.assistanceGap.reason)return false
+      }
       return !!step&&step.expectedAt===reminder.expectedAt&&step.action===reminder.action&&step.owner===reminder.owner
         &&step.version.every((part,i)=>part===reminder.version[i])
     }
@@ -1225,7 +1234,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       event.selfCheck?.taskIds?.length===1&&event.selfCheck.taskIds[0]===root.taskId
     return exact?root:null
   }
-  const followUpStepId=step=>digest([step.action,step.owner,step.waitKind??null,step.waitingFor??null])
+  const followUpStepId=step=>digest([step.action,step.owner,step.waitKind??null,step.waitingFor??null,...step.assistanceIntent?[step.assistanceIntent]:[],...step.assistanceReceipt?[step.assistanceReceipt]:[]])
   const dueContinuationId=(event,taskId)=>`router-follow-up-action:${hash([event.id,taskId])}`
   function settleDueFollowUp(event,root,decision){
     const task=read('tasks',root.taskId,true),plan=externalProgress.followUp(task,event.conversationId)
@@ -1258,6 +1267,46 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
     return decision
   }
   const taskReminderId=(taskId,step)=>'task-reminder:'+hash([taskId,step])
+  function emitAssistanceGap(now){
+    const at=new Date(now).toISOString()
+    const active=db.prepare("SELECT 1 FROM dynamic_router_inbox INDEXED BY dynamic_assistance_gap_inbox WHERE json_extract(body,'$.state')='pending' AND json_type(body,'$.selfCheck.taskReminder.assistanceGap')='object' LIMIT 1").get()
+    if(active)return []
+    const update=db.prepare('UPDATE dynamic_task_progress_followup SET body=? WHERE task_id=?')
+    const candidates=db.prepare(`SELECT f.task_id,f.body FROM dynamic_task_progress_followup f INDEXED BY dynamic_assistance_send_due
+      LEFT JOIN dynamic_notifications n ON n.id=json_extract(f.body,'$.assistanceExpectedNotificationId')
+      LEFT JOIN dynamic_router_inbox i ON i.id=json_extract(f.body,'$.nextStep.assistanceIntent.eventId')
+      WHERE json_type(f.body,'$.assistanceRegisteredAt')='text' AND json_type(f.body,'$.assistanceNoticeId') IS NULL
+        AND json_extract(f.body,'$.assistanceRegisteredAt')<=?
+        AND (i.id IS NULL OR json_extract(i.body,'$.state')='consumed')
+        AND (n.id IS NULL OR json_extract(n.body,'$.state') IN ('failed','delivered'))
+      ORDER BY json_extract(f.body,'$.assistanceRegisteredAt'),f.task_id LIMIT 32`).all(at)
+    for(const {task_id,body} of candidates){
+      const saved=JSON.parse(body),task=read('tasks',task_id,true),scope=selfScope(task)
+      if(!task||!scope)continue
+      const plan=externalProgress.followUp(task,scope,body),step=reminderStep(task,plan),intent=plan?.nextStep?.assistanceIntent
+      const binding=intent&&assistanceIntentBinding(task,scope,intent)
+      if(binding&&!step)continue
+      const reason=binding&&assistanceSendGapReason(task,scope,intent,binding)
+      if(!binding||binding.row.state!=='consumed'||!reason){
+        if(saved.assistanceMissingSeenAt){delete saved.assistanceMissingSeenAt;update.run(JSON.stringify(saved),task_id)}
+        if(!binding||binding&&assistanceReceiptValid(task,scope,{notificationId:binding.notificationId,recipientActorId:intent.recipientActorId})){
+          saved.assistanceNoticeId=binding?.notificationId??'stale';update.run(JSON.stringify(saved),task_id)
+        }
+        continue
+      }
+      if(!saved.assistanceMissingSeenAt){
+        saved.assistanceMissingSeenAt=at;update.run(JSON.stringify(saved),task_id);continue
+      }
+      if(now-Date.parse(saved.assistanceMissingSeenAt)<ROUTER_TASK_REMINDER_INTERVAL)continue
+      const gap={originalEventId:intent.eventId,recipientActorId:intent.recipientActorId,expectedNotificationId:binding.notificationId,reason}
+      const id='assistance-send-gap:'+hash([task_id,step.version,intent,saved.assistanceRegisteredAt])
+      const event=enqueue(scope,id,{kind:'router.self-check',taskId:task_id,selfCheck:{occurrenceAt:at,plannedAt:step.expectedAt,taskIds:[task_id],followUpPlanId:followUpStepId(plan.nextStep),
+        taskReminder:{...step,title:evidenceText(task.title,160),assistanceGap:gap}}})
+      saved.assistanceNoticeId=event.id;update.run(JSON.stringify(saved),task_id)
+      return event.state==='pending'?[scope]:[]
+    }
+    return []
+  }
   function emitTaskReminders(now){
     const at=new Date(now).toISOString(),conversations=new Set()
     // The due index contains only unsent plans. Persist the exact event and
@@ -1283,10 +1332,16 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       if(!scope)continue
       const follow=externalProgress.followUp(task,scope,plan),step=reminderStep(task,follow)
       if(!step||step.expectedAt>at)continue
+      const intent=follow.nextStep.assistanceIntent
+      if(intent){
+        const binding=assistanceIntentBinding(task,scope,intent)
+        if(!binding||!assistanceReceiptValid(task,scope,{notificationId:binding.notificationId,recipientActorId:intent.recipientActorId}))continue
+      }
       const originId=outcomeOriginId(task),origin=originId&&read('sources',originId,true)
       const original=origin?.sourceId&&{sourceId:origin.sourceId,messageVersion:origin.version,actorId:origin.actorId}
       const readOnlyOperatorCheck=externalProgress.reminderMetadata(task_id,plan).operatorCheck===true
-      const event=enqueue(scope,taskReminderId(task_id,step),{kind:'router.self-check',taskId:task_id,
+      const checkStep=follow.nextStep.assistanceIntent||follow.nextStep.assistanceReceipt?{...step,assistancePlan:followUpStepId(follow.nextStep)}:step
+      const event=enqueue(scope,taskReminderId(task_id,checkStep),{kind:'router.self-check',taskId:task_id,
         ...readOnlyOperatorCheck?{suppressChannelOutcome:true}:{},
         selfCheck:{occurrenceAt:at,plannedAt:step.expectedAt,taskIds:[task_id],followUpPlanId:followUpStepId(follow.nextStep),taskReminder:{...step,...readOnlyOperatorCheck?{readOnlyOperatorCheck:true}:{},title:evidenceText(task.title,160),...original?{original}:{}}}})
       externalProgress.markReminderSent(task_id)
@@ -1755,7 +1810,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       const prior=selfCheckClock()
       if(prior&&a.now<prior.nextAt)return changed({nextAt:prior.nextAt,conversations:[]})
       const nextAt=(Math.floor(a.now/ROUTER_TASK_REMINDER_INTERVAL)+1)*ROUTER_TASK_REMINDER_INTERVAL
-      const conversations=emitTaskReminders(a.now)
+      const conversations=[...new Set([...emitTaskReminders(a.now),...emitAssistanceGap(a.now)])]
       write('router_upgrade_audit',{id:ROUTER_SELF_CHECK_CLOCK,nextAt,intervalMs:ROUTER_TASK_REMINDER_INTERVAL})
       return changed({nextAt,conversations})
     }
@@ -3759,6 +3814,35 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
     const context=read('sources',destinationSourceId,true)
     if(!isCrossChannelDestinationContext(context,source,conversationId))return null
     return {request:{...request,destinationSourceId,destinationSourceVersion:context.version},source,destinationSource:context,...target}
+  }
+  function assistanceIntentBinding(task,scope,intent){
+    if(!task||intent.destinationScopeId===scope||!read('conversations',intent.destinationScopeId,true)||!viewExternalTask(task.taskId,scope))return
+    const row=read('router_inbox',intent.eventId,true),event=row?.taskEventId&&readEvent(row.taskEventId)
+    if(!row?.trackOutcome||row.taskId!==task.taskId||row.conversationId!==scope||row.sharedHold||row.deliveryHold
+      ||!event||event.suppressChannelOutcome||(event.contextRevision??0)!==(task.contextRevision??0)
+      ||!outcomeBinding(task,event,scope))return
+    return {notificationId:crossChannelReplyId(event.id,intent.destinationScopeId),row}
+  }
+  function assistanceSendGapReason(task,scope,intent,binding){
+    const notice=read('notifications',binding.notificationId,true)
+    if(!notice)return 'not-recorded'
+    if(notice.state==='delivered'&&!assistanceReceiptValid(task,scope,{notificationId:binding.notificationId,recipientActorId:intent.recipientActorId}))return 'recipient-or-request-mismatch'
+    if(notice.state==='failed'&&notice.deliveryError?.knownNotSent===true&&notice.deliveryError.retryable===false)return 'known-not-sent'
+  }
+  function assistanceIntentValid(task,scope,intent){
+    return crossChannelRequest(scope,intent.eventId)&&assistanceIntentBinding(task,scope,intent)?.notificationId
+  }
+  function assistanceReceiptValid(task,scope,{notificationId,recipientActorId}){
+    const notice=read('notifications',notificationId,true),p=notice?.payload,request=p?.crossChannelRequest
+    if(notice?.kind!=='cross-channel-reply'||notice.state!=='delivered'||!notice.deliveredAt
+      ||request?.conversationId!==scope||!request.eventId||!crossChannelSourceCurrent(request)
+      ||p.artifact||p.crossChannelFileSelection||p.atAll)return false
+    const row=read('router_inbox',request.eventId,true),event=row?.taskEventId&&readEvent(row.taskEventId)
+    return !!(row?.trackOutcome&&row.taskId===task.taskId&&row.conversationId===scope
+      &&event&&event.id===request.effectId&&(event.contextRevision??0)===(task.contextRevision??0)
+      &&outcomeBinding(task,event,scope)
+      &&(p.channelDestination?.type==='chat'?p.actorId===recipientActorId
+        :p.channelDestination?.type==='chat-room'&&p.recipientActorIds?.includes(recipientActorId)))
   }
   function assertCrossChannelReply(id,p,generation,assessmentDelivery){
     const request=p.crossChannelRequest,d=p.channelDestination
