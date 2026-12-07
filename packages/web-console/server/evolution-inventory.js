@@ -1,4 +1,4 @@
-import {readTemperature,resourceTemperature,memoryTemperatureId,learnedTemperatureId,installedTemperatureId} from '../../../src/memory/temperature.js'
+import {readTemperature,resourceTemperature,memoryTemperature,learnedTemperatureId,installedTemperatureId} from '../../../src/memory/temperature.js'
 import {lstat} from 'node:fs/promises'
 import {join, dirname} from 'node:path'
 import {setTimeout as delay} from 'node:timers/promises'
@@ -110,7 +110,7 @@ export async function readEvolutionInventory({memory, reflection, binding, now =
     acceptedCount += snapshot.entries.length; memoryCandidates += snapshot.candidates.length
     for (const [status, records] of [['applied', snapshot.entries], ['candidate', snapshot.candidates]]) for (const entry of records) {
       const id = hash(JSON.stringify([scope.kind, scope.id, 'memory', status, entry.topic, entry.key]))
-      items.push({id, kind: 'memory', ...memoryDisplayLabel(entry), temperature:resourceTemperature(temperature,memoryTemperatureId(entry.id),[entry.createdAt],now), scope: scope.kind, status, revision: entry.revision, updatedAt: stamp(entry.updatedAt), provenance: entry.provenance ?? null, origins: entry.origins ?? [], migration: entry.migration ?? null, memoryUse: null})
+      items.push({id, kind: 'memory', ...memoryDisplayLabel(entry), temperature:memoryTemperature(temperature,entry,now), scope: scope.kind, status, revision: entry.revision, updatedAt: stamp(entry.updatedAt), provenance: entry.provenance ?? null, origins: entry.origins ?? [], migration: entry.migration ?? null, memoryUse: null})
       if (status === 'applied') memoryResources.push({itemId: id, scopeToken, storageId: entry.id})
     }
     for (const [key, value] of Object.entries(snapshot.state.skills)) {

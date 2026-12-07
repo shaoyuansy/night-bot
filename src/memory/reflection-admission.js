@@ -1,4 +1,4 @@
-import {readTemperature,resourceTemperature,learnedCreation,memoryTemperatureId,learnedTemperatureId,installedTemperatureId} from './temperature.js'
+import {readTemperature,resourceTemperature,learnedCreation,memoryTemperature,memoryTemperatureId,learnedTemperatureId,installedTemperatureId} from './temperature.js'
 import {learnedSkillSupported} from './evolution.js'
 import {boundedRead} from './previous.js'
 import {reviewMemoryKeys} from './reflection-keys.js'
@@ -120,7 +120,7 @@ export async function reflectionAdmission(owner,scope,initial,input,infer,{fits=
  const memories=index.entries??[],experience=memories.filter(row=>row.topic==='experience')
  const activeLearned=(key,value)=>value.active&&learnedSkillSupported(value,experience)&&!installed.items.some(item=>item.name===key&&item.status==='applied')
  const skills=Object.entries(initial.skills).map(([key,value])=>({key,revision:value.revision,active:activeLearned(key,value),origin:value.origin??'task-reflection',...status(learnedTemperatureId(key,value),[learnedCreation(value)]),applicability:safeText(value.applicability,'catalog.skill.applicability')}))
- const catalog={reservedSkillNames:[...await owner.reservedSkillNames?.(installed.items)??[],...Object.values(initial.skills).map(value=>value.publicName).filter(Boolean)],reservedMemoryKeys:[...new Set(Object.values(initial.reviews).flatMap(reviewMemoryKeys))],memories:memories.map(({id,topic,key,revision,summary,createdAt})=>({id,topic,key,revision,summary:safeText(summary,'catalog.memory.summary'),...status(memoryTemperatureId(id),[createdAt])})),skills,reservedSkillKeys:Object.keys(initial.skillRevisions??{}).filter(key=>!initial.skills[key]),installed:[...installedBodies.values()].map(({id,name,revision,description})=>({id,name:safeText(name,'catalog.installed.name'),revision,description:safeText(description,'catalog.installed.description'),...installedStatus.get(id)}))}
+ const catalog={reservedSkillNames:[...await owner.reservedSkillNames?.(installed.items)??[],...Object.values(initial.skills).map(value=>value.publicName).filter(Boolean)],reservedMemoryKeys:[...new Set(Object.values(initial.reviews).flatMap(reviewMemoryKeys))],memories:memories.map(row=>({id:row.id,topic:row.topic,key:row.key,revision:row.revision,summary:safeText(row.summary,'catalog.memory.summary'),...selfCheck?{temperature:memoryTemperature(temperature,row)}:{}})),skills,reservedSkillKeys:Object.keys(initial.skillRevisions??{}).filter(key=>!initial.skills[key]),installed:[...installedBodies.values()].map(({id,name,revision,description})=>({id,name:safeText(name,'catalog.installed.name'),revision,description:safeText(description,'catalog.installed.description'),...installedStatus.get(id)}))}
  const selected=await recallReflectionIndex(catalog,input,infer,fits)
  const details={memories:[],skills:[],installed:[]}
  for(const id of selected.memoryIds){
@@ -129,7 +129,7 @@ export async function reflectionAdmission(owner,scope,initial,input,infer,{fits=
   if(loaded.revision!==index.revision||!entry||entry.revision!==row.revision)throw failure('MEMORY_SCOPE_CHANGED')
   const review=initial.reviews[hash(entry.source?.messageId??'')]
   const writable=row.topic==='experience'&&!entry.context&&!!review&&review.eventId===entry.source?.messageId&&review.taskId===entry.provenance?.taskId&&reviewMemoryKeys(review).includes(entry.key)
-  details.memories.push({...entry,topic:row.topic,writable,...status(memoryTemperatureId(id),[entry.createdAt])})
+  details.memories.push({...entry,topic:row.topic,writable,...selfCheck?{temperature:memoryTemperature(temperature,entry)}:{}})
  }
  for(const key of selected.skillKeys){const value=initial.skills[key];if(!value)throw failure('REFLECTION_ADMISSION_SELECTION_INVALID');details.skills.push({key,applicability:value.applicability,revision:value.revision,origin:value.origin??'task-reflection',active:activeLearned(key,value),temperatureKey:value.temperatureKey,body:safeText(skillBody(value),'detail.skill.body'),supports:value.supports??[],...status(learnedTemperatureId(key,value),[learnedCreation(value)])})}
  for(const id of selected.installedIds){

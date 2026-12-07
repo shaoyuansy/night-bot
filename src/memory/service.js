@@ -1,4 +1,4 @@
-import {readTemperature,resourceTemperature,memoryTemperatureId,learnedTemperatureId,installedTemperatureId,setResourceTemperature} from './temperature.js'
+import {readTemperature,memoryTemperature,memoryTemperatureId,learnedTemperatureId,installedTemperatureId,setResourceTemperature} from './temperature.js'
 import {STANDING_TOPIC,legacyMemorySubjects} from './standing-instructions.js'
 import {renderMemoryIndex} from './tools.js'
 import {exactImportedMemoryLinks,relatedMemoryHints} from './recall-hints.js'
@@ -101,7 +101,7 @@ export default class NativeMemory extends Service {
           ...catalog,entries:work?[]:catalog.entries.filter(row=>row.subject&&!explicitCold(row)),
         }:catalog
         const index=await this.recallResult(agent,projected,{subjects})
-        const entries=index.entries.filter(row=>resourceTemperature(temperature,memoryTemperatureId(row.id),[row.createdAt],this.store.now())==='hot'&&(!row.instructionScope||row.applicability?.status!=='reference-only')&&(!scopedHints||row.applicability?.status==='matching-subject'))
+        const entries=index.entries.filter(row=>memoryTemperature(temperature,row,this.store.now())==='hot'&&(!row.instructionScope||row.applicability?.status!=='reference-only')&&(!scopedHints||row.applicability?.status==='matching-subject'))
         // Relevance and personal applicability are separate; do not expose other actors' preferences.
         if(fileMemory){
           const clues=work?workClues:subjects.map(source=>source.text)

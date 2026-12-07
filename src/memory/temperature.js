@@ -13,14 +13,15 @@ const scope=memoryScope({actorId:'host'})
 const snapshots=new WeakMap()
 const file=store=>join(store.directory(scope),'temperature.json')
 const maxTime=(...values)=>Math.max(0,...values.map(value=>typeof value==='string'?Date.parse(value):value).filter(Number.isFinite))
-export const resourceTemperature=(snapshot,id,dates,now=Date.now())=>{
+export const resourceTemperature=(snapshot,id,dates,now=Date.now(),bodyUpdatedAt)=>{
  const initial=snapshot?.initial?.[id]??maxTime(...dates)
  const manual=snapshot?.manual?.[id],reactivated=snapshot?.reactivated?.[id]
  if(manual?.state==='cold'&&manual.at>=maxTime(initial,reactivated))return 'cold'
- const last=maxTime(initial,reactivated,manual?.state==='hot'?manual.at:undefined)
+ const last=maxTime(initial,bodyUpdatedAt,reactivated,manual?.state==='hot'?manual.at:undefined)
  const clock=snapshot?.checkedAt??now
  return last&&last>=clock-HOT_PERIOD_MS?'hot':'cold'
 }
+export const memoryTemperature=(snapshot,entry,now)=>resourceTemperature(snapshot,memoryTemperatureId(entry.id),[entry.createdAt],now,entry.bodyUpdatedAt)
 export const learnedCreation=entry=>entry?.createdAt??entry?.updatedAt
 export function readTemperature(store){
  if(!snapshots.has(store))snapshots.set(store,readSnapshot(store))

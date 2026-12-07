@@ -148,9 +148,9 @@ export function writeLayeredEntry(writes,scope,topic,entry,existing){
   const path=entryPath(topic,entry.key),encoded=encodeEntry(topic,entry,scope)
   writes.set(path,encoded.text)
   if(encoded.sourceText)writes.set(sourcePath(entry.id),encoded.sourceText)
-  const {id,key,revision,createdAt,updatedAt,expiresAt,provenance,origins,migration,source,instructionScope}=entry
+  const {id,key,revision,createdAt,updatedAt,bodyUpdatedAt,expiresAt,provenance,origins,migration,source,instructionScope}=entry
   const prior=existing?.id===id?existing:undefined
-  return {id,key,topic,title:prior?.title??key,summary:prior?.summary??entrySummary(entry),...prior?.customSummary===true?{customSummary:true}:{},path,sha256:hash(encoded.text),revision,createdAt,updatedAt,...expiresAt?{expiresAt}:{},...entry.context?.subject?{subject:entry.context.subject}:{},...instructionScope?{instructionScope:checkedInstructionScope(instructionScope)}:{},...source?.actor?{sourceActor:source.actor}:{},...provenance?{provenance}:{},...origins?{origins}:{},...migration?{migration}:{}}
+  return {id,key,topic,title:prior?.title??key,summary:prior?.summary??entrySummary(entry),...prior?.customSummary===true?{customSummary:true}:{},path,sha256:hash(encoded.text),revision,createdAt,updatedAt,...bodyUpdatedAt?{bodyUpdatedAt}:{},...expiresAt?{expiresAt}:{},...entry.context?.subject?{subject:entry.context.subject}:{},...instructionScope?{instructionScope:checkedInstructionScope(instructionScope)}:{},...source?.actor?{sourceActor:source.actor}:{},...provenance?{provenance}:{},...origins?{origins}:{},...migration?{migration}:{}}
 }
 
 export function renderCategoryRoot(topics){

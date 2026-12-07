@@ -374,7 +374,12 @@ export class MarkdownMemoryStore {
         const retained=materials?.filter(path=>text.includes(path))
         entry.migration={...migration,...retained?.length?{materials:retained}:{}}
       }
-      if(prior)entry.previous=preserveBody?prior.previous:contentSnapshot(prior.text,prior.revision,prior.updatedAt)
+      if(prior){
+        const normalizeBody=value=>value.replace(/\s+/gu,' ').trim()
+        const date=normalizeBody(prior.text)!==normalizeBody(text)?now:prior.bodyUpdatedAt
+        if(date)entry.bodyUpdatedAt=date
+        entry.previous=preserveBody?prior.previous:contentSnapshot(prior.text,prior.revision,prior.updatedAt)
+      }
       originSource??=prior?.originSource??(editingIndex||topic===STANDING_TOPIC?prior?.source:undefined)
       if(originSource)entry.originSource={sessionId:originSource.sessionId,messageId:originSource.messageId,observedAt:originSource.observedAt,quoteSha256:originSource.quoteSha256,actor:originSource.actor}
       if(prior){entries.splice(entries.indexOf(prior),1);if(prior.text!==text)s.meta.forgotten.push(...memoryTextDigests(prior.text))}

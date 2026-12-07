@@ -56,6 +56,7 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm check
       - run: node --test test/observer-pagination.test.js
+      - run: node --experimental-test-module-mocks --test test/pi-resource-temperature.test.js
       - run: node --test --test-name-pattern 'task view exposes only the current follow-up fields' packages/web-console/test/server.test.js
       - run: pnpm --dir packages/web-console install --frozen-lockfile
       - run: pnpm --dir packages/web-console build

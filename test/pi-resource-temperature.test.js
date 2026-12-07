@@ -1,13 +1,16 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {join} from 'node:path'
+import {mkdtemp,rm} from 'node:fs/promises'
+import {tmpdir} from 'node:os'
+import {MarkdownMemoryStore} from '../src/memory/store.js'
 import {channelMessage,requestEnvelope,requestText,eventually} from './fixtures/resident-router-host.js'
 import {residentRouterHost} from './fixtures/router-deferred-decisions.js'
 import {memoryScope} from '../src/memory/scope.js'
 import {renderLiteralMemory,hash} from '../src/memory/format.js'
 import {atomicWrite} from '../src/runtime/files.js'
 import {readUsage,recordUsage} from '../src/memory/evolution.js'
-import {HOT_PERIOD_MS,readTemperature,resourceTemperature,memoryTemperatureId,learnedTemperatureId,installedTemperatureId} from '../src/memory/temperature.js'
+import {HOT_PERIOD_MS,readTemperature,resourceTemperature,memoryTemperature,memoryTemperatureId,learnedTemperatureId,installedTemperatureId} from '../src/memory/temperature.js'
 import {installedSkills} from '../src/memory/skill-inventory.js'
 
 test('15 days is inclusive; only creation and confirmed reactivation count',()=>{
@@ -19,7 +22,36 @@ test('15 days is inclusive; only creation and confirmed reactivation count',()=>
  assert.equal(resourceTemperature(null,'a',[undefined,'broken'],now),'cold')
 })
 
-test('daily review uses task evidence, not ordinary updates or successful usage, to reheat cold resources', {timeout:50000},async t=>{
+test('changed memory body reheats after restart; index-only, equivalent content and manual cold do not',async t=>{
+ const dir=await mkdtemp(join(tmpdir(),'night-body-heat-'))
+ t.after(()=>rm(dir,{recursive:true,force:true}))
+ const scope=memoryScope({actorId:'host'})
+ const old=Date.parse('2026-10-01T08:00:00Z'),now=old+20*86400000
+ let clock=old
+ const store=new MarkdownMemoryStore(dir,{now:()=>clock})
+ const args={topic:'experience',key:'verify-source-before-resume'}
+ const write=async(changes,id)=>store.remember(scope,{...args,...changes,source:{sessionId:'test-source',messageId:id}})
+ const created=(await write({text:'Read the original receipt.',expectedRevision:0},'create')).entry
+ clock=now
+ const indexOnly=(await write({indexSummary:'Find the original receipt.',expectedRevision:created.revision},'index')).entry
+ assert.equal(memoryTemperature({checkedAt:now},indexOnly),'cold')
+ const same=(await write({text:'Read  the original receipt.',expectedRevision:indexOnly.revision},'same')).entry
+ assert.equal(memoryTemperature({checkedAt:now},same),'cold')
+ const changed=(await write({text:'Read the original receipt and verify the exact tenant.',expectedRevision:same.revision},'changed')).entry
+ assert.equal(changed.bodyUpdatedAt,new Date(now).toISOString())
+ clock+=3600000
+ await write({title:'Check the original receipt',expectedRevision:changed.revision},'rename')
+ const restarted=new MarkdownMemoryStore(dir,{now:()=>clock})
+ const row=(await restarted.index(scope)).entries.find(x=>x.id===created.id)
+ assert.equal(row.bodyUpdatedAt,changed.bodyUpdatedAt)
+ assert.equal(memoryTemperature({checkedAt:clock},row),'hot')
+ const id=memoryTemperatureId(row.id)
+ assert.equal(memoryTemperature({checkedAt:clock,manual:{[id]:{state:'cold',at:now-1}}},row),'cold')
+ assert.equal(memoryTemperature({checkedAt:now+HOT_PERIOD_MS},row),'hot')
+ assert.equal(memoryTemperature({checkedAt:now+HOT_PERIOD_MS+1},row),'cold')
+})
+
+test('daily review uses task evidence, not index edits or successful usage, to reheat cold resources', {timeout:50000},async t=>{
  const scope=memoryScope({actorId:'host'}),observed=[],explicit=[]
  let target,analysis=0
  const h=await residentRouterHost(t,body=>{
@@ -91,7 +123,7 @@ test('daily review uses task evidence, not ordinary updates or successful usage,
  assert.equal(resourceTemperature(updated,memoryTemperatureId(before.id),[before.createdAt]),'cold')
  assert.equal(resourceTemperature(updated,installedTemperatureId(installed.id),[installed.createdAt]),'cold')
  store.now=()=>Date.now()
- const replacement=await store.remember(scope,{topic:'standing-instructions',key:before.key,expectedRevision:before.revision,text:renderLiteralMemory('核对原始版本。'),source:{sessionId:'edit',messageId:'ordinary-update'}})
+ const replacement=await store.remember(scope,{topic:'standing-instructions',key:before.key,expectedRevision:before.revision,indexSummary:'Check the source revision before resuming.',source:{sessionId:'edit',messageId:'index-only-update'}})
  target=replacement.entry
  assert.equal(resourceTemperature(updated,memoryTemperatureId(target.id),[target.createdAt]),'cold')
  const review=async(id,summary)=>{
