@@ -215,7 +215,13 @@ for(const replan of [false,true])test('a due review callback chooses continuatio
    assert.equal(event.selfCheck.requestEventId,reminderId)
    assert.match(text,/先续办原 Work，不先改原提醒计划.*本条核查回执的入箱 id.*不是原提醒或 lookupId/)
    assert.match(text,/留待下次核查.*只结清本条回执.*不再凭旧回执续办/)
-   if(last==='resident_task_action')return settle(input)
+   if(last==='resident_task_action'){
+    if(replan){
+     assert.match(text,/Not executed: Error: ROUTER_SELF_CHECK_CONTINUATION_SCOPE/)
+     assert.doesNotMatch(text,/Effect unknown: Error: ROUTER_SELF_CHECK_CONTINUATION_SCOPE/)
+    }
+    return settle(input)
+   }
    const snap=event.lookupResult.snapshots.find(row=>row.taskId===taskId)
    const {requirementRevision,controlRevision,contextRevision}=snap
    assert.equal(snap.status,'completed')
@@ -256,7 +262,7 @@ for(const replan of [false,true])test('a due review callback chooses continuatio
  if(replan){
   assert.equal(h.results.find(row=>row.name==='resident_progress_follow_up').result.isError,false)
   assert.equal(actions[0].result.isError,true)
-  assert.match(JSON.stringify(actions[0].result),/ROUTER_SELF_CHECK_CONTINUATION_SCOPE/)
+  assert.match(JSON.stringify(actions[0].result),/ROUTER_SELF_CHECK_CONTINUATION_SCOPE.*续办未执行/)
   assert.deepEqual((await h.query('router.external-progress.timing',{conversationId,taskId})).nextStep,nextPlan)
   assert.equal(after.leaseEpoch,original.leaseEpoch)
   assert.equal(workRuns,0)

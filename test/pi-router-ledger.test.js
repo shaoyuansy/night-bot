@@ -500,6 +500,89 @@ for(const ordinaryNext of [false,true])test('a same-goal continuation has one du
   assert.equal(fresh.result.task.runSequence,follow+1)
 })
 
+
+for(const achieved of [true,false])test('a carried follow-up step distinguishes verified review progress from an unchanged result: '+achieved,async t=>{
+ const f=await fixture(t,{channel:'im'}),{command,query,conversationId,generation,sourceId}=f
+ const taskId='a',scope={conversationId,generation}
+ await f.plan({dependencies:[]})
+ const check=()=>query('task.get',{taskId})
+ const outcome=async result=>{
+  const {event}=await f.complete(taskId,{result})
+  return (await query('router.inbox',{conversationId})).find(row=>row.taskEventId===event.id)
+ }
+ const incomplete={action:'blocked',workConclusion:'not-achieved',summary:'Historical compatibility is not confirmed',evidence:['preview before correction'],limitations:['Required validation absent']}
+ const original=await outcome(incomplete)
+ const c=await check()
+ await command('router.external-progress.follow-up',{...scope,taskId,taskVersion:[c.requirementRevision,c.controlRevision,c.contextRevision??0],nextStep:{action:'Validate historical compatibility',owner:'Router',expectedAt:'2099-01-01T00:00:00Z',estimated:true}})
+ const apply=async (row,operationId,text)=>{
+  const v=await check()
+  return command('router.task-action',{...scope,sourceId,messageVersion:1,inputSource:false,
+   operationId,kind:'task.reopen',sameGoal:true,
+   action:{taskId,expectedRequirementRevision:v.requirementRevision,expectedControlRevision:v.controlRevision},
+   continuation:{eventId:row.id,text,expectedContextRevision:v.contextRevision??0}})
+ }
+ const first=(await apply(original,'first-review-return','Validate historical compatibility')).result.task
+ const latest=await outcome(achieved?{action:'complete',workConclusion:'achieved',summary:'Historical compatibility is preserved',evidence:['Read back old references after saving'],limitations:['New-source isolation not yet implemented']}:incomplete)
+ const wakes=()=>query('wake.list',{taskId})
+ const before=await wakes()
+ const next=await apply(latest,'finish-remaining-work','Finish the separate new-source isolation')
+ if(achieved){
+  assert.equal(next.result.task.runSequence,first.runSequence+1)
+  assert.equal(next.result.task.sessionId,first.sessionId)
+  assert.equal(next.result.task.metadata.routerOutcomeContinuation.eventId,latest.id)
+  await f.reopen()
+  await assert.rejects(apply(latest,'different-replay-id','Same request differently worded'),/ROUTER_OUTCOME_CONTINUATION_STALE/)
+  assert.equal((await wakes()).length,before.length+1)
+ }else{
+  assert.equal(next.result.status,'already-continued')
+  assert.deepEqual(await wakes(),before)
+ }
+})
+
+for(const validated of [true,false])test('current task review accepts only receipt-bound standalone Web task inputs: '+validated,async t=>{
+ const f=await fixture(t,{channel:'im'}),{command,query,conversationId,generation}=f
+ const taskId='a',scope={conversationId,generation},groupId='task:'+taskId
+ const router=await query('router.get',{conversationId})
+ await command('router.shared.adopt',{conversationId,sessionId:'router-global-v1',expectedId:router.activeSessionId,expectedGeneration:generation,eventIds:[]})
+ scope.generation=(await query('router.get',{conversationId})).generation
+ await command('router.plan',{...scope,sourceId:f.sourceId,messageVersion:1,operationId:'make-work',tasks:[{taskId,request:'Verify A'}]})
+ await initializeMemoryTaskWorkspace(f.store,join(f.root,'workspaces'),taskId)
+ await f.complete(taskId)
+ const before=await query('task.get',{taskId})
+ assert.equal(before.groupId,null)
+ const requestId='operator-input-fixture',actorId='operator',sessionId=before.sessionId,text='Verify the current result on the original assignment.'
+ const hash=v=>createHash('sha256').update(JSON.stringify(v)).digest('hex')
+ const sourceId='web-task-input:'+hash([actorId,taskId,requestId])
+ const operationId='router-operation:'+hash([groupId,'task-input:'+hash([taskId,requestId])])
+ const action={kind:'task.reopen',taskId,expectedRequirementRevision:before.requirementRevision,expectedControlRevision:before.controlRevision,text,webTaskInput:{sourceId,actorId,sessionId}}
+ await command('source.record',{sourceId,groupId,messageId:sourceId,actorId,channel:'web',timestamp:'',text,
+  requestIdentity:{kind:'task-input',request:{requestId,sessionId,text},action}})
+ const {kind,webTaskInput,...fields}=action
+ await command(kind,{...fields,operationId,sourceRefs:[...before.sourceRefs,sourceId],
+  currentInput:{id:operationId,text,sourceId,messageVersion:1},...validated?{webTaskInput}:{}},operationId)
+ await f.complete(taskId)
+ const task=await query('task.get',{taskId})
+ assert.ok(task.sourceRefs.includes(sourceId))
+ const now=Date.now()
+ await registerRoutineDue(f,[taskId],now)
+ const check=(await query('router.inbox',{conversationId})).find(row=>row.id.startsWith('test-explicit-review:'))
+ const {result:{lookup}}=await command('router.lookup.submit',{...scope,selfCheckEventId:check.id,taskIds:[taskId],operationId:'review'})
+ const snap={taskId,status:task.status,requirementRevision:task.requirementRevision,controlRevision:task.controlRevision,
+  leaseEpoch:task.leaseEpoch,runSequence:task.runSequence,contextRevision:task.contextRevision??0}
+ const {result:{event}}=await command('router.lookup.complete',{conversationId,lookupId:lookup.id,status:'completed',summary:'Retained prior findings',limitations:[],snapshots:[snap]})
+ const continuation={...scope,eventId:event.id,taskId,kind:'reopen',sameGoal:true,operationId:'continue-after-input',
+  expectedRequirementRevision:snap.requirementRevision,expectedControlRevision:snap.controlRevision,expectedContextRevision:snap.contextRevision,
+  continuation:'Proceed on the independently verifiable remaining step.'}
+ if(validated){
+  const {result}=await command('router.self-check.continue',continuation)
+  assert.equal(result.task.sessionId,sessionId)
+  assert.equal(result.task.runSequence,task.runSequence+1)
+ }else{
+  const wakes=await query('wake.list',{taskId})
+  await assert.rejects(command('router.self-check.continue',continuation),/ROUTER_SELF_CHECK_CONTINUATION_SCOPE/)
+  assert.deepEqual(await query('wake.list',{taskId}),wakes)
+ }
+})
 for (const scheduleFirst of [true,false]) test('schedule and a changed external observation share one wake: '+(scheduleFirst?'schedule first':'external first'),async t=>{
   const f=await fixture(t,{channel:'chat-room'})
   await f.plan({dependencies:[]})

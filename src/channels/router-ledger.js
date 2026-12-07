@@ -110,7 +110,7 @@ const required = value => typeof value === 'string' && value.length ? value : fa
 const bounded = (value, max = 15) => Number.isSafeInteger(value ?? max) && (value ?? max) > 0 && (value ?? max) <= max ? value ?? max : fail('ROUTER_ARGUMENT_INVALID')
 
 // 仅由任务账本事务调用；不持有第二个数据库或模型历史。
-export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, blockers, taskHumanWait, digest, verifyDependencyArtifact}) {
+export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, blockers, taskHumanWait, digest, verifyDependencyArtifact, taskWebInputHistory=()=>[]}) {
   const rows = name => all(`dynamic_${name}`)
   const read = (name, id, optional = false) => get(`dynamic_${name}`, id, optional)
   const write = (name, row) => put(`dynamic_${name}`, row)
@@ -1058,7 +1058,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
   const operationRowId=(scope,id)=>`router-action:${hash([scope,required(id)])}`
   // Only durable source/plan/evidence identities determine this effect.
   // Neither the ingress path nor Router handoff wording names a new action.
-  function continuationReceipt(a,task,{source,evidence,inspection}={}){
+  function continuationReceipt(a,task,{source,evidence,inspection,outcome}={}){
     const goalKey=progressGoalKey(task)
     const origin=read('sources',outcomeOriginId(task)??task.sourceRefs?.[0],true)
     const scope=selfScope(task)
@@ -1077,7 +1077,14 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       :observation?observedBasis(observation):step?['step',step,null]:sourceBasis
     const id=identity(basis),defaultId=identity(step?['step',step,null]:originBasis)
     const marker=read('router_actions',id,true)
-    const prior=marker&&read('router_actions',marker.receiptId)
+    let prior=marker&&read('router_actions',marker.receiptId)
+    if(prior&&step&&!observation&&!distinctSource&&isAchievedWorkOutcome(outcome)
+      &&prior.result.task?.runSequence===task.runSequence&&task.completion?.commandId===outcome.commandId){
+      const previousOutcomeId=prior.result.task.metadata?.routerOutcomeContinuation?.eventId
+      const previousRow=previousOutcomeId&&read('router_inbox',previousOutcomeId,true)
+      const previous=previousRow?.taskEventId&&readEvent(previousRow.taskEventId)
+      if(previousReworkResult(task,outcome,previous)&&!isAchievedWorkOutcome(previous))prior=undefined
+    }
     return {
       prior:prior&&changed({...prior.result,status:'already-continued'}),
       planned:!!step,
@@ -1840,8 +1847,11 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
         // Channel references can contain supporting material from other members.
         // Only the task's bound origin can authorize the continuation.
         const origin=sources.find(source=>source?.sourceId===outcomeOriginId(task))
-        if(!origin||origin.actorId!==task.ownerActorId||sources.some(source=>!source
-          ||(isStandalone?source.channel!=='web'||source.actorId!==task.ownerActorId:source.groupId!==a.conversationId)
+        const verifiedWebInputs=sources.some(source=>source?.channel==='web'&&source.groupId!==a.conversationId)
+          ?new Set(taskWebInputHistory({taskId:task.taskId,sessionId:task.sessionId}).map(input=>input.sourceId)):new Set()
+        if(!origin||origin.actorId!==task.ownerActorId||!isStandalone&&origin.groupId!==a.conversationId||sources.some(source=>!source
+          ||(isStandalone?source.channel!=='web'||source.actorId!==task.ownerActorId
+            :source.groupId!==a.conversationId&&!verifiedWebInputs.has(source.sourceId))
           ||!latest(source)||source.retracted||source.authorizationRevoked
           ||source.triageHold||source.archiveRestoreHold))fail('ROUTER_SELF_CHECK_CONTINUATION_SCOPE')
         if(!(a.kind==='resume'&&a.sameGoal===undefined||a.kind==='reopen'&&a.sameGoal===true))fail('ROUTER_TASK_RESUME_NOT_QUIESCENT')
@@ -2634,7 +2644,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       const source=sourceOf({...a,sourceId:a.sourceId??task.sourceRefs[0],messageVersion:a.messageVersion??read('sources',a.sourceId??task.sourceRefs[0]).version},true)
       if(taskScope(task)!==source.groupId)fail('ROUTER_CONVERSATION_SCOPE')
       if(!['task.supplement','task.resume','task.revise','task.reopen','task.control','task.arrange'].includes(a.kind))fail('ROUTER_TASK_ACTION_INVALID')
-      let outcomeContinuation
+      let outcomeContinuation,continuationOutcome
       // The Router tool verifies admission before forwarding a structured note.
       if(a.continuation&&typeof a.continuation==='object'){
         const row=read('router_inbox',required(a.continuation.eventId),true)
@@ -2651,6 +2661,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
         sourceOf(a)
         if(a.continuation.expectedContextRevision!==undefined&&a.continuation.expectedContextRevision!==(task.contextRevision??0))
           fail('DYNAMIC_TASK_REVISION_STALE')
+        continuationOutcome=event
         outcomeContinuation=optionalContinuation(a.continuation.text,row.id)
         if(!outcomeContinuation)fail('ROUTER_OUTCOME_CONTINUATION_REQUIRED')
         if(event.kind==='task.completed'&&!isAchievedWorkOutcome(event))
@@ -2660,7 +2671,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
         &&(a.sameGoal===true||a.handoff===undefined||a.handoff===task.request)
         &&['objective','title','requirements','request'].every(key=>a.action[key]===undefined||digest(a.action[key])===digest(task[key])))
         ||a.kind==='task.resume'&&a.action.humanRequestId===undefined||a.kind==='task.control'&&a.action.control==='active'
-      const receipt=sameWork?continuationReceipt(a,task,{source}):null
+      const receipt=sameWork?continuationReceipt(a,task,{source,outcome:continuationOutcome}):null
       if(receipt?.prior)return receipt.prior
       if(a.action.expectedRequirementRevision!==task.requirementRevision || a.action.expectedControlRevision!==task.controlRevision)fail('DYNAMIC_TASK_REVISION_STALE')
       const milestoneOnly=a.action.milestone!==undefined&&!['objective','title','request','requirements'].some(key=>a.action[key]!==undefined&&digest(a.action[key])!==digest(task[key]))

@@ -668,10 +668,15 @@ export function registerResidentRouterTools(agentCtx,binding,{query,command,resp
           :admitted.find(item=>item.kind==='task.inspection'&&item.taskId===args.taskId)
         if(!event)reject('ROUTER_SELF_CHECK_CONTINUATION_SCOPE')
         await current(exec)
-        return routerTaskReceipt(await continueStandaloneSelfCheck({conversationId,generation,eventId:event.id,taskId:args.taskId,kind:args.kind,...args.sameGoal?{sameGoal:true}:{},
-          expectedRequirementRevision:args.expectedRequirementRevision,expectedControlRevision:args.expectedControlRevision,
-          ...args.expectedContextRevision!==undefined?{expectedContextRevision:args.expectedContextRevision}:{},
-          ...args.continuation!==undefined?{continuation:args.continuation}:{},operationId:residentOperationId(conversationId,args.operationId)}),{continuation:true})
+        try{
+          return routerTaskReceipt(await continueStandaloneSelfCheck({conversationId,generation,eventId:event.id,taskId:args.taskId,kind:args.kind,...args.sameGoal?{sameGoal:true}:{},
+            expectedRequirementRevision:args.expectedRequirementRevision,expectedControlRevision:args.expectedControlRevision,
+            ...args.expectedContextRevision!==undefined?{expectedContextRevision:args.expectedContextRevision}:{},
+            ...args.continuation!==undefined?{continuation:args.continuation}:{},operationId:residentOperationId(conversationId,args.operationId)}),{continuation:true})
+        }catch(error){
+          if(error.code==='ROUTER_SELF_CHECK_CONTINUATION_SCOPE')reject(error.code,'续办未执行。核对当前跟进回执与原任务来源是否仍有效；不要把这次拒绝当作效果未知。')
+          throw error
+        }
       }
       const outcomeWake=['reopen','resume','revise','supplement'].includes(args.kind)||args.kind==='control'&&args.control==='active'
       let freshOutcomeSource

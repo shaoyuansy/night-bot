@@ -556,7 +556,7 @@ export async function openDynamicTaskStore({ dbPath, instanceId, initialize = fa
     return { events, nextCursor: events.at(-1)?.sequence ?? after, hasMore: rows.length > limit }
   }
   const topicFacts = topicFactLedger({ db, get: (table, id) => get(table, id, true), put })
-  const routerLedger = createRouterLedger({db,get,put,all,reduce,wake,saveTask,blockers,taskHumanWait,digest,verifyDependencyArtifact})
+  const routerLedger = createRouterLedger({db,get,put,all,reduce,wake,saveTask,blockers,taskHumanWait,digest,verifyDependencyArtifact,taskWebInputHistory})
   function annotateAttachmentSize(notification,max,mixed){
     notification.attachmentOriginalPayloadDigest=notification.payloadDigest
     notification.payload.text=attachmentSizeNotice(notification.payload.text,max,mixed)
