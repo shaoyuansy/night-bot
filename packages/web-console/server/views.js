@@ -81,7 +81,7 @@ export function taskView(task, secrets = []) {
     ...(role&&work.cooperative===true?{work:{role,reportsFinal:work.reportsFinal===true}}:{}),
     ...(task.durations ? {durations: task.durations} : {}),
     ...(task.pendingFollowUp === true ? {pendingFollowUp:true,
-      ...(task.followUpPlan ? {followUpPlan:displayFields(task.followUpPlan,['action','owner','expectedAt','estimated'],secrets)} : {}),
+      ...(task.followUpPlan ? {followUpPlan:displayFields(task.followUpPlan,['action','owner','expectedAt','estimated','waitingFor'],secrets)} : {}),
     } : {}),
     ...displayFields({...task,state:webTaskState(task)}, ['taskId', 'title', 'objective', 'request', 'state', 'status', 'controlState', 'createdAt', 'updatedAt', 'archivedAt', 'requirementRevision', 'controlRevision', 'closeReason', 'closeKind', 'closedAt', 'waitingReason'], secrets),
     ...(task.milestone ? {milestone:{...pick(task.milestone,['state','waitForDelivery','deliveredAt','reachedAt']),...displayFields(task.milestone,['trigger','text'],secrets)}} : {}),

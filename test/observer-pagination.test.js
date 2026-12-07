@@ -163,7 +163,7 @@ test('follow-up counts and pages only current outstanding Router self-check step
  assert.equal(last.nextOffset,null)
  for(const item of [...first.items,...second.items,...last.items])assert.equal(item.pendingFollowUp,true)
  assert.equal(first.items[0].state,'completed')
- assert.deepEqual(first.items[0].followUpPlan,{action:nextStep.action,owner:nextStep.owner,expectedAt:old,estimated:false})
+ assert.deepEqual(first.items[0].followUpPlan,{action:nextStep.action,owner:nextStep.owner,expectedAt:old,estimated:false,waitingFor:'等对方回复'})
  assert.deepEqual(first.items[1].followUpPlan,{action:nextStep.action,owner:'验收跟进人',expectedAt:future,estimated:true})
  assert.equal(last.items[1].followUpPlan.expectedAt,old,'a watched task still shows the actual recorded reminder, not a substitute or future timestamp')
  assert.deepEqual(page({collection:'tasks',taskId:'b-current',archived:'all',limit:1}).items[0].followUpPlan,first.items[1].followUpPlan)

@@ -43,6 +43,7 @@ export function TaskOverview({ task }: { task: Task }) {
         <div><dt>最近更新</dt><dd><time dateTime={task.updatedAt}>{dateTime(task.updatedAt)}</time></dd></div>
         {task.pendingFollowUp && <>
           <div><dt>下一步</dt><dd>{task.followUpPlan?.action || '未记录'}</dd></div>
+          {task.followUpPlan?.waitingFor && <div><dt>等待条件</dt><dd>{task.followUpPlan.waitingFor}</dd></div>}
           <div><dt>跟进人</dt><dd>{task.followUpPlan?.owner || '未记录'}</dd></div>
           <div><dt>检查时间</dt><dd><TaskFollowUpTime plan={task.followUpPlan} /></dd></div>
         </>}

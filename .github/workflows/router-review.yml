@@ -55,6 +55,10 @@ jobs:
       - run: npm install --global pnpm@11.25.0
       - run: pnpm install --frozen-lockfile
       - run: pnpm check
+      - run: node --test test/observer-pagination.test.js
+      - run: node --test --test-name-pattern 'task view exposes only the current follow-up fields' packages/web-console/test/server.test.js
+      - run: pnpm --dir packages/web-console install --frozen-lockfile
+      - run: pnpm --dir packages/web-console build
       - run: >-
           node --test --test-name-pattern 'ordinary lookup reconciles recorded Work|one ordinary lookup covers all requested task IDs|multipage ordinary lookup drops earlier|focused refused lookup|focused same-version archived task'
           test/pi-router-readonly-lookup.test.js
@@ -85,7 +89,7 @@ jobs:
           --test-name-pattern 'explicit immediate text'
           test/pi-router-cross-channel.test.js
       - run: >-
-          node --test --test-name-pattern 'A single inbox filter'
+          node --test --test-name-pattern 'A single inbox filter|Router distinguishes a cross-group receipt'
           test/pi-router-inbox-history.test.js
       - run: >-
           node --test --test-name-pattern 'unrelated host read|cannot infer a background producer exit|ordinary Work considers reusable memory|Work reuses a fitting recovery clue'

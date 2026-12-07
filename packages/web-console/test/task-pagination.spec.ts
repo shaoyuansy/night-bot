@@ -82,6 +82,7 @@ test.describe('follow-up presentation', () => {
   await page.getByRole('button',{name:'连接工作空间',exact:true}).click();
   const inventory=page.getByRole('row').filter({hasText:'整理资料目录'});
   await expect(inventory.getByLabel('跟进计划')).toContainText('下一步：复核目录中的交付记录');
+  await expect(inventory.getByLabel('跟进计划')).toContainText('等待条件：发布负责人提供指定版本的交付回执');
   await expect(inventory.getByLabel('跟进计划')).toContainText('跟进人：资料复核人');
   await expect(inventory.locator('.task-follow-up-inline time')).toHaveAttribute('datetime','2026-12-09T16:00:00.456Z');
   await expect(inventory.locator('.task-follow-up-inline time')).toHaveText('2026/12/10 00:00:00');
@@ -95,11 +96,13 @@ test.describe('follow-up presentation', () => {
   const overview=page.getByRole('complementary',{name:'任务详情'}).locator('.task-summary-card');
   await expect(overview).toContainText('下一步');
   await expect(overview).toContainText('复核目录中的交付记录');
+  await expect(overview).toContainText('发布负责人提供指定版本的交付回执');
   await expect(overview).toContainText('跟进人');
   await expect(overview).toContainText('资料复核人');
   await expect(overview.locator('dt').filter({hasText:'检查时间'}).locator('..').locator('time')).toHaveAttribute('datetime','2026-12-09T16:00:00.456Z');
   await expect(overview.locator('dt').filter({hasText:'检查时间'}).locator('..').locator('time')).toHaveText('2026/12/10 00:00:00');
   await page.goto('/#/tasks/task-history-5');
   await expect(overview.getByText('未记录',{exact:true})).toHaveCount(3);
+  await expect(overview.getByText('等待条件',{exact:true})).toHaveCount(0);
  });
 });

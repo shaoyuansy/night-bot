@@ -1922,9 +1922,10 @@ test('task view exposes only the current follow-up fields, with normal redaction
  const {taskView}=await import('../server/views.js')
  const expectedAt='2026-12-10T01:00:00.000Z',secret='PRIVATE_FOLLOW_UP_SECRET'
  const task={taskId:'follow-up',state:'completed',pendingFollowUp:true,
-  followUpPlan:{action:'核对 '+secret,owner:'复核人',expectedAt,estimated:false,nextAt:'2027-01-01',actorId:'internal'}}
+  followUpPlan:{action:'核对 '+secret,owner:'复核人',expectedAt,estimated:false,waitingFor:'收到测试报告 '+secret,nextAt:'2027-01-01',actorId:'internal'}}
  const result=taskView(task,[secret])
- assert.deepEqual(Object.keys(result.followUpPlan),['action','owner','expectedAt','estimated'])
+ assert.deepEqual(Object.keys(result.followUpPlan),['action','owner','expectedAt','estimated','waitingFor'])
+ assert.match(result.followUpPlan.waitingFor,/收到测试报告/)
  assert.equal(result.followUpPlan.owner,'复核人')
  assert.equal(result.followUpPlan.expectedAt,expectedAt)
  assert.equal(result.followUpPlan.estimated,false)

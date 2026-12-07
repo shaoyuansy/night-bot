@@ -300,6 +300,8 @@ for(const mode of ['clear-obsolete','update-real-gap','keep-unconfirmed'])test('
    assert.ok(snap)
    assert.match(text,/只传 nextStep=null.*不传 deliveryAt/)
    assert.match(text,/独立核实的结果不会结清旧未知效果/)
+   assert.match(text,/登记等待前.*现在能做.*必须等外部/)
+   assert.match(text,/什么观察结果算满足/)
    if(mode==='keep-unconfirmed'&&!bareRejected)return call('resident_router_settle',{operationId:'bare-settle',eventIds:[event.id]})
    if(mode!=='keep-unconfirmed'&&last!=='resident_progress_follow_up')return call('resident_progress_follow_up',{
     operationId:'maintain-original-plan',taskId,taskVersion:[snap.requirementRevision,snap.controlRevision,snap.contextRevision],
@@ -323,7 +325,8 @@ for(const mode of ['clear-obsolete','update-real-gap','keep-unconfirmed'])test('
  const {nextAt}=await h.query('router.self-check.clock')
  const step={action:'Check the original prerequisite',owner:'Router',expectedAt:new Date(nextAt).toISOString(),estimated:false}
  const deliveryAt=new Date(nextAt+21600000).toISOString()
- replacement={action:'Verify the missing same-version acceptance sample',owner:'Router',expectedAt:new Date(nextAt+3600000).toISOString(),estimated:true}
+ replacement={action:'Verify the missing same-version acceptance sample',owner:'Router',expectedAt:new Date(nextAt+3600000).toISOString(),estimated:true,
+  waitKind:'external-progress',waitingFor:'Release owner publishes the acceptance sample linked to the exact candidate version.'}
  await command('router.external-progress.follow-up',{conversationId,taskId,taskVersion:[original.requirementRevision,original.controlRevision,original.contextRevision??0],
   deliveryAt,nextStep:step})
  await h.service.routerSelfCheck(nextAt);await h.service.whenIdle()
