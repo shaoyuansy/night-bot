@@ -2,6 +2,7 @@
 
 ## 先读什么
 
+- 改消息接续、任务推进或交付补漏前，读 [任务接续与断点补漏](docs/TASK-CONTINUITY.md)，区分现行提醒与待实现的 Host 对账。
 - 改 UI 前先读 [DESIGN.md](DESIGN.md)。视觉、交互、状态、文案和可访问性规则统一维护在那里，不另立规范。
 - 改运行时边界、兼容或迁移前，读 [迁移说明](docs/MIGRATION.md) 和 [验证要求](docs/VALIDATION.md)。涉及渠道、记忆或归档，再读对应的 [渠道与协作](docs/CHANNELS.md)、[自进化](docs/SELF-EVOLUTION.md) 或 [任务归档](docs/TASK-ARCHIVE.md)。
 
