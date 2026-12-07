@@ -2089,7 +2089,7 @@ test('autonomous learning and stop scope are part of the live Router contract',(
  const sections=new Map()
  registerResidentRouterTools({get:key=>({tools,systemPrompt:{section(spec){sections.set(spec.name,spec.text)},context(){}}})[key]},{
    conversationId:'room',sessionId:'router',generation:1,global:true,
- },{})
+ },{startSelfCheck:()=>{}})
  const guide=sections.get('resident-router-integrated-work')
  assert.match(guide,/^Router 工作路径 v1（内部导航）/)
  assert.ok(Buffer.byteLength(guide,'utf8')<=2500,'the always-on section is a short map, not a handbook')
@@ -2097,6 +2097,16 @@ test('autonomous learning and stop scope are part of the live Router contract',(
  assert.match(guide,/按已授权的原会话或经核实有权接收的受众发送/)
  assert.match(guide,/当前有 resident_task_review_batch 才用/)
  assert.match(guide,/Skill 是已知做法.*skills\/learned\/index\.md.*当前 Host 工具、授权和回执/)
+ assert.match(guide,/给普通 Work 用 handoff 或 continuation 带短线索/)
+ assert.match(guide,/仅在调用 resident_self_check_review 做只读核查时可用 methodHints/)
+ const planner=registered.get('resident_task_plan').parameters.properties.tasks.items
+ const action=registered.get('resident_task_action').parameters
+ const review=registered.get('resident_self_check_review').parameters
+ assert.equal(planner.additionalProperties,false)
+ assert.equal(action.additionalProperties,false)
+ assert.equal(planner.properties.methodHints,undefined)
+ assert.equal(action.properties.methodHints,undefined)
+ assert.equal(review.properties.methodHints.type,'array')
  assert.match(guide,/只读复核不写/)
  assert.match(sections.get('resident-router-memory'),/不把结论回复当成已经学会/)
  assert.match(sections.get('resident-router-memory'),/先答复，后做短维护/)
