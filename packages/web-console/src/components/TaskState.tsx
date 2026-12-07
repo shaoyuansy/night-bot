@@ -36,7 +36,7 @@ export function taskPresentation(task: Task): TaskPresentation {
     && typeof plan.owner === 'string' && plan.owner.trim()
     && typeof plan.expectedAt === 'string' && Number.isFinite(Date.parse(plan.expectedAt))) return {state: 'follow-up'};
   if (task.lifecycleStage === 'recovering') return {state: 'running', detail: '恢复中'};
-  if (task.lifecycleStage === 'executing' || !task.lifecycleStage && task.state === 'running') return {state: 'running', detail: '执行中'};
+  if (task.lifecycleStage === 'executing' || !task.lifecycleStage && task.state === 'running') return {state: 'running'};
   if (task.lifecycleStage === 'queued' || !task.lifecycleStage && task.state === 'queued') return {state: 'running', detail: '排队'};
   if (task.state === 'interrupted' || task.state === 'recovering') return {state: 'follow-up', detail: '中断待核实'};
   const detail = task.pendingFollowUp ? '跟进计划不完整' : task.state === 'completed' ? '待复核' : '缺少处置记录';
