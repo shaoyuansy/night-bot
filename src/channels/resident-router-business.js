@@ -6,6 +6,7 @@ import {routerSelfCheckTools,selfCheckEvent,selfCheckReviewAvailability,selfChec
 import {milestoneParameters} from '../tasks/milestone-notification.js'
 import {memoryToolFailure,memoryToolResult} from '../memory/tool-feedback.js'
 import {routerPreexecutionFailure} from '../runtime/router-preexecution-proof.js'
+import {checkArrangementRange} from './router-arrangement-history.js'
 import {disjointRouterFileCall,unresolvedRouterCalls} from '../runtime/pi-router-recovery-view.js'
 import {mapIndependentReads} from '../runtime/parallel-read.js'
 import {conversationContext,currentContextPolicy} from './conversation-context.js'
@@ -457,7 +458,14 @@ export function registerResidentRouterTools(agentCtx,binding,{query,command,resp
         await current(exec)
         return result
       }},
-    {name:'resident_task_lookup_async',description:'只对渠道原提问已明确对应的任务做一次有界异步快照：核对已有状态、进展、阻塞和结果，或按日期查安排。Web 操作者批次不使用。先从当前对话的原问题及已送达的回答、当前来源或已核实的引用辨认原任务，主题相似的旧任务不算。直接能答时不调用；需核对已记录证据才用 lookupFocus 写清具体缺项。回执不是更早日志的查询指令：证据够则答，只有游标、旧摘要或无可查线索则答已知和未知。确需核实原提问所指的正式提测、当前部署、验收或送达回执，且有已授权可查来源，或原请求另有明确授权时，交 Work 沿相关任务只读追查，先核环境、候选和最新回执再答；交代来源、已有事实、具体线索、待核缺口和授权范围，禁止重跑原业务。不要在 Router 翻阅后续历史页。纯状态/结果查询不派活；原话有独立交办时不因只读核查改变授权。按日查安排传 arrangement，不同时传 taskIds；day 为 today、yesterday 或 YYYY-MM-DD，绝对日期可加 through（含），用户指定时区才传 timezone。每条纯查询分别提交和结清，不等待子查询。与代码、线上或深入证据调查有关的交办直接交 Work。',parameters:{type:'object',additionalProperties:false,required:['operationId','sourceId','messageVersion'],properties:{...identity,alongsideWork:{type:'boolean'},taskIds:{type:'array',minItems:1,uniqueItems:true,items:string},lookupFocus:{type:'string',minLength:1,maxLength:512},arrangement:{type:'object',additionalProperties:false,required:['day'],properties:{day:string,through:string,timezone:string}}}},execute:async(args,exec)=>{
+    {name:'resident_task_lookup_async',description:'只对渠道原提问已明确对应的任务做一次有界异步快照：核对已有状态、进展、阻塞和结果，或按日期查安排。Web 操作者批次不使用。先从当前对话的原问题及已送达的回答、当前来源或已核实的引用辨认原任务，主题相似的旧任务不算。直接能答时不调用；需核对已记录证据才用 lookupFocus 写清具体缺项。回执不是更早日志的查询指令：证据够则答，只有游标、旧摘要或无可查线索则答已知和未知。确需核实原提问所指的正式提测、当前部署、验收或送达回执，且有已授权可查来源，或原请求另有明确授权时，交 Work 沿相关任务只读追查，先核环境、候选和最新回执再答；交代来源、已有事实、具体线索、待核缺口和授权范围，禁止重跑原业务。不要在 Router 翻阅后续历史页。纯状态/结果查询不派活；原话有独立交办时不因只读核查改变授权。按日查安排传 arrangement，不同时传 taskIds 或 lookupFocus；day 为 today、yesterday 或 YYYY-MM-DD，绝对日期可加 through（含），用户指定时区才传 timezone。每条纯查询分别提交和结清，不等待子查询。与代码、线上或深入证据调查有关的交办直接交 Work。',parameters:{type:'object',additionalProperties:false,required:['operationId','sourceId','messageVersion'],properties:{...identity,alongsideWork:{type:'boolean'},taskIds:{type:'array',minItems:1,uniqueItems:true,items:string},lookupFocus:{type:'string',minLength:1,maxLength:512},arrangement:{type:'object',additionalProperties:false,required:['day'],properties:{day:string,through:string,timezone:string}}}},execute:async(args,exec)=>{
+      if(args.arrangement!==undefined){
+        if(args.taskIds!==undefined||args.lookupFocus!==undefined)throw routerPreexecutionFailure('ROUTER_LOOKUP_ARGUMENT_INVALID')
+        try{checkArrangementRange(args.arrangement)}catch(error){
+          if(error.code==='ROUTER_LOOKUP_ARGUMENT_INVALID')throw routerPreexecutionFailure(error.code)
+          throw error
+        }
+      }
       if(args.historyEventId!==undefined){
         const event=(await currentEvents(exec.agent)).find(row=>row.id===args.historyEventId&&row.kind==='router.lookup.completed'
           &&row.lookupResult?.sourceId===args.sourceId&&row.lookupResult?.messageVersion===args.messageVersion)
