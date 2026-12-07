@@ -470,3 +470,51 @@ test('one Router starts more than four asynchronous assessments without awaiting
  await eventually(()=>recorded.size===events.length,'all six decisions were recorded')
  await worker.close()
 })
+
+test('three accepted result returns surface the same-task retrospective before a fourth return', {timeout:nativeTestTimeout(90000)},async t=>{
+ let source,received=false,session
+ const id='three-returns'
+ const h=await residentRouterHost(t,async body=>{
+  const texts=requestText(body).join('\n'),last=latestTool(body),tools=requestTools(body)
+  if(tools.includes('task_result')){
+   if(last==='task_result')return {text:'Work finished'}
+   return call('task_result',{decision:{action:'blocked',summary:'The target output format is still ambiguous.',evidence:['Formats A and B differ.'],limitations:[],nextStep:{action:'Confirm whether A or B is the expected output',owner:'Requester',deadline:'2026-12-07T09:00:00+08:00'}}})
+  }
+  const events=requestEnvelope(body,'Router 请求：')?.events
+  if(!events||last==='resident_router_settle')return {text:'Done'}
+  const result=events.find(row=>['task.completed','task.blocked'].includes(row.kind))
+  if(result){
+   if(last==='resident_task_action')return settle(events)
+   const task=await h.query('task.get',{taskId:id})
+   const run=result.taskEvent.runSequence
+   if(task.runSequence!==run)return settle(events)
+   session??=task.sessionId
+   assert.equal(task.sessionId,session)
+   if(run===1)assert.doesNotMatch(texts,/"reviewReturnStreak":/)
+   else assert.match(texts,new RegExp('"reviewReturnStreak":'+(run-1)))
+   if(run<=2)assert.doesNotMatch(texts,/准备第三次打回前先复盘/)
+   else assert.match(texts,/准备第三次打回前先复盘/)
+   if(run>1&&run<4&&last!=='resident_progress_follow_up')return call('resident_progress_follow_up',{operationId:'new-evidence-'+run,taskId:id,taskVersion:[task.requirementRevision,task.controlRevision,task.contextRevision??0],nextStep:{action:'核对另一个已找到的验收来源 '+run,owner:'原执行会话',expectedAt:new Date(Date.now()+86400000).toISOString(),estimated:true,waitKind:'external-progress',waitingFor:'新找到的格式证据来源 '+run}})
+   if(run<4)return call('resident_task_action',{operationId:'return-'+run,kind:'reopen',taskId:id,sameGoal:true,continuationOutcomeId:result.id,continuation:'Check source '+run+' for the expected format; preserve previous evidence.',expectedRequirementRevision:task.requirementRevision,expectedControlRevision:task.controlRevision})
+   assert.match(texts,/原交办的已核实回复对象集中问具体问题/)
+   assert.equal(task.metadata.routerOutcomeContinuation.reviewReturnStreak,3)
+   if(last==='resident_router_reply'){received=true;return settle(events)}
+   if(last==='resident_progress_follow_up')return call('resident_router_reply',{operationId:'one-question',sourceId:source.sourceId,messageVersion:source.messageVersion,outcomeEventId:result.taskEventId,text:'验收以格式 A 还是 B 为准？两种格式的输出不同。'})
+   return call('resident_progress_follow_up',{operationId:'wait-original-question',taskId:id,taskVersion:[task.requirementRevision,task.controlRevision,task.contextRevision??0],nextStep:{action:'收到原提出人的格式确认后按所选格式验收。',owner:'Router',expectedAt:new Date(Date.now()+86400000).toISOString(),estimated:true,waitKind:'reply',waitingFor:'原提出人确认格式 A 或 B'}})
+  }
+  const fresh=events.find(row=>row.source?.messageId==='work')
+  if(fresh){
+   source=fresh
+   if(last==='resident_task_plan')return settle(events)
+   return call('resident_task_plan',{operationId:'plan-three-returns',sourceId:source.sourceId,messageVersion:source.messageVersion,tasks:[{taskId:id,title:'验证输出',objective:'验证输出',requirements:['正确格式'],handoff:'核对预期格式并验证输出。'}],dependencies:[]})
+  }
+  return settle(events)
+ },{config:{globalRouter:true,asyncOutcomeAssessment:true},strictModelDecisions:true})
+ await h.receive(channelMessage('work',{text:'核对预期格式并验证输出。'}))
+ try{await eventually(()=>received&&h.sent.length===1,'third return leads to one clarification')}catch(error){
+  throw new Error(JSON.stringify({task:(await h.query('task.get',{taskId:id}))?.runSequence,received,sent:h.sent.length,tools:h.results.map(x=>[x.name,x.result?.isError,x.result?.code,x.result?.value?.code,x.result?.content?.[0]?.text?.slice(0,240)])}),{cause:error})
+ }
+ const task=await h.query('task.get',{taskId:id})
+ assert.equal(task.runSequence,4)
+ assert.equal(task.sessionId,session)
+})

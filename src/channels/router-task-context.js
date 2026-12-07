@@ -114,7 +114,13 @@ export function outcomeContinuationText(task,event){
   ?continuation.text:undefined
 }
 
- // Project only the previous result named by the current same-goal handoff.
+export function reviewReturnStreak(task,event){
+ const count=task.metadata?.routerOutcomeContinuation?.reviewReturnStreak
+ return event.taskId===task.taskId&&!isAchievedWorkOutcome(event)&&outcomeContinuationText(task,event)
+  &&Number.isSafeInteger(count)&&count>0?count:0
+}
+
+// Project only the previous result named by the current same-goal handoff.
  // This is a comparison baseline, not a second task record or authorization.
 export function previousReworkResult(task,current,previous){
  if(!outcomeContinuationText(task,current)||!isTaskOutcome(previous)||previous.taskId!==task.taskId
@@ -174,7 +180,8 @@ export async function routerTaskContext(query,conversationId,taskId,{completionE
    }
   }
   const requirementUpdates=isAchievedWorkOutcome(proof)?[]:await reviewRequirementUpdates(query,conversationId,task,proof)
-  value.completion={...requirementUpdates.length?{requirementUpdates}:{},...reviewHandoff?{reviewHandoff:outcomeSourceExcerpt(reviewHandoff)}:{},...beforeRework?{beforeRework}:{},status:'current',eventId:proof.id,commandId:proof.commandId,summary:clip(task.completion.summary),summaryTruncated:typeof task.completion.summary==='string'&&task.completion.summary.length>2048,
+  const returns=reviewReturnStreak(task,proof)
+  value.completion={...returns?{reviewReturnStreak:returns}:{},...requirementUpdates.length?{requirementUpdates}:{},...reviewHandoff?{reviewHandoff:outcomeSourceExcerpt(reviewHandoff)}:{},...beforeRework?{beforeRework}:{},status:'current',eventId:proof.id,commandId:proof.commandId,summary:clip(task.completion.summary),summaryTruncated:typeof task.completion.summary==='string'&&task.completion.summary.length>2048,
    result:completionResultView(task.completion.result),sources:sourceViews,sourcesTruncated:sources.truncated,at:task.completion.at,
    evidenceStatus:'recorded-task-result-not-independent-verification'}
   value.completion.requiresFullRead=value.completion.summaryTruncated||value.completion.result.truncated||!!value.completion.result.omittedFields.length
