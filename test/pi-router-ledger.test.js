@@ -2981,7 +2981,7 @@ test('minute cutover retires only unheld old patrol, preserving uncertain receip
 })
 
 
-for(const state of ['no notification','unknown','delivered'])test('assistance scan distinguishes '+state+' across checks and restart',async t=>{
+for(const state of ['no notification','unknown','delivered','failed'])test('assistance scan distinguishes '+state+' across checks and restart',async t=>{
  const f=await fixture(t,{channel:'chat-room'}),scope={conversationId:f.conversationId,generation:f.generation}
  await f.command('router.ensure',{conversationId:'helper-room',sessionId:'helper-router'})
  await f.plan()
@@ -3004,12 +3004,13 @@ for(const state of ['no notification','unknown','delivered'])test('assistance sc
     crossChannelRequest:bound.request,destinationName:'Helper',recipientActorIds:[],text:'Please provide the sample.',replyKind:'substantive',replyPurpose:'task-update'}})
   const started=await f.command('notification.start',{notificationId})
   await f.command('notification.receipt',{notificationId,dispatchToken:started.result.notification.dispatchToken,state,
-   ...(state==='delivered'?{receipt:{messageId:'same-original'}}:{})})
+   ...(state==='delivered'?{receipt:{messageId:'same-original'}}:{}),
+   ...(state==='failed'?{error:{phase:'send',knownNotSent:true,retryable:false,message:'Fixture send permanently rejected'}}:{})})
  }
  await f.command('router.settle',{...scope,operationId:'assistance-original-settle',eventIds:[outcome.id]})
  await tick(at+60000);assert.equal((await pending()).length,0)
  await f.reopen();await tick(at+120000)
- if(state!=='no notification'){
+ if(state==='delivered'||state==='unknown'){
   assert.equal((await pending()).length,0)
   assert.deepEqual((await f.query('notification.list')).map(n=>n.state),[state])
   return
@@ -3017,8 +3018,9 @@ for(const state of ['no notification','unknown','delivered'])test('assistance sc
  const [gap]=await pending();assert.ok(gap)
  assert.equal(gap.selfCheck.taskReminder.assistanceGap.originalEventId,outcome.id)
  assert.equal(gap.selfCheck.taskReminder.assistanceGap.recipientActorId,'helper-actor')
+ assert.equal(gap.selfCheck.taskReminder.assistanceGap.reason,state==='failed'?'known-not-sent':'not-recorded')
  await tick(at+180000);assert.deepEqual((await pending()).map(row=>row.id),[gap.id])
- assert.equal((await f.query('notification.list')).length,0)
+ assert.equal((await f.query('notification.list')).length,state==='failed'?1:0)
 })
 
 test('current Work collaboration can bind only its delivered receipt for the intended actor',async t=>{
@@ -3099,4 +3101,46 @@ test('a held assistance gap does not block a different conversation across resta
  assert.equal(b?.taskId,'b');assert.equal(b.conversationId,'conversation-b')
  assert.equal(gaps().length,2)
  assert.deepEqual(await f.query('notification.list'),[])
+})
+
+test('assistance scan reaches a missing send behind a full page of retries',async t=>{
+ const f=await fixture(t,{channel:'chat-room'}),scope={conversationId:f.conversationId,generation:f.generation}
+ const {crossChannelReplyId}=await import('../src/channels/router-task-context.js')
+ await f.command('router.ensure',{conversationId:'helper-room',sessionId:'helper-router'})
+ const retrying=Array.from({length:32},(_,i)=>'retry-'+String(i).padStart(2,'0'))
+ const missing='unsent'
+ await f.plan({tasks:[...retrying,missing].map(taskId=>({taskId,request:'Get a sample'})),dependencies:[]})
+ const retryIds=[]
+ for(const taskId of [...retrying,missing]){
+  const {event}=await f.complete(taskId),task=await f.query('task.get',{taskId})
+  const outcome=(await f.query('router.inbox',{conversationId:f.conversationId})).find(row=>row.taskEventId===event.id)
+  const intent={eventId:outcome.id,destinationScopeId:'helper-room',recipientActorId:'helper-actor'}
+  await f.command('router.external-progress.follow-up',{...scope,taskId,taskVersion:[task.requirementRevision,task.controlRevision,task.contextRevision??0],
+   collaborators:[{name:'Helper',actorId:'helper-actor',responsibility:'Provide sample'}],
+   nextStep:{action:'Provide sample',owner:'Helper',expectedAt:'2099-01-01T00:00:00Z',estimated:true,waitKind:'reply',waitingFor:'Sample',assistanceIntent:intent}})
+  if(taskId!==missing){
+   const notificationId=crossChannelReplyId(event.id,intent.destinationScopeId)
+   const {request}=await f.query('router.cross-channel-request',{conversationId:f.conversationId,eventId:outcome.id})
+   await f.command('notification.prepare',{notificationId,routerGeneration:f.generation,kind:'cross-channel-reply',taskId:null,requirementRevision:1,
+    payload:{conversationId:intent.destinationScopeId,channelDestination:{channelId:'fixture',conversationId:'helper-room',type:'chat'},actorId:intent.recipientActorId,
+     crossChannelRequest:request,destinationName:'Helper',recipientActorIds:[],text:'Please provide the sample.',replyKind:'substantive',replyPurpose:'task-update'}})
+   const started=await f.command('notification.start',{notificationId})
+   await f.command('notification.receipt',{notificationId,dispatchToken:started.result.notification.dispatchToken,state:'failed',
+    error:{phase:'send',knownNotSent:true,retryable:true,message:'Transport rejected before sending'}})
+   retryIds.push(notificationId)
+  }
+  await f.command('router.settle',{...scope,operationId:'settle-'+taskId,eventIds:[outcome.id]})
+ }
+ const gaps=async()=>(await f.query('router.inbox',{conversationId:f.conversationId})).filter(row=>row.selfCheck?.taskReminder?.assistanceGap)
+ const at=Date.now()+60000,tick=offset=>f.command('router.self-check.tick',{now:at+offset})
+ await tick(0);assert.deepEqual(await gaps(),[])
+ await f.reopen()
+ await tick(60000)
+ const [gap]=await gaps()
+ assert.equal(gap?.taskId,missing)
+ assert.equal(gap.selfCheck.taskReminder.assistanceGap.reason,'not-recorded')
+ await tick(120000);assert.deepEqual((await gaps()).map(row=>row.id),[gap.id])
+ const notices=await f.query('notification.list')
+ assert.deepEqual(notices.map(row=>row.id).sort(),retryIds.sort())
+ assert.ok(notices.every(row=>row.state==='failed'&&row.deliveryError.retryable===true))
 })

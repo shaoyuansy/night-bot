@@ -1278,7 +1278,10 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       WHERE json_type(f.body,'$.assistanceRegisteredAt')='text' AND json_type(f.body,'$.assistanceNoticeId') IS NULL
         AND json_extract(f.body,'$.assistanceRegisteredAt')<=?
         AND (i.id IS NULL OR json_extract(i.body,'$.state')='consumed')
-        AND (n.id IS NULL OR json_extract(n.body,'$.state') IN ('failed','delivered'))
+        AND (n.id IS NULL OR json_extract(n.body,'$.state')='delivered'
+          OR (json_extract(n.body,'$.state')='failed' AND (
+            (json_type(n.body,'$.deliveryError.knownNotSent')='true' AND json_type(n.body,'$.deliveryError.retryable')='false')
+            OR json_type(f.body,'$.assistanceMissingSeenAt')='text')))
       ORDER BY json_extract(f.body,'$.assistanceRegisteredAt'),f.task_id LIMIT 32`).all(at)
     for(const {task_id,body} of candidates){
       const saved=JSON.parse(body),task=read('tasks',task_id,true),scope=selfScope(task)
