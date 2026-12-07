@@ -30,7 +30,9 @@ async function fixture(t){
   await command('router.self-check.page',{...scope,eventId:event.id,offset:0})
   return query('router.self-check.tasks',{conversationId,eventId:event.id})
  }
- const settle=event=>command('router.settle',{...scope,operationId:'settle-'+event.id,eventIds:[event.id]})
+ const settle=event=>command('router.settle',{...scope,operationId:'settle-'+event.id,eventIds:[event.id],
+  ...event.selfCheck?.followUpPlanId?{followUpDecisions:[{eventId:event.id,decision:'waiting',
+   reason:'This lifecycle fixture leaves the underlying acceptance condition unchanged.'}]}:{}})
  return {command,query,scope,task,tick,page,settle,reopen,dbPath}
 }
 

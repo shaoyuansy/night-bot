@@ -1,3 +1,4 @@
+import {initializeMemoryTaskWorkspace} from './fixtures/memory-host.js'
 import {routerSessionView,taskSessionView,globalRouterSessionView} from '../packages/web-console/server/session-view.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
@@ -19,6 +20,9 @@ import {nativeTestTimeout} from './fixtures/native-lifecycle.js'
 import {GLOBAL_ROUTER_SESSION,scopedRouterMessages,freshRouterPacket,selectRouterConversation} from '../src/channels/global-router.js'
 
 const settle=input=>({tool:'resident_router_settle',args:{operationId:'settle:'+input.events.map(event=>event.id).join(','),eventIds:input.events.map(event=>event.id),
+  ...input.events.some(event=>event.selfCheck?.followUpPlanId||event.externalProgress?.followUpDispositionRequired)
+    ?{followUpDecisions:input.events.filter(event=>event.selfCheck?.followUpPlanId||event.externalProgress?.followUpDispositionRequired)
+      .map(event=>({eventId:event.id,decision:'unresolved',reason:'This fixture intentionally does not assert new business evidence for the existing plan.'}))}:{},
   noTaskDispositions:input.events.filter(event=>event.source).map(({id,source})=>({eventId:id,sourceQuote:source.text,outcome:'context-only',reason:'Only context'}))}})
 test('shared Router queue gives older users priority and alternates aged internal work',()=>{
   const stamp=ms=>new Date(ms).toISOString(),now=120000
@@ -230,6 +234,7 @@ for(const replan of [false,true])test('a due review callback chooses continuatio
  const command=(kind,args)=>h.store.command({id:'setup:'+kind,kind,args})
  await command('task.create',{taskId,request:'Verify the original sample',conversationId,groupId:conversationId,
   ownerActorId:source.actorId,sourceRefs:[source.sourceId],metadata:{authorizationSourceId:source.sourceId}})
+ await initializeMemoryTaskWorkspace(h.store,h.host.ctx.runtimePaths.workspaces,taskId)
  const {binding,wakeIds}=(await command('task.claim',{taskId})).result
  await command('task.complete',{binding,summary:'Sample still needed',result:{action:'blocked',summary:'Sample still needed',evidence:[],limitations:[]}})
  await command('wake.ack',{binding,wakeIds});await command('task.drained',{binding})
@@ -260,6 +265,143 @@ for(const replan of [false,true])test('a due review callback chooses continuatio
   assert.equal(after.leaseEpoch,original.leaseEpoch+1)
   assert.equal(workRuns,1)
  }
+ assert.equal(h.sent.length,0)
+})
+
+for(const mode of ['clear-obsolete','update-real-gap','keep-unconfirmed'])test('due review maintains only real pending work: '+mode,{timeout:nativeTestTimeout(45000)},async t=>{
+ const taskId='follow-up-disposition-'+mode,requested=new Set()
+ const result={
+  'clear-obsolete':'A separate verified read already answered the inventory question. The interrupted call itself remains unknown; there is no open inventory step.',
+  'update-real-gap':'Partial publication is verified. A different remaining component lacks the same-version acceptance sample. Do not repeat the reviewed stage.',
+  'keep-unconfirmed':'The promised file is not yet independently available. An update was sent, but the file condition has not been met.',
+ }[mode]
+ let callbackId,replacement,bareRejected=false
+ const h=await residentRouterHost(t,body=>{
+  const text=requestText(body).join(' '),input=requestEnvelope(body,'Router 请求：'),last=lastCall(body)
+  if(text.includes('NIGHT_ROUTER_SELF_CHECK_REVIEW'))return {text:JSON.stringify({summary:result,limitations:[]})}
+  if(!input)return {text:'Done'}
+  const event=input.events[0]
+  if(last==='resident_router_settle'){
+   if(mode==='keep-unconfirmed'&&event.selfCheck?.taskReminderReview&&!bareRejected){
+    assert.match(JSON.stringify(body),/ROUTER_FOLLOW_UP_DISPOSITION_REQUIRED/)
+    bareRejected=true
+    return call('resident_router_settle',{operationId:'keep-real-wait',eventIds:[event.id],
+      followUpDecisions:[{eventId:event.id,decision:'waiting',reason:'The original required file is still not available for inspection.'}]})
+   }
+   return {text:'Done'}
+  }
+  if(event.selfCheck?.taskReminder&&!requested.has(event.id)){
+   requested.add(event.id)
+   return call('resident_self_check_review',{eventId:event.id,taskIds:[taskId],mode:'summary'})
+  }
+  if(event.selfCheck?.taskReminderReview){
+   callbackId=event.id
+   const snap=event.lookupResult?.snapshots.find(row=>row.taskId===taskId)
+   assert.ok(snap)
+   assert.match(text,/只传 nextStep=null.*不传 deliveryAt/)
+   assert.match(text,/独立核实的结果不会结清旧未知效果/)
+   if(mode==='keep-unconfirmed'&&!bareRejected)return call('resident_router_settle',{operationId:'bare-settle',eventIds:[event.id]})
+   if(mode!=='keep-unconfirmed'&&last!=='resident_progress_follow_up')return call('resident_progress_follow_up',{
+    operationId:'maintain-original-plan',taskId,taskVersion:[snap.requirementRevision,snap.controlRevision,snap.contextRevision],
+    nextStep:mode==='clear-obsolete'?null:replacement})
+  }
+  return settle(input)
+ },{config:{globalRouter:true},strictModelDecisions:true})
+ const seed=channelMessage(taskId+'-original')
+ await h.receive(seed);await h.service.whenIdle()
+ const conversationId=h.host.ctx.channels.identity(seed).sessionId
+ const source=(await h.query('source.list')).find(row=>row.messageId===seed.messageId)
+ const command=(kind,args)=>h.store.command({id:taskId+':'+kind,kind,args})
+ await command('task.create',{taskId,request:'Complete the original objective only',conversationId,groupId:conversationId,
+  ownerActorId:source.actorId,sourceRefs:[source.sourceId],metadata:{authorizationSourceId:source.sourceId}})
+ await initializeMemoryTaskWorkspace(h.store,h.host.ctx.runtimePaths.workspaces,taskId)
+ const {binding,wakeIds}=(await command('task.claim',{taskId})).result
+ await command('task.complete',{binding,summary:'Previous round ended',result:{action:'blocked',summary:'Previous round ended',evidence:[],limitations:[]}})
+ await command('wake.ack',{binding,wakeIds});await command('task.drained',{binding})
+ const original=await h.query('task.get',{taskId})
+ await h.service.routerSelfCheck(Date.now())
+ const {nextAt}=await h.query('router.self-check.clock')
+ const step={action:'Check the original prerequisite',owner:'Router',expectedAt:new Date(nextAt).toISOString(),estimated:false}
+ const deliveryAt=new Date(nextAt+21600000).toISOString()
+ replacement={action:'Verify the missing same-version acceptance sample',owner:'Router',expectedAt:new Date(nextAt+3600000).toISOString(),estimated:true}
+ await command('router.external-progress.follow-up',{conversationId,taskId,taskVersion:[original.requirementRevision,original.controlRevision,original.contextRevision??0],
+  deliveryAt,nextStep:step})
+ await h.service.routerSelfCheck(nextAt);await h.service.whenIdle()
+ await eventually(()=>callbackId,'the native review uses the original task plan');await h.service.whenIdle()
+ const actions=h.results.filter(row=>row.name==='resident_progress_follow_up')
+ assert.equal(actions.length,mode==='keep-unconfirmed'?0:1)
+ assert.ok(actions.every(row=>row.result.isError===false))
+ if(mode==='keep-unconfirmed'){
+  assert.ok(bareRejected)
+  const [done]=await h.query('router.batch-events',{conversationId,eventIds:[callbackId]})
+  assert.equal(done.state,'consumed');assert.equal(done.followUpDisposition.decision,'waiting')
+ }
+ const newTiming=await h.query('router.external-progress.timing',{conversationId,taskId})
+ assert.equal(newTiming.deliveryAt,deliveryAt)
+ assert.deepEqual(newTiming.nextStep??null,mode==='clear-obsolete'?null:mode==='update-real-gap'?replacement:step)
+ const current=await h.query('task.get',{taskId})
+ assert.equal(current.completion.goalDeliveredAt,undefined)
+ assert.equal(current.control,original.control)
+ assert.equal(current.sessionId,original.sessionId)
+ assert.equal(current.leaseEpoch,original.leaseEpoch)
+ assert.equal(h.sent.length,0)
+})
+
+test('one unresolved due receipt cannot hold a sibling or new ordinary source',{timeout:nativeTestTimeout(45000)},async t=>{
+ const first=Promise.withResolvers(),release=Promise.withResolvers()
+ t.after(()=>release.resolve())
+ const taskIds=['due-disposition-a','due-disposition-b'],events=new Map()
+ let missingRejected=false,ordinarySeen=false,bareSent=false
+ const h=await residentRouterHost(t,async body=>{
+  const input=requestEnvelope(body,'Router 请求：')
+  if(!input)return {text:'Done'}
+  const event=input.events[0]
+  if(event.selfCheck?.taskReminder){
+   assert.equal(input.events.length,1)
+   events.set(event.taskId,event.id)
+   if(event.taskId===taskIds[0]){
+    if(!bareSent){
+     bareSent=true;first.resolve();await release.promise
+     return call('resident_router_settle',{operationId:'refuse-a-without-disposition',eventIds:[event.id]})
+    }
+    missingRejected=true
+    return {text:'Do not submit another tool call in this fixture.'}
+   }
+   if(lastCall(body)==='resident_router_settle')return {text:'Done'}
+   return call('resident_router_settle',{operationId:'keep-b',eventIds:[event.id],
+    followUpDecisions:[{eventId:event.id,decision:'waiting',reason:'This task still requires its own reference file.'}]})
+  }
+  if(event.source?.messageId==='normal-during-due')ordinarySeen=true
+  if(lastCall(body)==='resident_router_settle')return {text:'Done'}
+  return settle(input)
+ },{config:{globalRouter:true},strictModelDecisions:true})
+ const seed=channelMessage('original-due-isolation')
+ await h.receive(seed);await h.service.whenIdle()
+ const conversationId=h.host.ctx.channels.identity(seed).sessionId
+ const source=(await h.query('source.list')).find(row=>row.messageId===seed.messageId)
+ await h.service.routerSelfCheck(Date.now())
+ const {nextAt}=await h.query('router.self-check.clock')
+ for(const taskId of taskIds){
+  await h.store.command({id:taskId,kind:'task.create',args:{taskId,request:'Check a distinct prerequisite',conversationId,groupId:conversationId,
+   ownerActorId:source.actorId,sourceRefs:[source.sourceId],metadata:{authorizationSourceId:source.sourceId}}})
+  retireSyntheticWorkWake(h,taskId)
+  const task=await h.query('task.get',{taskId})
+  await h.store.command({id:'plan:'+taskId,kind:'router.external-progress.follow-up',args:{conversationId,taskId,
+   taskVersion:[task.requirementRevision,task.controlRevision,task.contextRevision??0],
+   nextStep:{action:'Verify this distinct artifact',owner:'Router',expectedAt:new Date(nextAt).toISOString(),estimated:false}}})
+ }
+ await h.service.routerSelfCheck(nextAt)
+ await first.promise
+ const arrival=h.receive({...seed,messageId:'normal-during-due',text:'Independent ordinary question'})
+ release.resolve()
+ await arrival;await h.service.whenIdle()
+ await eventually(()=>ordinarySeen&&events.size===2&&missingRejected,'the valid due sibling and normal source proceed independently')
+ await h.service.whenIdle()
+ const [a,b]=await h.query('router.batch-events',{conversationId,eventIds:taskIds.map(id=>events.get(id))})
+ assert.equal(a.state,'pending');assert.ok(a.sharedHold)
+ assert.equal(b.state,'consumed');assert.equal(b.followUpDisposition.decision,'waiting')
+ assert.ok(!b.sharedHold)
+ assert.ok(h.results.some(row=>row.name==='resident_router_settle'&&row.result.isError))
  assert.equal(h.sent.length,0)
 })
 

@@ -178,7 +178,9 @@ test('Router registers a generic reader, checks it in the background, and contin
     return call('task_result',{decision:{action:'blocked',summary:'Waiting on external evidence',evidence:[],limitations:[]}})
   }
   if(!input||last==='resident_router_settle')return {text:'Done'}
-  const row=input.events[0],settle=()=>call('resident_router_settle',{operationId:'settle:'+row.id,eventIds:input.events.map(row=>row.id)})
+  const row=input.events[0],settle=()=>call('resident_router_settle',{operationId:'settle:'+row.id,eventIds:input.events.map(row=>row.id),
+    ...row.selfCheck?.followUpPlanId?{followUpDecisions:[{eventId:row.id,decision:'unresolved',
+      reason:'The exact candidate acceptance is not yet known; the background reader may report a changed result.'}]}:{}})
   const result=()=>JSON.parse(body.messages.at(-1).content)
   if(row.kind==='source.message'&&!source){
     source=row.source
@@ -354,9 +356,13 @@ for(const [recurring,restartOnly] of [[false,false],[true,false],[false,true]])t
    const fresh=row.externalProgress.reassessment
    assert.equal(fresh.taskId,parent)
    assert.equal(row.externalProgress.internalWorkTaskId,helper)
+   assert.equal(row.externalProgress.followUpDispositionRequired,true)
    helperReceipt={eventId:row.id,conversationId:input.conversationId}
    assert.equal(row.externalProgress.evidence.summary,'Current work moved to a replacement candidate')
-   if(last==='resident_task_close')return settle()
+   if(last==='resident_task_close')return restartOnly
+    ?call('resident_router_settle',{operationId:'keep-parent-after-internal-review',eventIds:[row.id],followUpDecisions:[
+      {eventId:row.id,decision:'waiting',reason:'The isolated proof is recorded; the original candidate still requires its real acceptance.'}]})
+    :settle()
    if(restartOnly||last==='resident_task_action')return call('resident_task_close',{eventId:row.id,taskId:helper,
     taskVersion:[1,1,0],reason:'Fresh investigation evidence received; no remaining work in this subtask.'})
    return call('resident_task_action',{operationId:'continue-after-discovery',taskId:parent,kind:'reopen',sameGoal:true,externalProgressEventId:row.id,

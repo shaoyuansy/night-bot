@@ -80,7 +80,7 @@ CREATE TABLE IF NOT EXISTS dynamic_task_progress_followup(
 
 // Persist addresses and evidence, not business decisions. All timing and
 // disposition inputs originate with the Router; no provider runs on a clock.
-export function createExternalProgressLedger({db,changed,conversationOf,taskFor,viewTask,enqueue,reviewEvidenceKey,deliveryWindow=()=>({})}){
+export function createExternalProgressLedger({db,changed,conversationOf,taskFor,viewTask,enqueue,reviewEvidenceKey,deliveryWindow=()=>({}),dueTaskForRound}){
  const read=id=>{const row=db.prepare('SELECT body FROM dynamic_external_progress WHERE id=?').get(id);return row&&JSON.parse(row.body)}
  const save=w=>db.prepare(`INSERT INTO dynamic_external_progress(id,scope,due,flight,read_key,body) VALUES (?,?,?,?,?,?)
  ON CONFLICT(id) DO UPDATE SET due=excluded.due,flight=excluded.flight,read_key=excluded.read_key,body=excluded.body`).run(w.id,w.conversationId,w.nextAt,w.flight?.id??null,group(w),JSON.stringify(w))
@@ -246,6 +246,7 @@ export function createExternalProgressLedger({db,changed,conversationOf,taskFor,
       fail('ROUTER_PROGRESS_INVALID')
     const flights=new Map(),cached=new Map(),skipped=[],notifications=[]
     const round=a.roundId??commandId
+    const dueTaskId=a.roundId&&dueTaskForRound?.(a.conversationId,round)
     // Completed reads are reused only within their round. Drop old payloads on admission.
     const expired=db.prepare(`SELECT id FROM dynamic_external_progress_read WHERE completed_at<?
       AND NOT EXISTS(SELECT 1 FROM dynamic_external_progress w WHERE w.flight=dynamic_external_progress_read.id)
@@ -257,6 +258,9 @@ export function createExternalProgressLedger({db,changed,conversationOf,taskFor,
     for(const id of a.watchIds){
       const w=scoped(id,a.conversationId)
       if(w.flight||w.nextAt>now||!valid(w)){skipped.push(id);continue}
+      // A common physical read may serve multiple watches, but only the
+      // same-task watch is a callback for this versioned task reminder.
+      const watchRound=dueTaskId&&w.taskId!==dueTaskId?'external-sibling-round:'+hash([a.conversationId,round]):round
       const readKey=group(w),roundKey=hash([round,readKey]),joined=roundRead.get(roundKey)
       const running=!joined&&db.prepare('SELECT id FROM dynamic_external_progress_read WHERE read_key=? AND completed_at IS NULL').get(readKey)
       const task=viewTask(w.taskId,w.conversationId),prior=(joined??running)?.id
@@ -265,7 +269,7 @@ export function createExternalProgressLedger({db,changed,conversationOf,taskFor,
       // A later subscriber can see cached evidence without binding it to a Work
       // lease started after the original read was admitted.
       const readPredatesLease=!!prior&&leaseEpoch>0&&!(task.leaseClaimedAt&&saved?.requestedAt&&task.leaseClaimedAt<saved.requestedAt)
-      const flight={id:prior??'external-read:'+hash([commandId,readKey]),round,nextAt,retryAt,notifyFailureAfter:a.notifyFailureAfter,
+      const flight={id:prior??'external-read:'+hash([commandId,readKey]),round:watchRound,nextAt,retryAt,notifyFailureAfter:a.notifyFailureAfter,
         taskVersion:w.taskVersion,leaseEpoch,...readPredatesLease?{readPredatesLease:true}:{}}
       if(!joined){
         if(!running){
@@ -277,14 +281,14 @@ export function createExternalProgressLedger({db,changed,conversationOf,taskFor,
       if(w.lastReadId===flight.id){skipped.push(id);continue}
       const existing=job?.completed_at&&saved
       if(existing){
-        const batch=cached.get(flight.id)??{result:existing,deliveries:[]}
+        const cacheKey=hash([flight.id,watchRound]),batch=cached.get(cacheKey)??{round:watchRound,id:flight.id,result:existing,deliveries:[]}
         const delivery=applyReading({...w,flight},batch.result,now)
         if(delivery)batch.deliveries.push(delivery)
-        cached.set(flight.id,batch)
+        cached.set(cacheKey,batch)
       }else save({...w,flight})
     }
-    for(const [id,{result,deliveries}] of cached){
-      const event=notify(a.conversationId,'external-cached:'+hash([id,commandId]),round,deliveries,result,now)
+    for(const {id,round:watchRound,result,deliveries} of cached.values()){
+      const event=notify(a.conversationId,'external-cached:'+hash([id,commandId,...watchRound===round?[]:[watchRound]]),watchRound,deliveries,result,now)
       if(event)notifications.push(event)
     }
     return changed({flights:[...flights.values()],skipped,notifications,...a.requestHash?{requestHash:a.requestHash}:{}})
@@ -502,7 +506,9 @@ export function externalProgressTools({service,conversationId,generation,query,c
        :query('router.external-progress.due',{...scope,...cursor?{cursor}:{},now:new Date().toISOString()})
     }},
   mutator(async (args,exec)=>{
-    const round=(await currentEvents?.(exec.agent))?.find(event=>event.kind==='router.self-check')?.id
+    const events=await currentEvents?.(exec.agent)
+    const round=(events?.find(event=>event.selfCheck?.followUpPlanId||event.externalProgress?.followUpDispositionRequired)
+      ??events?.find(event=>event.kind==='router.self-check'))?.id
     return service.submit({...scope,...args,now:new Date().toISOString(),...round?{roundId:round}:{}})
   },
    {name:'resident_external_progress_check',description:'Router 选中到期项后提交异步只读核查，不等结果。一个调用带一页，继续翻页没有整轮上限。相同对象与同一访问范围共用本次读取。nextAt 是完整核查后的再查时间，retryAt 是失败或不完整的再试时间；notifyFailureAfter 是连续多少次失败才要回报。先保存完整证据才推进标记；没变化只记账。',

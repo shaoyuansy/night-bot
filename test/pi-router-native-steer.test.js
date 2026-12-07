@@ -162,7 +162,8 @@ test('ordinary input enters native steer during a background Router receipt',{ti
   if(e.source?.messageId==='setup-reminder')return {tool:'resident_task_plan',args:{operationId:'reminder-setup',sourceId:e.sourceId,messageVersion:e.messageVersion,dependencies:[],tasks:[{taskId:'real-background-reminder-fixture',title:'Check for the reviewer reply',objective:'Read an eventual reviewer reply',requirements:[],handoff:'Return findings only, without external messages.',nextStep:{action:'Check reviewer reply',owner:'Router',expectedAt:new Date(Date.now()+2500).toISOString(),estimated:true,waitKind:'reply'}}]}}
   if(e.kind==='router.self-check'){
     started.resolve();await release.promise
-    return {tool:'resident_router_settle',args:{operationId:'fixture-background-complete',eventIds:[e.id]}}
+    return {tool:'resident_router_settle',args:{operationId:'fixture-background-complete',eventIds:[e.id],
+     followUpDecisions:[{eventId:e.id,decision:'waiting',reason:'Reviewer reply is still missing.'}]}}
   }
   if(e.source?.messageId==='live-channel-during-check')return {tool:'resident_router_reply',args:{operationId:'fixture-foreground-complete',sourceId:e.sourceId,messageVersion:e.messageVersion,replyPurpose:'direct-answer',text:'The reply reached this room.'}}
   return {text:'Done'}

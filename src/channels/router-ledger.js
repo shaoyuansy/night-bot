@@ -121,7 +121,16 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
     return task
   }
   const externalProgress=createExternalProgressLedger({db,changed,conversationOf,taskFor:viewExternalTask,viewTask:viewExternalTask,enqueue,reviewEvidenceKey:routineReviewKey,
-    deliveryWindow:(scope,round,now)=>selfCheckDeliveryWindow({conversationId:scope,selfCheckEventId:round},now,150, true)})
+    deliveryWindow:(scope,round,now)=>{
+      const event=read('router_inbox',round,true),root=dueFollowUpRoot(event)
+      return selfCheckDeliveryWindow({conversationId:scope,selfCheckEventId:root?.id??round},now,150,true)
+    },
+    dueTaskForRound:(scope,round)=>{
+      const event=read('router_inbox',round,true),root=dueFollowUpRoot(event)
+      if(!root)return
+      if(event.conversationId!==scope||event.state!=='pending'||event.sharedHold||event.deliveryHold)fail('ROUTER_FOLLOW_UP_WATCH_SCOPE')
+      return root.taskId
+    }})
   // Dispatch scope is Router bookkeeping, not a Work channel or memory group.
   const workRoute=task=>task?.metadata?.routerOwned===true?read('router_work_routes',task.taskId,true):undefined
   const taskScope=task=>task?.metadata?.routerOwned===true?workRoute(task)?.conversationId:task?.conversationId??task?.groupId
@@ -566,7 +575,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
   }
   function externalEvidence(row){
     const internal=internalReassessment(row)
-    const result={...externalProgress.project(row),...internal?{internalWorkTaskId:internal.taskId}:{}}
+    const result={...externalProgress.project(row),...internal?{internalWorkTaskId:internal.taskId}:{},...dueFollowUpRoot(row)?{followUpDispositionRequired:true}:{}}
     const proof=row.externalProgress?.reassessment
     if(proof){
       const parent=read('tasks',proof.taskId,true)
@@ -766,8 +775,11 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       if(!readEvent(event.id))db.prepare('INSERT INTO dynamic_task_events(id,body) VALUES (?,?)').run(event.id,JSON.stringify({...event,...outcomePolicy,eventVersion:1,requirementRevision:task.requirementRevision,controlRevision:task.controlRevision,recordedAt:new Date().toISOString()}))
       if(review&&event.kind==='task.completed'){
         const result=completionResultView(event.result)
+        const origin=task.metadata.selfCheckParent?.eventId
+        const root=origin&&dueFollowUpRoot(read('router_inbox',origin,true))
         return enqueue(conversationId,event.id,{kind:'router.external-progress.completed',externalProgress:{
-          observations:[],internalWork:{taskId:task.taskId,completionEventId:event.id},reassessment:review,evidence:result}})
+          observations:[],internalWork:{taskId:task.taskId,completionEventId:event.id},reassessment:review,evidence:result,
+          ...root?.taskId===review.taskId?{followUpEventId:root.id}:{}}})
       }
       // 普通等待只保留审计；已排空的技术失败复用自己的巡检事件回报。
       // reportsFinal=false 只抑制对外回报。内部结果也须送 Router 判定如何结清。
@@ -1033,6 +1045,32 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
     }
     return !event.selfCheck?.plannedAt
   }
+  function dueFollowUpRoot(event){
+    const external=event?.kind==='router.external-progress.completed'&&event.externalProgress
+    const rootId=external?external.followUpEventId??event.selfCheck?.round:
+      event?.kind==='router.self-check.completed'&&event.selfCheck?.taskReminderReview?event.selfCheck.round??event.selfCheck.requestEventId:null
+    const root=event?.kind==='router.self-check'?event:rootId&&read('router_inbox',rootId,true)
+    if(!root?.selfCheck?.followUpPlanId||!root.selfCheck.taskReminder||root.conversationId!==event.conversationId||!root.taskId)return null
+    const exact=external?(external.reassessment?.taskId===root.taskId||external.observations?.some(row=>row.taskId===root.taskId)):
+      event.selfCheck?.taskIds?.length===1&&event.selfCheck.taskIds[0]===root.taskId
+    return exact?root:null
+  }
+  const followUpStepId=step=>digest([step.action,step.owner,step.waitKind??null,step.waitingFor??null])
+  const dueContinuationId=(event,taskId)=>`router-follow-up-action:${hash([event.id,taskId])}`
+  function settleDueFollowUp(event,root,decision){
+    const task=read('tasks',root.taskId,true),plan=externalProgress.followUp(task,event.conversationId)
+    const current=reminderStep(task,plan)
+    if(!current||current.version.some((part,i)=>part!==root.selfCheck.taskReminder.version[i])
+      ||followUpStepId(plan.nextStep)!==root.selfCheck.followUpPlanId)
+      return {decision:'plan-no-longer-current'}
+    const continuation=read('router_actions',dueContinuationId(event,root.taskId),true)
+    if(continuation?.taskId===root.taskId&&continuation.eventId===event.id&&continuation.wakeId)
+      return {decision:'continuation-recorded',operationId:continuation.operationId}
+    if(event.kind==='router.self-check'&&plan.investigation?.eventId===event.id)return {decision:'investigation-accepted'}
+    if(selfCheckAcceptedTasks(event.id,[root.taskId]).length)return {decision:'review-accepted'}
+    if(!decision)fail('ROUTER_FOLLOW_UP_DISPOSITION_REQUIRED')
+    return decision
+  }
   function emitTaskReminders(now){
     const at=new Date(now).toISOString(),conversations=new Set()
     // The due index contains only unsent plans. Persist the exact event and
@@ -1061,7 +1099,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       const originId=outcomeOriginId(task),origin=originId&&read('sources',originId,true)
       const original=origin?.sourceId&&{sourceId:origin.sourceId,messageVersion:origin.version,actorId:origin.actorId}
       const event=enqueue(scope,'task-reminder:'+hash([task_id,step]),{kind:'router.self-check',taskId:task_id,
-        selfCheck:{occurrenceAt:at,plannedAt:step.expectedAt,taskIds:[task_id],taskReminder:{...step,title:evidenceText(task.title,160),...original?{original}:{}}}})
+        selfCheck:{occurrenceAt:at,plannedAt:step.expectedAt,taskIds:[task_id],followUpPlanId:followUpStepId(follow.nextStep),taskReminder:{...step,title:evidenceText(task.title,160),...original?{original}:{}}}})
       externalProgress.markReminderSent(task_id)
       if(event.state==='pending')conversations.add(scope)
     }
@@ -1618,6 +1656,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
             ...continuation?{routerContinuation:continuation,requirementRevision:task.requirementRevision,controlRevision:task.controlRevision,contextRevision:task.contextRevision??0}:{}}}:{})},commandId)
         if(!external)task.selfCheckResumeKey=resumeKey
         saveTask(task)
+        if(wakeId&&dueFollowUpRoot(event)?.taskId===task.taskId)write('router_actions',{id:dueContinuationId(event,task.taskId),taskId:task.taskId,eventId:event.id,wakeId,operationId:a.operationId})
         return receipt.record(changed({task,wakeId}))
       })
     }
@@ -1787,7 +1826,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       const taskReminderReview=request?.taskReminder??request?.taskReminderReview
       const historicalReview=reviewDigest?{digest:reviewDigest}:undefined
       const selfCheck=lookup.selfCheckEventId?{taskIds:lookup.taskIds,requestEventId:lookup.selfCheckEventId,
-        ...selfCheckDeliveryWindow(lookup,Date.now(),Number.isSafeInteger(a.selfCheckBatchMs)&&a.selfCheckBatchMs>=0&&a.selfCheckBatchMs<=ROUTER_SELF_CHECK_BATCH_MS?a.selfCheckBatchMs:ROUTER_SELF_CHECK_BATCH_MS),...lookup.mode?{mode:lookup.mode}:{},...historicalReview?{historicalReview}:{},...taskReminderReview?{taskReminderReview}:{}}:undefined
+        ...selfCheckDeliveryWindow(lookup,Date.now(),Number.isSafeInteger(a.selfCheckBatchMs)&&a.selfCheckBatchMs>=0&&a.selfCheckBatchMs<=ROUTER_SELF_CHECK_BATCH_MS?a.selfCheckBatchMs:ROUTER_SELF_CHECK_BATCH_MS),...lookup.mode?{mode:lookup.mode}:{},...historicalReview?{historicalReview}:{},...taskReminderReview?{taskReminderReview}:{},...request?.followUpPlanId?{followUpPlanId:request.followUpPlanId}:{}}:undefined
       const pageUnavailable=lookup.mode==='evidence-page'&&lookup.state==='failed'&&lookup.selfCheckDiagnostics?.code==='ROUTER_SELF_CHECK_EVIDENCE_UNAVAILABLE'
       const event=fresh?enqueue(a.conversationId,'lookup:'+lookup.id,{kind:selfCheck?'router.self-check.completed':'router.lookup.completed',...historicalReview?{suppressChannelOutcome:true}:{},...selfCheck?{selfCheck}:{},lookupResult:{lookupId:lookup.id,...selfCheck?{}:{sourceId:lookup.sourceId,messageVersion:lookup.messageVersion},state:lookup.state,completedAt:lookup.completedAt,...lookup.selfCheckDiagnostics?{selfCheckDiagnostics:lookup.selfCheckDiagnostics}:{},...pageUnavailable?{retryCursor:lookup.cursor??null}:{},...lookup.result??{}}}):undefined
       return changed({lookup,...event?{event}:{}})
@@ -2507,6 +2546,17 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
         }
       }
       if(a.noReplyOutcomeEventIds!==undefined&&(!Array.isArray(a.noReplyOutcomeEventIds)||a.noReplyOutcomeEventIds.some(id=>!a.eventIds.includes(id)||!read('router_inbox',id,true)?.trackOutcome)))fail('ROUTER_EVENT_SCOPE')
+      const followUpDecisions=new Map()
+      if(a.followUpDecisions!==undefined){
+        if(!Array.isArray(a.followUpDecisions)||a.followUpDecisions.length>30)fail('ROUTER_FOLLOW_UP_DISPOSITION_INVALID')
+        for(const item of a.followUpDecisions){
+          const row=typeof item?.eventId==='string'&&read('router_inbox',item.eventId,true)
+          if(!row||row.conversationId!==conversation.id||!a.eventIds.includes(row.id)||!dueFollowUpRoot(row)
+            ||followUpDecisions.has(row.id)||!['waiting','unresolved'].includes(item.decision)
+            ||typeof item.reason!=='string'||!item.reason.trim()||item.reason.length>1000)fail('ROUTER_FOLLOW_UP_DISPOSITION_INVALID')
+          followUpDecisions.set(row.id,{decision:item.decision,reason:item.reason.trim()})
+        }
+      }
       const peerDecisions=new Map(),peerDecisionTaskIds=new Set()
       if(a.peerRequestDecisions!==undefined){
         if(!Array.isArray(a.peerRequestDecisions)||a.peerRequestDecisions.length>30)fail('ROUTER_PEER_DECISION_INVALID')
@@ -2536,10 +2586,14 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
         if(row.kind==='operator.message'){if(a.webOnly!==true||row.operator?.destination!=='web'||!row.operatorReply)fail('ROUTER_OPERATOR_REPLY_REQUIRED')}else if(a.webOnly===true)fail('ROUTER_OPERATOR_BATCH_MIXED')
         const peerDecision=peerDecisions.get(row.id)
         if(row.state==='consumed'){
+          const submittedFollowUp=followUpDecisions.get(row.id)
+          if(submittedFollowUp&&digest(row.followUpDisposition??null)!==digest(submittedFollowUp))fail('ROUTER_FOLLOW_UP_DISPOSITION_STALE')
           if(peerDecision&&digest(row.peerRequestDecision??null)!==digest(peerDecision))fail('ROUTER_PEER_DECISION_CONFLICT')
           continue
         }
         if(row.deliveryHold||row.sharedHold)fail('ROUTER_EVENT_DELIVERY_HELD')
+        const dueRoot=dueFollowUpRoot(row)
+        if(dueRoot)row.followUpDisposition=settleDueFollowUp(row,dueRoot,followUpDecisions.get(row.id))
         const event=row.taskEventId?readEvent(row.taskEventId):null
         if(row.kind==='task.peer.request'){
           if(row.peerAssignedTaskId){

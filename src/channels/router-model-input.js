@@ -191,11 +191,14 @@ export function routerModelBody(row,batch,options={}){
  * delivered intact and alone; never silently drop the tail of user instructions.
  */
 export const ROUTER_MODEL_USER_BATCH_SIZE=15
+export const requiresDueFollowUpDisposition=event=>!!(event.selfCheck?.followUpPlanId||event.externalProgress?.followUpDispositionRequired)
 
 export function routerModelBatch(row,inbox,userBatchSize=ROUTER_MODEL_USER_BATCH_SIZE){
   const batch=[]
   let users=0
   for(const event of inbox){
+    // A failed disposition must hold only its own receipt, not other tasks.
+    if(batch.length&&(requiresDueFollowUpDisposition(event)||requiresDueFollowUpDisposition(batch[0])))break
     const reminders=event.selfCheck?.taskReminder&&batch[0]?.selfCheck?.taskReminder
     if(batch.length&&reminders&&batch.length>=15)break
     if(batch.length&&!reminders&&[event.kind,batch[0].kind].some(kind=>['router.follow-up','router.self-check','router.dependency-recheck','router.reuse.result','router.schedule'].includes(kind)))break

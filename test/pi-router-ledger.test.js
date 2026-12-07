@@ -1,3 +1,4 @@
+import {createHash} from 'node:crypto'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {DatabaseSync} from 'node:sqlite'
@@ -110,6 +111,110 @@ test('intake evidence settlement is unavailable after a stale receipt or stronge
   assert.equal(event.intakeDisposition,'unavailable')
   assert.equal(event.state,'consumed')
  }
+})
+
+test('exact due plan dispositions do not get inferred from bare settlement or another task',async t=>{
+ const f=await fixture(t,{channel:'chat-room'})
+ await f.plan({dependencies:[]})
+ await f.complete('a');await f.complete('b')
+ const now=Date.now(),due=now+120000
+ for(const taskId of ['a','b']){
+  const task=await f.query('task.get',{taskId})
+  await f.command('router.external-progress.follow-up',{conversationId:f.conversationId,taskId,
+   taskVersion:[task.requirementRevision,task.controlRevision,task.contextRevision??0],
+   nextStep:{action:'Check the versioned artifact',owner:'Reviewer',expectedAt:new Date(due).toISOString(),estimated:false}})
+ }
+ await f.command('router.self-check.tick',{now})
+ await f.command('router.self-check.tick',{now:due})
+ const inbox=await f.query('router.inbox',{conversationId:f.conversationId})
+ const a=inbox.find(row=>row.selfCheck?.taskReminder&&row.taskId==='a'),b=inbox.find(row=>row.selfCheck?.taskReminder&&row.taskId==='b')
+ assert.ok(a?.selfCheck.followUpPlanId&&b?.selfCheck.followUpPlanId)
+ const settle=(operationId,eventIds,followUpDecisions)=>f.command('router.settle',{conversationId:f.conversationId,
+  generation:f.generation,operationId,eventIds,...followUpDecisions?{followUpDecisions}:{}})
+ const waiting=eventId=>({eventId,decision:'waiting',reason:'The required artifact is not yet present after the exact read.'})
+ await assert.rejects(settle('bare',[a.id]),/ROUTER_FOLLOW_UP_DISPOSITION_REQUIRED/)
+ const currentPlan=await f.query('router.external-progress.timing',{conversationId:f.conversationId,taskId:'a'})
+ const currentTask=await f.query('task.get',{taskId:'a'})
+ const timingChange={conversationId:f.conversationId,taskId:'a',taskVersion:[currentTask.requirementRevision,currentTask.controlRevision,currentTask.contextRevision??0]}
+ await f.command('router.external-progress.follow-up',{...timingChange,nextStep:currentPlan.nextStep,deliveryAt:new Date(due+3600000).toISOString()})
+ await assert.rejects(settle('delivery-only',[a.id]),/ROUTER_FOLLOW_UP_DISPOSITION_REQUIRED/)
+ await f.command('router.external-progress.follow-up',{...timingChange,nextStep:{...currentPlan.nextStep,expectedAt:new Date(due+3600000).toISOString()}})
+ await assert.rejects(settle('delay-only',[a.id]),/ROUTER_FOLLOW_UP_DISPOSITION_REQUIRED/)
+
+ await assert.rejects(settle('foreign',[a.id],[waiting(b.id)]),/ROUTER_FOLLOW_UP_DISPOSITION_INVALID/)
+ await assert.rejects(settle('duplicate',[a.id],[waiting(a.id),waiting(a.id)]),/ROUTER_FOLLOW_UP_DISPOSITION_INVALID/)
+ await assert.rejects(settle('mixed',[a.id,b.id],[waiting(b.id)]),/ROUTER_FOLLOW_UP_DISPOSITION_REQUIRED/)
+ await settle('separate',[b.id],[waiting(b.id)])
+ const [stillOpen,done]=await f.query('router.batch-events',{conversationId:f.conversationId,eventIds:[a.id,b.id]})
+ assert.equal(stillOpen.state,'pending')
+ assert.deepEqual(done.followUpDisposition,{decision:'waiting',reason:waiting(b.id).reason})
+ await assert.rejects(settle('old-decision',[b.id],[{...waiting(b.id),decision:'unresolved'}]),/ROUTER_FOLLOW_UP_DISPOSITION_STALE/)
+ const watches=[]
+ for(const taskId of ['a','b']){
+  const task=await f.query('task.get',{taskId})
+  const {result:{watch}}=await f.command('router.external-progress.put',{conversationId:f.conversationId,taskId,
+   taskVersion:[task.requirementRevision,task.controlRevision,task.contextRevision??0],reader:'fixture-reader',
+   key:'acceptance-sample',target:'shared-fixture-target',waitingFor:'The actual acceptance result',nextAt:new Date(due).toISOString(),
+   expectedRevision:0})
+  watches.push(watch.id)
+ }
+ const claim={conversationId:f.conversationId,roundId:a.id,now:new Date(due).toISOString(),
+  nextAt:new Date(due+3600000).toISOString(),retryAt:new Date(due+120000).toISOString(),notifyFailureAfter:1}
+ const {result:{flights}}=await f.command('router.external-progress.claim',{...claim,watchIds:[watches[0]]})
+ assert.equal(flights.length,1)
+ const [flight]=flights
+ await f.command('router.external-progress.finish',{flightId:flight.id,now:claim.now,status:'complete',
+  cursor:'release-v2',evidence:'The exact fixture upstream advanced to release v2.'})
+ const {result:{notifications:[observation]}}=await f.command('router.external-progress.drain',{flightId:flight.id,now:claim.now})
+ assert.ok(observation)
+ const {result:shared}=await f.command('router.external-progress.claim',{...claim,watchIds:[watches[1]]})
+ assert.equal(shared.flights.length,0,'the next page reuses the now completed physical read')
+ const [generic]=shared.notifications
+ const [unbound,bound]=await f.query('router.batch-events',{conversationId:f.conversationId,eventIds:[generic.eventId,observation.eventId]})
+ assert.notEqual(unbound.selfCheck.round,a.id)
+ assert.equal(unbound.externalProgress.followUpDispositionRequired,undefined)
+ await settle('generic-other-watch',[unbound.id])
+ assert.equal(bound.selfCheck.round,a.id)
+ assert.equal(bound.externalProgress.followUpDispositionRequired,true)
+ await assert.rejects(settle('real-watch-bare',[bound.id]),/ROUTER_FOLLOW_UP_DISPOSITION_REQUIRED/)
+ const externalId='synthetic-ordinary-external-result'
+ const db=new DatabaseSync(f.dbPath)
+ try{
+  db.prepare('INSERT INTO dynamic_router_inbox(id,body) VALUES (?,?)').run(externalId,JSON.stringify({
+   id:externalId,eventId:externalId,conversationId:f.conversationId,state:'pending',kind:'router.external-progress.completed',
+   createdAt:new Date(due).toISOString(),selfCheck:{round:a.id},externalProgress:{observations:['a','b'].map(taskId=>({taskId,watchId:'unavailable-fixture-watch-'+taskId,status:'changed'}))}}))
+  // A real continuation receipt for the companion observation is not evidence for the due parent.
+  const foreignReceipt='router-follow-up-action:'+createHash('sha256').update(JSON.stringify([externalId,'b'])).digest('hex')
+  db.prepare('INSERT INTO dynamic_router_actions(id,body) VALUES (?,?)').run(foreignReceipt,JSON.stringify({
+   id:foreignReceipt,taskId:'b',eventId:externalId,wakeId:'companion-wake',operationId:'companion-continued'}))
+ }finally{db.close()}
+ await assert.rejects(settle('external-bare',[externalId]),/ROUTER_FOLLOW_UP_DISPOSITION_REQUIRED/)
+ await settle('external-reconciled',[externalId],[{eventId:externalId,decision:'unresolved',reason:'External update is not the expected delivery.'}])
+ const [external]=await f.query('router.batch-events',{conversationId:f.conversationId,eventIds:[externalId]})
+ assert.equal(external.followUpDisposition.decision,'unresolved')
+ assert.equal((await f.query('router.external-progress.timing',{conversationId:f.conversationId,taskId:'a'})).nextStep.owner,'Reviewer')
+ await f.command('router.self-check.tick',{now:due+60000})
+ assert.equal((await f.query('router.inbox',{conversationId:f.conversationId})).filter(row=>row.selfCheck?.taskReminder&&row.taskId==='a').length,1)
+ assert.equal((await f.query('router.inbox',{conversationId:f.conversationId})).filter(row=>row.selfCheck?.taskReminder&&row.taskId==='b').length,0)
+ // The exact provider callback is admitted to the existing continuation tool.
+ const continuation={conversationId:f.conversationId,generation:f.generation,taskId:'a',eventId:bound.id,watchId:watches[0],
+  operationId:'continue-exact-a-before-router-restart',kind:'reopen',sameGoal:true,
+  expectedRequirementRevision:currentTask.requirementRevision,expectedControlRevision:currentTask.controlRevision,
+  expectedContextRevision:currentTask.contextRevision??0,continuation:'Verify release v2 in the original Work.'}
+ const accepted=await f.command('router.self-check.continue',continuation)
+ assert.equal(accepted.result.task.taskId,'a')
+ const versionAfter=(await f.query('task.get',{taskId:'a'})).requirementRevision
+ assert.ok(versionAfter>currentTask.requirementRevision)
+ await f.reopen()
+ await settle('consume-exact-reopened',[bound.id])
+ await f.command('router.self-check.continue',continuation)
+ await settle('repeat-settle-exact',[bound.id])
+ const [observed]=await f.query('router.batch-events',{conversationId:f.conversationId,eventIds:[bound.id]})
+ assert.equal(observed.state,'consumed')
+ assert.equal(observed.followUpDisposition.decision,'plan-no-longer-current')
+ const currentAfterReplay=await f.query('task.get',{taskId:'a'})
+ assert.equal(currentAfterReplay.requirementRevision,versionAfter)
+ assert.equal(currentAfterReplay.runSequence,accepted.result.task.runSequence)
 })
 
 test('continuation evidence separates existing receipts, a queued wake, a current claim and a paused stale result',async t=>{
@@ -2272,7 +2377,8 @@ test('legacy consumed reassessment is available to historical review without rep
  const receipt=(await f.query('router.inbox',scope)).find(row=>row.externalProgress?.reassessment?.investigationTaskId===taskId)
  const preview=()=>f.query('router.historical-review.check',{taskIds:[taskId]})
  assert.deepEqual((await preview()).counts,{held:1},'an unconsumed result cannot be treated as received')
- await f.command('router.settle',{...scope,operationId:'receive-legacy-work',eventIds:[receipt.id]})
+ await f.command('router.settle',{...scope,operationId:'receive-legacy-work',eventIds:[receipt.id],followUpDecisions:[
+  {eventId:receipt.id,decision:'waiting',reason:'Receipt confirms the internal fact but the original acceptance is still incomplete.'}]})
  assert.ok((await f.query('task.get',{taskId})).completion.internalSettledAt)
  // The fixture simulates the older deployment, which did not write the settlement marker.
  const db=new DatabaseSync(f.dbPath)
