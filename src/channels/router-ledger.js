@@ -1578,6 +1578,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       ||!!db.prepare(`SELECT 1 FROM dynamic_router_inbox i
         WHERE json_extract(i.body,'$.selfCheck.round')=? AND json_extract(i.body,'$.kind')='router.self-check.completed'
           AND json_extract(i.body,'$.state')='pending'
+          AND json_extract(i.body,'$.sharedHold') IS NULL AND json_extract(i.body,'$.deliveryHold') IS NULL
           AND EXISTS(SELECT 1 FROM json_each(i.body,'$.selfCheck.taskIds') WHERE value=?)
         LIMIT 1`).get(event.id,task.taskId)
   }

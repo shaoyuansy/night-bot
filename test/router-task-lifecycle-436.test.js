@@ -577,6 +577,36 @@ test('operator may replace an exhausted overdue plan but cannot overtake its pen
  assert.equal((await f.query('router.external-progress.timing',{...f.scope,taskId})).nextStep.expectedAt,item.expectedAt)
 })
 
+test('a held lookup callback does not block a new read-only operator check or release the old callback',async t=>{
+ const f=await fixture(t),now=Math.floor(Date.now()/60000)*60000,taskId='held-check'
+ await f.task(taskId)
+ const task=await f.query('task.get',{taskId})
+ const version=[task.requirementRevision,task.controlRevision,task.contextRevision??0,task.runSequence??0,task.leaseEpoch??0]
+ const original={action:'Read original acceptance receipt',owner:'Router',expectedAt:new Date(now-60000).toISOString(),estimated:true}
+ await f.command('router.external-progress.follow-up',{...f.scope,taskId,taskVersion:version.slice(0,3),nextStep:original})
+ const root=await f.tick(now)
+ await f.settle(root)
+ const db=new DatabaseSync(f.dbPath)
+ const row={id:'fixture-held-callback',eventId:'fixture-held-callback',kind:'router.self-check.completed',
+  conversationId:f.scope.conversationId,createdAt:new Date(now).toISOString(),state:'pending',selfCheck:{round:root.id,taskIds:[taskId]}}
+ try{
+  const put=db.prepare('INSERT OR REPLACE INTO dynamic_router_inbox(id,body) VALUES (?,?)')
+  put.run(row.id,JSON.stringify(row))
+  const item={taskId,scope:f.scope.conversationId,version,action:'Review updated acceptance evidence',owner:'Router',expectedAt:new Date(now+600000).toISOString()}
+  const inspect=()=>f.query('router.operator-follow-up.check',{items:[item]})
+  assert.deepEqual((await inspect()).counts,{'plan-present':1},'normal callback remains protected')
+  row.sharedHold={code:'ROUTER_ADMITTED_BATCH_REVIEW_REQUIRED'}
+  put.run(row.id,JSON.stringify(row))
+  const {digest,counts}=await inspect()
+  assert.deepEqual(counts,{eligible:1})
+  await f.command('router.operator-follow-up.start',{digest,items:[item]})
+  assert.deepEqual(JSON.parse(db.prepare('select body from dynamic_router_inbox where id=?').get(row.id).body),row)
+  const next=await f.tick(Date.parse(item.expectedAt))
+  assert.equal(next.selfCheck.taskReminder.readOnlyOperatorCheck,true)
+  assert.equal(next.taskId,taskId)
+ }finally{db.close()}
+})
+
 test('operator follow-up is a read-only native turn and a concurrent normal input stays writable in its own turn',{timeout:90000},async t=>{
  const {residentRouterHost,channelMessage,eventually,requestEnvelope}=await import('./fixtures/resident-router-host.js')
  const {GLOBAL_ROUTER_SESSION}=await import('../src/channels/router-identity.js')
