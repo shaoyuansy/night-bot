@@ -61,7 +61,7 @@ jobs:
       - run: pnpm --dir packages/web-console install --frozen-lockfile
       - run: pnpm --dir packages/web-console build
       - run: >-
-          node --test --test-name-pattern 'ordinary lookup reconciles recorded Work|one ordinary lookup covers all requested task IDs|multipage ordinary lookup drops earlier|focused refused lookup|focused same-version archived task'
+          node --test --test-name-pattern 'ordinary lookup reconciles recorded Work|one ordinary lookup covers all requested task IDs|multipage ordinary lookup drops earlier|focused refused lookup|focused same-version archived task|earlier environment receipt verification'
           test/pi-router-readonly-lookup.test.js
       - run: >-
           node --test --test-name-pattern 'DWS commits inbound|DWS failed first commit|DWS live pre-buffer|DWS unresolved origin'

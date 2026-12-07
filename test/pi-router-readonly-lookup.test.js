@@ -1090,10 +1090,10 @@ for(const refused of [true,false])test(refused?'focused refused lookup cannot pu
  await assert.rejects(command('router.lookup.submit',{...args,operationId:'page',historyEventId:event.id},'page'),/ROUTER_LOOKUP_HISTORY_SCOPE/)
 })
 
-for(const scenario of ['recent','earlier status without evidence','earlier investigation handoff','long receipt status without evidence'])test('Router corrects an unquoted historical question without replay: '+scenario,{timeout:nativeTestTimeout(45000)},async t=>{
- const investigate=scenario==='earlier investigation handoff',previous=scenario.startsWith('earlier'),long=scenario.startsWith('long'),insufficient=previous||long
+for(const scenario of ['recent','earlier status without evidence','earlier investigation handoff','earlier environment receipt verification','long receipt status without evidence'])test('Router corrects an unquoted historical question without replay: '+scenario,{timeout:nativeTestTimeout(45000)},async t=>{
+ const releaseFact=scenario==='earlier environment receipt verification',investigate=releaseFact||scenario==='earlier investigation handoff',previous=scenario.startsWith('earlier'),long=scenario.startsWith('long'),insufficient=previous||long
  const taskId='prior-synthetic-report', original='之前是怎么从测试环境查到正式环境的报表的？',
-  correction=investigate?'我问的是从测试环境查正式环境。请继续查原任务留存的报表证据，不重跑。':'我问的是从测试环境查正式环境',
+  correction=releaseFact?'这项是不是已经提测 UAT2 了？':investigate?'我问的是从测试环境查正式环境。请继续查原任务留存的报表证据，不重跑。':'我问的是从测试环境查正式环境',
   focus=original+' '+correction+'；查对应的已记录调用与结果。',
   known='当时从测试环境发起，查的是正式环境的报表。',unknown='已核对最近记录，仍不能确认当时的查询目标。',
   handoff='沿用原任务，只读核对本工作区留存的报表证据和对应调用。不重跑，不写业务数据。'
@@ -1108,6 +1108,7 @@ for(const scenario of ['recent','earlier status without evidence','earlier inves
    assert.deepEqual(data.tasks.map(task=>task.taskId),[taskId])
    const activities=data.tasks[0].progress.activities
    lookupPages++
+   if(releaseFact)return {text:JSON.stringify({summary:unknown,limitations:['记录没有 UAT2 当前候选的部署回执。']})}
    const output=activities.find(row=>row.kind==='toolResult'&&row.toolName==='bash'&&row.textPreview.includes('report-fixture'))
    if(!output){
     assert.equal(insufficient,true)
@@ -1145,11 +1146,12 @@ for(const scenario of ['recent','earlier status without evidence','earlier inves
   const packet=input(body),e=packet.events[0],id=e.source?.messageId
   const settle=(extra={})=>call('resident_router_settle',{operationId:'settle:'+e.id,eventIds:[e.id],...extra})
   if(e.lookupResult){
+   if(releaseFact)assert.ok([system(body),...requestText(body)].some(text=>text.includes('拿到结果再给最终答复')), 'a verifiable release fact must go back to evidence when the snapshot is incomplete')
    if(e.lookupResult.state==='completed')lookupResult=e.lookupResult
    const spec=body.tools.find(tool=>tool.function.name==='resident_task_lookup_async').function.parameters
-   assert.equal(spec.properties.historyEventId,undefined,'fresh Router tools do not offer history paging')
+   if(spec.properties.historyEventId)assert.match(spec.properties.historyEventId.description,/日期安排.*不续查执行证据/);
    assert.equal(e.lookupResult.olderEvidenceTaskIds,undefined,'continuation targets stay out of the model input')
-   if(insufficient&&e.lookupResult.state==='completed')assert.equal(e.lookupResult.historyNotExhausted,true)
+   if(insufficient&&!releaseFact&&e.lookupResult.state==='completed')assert.equal(e.lookupResult.historyNotExhausted,true)
    if(investigate){
     if(last==='resident_task_action'&&body.messages.at(-1)?.role==='tool'){
      assert.equal(h.results.findLast(row=>row.name==='resident_task_action').result.isError,false)
@@ -1216,6 +1218,7 @@ for(const scenario of ['recent','earlier status without evidence','earlier inves
   assert.equal(final.status,'completed')
   assert.equal(final.completion.summary,known)
   assert.equal(workRuns,3)
+  if(releaseFact)assert.equal(h.sent.some(row=>row.text===unknown),false,'the incomplete callback must not become the final status reply')
   assert.equal(h.results.filter(row=>row.name==='bash').length,5,'Work did not replay the original operation')
  }else{
   assert.deepEqual(final,task)
