@@ -5,6 +5,7 @@ import {join} from 'node:path'
 import {residentRouterHost,channelMessage,requestEnvelope,requestTools,requestText,eventually} from './fixtures/resident-router-host.js'
 import {nativeTestTimeout} from './fixtures/native-lifecycle.js'
 import {executionContext} from '../src/tasks/execution-context.js'
+import {hash} from '../src/memory/format.js'
 
 test('real Router create and live supplements pass only a faithful handoff and attachment evidence', {timeout:nativeTestTimeout(60000)}, async t=>{
  const entered=Promise.withResolvers(),release=Promise.withResolvers(),seen=Promise.withResolvers();t.after(()=>release.resolve())
@@ -167,4 +168,58 @@ test('an unresolved old Router resume does not block new same-task action from a
  assert.ok(native.entries.some(row=>row.type==='message'&&row.message.role==='assistant'&&row.message.content.some(block=>block.id===oldCallId)))
  assert.ok(!native.entries.some(row=>row.type==='message'&&row.message.role==='toolResult'&&row.message.toolCallId===oldCallId))
  assert.equal(h.sent.length,0)
+})
+
+// Script the Router's semantic decision, then verify the native receipt and persisted scope.
+test('a task-only correction is retained on the original Work but not in shared memory',{timeout:nativeTestTimeout(45000)},async t=>{
+ const taskId='correct-original',initial='只读核对导出材料，范围暂为周一。',
+  corrected='这一次只读核对周二的导出材料，周一不是本轮范围。'
+ let h,firstId,correctionId,turns=0,initialSession
+ const handled=new Set()
+ h=await residentRouterHost(t,async body=>{
+  if(requestTools(body).includes('task_result')){
+   const prompt=requestText(body).join('\n')
+   turns++
+   assert.ok(prompt.includes(turns===1?initial:corrected))
+   return {tool:'task_result',args:{decision:{action:'complete',summary:'只读核对已结束。',evidence:[],limitations:[]}}}
+  }
+  const input=requestEnvelope(body,'Router 请求：')
+  if(!input?.events.length)return {text:'No work'}
+  if(body.messages.at(-1)?.role==='tool'&&body.messages.findLast(row=>row.role==='assistant')?.tool_calls?.at(-1)?.function?.name==='resident_router_settle')return {text:'Settled'}
+  const source=input.events.find(row=>row.source)?.source
+  if(source&&!handled.has(source.messageId)){
+   handled.add(source.messageId)
+   const origin={sourceId:source.sourceId,messageVersion:source.version}
+   if(source.messageId==='only-this-task-first'){
+    firstId=source.sourceId
+    return {tool:'resident_task_plan',args:{operationId:'only-this-task-plan',...origin,
+     tasks:[{taskId,title:'只读核对导出材料',objective:'核对导出材料',requirements:['保持只读'],handoff:initial}],dependencies:[]}}
+   }
+   correctionId=source.sourceId
+   const prompt=requestText({...body,messages:body.messages.filter(row=>row.role==='system')}).join('\n')
+   assert.match(prompt,/只影响这一项的，写入同一原任务的交接和约束/)
+   assert.match(prompt,/冲突处以当前纠正为准/)
+   const task=await h.query('task.get',{taskId})
+   return {tool:'resident_task_action',args:{operationId:'only-this-task-correct',...origin,taskId,kind:'reopen',sameGoal:true,handoff:corrected,
+    expectedRequirementRevision:task.requirementRevision,expectedControlRevision:task.controlRevision}}
+  }
+  const outcomes=input.events.filter(row=>row.kind==='task.completed'&&!row.suppressChannelOutcome).map(row=>row.id)
+  return {tool:'resident_router_settle',args:{operationId:'only-this-task-settle:'+input.events.map(row=>row.id).join(','),eventIds:input.events.map(row=>row.id),noReplyOutcomeEventIds:outcomes}}
+ })
+ await h.receive(channelMessage('only-this-task-first',{text:'请'+initial}));await h.service.whenIdle()
+ const first=await h.query('task.get',{taskId})
+ assert.ok(first,JSON.stringify(h.results))
+ initialSession=first.sessionId
+ assert.equal(turns,1)
+ await h.receive(channelMessage('only-this-task-correction',{text:'纠正：这一次看周二，不是周一。这条只适用于当前任务。'}));await h.service.whenIdle()
+ assert.equal(turns,2)
+ assert.deepEqual(h.results.filter(row=>row.name==='resident_task_action').map(row=>row.result.isError===true),[false])
+ await h.restart()
+ const tasks=await h.query('task.list')
+ assert.equal(tasks.length,1)
+ const [task]=tasks
+ assert.equal(task.sessionId,initialSession)
+ assert.deepEqual(task.sourceRefs,[firstId,correctionId])
+ assert.equal(task.metadata.routerHandoffs.at(-1).text,corrected)
+ assert.equal((await h.host.ctx.get('memory').store.index({kind:'bot',id:hash('bot:shared')})).entries.length,0)
 })

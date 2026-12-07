@@ -16,6 +16,13 @@ test('one Router memory interface saves preferences, reads legacy entries and up
   if(step===0){
    prompts.set(id,requestText({...body,messages:body.messages.filter(message=>message.role==='system')}).join('\n'))
    if(id==='save')return {tool:'resident_memory_remember',args:{sourceId:source.sourceId,messageVersion:source.version,sourceQuote:source.text,topic:'preferences',key:'report-order',expectedRevision:0,memory:{summary:source.text,why:'用户明确要求',howToApply:'仅在本人汇报场景使用',appliesTo:{kind:'actor',description:'请求者'},evidence:[{id:'message',source:'message',sourceId:source.sourceId,messageVersion:source.version,quote:source.text}]}}}
+   if(id==='correct-saved'){
+    const prompt=prompts.get(id)
+    assert.match(prompt,/每次已核实的用户纠偏都要保留/)
+    assert.match(prompt,/当轮维护到适用的共享记忆/)
+    assert.match(prompt,/一次性授权、凭据、无关聊天和模型猜测不升级为长期记忆/)
+    return {tool:'edit',args:{path:'memory/categories/preferences/entries/report-order.md',edits:[{oldText:'以后汇报先说结论。',newText:'汇报先报已核实的结论；只有会影响下一步才补依据。'}]}}
+   }
    if(id==='read')return {tool:'read',args:{path:'memory/categories/'+STANDING_TOPIC+'/entries/legacy-format-cue.md'}}
    if(id==='edit')return {tool:'resident_memory_remember',args:{operationId:'edit-legacy',topic:STANDING_TOPIC,key:'legacy-format-cue',expectedRevision:1,title:'汇报格式',content:{summary:'汇报时标注时间和单位。',why:'延续原有要求',howToApply:'只用于原适用对象'}}}
    if(id==='delete')return {tool:'resident_memory_forget',args:{operationId:'delete-legacy',topic:STANDING_TOPIC,key:'legacy-format-cue',expectedRevision:2}}
@@ -34,7 +41,14 @@ test('one Router memory interface saves preferences, reads legacy entries and up
  const [saved]=(await store().read(scope,{topic:'preferences',key:'report-order'})).entries
  assert.equal(saved.context.subject.actor,alice)
  assert.equal(saved.context.summary,'以后汇报先说结论。')
+ await send('correct-saved','纠正一下：以后汇报先报已核实的结论，只有会影响下一步才补依据。')
  await h.restart()
+ const corrected=(await store().read(scope,{topic:'preferences',key:'report-order'})).entries
+ assert.equal(corrected.length,1)
+ assert.equal(corrected[0].id,saved.id)
+ assert.equal(corrected[0].revision,2)
+ assert.equal(corrected[0].context.subject.actor,alice)
+ assert.equal(corrected[0].context.summary,'汇报先报已核实的结论；只有会影响下一步才补依据。')
  await send('read')
  assert.match(prompts.get('read'),/memory\/index\.md/)
  assert.doesNotMatch(prompts.get('read'),/standingInstructions:/)
