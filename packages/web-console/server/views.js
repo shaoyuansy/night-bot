@@ -80,6 +80,7 @@ export function taskView(task, secrets = []) {
   return {
     ...(role&&work.cooperative===true?{work:{role,reportsFinal:work.reportsFinal===true}}:{}),
     ...(task.durations ? {durations: task.durations} : {}),
+    ...(['executing','queued','recovering','attention'].includes(task.lifecycleStage) ? {lifecycleStage:task.lifecycleStage} : {}),
     ...(task.pendingFollowUp === true ? {pendingFollowUp:true,
       ...(task.followUpPlan ? {followUpPlan:displayFields(task.followUpPlan,['action','owner','expectedAt','estimated','waitingFor'],secrets)} : {}),
     } : {}),

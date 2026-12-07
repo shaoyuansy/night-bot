@@ -130,6 +130,7 @@ function SettlementBody({settlement, result}: {settlement: ResidentSettlement; r
   </div>;
   return <div className="resident-settlement">
     <p>提交 <strong>{settlement.requested}</strong> 项事件</p>
+    {settlement.pendingTaskOutcomeCount && <p><strong>{settlement.pendingTaskOutcomeCount}</strong> 项仍待安排续办、跟进或结清</p>}
     {settlement.events ? <ol className="resident-settlement-events" aria-label="提交的事件">
       {settlement.events.map((event,index)=>{
         const caption=event.title || (event.snippet && <q>{event.snippet}{event.snippetTruncated && '…'}</q>);

@@ -82,7 +82,10 @@ export function specializedToolSummary(toolName: string, output?: {
     if (!value) return null;
     if (toolName === 'resident_task_action' && (value.accepted === false || value.received === false)) return {label:'未接纳',tone:'warning'};
     if (toolName === 'resident_task_plan' && residentPlan(value,true)) return {label:'安排已记录',tone:'success'};
-    if (toolName === 'resident_router_settle' && residentSettlement(value,true)) return {label:'已结清',tone:'success'};
+    if (toolName === 'resident_router_settle') {
+      const settlement = residentSettlement(value,true);
+      if (settlement) return settlement.pendingTaskOutcomeCount ? {label:'有事件待处置',tone:'warning'} : {label:'已结清',tone:'success'};
+    }
     if ((toolName.startsWith('resident_memory_') || toolName === 'resident_skill_mutate') && value.ok === false)
       return {label:value.committed === true ? '结果待核实' : '未成功',tone:value.committed === true ? 'warning' : 'danger'};
     if (toolName === 'resident_memory_review' && value.ok === true && value.operation === 'review') return {label:'已核对',tone:'success'};

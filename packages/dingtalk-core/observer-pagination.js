@@ -208,7 +208,7 @@ export function observerPage(db, q, instance) {
  const currentRevision = `${instance}:${db.prepare('SELECT total_changes() AS n').get().n}`
  if (revision && revision !== currentRevision) throw error('OBSERVER_PAGE_STALE')
  const args = [], conditions = []
- let from, order, body, pendingFollowUp
+ let from, order, body, pendingFollowUp, lifecycleStage
  const taskArchive=tableExists(db,'dynamic_archived_tasks'), executionArchive=tableExists(db,'dynamic_archived_executions')
  const taskBody=taskArchive?'coalesce(d.body,a.body)':'d.body', executionBody=executionArchive?'coalesce(d.body,a.body)':'d.body'
  if (q.collection === 'tasks') {
@@ -216,8 +216,37 @@ export function observerPage(db, q, instance) {
   if (q.summary) body = `json_object('taskId',i.id,'title',json_extract(${taskBody},'$.title'),'state',i.state,'archivedAt',json_extract(${taskBody},'$.archivedAt'),'updatedAt',i.sort_key)`
   if(q.archived!=='all'){conditions.push('i.archived=?');args.push(q.archived?1:0)}
   if(q.taskId){conditions.push('i.id=?');args.push(q.taskId)}
-  if (!q.summary || q.state === 'follow-up') pendingFollowUp = pendingTaskFollowUp(db)
+  if (!q.summary || ['follow-up','progressing','attention'].includes(q.state)) pendingFollowUp = pendingTaskFollowUp(db)
+  // Match these categories before LIMIT/OFFSET. An initial dispatch token
+  // does not mean queued work is runnable when its dependency is still open.
+  const dependencyField=field=>`json_extract(dep.body,'$.${field}')`
+  const priorField=field=>`json_extract(prior.body,'$.${field}')`
+  const historical=tableExists(db,'dynamic_completion_evaluations') ? `EXISTS(
+    SELECT 1 FROM dynamic_completion_evaluations assessment WHERE assessment.id=${dependencyField('evaluationId')}
+    AND json_extract(assessment.body,'$.historicalPrerequisite.requirementRevision')=${priorField('requirementRevision')}
+    AND json_extract(assessment.body,'$.historicalPrerequisite.controlRevision')=${priorField('controlRevision')})` : '0'
+  const prerequisiteAvailable=table=>`EXISTS(SELECT 1 FROM ${table} prior
+    WHERE prior.id=${dependencyField('prerequisiteTaskId')}
+    AND ${priorField('status')}='completed' AND ${priorField('control')}='active' AND ${priorField('drained')}=1
+    AND (${priorField('requirementRevision')}=${dependencyField('prerequisiteRequirementRevision')} OR ${historical}))`
+  const availability=taskArchive
+    ? `(${prerequisiteAvailable('dynamic_tasks')} OR ${prerequisiteAvailable('dynamic_archived_tasks')})`
+    : prerequisiteAvailable('dynamic_tasks')
+  const waitingDependency=tableExists(db,'dynamic_dependencies') ? `EXISTS(SELECT 1 FROM dynamic_dependencies dep
+    WHERE ${dependencyField('taskId')}=i.id
+      AND (${dependencyField('state')} IS NOT 'satisfied'
+        OR coalesce(${dependencyField('archiveRestoreHold')},0)<>0 OR NOT ${availability}))` : '0'
+  const recovering=`(i.archived=0 AND i.state='interrupted' AND EXISTS(SELECT 1 FROM dynamic_tasks live WHERE live.id=i.id
+    AND json_extract(live.body,'$.recovering')=1 AND json_extract(live.body,'$.control')='active'
+    AND json_extract(live.body,'$.drained')=0 AND json_extract(live.body,'$.sessionFailure') IS NULL))`
+  const queued=`(i.archived=0 AND i.state='queued' AND NOT ${waitingDependency})`
+  const progressing=`(i.archived=0 AND (i.state='running' OR ${queued} OR ${recovering}))`
+  lifecycleStage=`CASE WHEN i.state='running' AND i.archived=0 THEN 'executing'
+    WHEN ${recovering} THEN 'recovering' WHEN ${queued} THEN 'queued'
+    WHEN i.state NOT IN ('closed','cancelled','delivered') THEN 'attention' ELSE NULL END`
   if (q.state === 'follow-up') conditions.push(pendingFollowUp.matches)
+  else if (q.state === 'progressing') conditions.push(progressing,`NOT ${pendingFollowUp.matches}`)
+  else if (q.state === 'attention') conditions.push("i.state NOT IN ('closed','cancelled','delivered')",`NOT ${progressing}`,`NOT ${pendingFollowUp.matches}`)
   else if (q.state === 'not-running') conditions.push("i.state IN ('inactive','queued','paused','interrupted')")
   else if (q.state==='closed'||q.state==='cancelled') conditions.push("i.state IN ('closed','cancelled')")
   else if (q.state) { conditions.push('i.state=?'); args.push(q.state) }
@@ -248,9 +277,9 @@ export function observerPage(db, q, instance) {
  // Historical cards have no execution panel. Mixed task pages only count sessions for unarchived rows.
  const executionCounts = q.collection === 'tasks' && !q.summary && q.archived !== true
   ? ",CASE WHEN i.archived=0 THEN (SELECT count(*) FROM observer_execution_index e WHERE e.task_id=i.id) END AS execution_count,CASE WHEN i.archived=0 THEN (SELECT count(*) FROM observer_execution_index e WHERE e.task_id=i.id AND e.state IN ('succeeded','completed')) END AS completed_count" : ''
- const rows = db.prepare(`${prefix}SELECT ${body} AS body${q.collection === 'tasks' && !q.summary ? ',i.state AS board_state,' + pendingFollowUp.plan + ' AS follow_up_plan' : ''}${executionCounts} FROM ${pageFrom} ${suffix}`).all(...args,limit,offset)
+ const rows = db.prepare(`${prefix}SELECT ${body} AS body${q.collection === 'tasks' && !q.summary ? ',i.state AS board_state,' + pendingFollowUp.plan + ' AS follow_up_plan,' + lifecycleStage + ' AS lifecycle_stage' : ''}${executionCounts} FROM ${pageFrom} ${suffix}`).all(...args,limit,offset)
  if(rows.some(row=>row.body==null))throw error('OBSERVER_PAGE_DATA_MISSING')
- const items = rows.map(row => ({...JSON.parse(row.body), ...(q.summary && q.collection === 'executions' ? {drained:!!JSON.parse(row.body).drained,recovering:!!JSON.parse(row.body).recovering} : row.board_state ? {state:row.board_state,...(row.follow_up_plan ? {pendingFollowUp:true,followUpPlan:JSON.parse(row.follow_up_plan)} : {}),...(row.execution_count == null ? {} : {executionCount:row.execution_count,completedExecutionCount:row.completed_count})} : {})}))
+ const items = rows.map(row => ({...JSON.parse(row.body), ...(q.summary && q.collection === 'executions' ? {drained:!!JSON.parse(row.body).drained,recovering:!!JSON.parse(row.body).recovering} : row.board_state ? {state:row.board_state,...(row.lifecycle_stage ? {lifecycleStage:row.lifecycle_stage} : {}),...(row.follow_up_plan ? {pendingFollowUp:true,followUpPlan:JSON.parse(row.follow_up_plan)} : {}),...(row.execution_count == null ? {} : {executionCount:row.execution_count,completedExecutionCount:row.completed_count})} : {})}))
  const taskItems=q.collection==='tasks'?items.map(task=>{
   const value=projectTaskClosure(task)
   return value.state==='cancelled'||value.status==='closed'?{...value,state:'closed'}:value

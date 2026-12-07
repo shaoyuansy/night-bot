@@ -2,9 +2,8 @@ import { memo } from 'react';
 import type { Task, TaskFollowUpPlan } from '../api';
 import { dateTime } from '../hooks';
 import { taskDurationText } from '../task-duration';
-import { Badge } from './BoardPrimitives';
-import { Markdown, TaskStatus } from './Shared';
-import { taskPageState } from './TaskState';
+import { Markdown } from './Shared';
+import { taskPresentation, TaskLifecycleStatus } from './TaskState';
 import { workRoleLabels } from './WorkOrigin';
 
 const ObjectiveMarkdown = memo(Markdown);
@@ -25,13 +24,12 @@ export function TaskFollowUpTime({ plan }: { plan?: TaskFollowUpPlan }) {
 
 /** Read-only inspector: duration values are supplied by the task API. */
 export function TaskOverview({ task }: { task: Task }) {
+  const presentation = taskPresentation(task);
   const notice=task.milestone;
   const waiting=notice?.waitForDelivery && notice.state!=='delivered' && notice.state!=='not-reached' && task.controlState==='active';
   return <>
     <section className="detail-section task-summary-card">
-      <div className="task-summary-status">{waiting ? <Badge tone="warning">等待通知送达</Badge> : task.pendingFollowUp ? <TaskStatus value="follow-up" showIcon /> : task.state === 'queued' ? <Badge>待调度</Badge>
-        : task.state === 'interrupted' ? <Badge tone="warning">中断待核实</Badge>
-        : <TaskStatus value={taskPageState(task.state === 'inactive' ? 'not-running' : task.state)} showIcon />}</div>
+      <div className="task-summary-status"><TaskLifecycleStatus presentation={presentation} showIcon /></div>
       <h2 className="task-info-title">{task.title || '未命名任务'}</h2>
       <dl className="task-duration-grid">
         <div><dt>总时长</dt><dd>{taskDurationText(task.durations?.total, task.durations?.observedAt, 0)}</dd></div>
@@ -41,16 +39,17 @@ export function TaskOverview({ task }: { task: Task }) {
         {task.work && <div><dt>协作角色</dt><dd>{workRoleLabels[task.work.role]}{task.work.reportsFinal ? ' · 汇报最终结果' : ''}</dd></div>}
         <div><dt>创建时间</dt><dd><time dateTime={task.createdAt}>{dateTime(task.createdAt)}</time></dd></div>
         <div><dt>最近更新</dt><dd><time dateTime={task.updatedAt}>{dateTime(task.updatedAt)}</time></dd></div>
-        {task.pendingFollowUp && <>
+        {presentation.state === 'follow-up' && <>
           <div><dt>下一步</dt><dd>{task.followUpPlan?.action || '未记录'}</dd></div>
           {task.followUpPlan?.waitingFor && <div><dt>等待条件</dt><dd>{task.followUpPlan.waitingFor}</dd></div>}
           <div><dt>跟进人</dt><dd>{task.followUpPlan?.owner || '未记录'}</dd></div>
           <div><dt>检查时间</dt><dd><TaskFollowUpTime plan={task.followUpPlan} /></dd></div>
         </>}
-        {notice && <div><dt>阶段通知</dt><dd>{notice.state === 'delivered' ? '已送达' : notice.state === 'not-reached' ? '未触发' : notice.state === 'failed' ? '发送失败' : notice.state === 'superseded' ? '通知已失效' : '送达未确认'}</dd></div>}
+        {notice && <div><dt>阶段通知</dt><dd>{waiting ? '等待通知送达' : notice.state === 'delivered' ? '已送达' : notice.state === 'not-reached' ? '未触发' : notice.state === 'failed' ? '发送失败' : notice.state === 'superseded' ? '通知已失效' : '送达未确认'}</dd></div>}
         {notice?.text && notice.state !== 'delivered' && <div><dt>阶段结果</dt><dd>{notice.text}</dd></div>}
         {waiting && <div><dt>后续步骤</dt><dd>通知送达后继续</dd></div>}
-        {task.state === 'closed' && <div><dt>关闭原因</dt><dd>{task.closeReason || '未记录'}</dd></div>}
+        {presentation.state === 'attention' && presentation.detail === '已暂停' && <div><dt>恢复条件</dt><dd>{task.waitingReason || '等待人工恢复'}</dd></div>}
+        {presentation.state === 'closed' && <div><dt>关闭原因</dt><dd>{task.closeReason || '未记录'}</dd></div>}
       </dl>
     </section>
     <section className="detail-section task-objective-card"><h3>任务目标</h3>{task.objective ? <ObjectiveMarkdown text={task.objective} /> : <p className="task-empty">暂无任务目标</p>}</section>

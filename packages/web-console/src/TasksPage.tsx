@@ -14,13 +14,20 @@ import { TaskFollowUpTime, TaskOverview } from './components/TaskOverview';
 import { TASK_SIDEBAR_REFRESH_MS } from './task-sidebar-refresh';
 import { TaskInputComposer } from './components/TaskInputComposer';
 import type {TaskInputDrafts} from './task-input-drafts';
-import { isTaskState, taskPageState, taskStates, TaskStateBadge, TaskStateGlyph } from './components/TaskState';
+import { taskPresentation, TaskLifecycleStatus, TaskStateGlyph } from './components/TaskState';
 
-const taskListFilters = [['', '全部'], ...Object.entries(taskStates).filter(([state]) => state !== 'completed' && state !== 'review-pending').map(([state, {label}]) => [state, label])];
+const taskListFilters = [
+  ['', '全部'], ['progressing', '推进中'], ['follow-up', '待跟进'], ['delivered', '已交付'], ['closed', '已关闭'],
+] as const;
+const legacyTaskFilters = new Map([['running', 'progressing'], ['queued', 'not-running'], ['interrupted', 'attention']]);
 
 export function TaskList({ route }: { route: URL }) {
   const requestedState = route.searchParams.get('state') || '';
-  const state = requestedState === 'queued' ? 'not-running' : requestedState !== 'review-pending' && isTaskState(requestedState) ? requestedState : '';
+  const filter = legacyTaskFilters.get(requestedState) ?? requestedState;
+  // An old bookmark may contain tasks now in different categories. Keep its
+  // original server cohort accessible without reviving it as a lifecycle tab.
+  const exceptionFilters = filter === 'not-running' ? [['attention', '待处置'], ['not-running', '历史筛选']] : [['attention', '待处置']];
+  const state = [...taskListFilters, ...exceptionFilters].some(([value]) => value === filter) ? filter : '';
   const offset = Math.max(0, Number(route.searchParams.get('offset')) || 0);
   const [search, setSearch] = useState(route.searchParams.get('q') || '');
   const query = useResource<Page<Task>>(`/tasks?offset=${offset}&limit=10${state ? `&state=${encodeURIComponent(state)}` : ''}`, 5000);
@@ -37,17 +44,19 @@ export function TaskList({ route }: { route: URL }) {
   const changePage = (next: number) => navigate(`/tasks?state=${encodeURIComponent(state)}&offset=${next}${search ? `&q=${encodeURIComponent(search)}` : ''}`);
   const items = (query.data?.items || []).filter(task => `${task.title || ''} ${task.objective || ''}`.toLocaleLowerCase().includes(search.toLocaleLowerCase()));
   return <div className="page-content tasks-page">
-    <div className="list-toolbar"><nav className="filter-tabs" aria-label="任务状态">{taskListFilters.map(([value, label]) =>
+    <div className="list-toolbar"><div className="task-filter-groups"><nav className="filter-tabs" aria-label="任务状态">{taskListFilters.map(([value, label]) =>
       <a key={value} href={`#/tasks${value ? `?state=${value}` : ''}`} aria-current={state === value ? 'page' : undefined}>{label}</a>)}</nav>
+      <nav className="filter-tabs task-exception-filters" aria-label="任务处置筛选">{exceptionFilters.map(([value, label]) =>
+        <a key={value} href={`#/tasks?state=${value}`} aria-current={state === value ? 'page' : undefined}>{label}</a>)}</nav>
+    </div>
       <Search value={search} onChange={value => { setSearch(value); const url = new URL(route); value ? url.searchParams.set('q', value) : url.searchParams.delete('q'); history.replaceState(null, '', '#' + url.pathname + url.search); }} />
     </div>
     {query.error && <Notice error={query.error} stale={!!query.data} onRetry={query.refresh} />}
     <div className="task-table-wrap" tabIndex={0} role="region" aria-label="任务列表，可横向滚动">{!query.data && query.loading ? <Loading /> : !query.data && query.error ? null : !items.length ? <EmptyState title={search ? '这一页没有匹配的任务' : '暂无任务'} action={search ? <Button variant="secondary" onClick={() => { setSearch(''); navigate(`/tasks?state=${state}&offset=${offset}`); }}>清除筛选</Button> : <a className="text-link" href="#/chat">与 Bot 对话 <RiArrowRightLine size={16} /></a>} /> :
       <table className="task-table"><caption className="sr-only">任务与最近进度</caption><thead><tr><th scope="col">任务</th><th scope="col" className="task-status">状态</th><th scope="col" className="task-duration">总时长</th><th scope="col" className="task-duration">执行时长</th><th scope="col" className="task-updated">最近更新</th><th scope="col" className="task-action"><span className="sr-only">查看</span></th></tr></thead>
         <tbody>{items.map(task => {
-          const displayState = taskPageState(task.state, task.pendingFollowUp);
-          const state = isTaskState(displayState) ? displayState : 'not-running';
-          return <tr key={task.taskId}><td><div className="task-name"><TaskStateGlyph state={state} /><div><a href={`#/tasks/${encodeURIComponent(task.taskId)}`}>{task.title || task.objective || '未命名任务'}</a>{(task.objective && task.objective !== task.title || textOf(task.result)) && <p>{task.objective && task.objective !== task.title ? task.objective : textOf(task.result)}</p>}{displayState === 'follow-up' && <div className="task-follow-up-inline" role="group" aria-label="跟进计划"><span className="task-follow-up-action">下一步：{task.followUpPlan?.action || '未记录'}</span>{task.followUpPlan?.waitingFor && <span>等待条件：{task.followUpPlan.waitingFor}</span>}<span>跟进人：{task.followUpPlan?.owner || '未记录'}</span><span>检查时间：<TaskFollowUpTime plan={task.followUpPlan} /></span></div>}</div></div></td><td className="task-status"><TaskStateBadge state={state} /></td><td className="task-duration">{taskDurationText(task.durations?.total, task.durations?.observedAt, elapsed)}</td><td className="task-duration">{taskDurationText(task.durations?.execution, task.durations?.observedAt, elapsed)}</td><td className="task-updated"><time dateTime={task.updatedAt}>{dateTime(task.updatedAt || task.createdAt)}</time></td><td className="task-action"><a className="row-link" aria-label={`查看任务：${task.title || '未命名任务'}`} href={`#/tasks/${encodeURIComponent(task.taskId)}`}><RiArrowRightLine size={18} /></a></td></tr>;
+          const presentation = taskPresentation(task);
+          return <tr key={task.taskId}><td><div className="task-name"><TaskStateGlyph state={presentation.state} /><div><a href={`#/tasks/${encodeURIComponent(task.taskId)}`}>{task.title || task.objective || '未命名任务'}</a>{(task.objective && task.objective !== task.title || textOf(task.result)) && <p>{task.objective && task.objective !== task.title ? task.objective : textOf(task.result)}</p>}{presentation.state === 'follow-up' && <div className="task-follow-up-inline" role="group" aria-label="跟进计划"><span className="task-follow-up-action">下一步：{task.followUpPlan?.action || '未记录'}</span>{task.followUpPlan?.waitingFor && <span>等待条件：{task.followUpPlan.waitingFor}</span>}<span>跟进人：{task.followUpPlan?.owner || '未记录'}</span><span>检查时间：<TaskFollowUpTime plan={task.followUpPlan} /></span></div>}</div></div></td><td className="task-status"><TaskLifecycleStatus presentation={presentation} /></td><td className="task-duration">{taskDurationText(task.durations?.total, task.durations?.observedAt, elapsed)}</td><td className="task-duration">{taskDurationText(task.durations?.execution, task.durations?.observedAt, elapsed)}</td><td className="task-updated"><time dateTime={task.updatedAt}>{dateTime(task.updatedAt || task.createdAt)}</time></td><td className="task-action"><a className="row-link" aria-label={`查看任务：${task.title || '未命名任务'}`} href={`#/tasks/${encodeURIComponent(task.taskId)}`}><RiArrowRightLine size={18} /></a></td></tr>;
         })}</tbody></table>}
     </div>
     {query.data && <Pagination offset={offset} total={query.data.total} pageSize={10} nextOffset={query.data.nextOffset} onPage={changePage} loading={query.loading} showPageNumbers />}

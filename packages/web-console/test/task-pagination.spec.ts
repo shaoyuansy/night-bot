@@ -50,8 +50,8 @@ test('numbered task pages keep the status filter and use the backend offset', as
  await response;
  await expect(pagination.getByRole('button', {name:'第 2 页'})).toHaveAttribute('aria-current','page');
  await expect(page.getByRole('navigation', {name:'任务状态'}).getByRole('link', {name:'待跟进'})).toHaveAttribute('aria-current','page');
- await expect(page.locator('.task-table tbody tr')).toHaveCount(3);
- await expect(page.locator('.task-table .task-status .board-badge')).toHaveText(['待跟进', '待跟进', '待跟进']);
+ await expect(page.locator('.task-table tbody tr')).toHaveCount(2);
+ await expect(page.locator('.task-table .task-status .board-badge')).toHaveText(['待跟进', '待跟进']);
  await page.reload();
  await expect(pagination.getByRole('button', {name:'第 2 页'})).toHaveAttribute('aria-current','page');
 });
@@ -102,7 +102,9 @@ test.describe('follow-up presentation', () => {
   await expect(overview.locator('dt').filter({hasText:'检查时间'}).locator('..').locator('time')).toHaveAttribute('datetime','2026-12-09T16:00:00.456Z');
   await expect(overview.locator('dt').filter({hasText:'检查时间'}).locator('..').locator('time')).toHaveText('2026/12/10 00:00:00');
   await page.goto('/#/tasks/task-history-5');
-  await expect(overview.getByText('未记录',{exact:true})).toHaveCount(3);
+  await expect(overview.locator('.task-lifecycle-status .board-badge')).toHaveText('待处置');
+  await expect(overview.locator('.task-lifecycle-detail')).toHaveText('跟进计划不完整');
+  await expect(overview.getByText('检查时间',{exact:true})).toHaveCount(0);
   await expect(overview.getByText('等待条件',{exact:true})).toHaveCount(0);
  });
 });

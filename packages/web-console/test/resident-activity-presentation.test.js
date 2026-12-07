@@ -43,6 +43,15 @@ test('settlement counts submitted events and categories without implying a new e
  assert.equal(specializedToolPresentation({toolName,phase:'output',text,status:'error',isError:true}).text,text)
 })
 
+test('partial settlement is a warning and never represented as fully settled',()=>{
+ const toolName='resident_router_settle'
+ const receipt={requestedEventCount:2,settled:false,pendingTaskOutcomeCount:1}
+ assert.equal(residentSettlement(receipt,true).pendingTaskOutcomeCount,1)
+ assert.deepEqual(specializedToolSummary(toolName,{text:JSON.stringify(receipt),status:'completed'}),{label:'有事件待处置',tone:'warning'})
+ assert.equal(residentSettlement({...receipt,pendingTaskOutcomeCount:3},true),null)
+ assert.equal(residentSettlement({...receipt,settled:true},true),null)
+})
+
 test('settlement shows verified events in requested order and presents unmatched classifications only once',()=>{
  const at='2026-11-24T01:00:00Z'
  const output={settled:true,requestedEventCount:3,dispositions:{'context-only':1},inspectionReviews:{wait:1},events:[

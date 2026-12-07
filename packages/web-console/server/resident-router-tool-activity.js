@@ -83,9 +83,14 @@ export function residentRouterActivityOutput(name, value, identity, input, event
     if (!object(conversation) || conversation.id !== identity.conversationId
       || conversation.generation !== identity.generation || !Number.isSafeInteger(conversation.cursor) || conversation.cursor<0
       || !integer(input?.requestedEventCount,30)) return
-    // Successful settlement says nothing about task completion, send status, or
-    // how many of these requests were newly consumed rather than already settled.
-    return summary(name,{settled:true,requestedEventCount:input.requestedEventCount,
+    const pending = value.result.pendingTaskOutcomes
+    const pendingCount = pending === undefined ? 0 : count(pending,input.requestedEventCount)
+    const pendingReasons = ['ROUTER_TASK_LIFECYCLE_DISPOSITION_REQUIRED','ROUTER_DEPENDENCY_FOLLOW_UP_REQUIRED']
+    if (pendingCount === undefined || pending?.some(row=>!object(row) || !pendingReasons.includes(row.reason))) return
+    // Report the whole request as settled only when no task outcome was left.
+    // This still makes no claim about business completion or delivery.
+    return summary(name,{settled:pendingCount===0,requestedEventCount:input.requestedEventCount,
+      ...(pendingCount ? {pendingTaskOutcomeCount:pendingCount} : {}),
       dispositions:input.dispositions,inspectionReviews:input.inspectionReviews,events})
   }
   if (name === 'resident_operator_reply') {

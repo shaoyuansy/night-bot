@@ -39,6 +39,13 @@ function sampleTasks() {
   return samples.map(([taskId, title, state, objective, age]) => ({
     taskId, title, state, objective, ...(state === 'completed' && taskId !== 'task-history-17' ? {pendingFollowUp:true} : {}), controlState: state === 'delivered' ? 'completed' : state === 'completed' || state === 'paused' ? state : 'active',
     ...(taskId === 'task-inventory' ? {followUpPlan:{action:'复核目录中的交付记录',owner:'资料复核人',waitingFor:'发布负责人提供指定版本的交付回执',expectedAt:'2026-12-09T16:00:00.456Z',estimated:false}} : {}),
+    ...(state === 'completed' && !['task-inventory','task-history-5','task-history-17'].includes(taskId) ? {
+      followUpPlan: {action:'核对原任务回执',owner:'Router',expectedAt:'2026-12-10T02:00:00Z'},
+    } : {}),
+    ...(taskId === 'task-history-6' ? {state:'inactive',controlState:'active',followUpPlan:{
+      action:'核对原任务回执',owner:'Router',waitingFor:'等待前置任务交付指定结果',expectedAt:at(2),
+    }} : {}),
+    ...(taskId === 'task-history-5' ? {followUpPlan: {action:'仅有下一步',expectedAt:'2026-12-10T02:00:00Z'}} : {}),
     ...(taskId === 'task-review' ? {closeReason:'已改为审阅合并后的说明。'} : {}),
     groupId: 'room-product', createdAt: at(Number(age) + 45), updatedAt: at(Number(age)),
     session: {role: 'execution', sessionId: `fixture-pi-${taskId}`, status: state === 'running' ? 'running' : state === 'interrupted' ? 'failed' : 'idle'},
@@ -199,8 +206,20 @@ export async function startPreview({port = 3080, empty = false, replyDelayMs = 5
         if (query.kind === 'router.rotations') return []
       }},
       async boardTasks(query) {
-        return pageOf(tasks.filter(task => (!query.groupId || task.groupId === query.groupId) && (!query.state
-          || (query.state === 'follow-up' ? task.pendingFollowUp === true : query.state === 'not-running' ? ['inactive', 'queued', 'paused', 'interrupted'].includes(task.state) : query.state === 'closed' ? ['closed', 'cancelled'].includes(task.state) : task.state === query.state))), query)
+        return pageOf(tasks.filter(task => {
+          if (query.groupId && task.groupId !== query.groupId) return false
+          const plan = task.followUpPlan
+          const followUp = task.pendingFollowUp && plan?.action && plan?.owner && Number.isFinite(Date.parse(plan.expectedAt))
+          const progressing = task.lifecycleStage ? task.lifecycleStage !== 'attention' : ['running','queued'].includes(task.state)
+          const closed = ['closed','cancelled'].includes(task.state)
+          if (!query.state) return true
+          if (query.state === 'progressing') return progressing && !followUp
+          if (query.state === 'attention') return !progressing && !followUp && !closed && task.state !== 'delivered'
+          if (query.state === 'follow-up') return followUp
+          if (query.state === 'not-running') return ['inactive','queued','paused','interrupted'].includes(task.state)
+          if (query.state === 'closed') return closed
+          return task.state === query.state
+        }), query)
       },
       listObserverGroups() {return rooms},
       async taskDetail(id) {return tasks.find(task => task.taskId === id)},

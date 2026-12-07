@@ -67,6 +67,108 @@ async function fixture(t,{channel}={}) {
     async reopen(){await store.close();store=await openDynamicTaskStore({...config,initialize:false})}}
 }
 
+test('a silent partial Work round stays pending until its real follow-up is saved',async t=>{
+ const f=await fixture(t,{channel:'im'}),{command,query,conversationId,generation}=f
+ const scope={conversationId,generation},inbox=()=>query('router.inbox',{conversationId})
+ await f.plan()
+ const a=await query('task.get',{taskId:'a'})
+ await command('task.supplement',{taskId:'a',expectedRequirementRevision:a.requirementRevision,expectedControlRevision:a.controlRevision,
+   messageId:'silent-lifecycle-change',text:'Check only the authorized current scope.',progressImpact:'preserve',suppressChannelOutcome:true})
+ const result={action:'blocked',workConclusion:'not-achieved',summary:'Only part is verified',evidence:['proof:a'],limitations:['Actual second input missing']}
+ const {event}=await f.complete('a',{result})
+ const rows=await inbox(),outcome=rows.find(row=>row.taskEventId===event.id),other=rows.find(row=>row.kind==='task.changed')
+ assert.equal(outcome.suppressChannelOutcome,true)
+ assert.equal(outcome.dependencyChange.reason,'blocked')
+ assert.equal(outcome.dependencyChange.affected[0].taskId,'b')
+ await assert.rejects(command('router.evaluate',await f.evaluation()),{code:'ROUTER_DEPENDENCY_RESULT_INCOMPLETE'})
+ await assert.rejects(command('task.claim',{taskId:'b'}),{code:'ROUTER_DEPENDENCY_PENDING'})
+ const first=(await command('router.settle',{...scope,operationId:'partial-unhandled',eventIds:[outcome.id,other.id]})).result
+ assert.deepEqual(first.pendingTaskOutcomes,[{eventId:outcome.id,taskId:'a',reason:'ROUTER_TASK_LIFECYCLE_DISPOSITION_REQUIRED'}])
+ assert.deepEqual((await query('router.batch-events',{conversationId,eventIds:[outcome.id,other.id]})).map(row=>row.state),['pending','consumed'])
+ await f.reopen()
+ const current=await query('task.get',{taskId:'a'})
+ const nextStep={action:'Read the second input when its owner shares it',owner:'Router',expectedAt:new Date(Date.now()+60000).toISOString(),estimated:true,waitKind:'reply',waitingFor:'Second input with matching reference'}
+ await command('router.external-progress.follow-up',{...scope,taskId:'a',taskVersion:[current.requirementRevision,current.controlRevision,current.contextRevision??0],nextStep})
+ await command('router.settle',{...scope,operationId:'partial-tracked',eventIds:[outcome.id]})
+ const [settled]=await query('router.batch-events',{conversationId,eventIds:[outcome.id]})
+ assert.equal(settled.state,'consumed')
+ assert.equal(settled.workDisposition.kind,'following-up')
+ assert.equal(settled.workDisposition.expectedAt,nextStep.expectedAt)
+ assert.equal((await query('task.get',{taskId:'a'})).completion.goalDeliveredAt,undefined)
+ assert.deepEqual(await query('notification.list'),[])
+})
+
+test('a delegated assessment cannot settle an unchanged incomplete goal without a plan',async t=>{
+ const f=await fixture(t,{channel:'im'}),{command,query,conversationId,generation}=f,scope={conversationId,generation}
+ await f.plan({dependencies:[]})
+ const {event}=await f.complete('a',{result:{action:'blocked',workConclusion:'not-achieved',summary:'Only the first half is verified',evidence:['proof:a'],limitations:[]}})
+ const original=(await query('router.inbox',{conversationId})).find(row=>row.taskEventId===event.id)
+ const {result:{reviewEventId}}=await command('router.assessment.request',{...scope,eventId:original.id})
+ const first=(await command('router.settle',{...scope,operationId:'assessment-unhandled',eventIds:[reviewEventId]})).result
+ assert.equal(first.pendingTaskOutcomes?.[0]?.eventId,reviewEventId)
+ const [before,review]=await query('router.batch-events',{conversationId,eventIds:[original.id,reviewEventId]})
+ assert.equal(before.state,'consumed')
+ assert.equal(review.state,'pending')
+ const current=await query('task.get',{taskId:'a'})
+ await command('router.external-progress.follow-up',{...scope,taskId:'a',taskVersion:[current.requirementRevision,current.controlRevision,current.contextRevision??0],nextStep:{
+   action:'Check whether the missing sample is now available',owner:'Router',expectedAt:new Date(Date.now()+60000).toISOString(),estimated:true}})
+ await command('router.settle',{...scope,operationId:'assessment-now-tracked',eventIds:[reviewEventId]})
+ assert.equal((await query('router.batch-events',{conversationId,eventIds:[reviewEventId]}))[0].workDisposition.kind,'following-up')
+})
+
+test('B cancellation notifies Router without unlocking or closing A; independent A can be rearranged',async t=>{
+ const f=await fixture(t,{channel:'im'}),{command,query,conversationId,generation,sourceId}=f,scope={conversationId,generation}
+ await f.plan()
+ const first=await query('task.get',{taskId:'a'})
+ await command('task.control',{taskId:'a',expectedControlRevision:first.controlRevision,control:'cancelled',reason:'Requester stopped prerequisite'})
+ const change=(await query('router.inbox',{conversationId})).find(row=>row.dependencyChange)
+ assert.equal(change.dependencyChange.reason,'cancelled')
+ assert.equal(change.dependencyChange.affected[0].taskId,'b')
+ assert.equal((await query('task.get',{taskId:'b'})).status,'active')
+ await assert.rejects(command('task.claim',{taskId:'b'}),{code:'ROUTER_DEPENDENCY_PENDING'})
+ await command('router.task-action',{...scope,sourceId,messageVersion:1,operationId:'continue-independent-part',kind:'task.arrange',
+   action:{taskId:'b',expectedRequirementRevision:1,expectedControlRevision:1,expectedArrangementRevision:1,dependencies:[]}})
+ const {result:{binding}}=await command('task.claim',{taskId:'b'})
+ assert.equal(binding.taskId,'b')
+})
+
+test('dependency reminder survives restart and precise prerequisite review dispatches only once',async t=>{
+ const f=await fixture(t,{channel:'im'}),{command,query,conversationId,generation}=f,scope={conversationId,generation}
+ const now=Date.now(),expectedAt=new Date(now).toISOString(),deliveryAt=new Date(now+7200000).toISOString()
+ const nextStep={action:'Verify the exact prerequisite result before continuing',owner:'Router',expectedAt,estimated:false,waitKind:'external-progress',waitingFor:'Verification evidence is complete and accepted'}
+ await f.plan({tasks:[{taskId:'a',request:'Verify A'},{taskId:'b',request:'Produce B after verification',deliveryAt,nextStep}]})
+ await command('router.self-check.tick',{now})
+ const reminder=(await query('router.inbox',{conversationId})).find(row=>row.selfCheck?.taskReminder?.expectedAt===expectedAt)
+ assert.ok(reminder)
+ const sibling=(await query('router.inbox',{conversationId})).find(row=>row.kind==='source.message')
+ assert.ok(sibling)
+ const due={...scope,operationId:'premature-reminder',eventIds:[reminder.id,sibling.id],followUpDecisions:[{eventId:reminder.id,decision:'waiting',reason:'The prerequisite is not ready'}]}
+ const partial=(await command('router.settle',due)).result
+ assert.deepEqual(partial.pendingTaskOutcomes,[{eventId:reminder.id,taskId:'b',reason:'ROUTER_DEPENDENCY_FOLLOW_UP_REQUIRED'}])
+ assert.deepEqual((await query('router.batch-events',{conversationId,eventIds:[reminder.id,sibling.id]})).map(x=>x.state),['pending','consumed'])
+ await f.reopen()
+ const nextAt=new Date(now+60000).toISOString()
+ await command('router.external-progress.follow-up',{...scope,taskId:'b',taskVersion:[1,1,0],nextStep:{...nextStep,expectedAt:nextAt}})
+ await command('router.settle',{...scope,operationId:'next-check-recorded',eventIds:[reminder.id]})
+ const timing=await query('router.external-progress.timing',{conversationId,taskId:'b'})
+ assert.equal(timing.deliveryAt,deliveryAt)
+ assert.equal(timing.nextStep.expectedAt,nextAt)
+ const {event}=await f.complete('a',{result:{action:'complete',workConclusion:'achieved',summary:'Exact accepted verification',evidence:['proof:a'],limitations:[]}})
+ const completed=(await query('router.inbox',{conversationId})).find(row=>row.taskEventId===event.id)
+ await command('router.settle',{...scope,operationId:'prerequisite-finished',eventIds:[completed.id]})
+ await command('router.self-check.tick',{now:now+60000})
+ const review=(await query('router.inbox',{conversationId})).find(row=>row.kind==='router.dependency-recheck'&&row.taskId==='b')
+ assert.ok(review,'an exact completion left unassessed by its original round produces a dedicated Router receipt')
+ await f.reopen()
+ const decision=await f.evaluation({recheckEventId:review.id})
+ await command('router.evaluate',decision)
+ await assert.rejects(command('router.evaluate',{...decision,operationId:'repeat-evaluation'}),{code:'ROUTER_DEPENDENCY_RECHECK_STALE'})
+ const {result:{wakeIds,binding}}=await command('task.claim',{taskId:'b'})
+ assert.equal(wakeIds.filter(id=>id.startsWith('wake:dependency:')).length,1)
+ await assert.rejects(command('task.claim',{taskId:'b'}))
+ assert.equal(binding.taskId,'b')
+})
+
 test('intake evidence is deduplicated, scope-bound and cannot authorize a source or a task',async t=>{
  const f=await fixture(t,{channel:'chat-room'})
  const args={conversationId:f.conversationId,scope:'1'.repeat(64),eventKey:'2'.repeat(64),nativeId:'fixture-evidence',

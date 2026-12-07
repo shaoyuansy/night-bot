@@ -140,7 +140,7 @@ export type SettleEvent = {
   label: string; recorded: boolean; disposition?: string; inspectionReview?: string; at?: string;
   title?: string; snippet?: string; snippetTruncated?: true;
 };
-export type ResidentSettlement = {requested:number; dispositions:SettleItem[]; reviews:SettleItem[]; events?:SettleEvent[]};
+export type ResidentSettlement = {requested:number; dispositions:SettleItem[]; reviews:SettleItem[]; events?:SettleEvent[]; pendingTaskOutcomeCount?:number};
 const eventLabels: Record<string,string> = {
   'router.follow-up':'定时跟进', 'router.self-check':'定时自检', 'router.self-check.completed':'自检结果已返回', 'task.peer.request':'请求协作成员',
   'source.message':'渠道消息', 'operator.message':'网页留言', 'task.completed':'任务完成',
@@ -192,16 +192,19 @@ function counts(value: unknown, allowed: readonly string[]): SettleItem[] | null
 }
 export function residentSettlement(value:Data, output:boolean): ResidentSettlement | null {
   const requested=value.requestedEventCount;
+  const pending=value.pendingTaskOutcomeCount;
   if (typeof requested!=='number' || !Number.isSafeInteger(requested) || requested<1 || requested>30
-    || (output ? value.settled!==true : value.settled!==undefined)
-    || Object.keys(value).some(key=>!['requestedEventCount','settled','dispositions','inspectionReviews',...(output?['events']:[])].includes(key)))return null;
+    || (output ? typeof value.settled!=='boolean' : value.settled!==undefined)
+    || (value.settled===false ? typeof pending!=='number' || !Number.isSafeInteger(pending) || pending<1 || pending>requested : pending!==undefined)
+    || Object.keys(value).some(key=>!['requestedEventCount','settled','dispositions','inspectionReviews',...(output?['events','pendingTaskOutcomeCount']:[])].includes(key)))return null;
   const dispositions=counts(value.dispositions,dispositionKeys);
   const reviews=counts(value.inspectionReviews,reviewKeys);
   if (!dispositions || !reviews) return null;
-  if (value.events === undefined) return {requested,dispositions,reviews};
+  const outcome = typeof pending === 'number' ? {pendingTaskOutcomeCount:pending} : {};
+  if (value.events === undefined) return {requested,dispositions,reviews,...outcome};
   const events = eventRows(value.events, requested);
   // An unrecognized event field never falls through to a raw payload. A
   // verified aggregate is still useful when the item list isn't readable.
-  return events ? {requested,events,dispositions:unlistedCounts(dispositions,events,'disposition'),reviews:unlistedCounts(reviews,events,'inspectionReview')}
-    : {requested,dispositions,reviews};
+  return events ? {requested,events,dispositions:unlistedCounts(dispositions,events,'disposition'),reviews:unlistedCounts(reviews,events,'inspectionReview'),...outcome}
+    : {requested,dispositions,reviews,...outcome};
 }

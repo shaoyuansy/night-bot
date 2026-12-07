@@ -22,7 +22,7 @@ export interface TaskBlocker { kind: 'execution' | 'operation' | 'legacy' | 'ses
 export interface TaskDuration { milliseconds: number | null; activeSince: string | null; estimated?: boolean }
 export interface TaskFollowUpPlan { action?: string; owner?: string; expectedAt?: string; estimated?: boolean; waitingFor?: string }
 export interface Task {
-  taskId: string; title?: string; objective?: string; state: string; controlState?: string; archivedAt?: string;
+  taskId: string; title?: string; objective?: string; state: string; controlState?: string; archivedAt?: string; waitingReason?: string; lifecycleStage?: 'executing' | 'queued' | 'recovering' | 'attention';
   createdAt?: string; updatedAt?: string; result?: unknown; closeReason?: string; closeKind?: string; closedAt?: string;
   work?: {role:WorkRole; reportsFinal:boolean};
   pendingFollowUp?: boolean;

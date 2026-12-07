@@ -20,6 +20,7 @@ test('Router dispatch and settlement have a concise default with optional suppor
  const items=[
   ...pair('action',action,request,plan,{timing:{durationMs:905}}),
   ...pair('settle',settle,groups,{...groups,settled:true},{timing:{durationMs:120}}),
+  ...pair('settle-pending',settle,{requestedEventCount:2},{settled:false,requestedEventCount:2,pendingTaskOutcomeCount:1}),
   {id:'answer',role:'assistant',kind:'router-reply',text:'内容已补入现有任务。'},
   ...pair('failed',action,request,'当前任务不可修改。',{isError:true,status:'error'}),
   ...pair('partial',action,request,plan,{truncated:true,textNextOffset:200}),
@@ -53,6 +54,12 @@ test('Router dispatch and settlement have a concise default with optional suppor
  await expect(event.getByText('仅作背景 1',{exact:true})).toBeVisible();
  await expect(event.getByText('等待 1',{exact:true})).toBeVisible();
  await expect(event.getByText('提交事件数',{exact:true})).toHaveCount(0);
+ const pending=row('settle-pending');
+ await expect(pending.getByText('有事件待处置',{exact:true})).toBeVisible();
+ await expect(pending.getByText('已结清',{exact:true})).toHaveCount(0);
+ await pending.locator('.pi-web-tool-summary').click();
+ await expect(pending.getByText('1 项仍待安排续办、跟进或结清',{exact:true})).toBeVisible();
+
  for(const [width,theme] of [[1440,'light'],[390,'dark']] as const) {
   await page.setViewportSize({width,height:900});
   await page.evaluate(theme=>document.documentElement.dataset.theme=theme,theme);

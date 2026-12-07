@@ -1209,6 +1209,11 @@ test('task list HTTP defaults to ten rows and preserves explicit page limits',as
  assert.equal(calls[1].limit,25);assert.equal(calls[1].offset,20)
  assert.equal((await f.fetchApi('/api/tasks?state=not-running&offset=10')).status,200)
  assert.equal(calls[2].state,'not-running');assert.equal(calls[2].offset,10)
+ for (const state of ['progressing','attention']) {
+  assert.equal((await f.fetchApi('/api/tasks?state='+state+'&offset=10')).status,200)
+  assert.equal(calls.at(-1).state,state);assert.equal(calls.at(-1).offset,10)
+ }
+
  assert.equal((await f.fetchApi('/api/tasks?limit=101')).status,400)
 })
 
@@ -1932,4 +1937,9 @@ test('task view exposes only the current follow-up fields, with normal redaction
  assert.equal(JSON.stringify(result).includes(secret),false)
  assert.equal(taskView({...task,pendingFollowUp:false}).followUpPlan,undefined)
  assert.equal(taskView({...task,followUpPlan:undefined}).followUpPlan,undefined)
+ for (const lifecycleStage of ['executing','queued','recovering','attention']) {
+  assert.equal(taskView({...task,lifecycleStage}).lifecycleStage,lifecycleStage)
+ }
+ assert.equal(taskView({...task,lifecycleStage:secret}).lifecycleStage,undefined)
+
 })

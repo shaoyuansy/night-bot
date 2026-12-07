@@ -182,6 +182,32 @@ test('follow-up counts and pages only current outstanding Router self-check step
  assert.throws(()=>page({...args,revision:first.revision}),{code:'OBSERVER_PAGE_STALE'})
  assert.equal(page(args).total,5)
 })
+test('lifecycle categories page real progress, current plans and exceptions without hiding old dependencies',t=>{
+ const {db,put,page}=fixture(t,{archives:true})
+ db.exec('CREATE TABLE dynamic_task_progress_followup(task_id TEXT PRIMARY KEY,body TEXT); CREATE TABLE dynamic_dependencies(id TEXT PRIMARY KEY,body TEXT)')
+ const base={groupId:'g',status:'active',control:'active',drained:true,requirementRevision:1,controlRevision:1,contextRevision:0}
+ const tasks={'executing':{drained:false},'queue-ready':{},'queued-dependency':{},'with-plan':{},
+  'recovery':{drained:false,recovering:true},'failed-recovery':{drained:false,recovering:true,sessionFailure:{code:'TASK_SESSION_DRAIN_FAILED'}},
+  'paused':{control:'paused'},'completed-pencil':{status:'completed'},'closed':{status:'closed'},'delivered':{status:'completed',completion:{goalDeliveredAt:'2026-12-01T00:00:00.000Z'}}}
+ for(const [taskId,extra] of Object.entries(tasks))put('tasks',taskId,{...base,taskId,updatedAt:'same',...extra})
+ for(const taskId of ['queue-ready','queued-dependency','with-plan'])put('wakes','wake:'+taskId,{taskId,state:'pending'})
+ put('dependencies','dep:moved',{taskId:'queue-ready',state:'satisfied',prerequisiteTaskId:'paused',prerequisiteRequirementRevision:1})
+ assert.equal(page({collection:'tasks',state:'progressing',taskId:'queue-ready'}).total,0,'a formerly accepted but now paused prerequisite cannot make its dependent runnable')
+ db.prepare('DELETE FROM dynamic_dependencies WHERE id=?').run('dep:moved')
+ for(const taskId of ['queued-dependency','with-plan'])put('dependencies','dep:'+taskId,{taskId,state:'pending'})
+ const expectedAt='2026-12-01T00:00:00.000Z'
+ db.prepare('INSERT INTO dynamic_task_progress_followup VALUES (?,?)').run('with-plan',JSON.stringify({conversationId:'g',taskVersion:[1,1,0],
+  nextStep:{action:'Check original dependency',owner:'Router',expectedAt,estimated:false}}))
+ const progressing=page({collection:'tasks',state:'progressing',limit:2})
+ assert.equal(progressing.total,3)
+ assert.deepEqual([...progressing.items,...page({collection:'tasks',state:'progressing',limit:2,offset:2,revision:progressing.revision}).items]
+  .map(v=>[v.taskId,v.lifecycleStage]),[['executing','executing'],['queue-ready','queued'],['recovery','recovering']])
+ const attention=page({collection:'tasks',state:'attention'})
+ assert.deepEqual(attention.items.map(v=>[v.taskId,v.lifecycleStage]),[['completed-pencil','attention'],['failed-recovery','attention'],['paused','attention'],['queued-dependency','attention']])
+ assert.deepEqual(page({collection:'tasks',state:'follow-up'}).items.map(v=>[v.taskId,v.followUpPlan.expectedAt]),[['with-plan',expectedAt]])
+ assert.equal(page({collection:'tasks',state:'not-running'}).items.find(v=>v.taskId==='queued-dependency').state,'queued','legacy filter remains compatible')
+})
+
 test('updates between pages are rejected rather than silently duplicating or skipping rows',t=>{
  const {put,page}=fixture(t)
  for(const id of ['a','b','c'])put('tasks',id,{taskId:id,status:'active',drained:true,updatedAt:'same'})

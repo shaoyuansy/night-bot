@@ -33,6 +33,22 @@ test('historical settle projects a successful same-generation receipt and reques
   await assert.rejects(routerSessionView({...options,guard:async()=>{throw Object.assign(new Error('revoked'),{code:'SESSION_PAGE_STALE'})}}),{code:'SESSION_PAGE_STALE'})
 })
 
+test('partial settlement exposes a pending count without publishing task or event IDs',async()=>{
+  const input={operationId:'PRIVATE_OPERATION',eventIds:['PRIVATE_OK','PRIVATE_WAIT']}
+  const receipt={conversation:{id:router.id,generation:7,cursor:42},pendingTaskOutcomes:[
+    {eventId:'PRIVATE_WAIT',taskId:'PRIVATE_TASK',reason:'ROUTER_TASK_LIFECYCLE_DISPOSITION_REQUIRED'},
+  ]}
+  const entries=[call('partial',settle,input),result('partial',settle,{result:receipt}),
+    call('dependency',settle,input),result('dependency',settle,{result:{...receipt,pendingTaskOutcomes:[{reason:'ROUTER_DEPENDENCY_FOLLOW_UP_REQUIRED'}]}}),
+    call('invalid',settle,input),result('invalid',settle,{result:{...receipt,pendingTaskOutcomes:[{reason:'PRIVATE_UNKNOWN'}]}})]
+  const page=await routerSessionView(makeOptions(entries))
+  const [partial,dependency,malformed]=rows(page)
+  assert.deepEqual(JSON.parse(partial.text),{settled:false,requestedEventCount:2,pendingTaskOutcomeCount:1})
+  assert.equal(dependency.text,partial.text)
+  assert.match(malformed.text,/缺少可核对的回执/)
+  assert.doesNotMatch(JSON.stringify(page),/PRIVATE_|ROUTER_TASK_LIFECYCLE|ROUTER_DEPENDENCY/)
+})
+
 test('Router communication tools expose statuses and counts without queried messages, quotes, identities or pagination cursors',async()=>{
   const list='resident_source_query',get='resident_source_get',query='resident_reply_query',reply='resident_router_reply',operator='resident_operator_reply'
   const entries=[
