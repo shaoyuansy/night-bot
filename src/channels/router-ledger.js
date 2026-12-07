@@ -1269,7 +1269,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
   const taskReminderId=(taskId,step)=>'task-reminder:'+hash([taskId,step])
   function emitAssistanceGap(now){
     const at=new Date(now).toISOString()
-    const active=db.prepare("SELECT 1 FROM dynamic_router_inbox INDEXED BY dynamic_assistance_gap_inbox WHERE json_extract(body,'$.state')='pending' AND json_type(body,'$.selfCheck.taskReminder.assistanceGap')='object' LIMIT 1").get()
+    const active=db.prepare("SELECT 1 FROM dynamic_router_inbox INDEXED BY dynamic_assistance_gap_inbox WHERE json_extract(body,'$.state')='pending' AND json_type(body,'$.selfCheck.taskReminder.assistanceGap')='object' AND json_extract(body,'$.sharedHold') IS NULL AND json_extract(body,'$.deliveryHold') IS NULL LIMIT 1").get()
     if(active)return []
     const update=db.prepare('UPDATE dynamic_task_progress_followup SET body=? WHERE task_id=?')
     const candidates=db.prepare(`SELECT f.task_id,f.body FROM dynamic_task_progress_followup f INDEXED BY dynamic_assistance_send_due

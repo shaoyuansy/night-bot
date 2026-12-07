@@ -3058,3 +3058,45 @@ test('current Work collaboration can bind only its delivered receipt for the int
  assert.deepEqual(current.replies[0].recipientActorIds,[actorId])
  assert.equal((await f.query('notification.list')).length,1)
 })
+
+test('a held assistance gap does not block a different conversation across restart',async t=>{
+ const {GLOBAL_ROUTER_SESSION}=await import('../src/channels/router-identity.js')
+ const f=await fixture(t,{channel:'chat-room'})
+ await f.command('router.ensure',{conversationId:'helper-room',sessionId:'helper-router'})
+ async function register(conversationId,sourceId,taskId){
+  await f.plan({conversationId,sourceId,operationId:'plan-'+taskId,tasks:[{taskId,request:'Get sample'}],dependencies:[]})
+  const {event}=await f.complete(taskId),task=await f.query('task.get',{taskId})
+  const scope={conversationId,generation:f.generation}
+  const outcome=(await f.query('router.inbox',{conversationId})).find(row=>row.taskEventId===event.id)
+  await f.command('router.external-progress.follow-up',{...scope,taskId,taskVersion:[task.requirementRevision,task.controlRevision,task.contextRevision??0],
+   collaborators:[{name:'Helper',actorId:'helper-actor',responsibility:'Provide sample'}],
+   nextStep:{action:'Provide sample',owner:'Helper',expectedAt:'2099-01-01T00:00:00Z',estimated:true,waitKind:'reply',waitingFor:'Sample',
+    assistanceIntent:{eventId:outcome.id,destinationScopeId:'helper-room',recipientActorId:'helper-actor'}}})
+  await f.command('router.settle',{...scope,operationId:'settle-'+taskId,eventIds:[outcome.id]})
+ }
+ await register(f.conversationId,f.sourceId,'a')
+ const at=Date.now()+60000,tick=offset=>f.command('router.self-check.tick',{now:at+offset})
+ const gaps=()=>{
+  const db=new DatabaseSync(f.dbPath,{readOnly:true})
+  try{return db.prepare("SELECT body FROM dynamic_router_inbox WHERE json_type(body,'$.selfCheck.taskReminder.assistanceGap')='object' ORDER BY json_extract(body,'$.createdAt')").all().map(({body})=>JSON.parse(body))}
+  finally{db.close()}
+ }
+ await tick(0)
+ await tick(60000)
+ const [a]=gaps();assert.equal(a?.taskId,'a')
+ await f.command('source.record-direct',{routeDirect:true,source:{sourceId:'source-b',groupId:'conversation-b',messageId:'order-b',actorId:'bob',version:1,channel:'chat-room',text:'Get a different sample'},conversation:{conversationId:'conversation-b'}})
+ await f.command('router.ensure',{conversationId:'conversation-b',sessionId:'other-router'})
+ await register('conversation-b','source-b','b')
+ await tick(120000);await tick(180000)
+ assert.deepEqual(gaps().map(row=>row.id),[a.id])
+ await f.command('router.shared.adopt',{conversationId:f.conversationId,sessionId:GLOBAL_ROUTER_SESSION,expectedId:'router-generation-one',expectedGeneration:f.generation,eventIds:[]})
+ await f.command('router.shared.hold',{conversationId:f.conversationId,generation:f.generation,sessionId:GLOBAL_ROUTER_SESSION,eventIds:[a.id],packetId:'interrupted-assistance-review'})
+ const [held]=gaps();assert.equal(held.sharedHold.packetId,'interrupted-assistance-review')
+ await f.reopen()
+ await tick(240000);assert.deepEqual(gaps(),[held])
+ await tick(300000);await tick(360000)
+ const [stillHeld,b]=gaps();assert.deepEqual(stillHeld,held)
+ assert.equal(b?.taskId,'b');assert.equal(b.conversationId,'conversation-b')
+ assert.equal(gaps().length,2)
+ assert.deepEqual(await f.query('notification.list'),[])
+})
