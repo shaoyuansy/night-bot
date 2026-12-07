@@ -186,10 +186,11 @@ test('任务列表筛选、分页、详情与执行记录', async ({page}) => {
   await page.getByRole('button', {name: '上一页', exact: true}).click()
   const filters = page.getByRole('navigation', {name: '任务状态'})
   await expect(filters.getByRole('link')).toHaveText(['全部', '推进中', '待跟进', '已交付', '已关闭'])
-  await expect(page.locator('.task-table .task-status .board-badge')).toContainText(['推进中', '推进中', '待处置', '已交付', '已关闭', '待跟进', '已关闭', '推进中', '待处置', '待处置'])
-  await page.getByRole('navigation',{name:'任务处置筛选'}).getByRole('link', {name: '待处置', exact: true}).click()
-  await expect(page.locator('.task-table .task-status .board-badge')).toHaveText(Array(5).fill('待处置'))
-  await expect(page.getByRole('navigation', {name: '分页'})).toContainText('共 5 条')
+  await expect(page.locator('.task-table .task-status .board-badge')).toContainText(['推进中', '推进中', '待跟进', '已交付', '已关闭', '待跟进', '已关闭', '推进中', '待跟进', '待跟进'])
+  await expect(page.getByRole('link', {name:'待处置', exact:true})).toHaveCount(0)
+  await page.goto('/#/tasks?state=attention')
+  await expect(filters.getByRole('link',{name:'待跟进',exact:true})).toHaveAttribute('aria-current','page')
+  await expect(page.locator('.task-table .task-status .board-badge').first()).toHaveText('待跟进')
   const all = filters.getByRole('link', {name: '全部', exact: true})
   await all.click()
   await expect(all).toHaveAttribute('aria-current', 'page')
@@ -217,7 +218,7 @@ test('任务列表筛选、分页、详情与执行记录', async ({page}) => {
 
 test('旧任务筛选链接仍能访问，列表与详情一致展示排队、暂停和中断', async ({page}) => {
   await login(page)
-  const filters = page.getByRole('navigation', {name:'任务处置筛选'})
+  const filters = page.getByRole('navigation', {name:'历史任务筛选'})
   for (const [filter, tab, title, detail] of [
     ['queued','历史筛选','准备资料目录复核','排队'],
     ['not-running','历史筛选','准备下周的会议安排','中断待核实'],
@@ -244,7 +245,7 @@ test('历史链接保留原来命中的任务，以当前跟进计划显示到�
   await expect(row.locator('.task-follow-up-inline')).toContainText('（已到）')
   await page.goto('/#/tasks?state=follow-up')
   await expect(row.locator('.task-status .board-badge')).toHaveText('待跟进')
-  await expect(page.getByRole('navigation', {name:'任务处置筛选'}).getByRole('link',{name:'历史筛选'})).toHaveCount(0)
+  await expect(page.getByRole('navigation', {name:'历史任务筛选'}).getByRole('link',{name:'历史筛选'})).toHaveCount(0)
 })
 
 test('已中断只有在后端确认正在恢复时才显示恢复中，未起跑的依赖不算排队', async ({page}) => {
@@ -267,7 +268,7 @@ test('已中断只有在后端确认正在恢复时才显示恢复中，未起�
   await expect(recoveryRow.locator('.task-status .board-badge')).toHaveText('推进中')
   await expect(recoveryRow.locator('.task-lifecycle-detail')).toHaveText('恢复中')
   const dependentRow=page.getByRole('row').filter({hasText:'准备资料目录复核'})
-  await expect(dependentRow.locator('.task-status .board-badge')).toHaveText('待处置')
+  await expect(dependentRow.locator('.task-status .board-badge')).toHaveText('待跟进')
   await expect(dependentRow.locator('.task-lifecycle-detail')).toHaveText('缺少处置记录')
   await recoveryRow.getByRole('link',{name:'准备下周的会议安排',exact:true}).click()
   await expect(page.locator('.task-summary-status .task-lifecycle-detail')).toHaveText('恢复中')
@@ -287,10 +288,10 @@ test('待跟进、已交付和已关闭分别筛选，详情展示真实状态',
   await expect(table.locator('.task-status .board-badge')).toHaveText(['推进中', '推进中', '推进中'])
   await states.getByRole('link', {name: '待跟进', exact: true}).click()
   await expect(page).toHaveURL(/state=follow-up/); await expect(table.getByText('待跟进', {exact: true}).first()).toBeVisible()
-  await expect(table.getByText('待复核', {exact: true})).toHaveCount(0)
+  await expect(table.getByText('待处置', {exact: true})).toHaveCount(0)
   await page.goto('/#/tasks?offset=20')
   const oldTask = table.getByRole('row').filter({has: page.locator('a[href="#/tasks/task-history-17"]')})
-  await expect(oldTask.locator('.task-status .board-badge')).toHaveText('待处置')
+  await expect(oldTask.locator('.task-status .board-badge')).toHaveText('待跟进')
   await oldTask.locator('a[href="#/tasks/task-history-17"]').first().click()
   await expect(page).toHaveURL(/task-history-17/)
   await expect(page.locator('.task-summary-status .task-lifecycle-detail')).toHaveText('待复核')

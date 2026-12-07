@@ -1941,5 +1941,12 @@ test('task view exposes only the current follow-up fields, with normal redaction
   assert.equal(taskView({...task,lifecycleStage}).lifecycleStage,lifecycleStage)
  }
  assert.equal(taskView({...task,lifecycleStage:secret}).lifecycleStage,undefined)
+ const recovery={...task,pendingFollowUp:false,lifecycleStage:'attention',requirementRevision:2,controlRevision:3,contextRevision:4,
+  inspection:{requirementRevision:2,controlRevision:3,contextRevision:4,nextCheckAt:expectedAt,reason:secret}}
+ assert.equal(taskView(recovery,[secret]).recoveryCheckAt,expectedAt)
+ assert.equal(taskView({...recovery,controlRevision:4},[secret]).recoveryCheckAt,undefined)
+ assert.equal(taskView({...recovery,inspection:undefined},[secret]).recoveryCheckAt,undefined)
+ assert.equal(taskView(recovery,[secret]).followUpPlan,undefined)
+ assert.equal(JSON.stringify(taskView(recovery,[secret])).includes(secret),false)
 
 })

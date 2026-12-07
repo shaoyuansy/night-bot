@@ -2687,7 +2687,7 @@ test('post-compaction work lookup reads linked tasks, not other or terminal work
 
 test('exact operator close previews immutable versions, protects assigned work and unresolved effects, and persists a no-send receipt',async t=>{
  const f=await fixture(t,{channel:'chat-room'}),scope={conversationId:f.conversationId,generation:f.generation}
- const ids=['clear','owned','unresolved','late','uncertain-note']
+ const ids=['clear','owned','unresolved','late','uncertain-note','held-receipt']
  await f.plan({tasks:ids.map(taskId=>({taskId,request:'Verify '+taskId,ownerActorId:'alice',groupId:f.conversationId})),dependencies:[]})
  for(const id of ids)await f.complete(id,id==='unresolved'?{notification:{destination:f.conversationId,text:'Check pending acceptance'}}:
   id==='uncertain-note'?{result:{action:'blocked',summary:'Possible prior side effect',limitations:['TASK_EFFECT_UNCERTAIN_NO_REPLAY'],evidence:[]}}:{})
@@ -2755,6 +2755,17 @@ test('exact operator close previews immutable versions, protects assigned work a
  const stopProof=await stop([owned,unresolved,uncertain]);assert.equal(stopProof.operatorStop,true)
  assert.deepEqual(stopProof.counts,{eligible:1,'unresolved-effect':2})
  await assert.rejects(stopApply(stopProof,[owned,unresolved,uncertain]),{code:'ROUTER_HISTORICAL_CLOSE_INELIGIBLE'})
+ const heldTask=await task('held-receipt'),heldTarget=toTarget(heldTask)
+ const heldOutcome=(await f.query('router.inbox',{conversationId:f.conversationId})).find(row=>row.kind==='task.completed'&&row.taskId==='held-receipt')
+ assert.ok(heldOutcome)
+ await f.command('router.shared.hold',{...scope,sessionId:GLOBAL_ROUTER_SESSION,eventIds:[heldOutcome.id],packetId:'old-internal-outcome'})
+ const heldInternal=()=>f.query('router.batch-events',{conversationId:f.conversationId,eventIds:[heldOutcome.id]})
+ const oldInternal=await heldInternal()
+ assert.deepEqual((await check([heldTarget])).counts,{'unresolved-effect':1})
+ const operatorPreview=await stop([heldTarget]);assert.equal(operatorPreview.counts.eligible,1)
+ assert.equal((await stopApply(operatorPreview,[heldTarget])).result.counts.closed,1)
+ assert.deepEqual(await heldInternal(),oldInternal)
+ assert.deepEqual((await task('held-receipt')).completion,heldTask.completion)
  const beforeOwned=await task('owned'),explicit=await stop([owned]);assert.equal(explicit.counts.eligible,1)
  await assert.rejects(apply(explicit,[owned]),{code:'ROUTER_HISTORICAL_CLOSE_STALE'})
  assert.equal((await stopApply(explicit,[owned])).result.counts.closed,1)

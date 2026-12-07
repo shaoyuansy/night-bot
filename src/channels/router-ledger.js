@@ -1452,7 +1452,10 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       WHERE json_extract(i.body,'$.state')='pending'
         AND (json_type(i.body,'$.sharedHold')='object' OR json_type(i.body,'$.deliveryHold')='object')
         AND json_extract(i.body,'$.kind') NOT IN ('router.self-check','router.self-check.completed')`).iterate(ids)){
-      if(!operatorStop||!obsoleteStoppedReassessment(JSON.parse(body),taskId))directHolds.add(taskId)
+      const event=JSON.parse(body)
+      const heldInternalReceipt=event.taskId===taskId&&event.sharedHold&&!event.deliveryHold
+        &&['task.completed','task.changed','task.inspection'].includes(event.kind)
+      if(!operatorStop||!heldInternalReceipt&&!obsoleteStoppedReassessment(event,taskId))directHolds.add(taskId)
     }
     for(const {taskId} of db.prepare(`SELECT DISTINCT member.value AS taskId FROM dynamic_router_inbox i
       JOIN json_each(i.body,'$.selfCheck.taskIds') member JOIN json_each(?) selection ON selection.value=member.value

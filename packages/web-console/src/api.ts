@@ -27,6 +27,7 @@ export interface Task {
   work?: {role:WorkRole; reportsFinal:boolean};
   pendingFollowUp?: boolean;
   followUpPlan?: TaskFollowUpPlan;
+  recoveryCheckAt?: string;
   durations?: { total: TaskDuration; execution: TaskDuration; observedAt: string };
   session?: { sessionId?: string; role?: string; status?: string };
   timeline?: { task?: TimelineTrack; executions?: TimelineTrack[]; human?: TimelineTrack; version?: number }; blockers?: TaskBlocker[];

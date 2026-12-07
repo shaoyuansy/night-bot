@@ -81,6 +81,10 @@ export function taskView(task, secrets = []) {
     ...(role&&work.cooperative===true?{work:{role,reportsFinal:work.reportsFinal===true}}:{}),
     ...(task.durations ? {durations: task.durations} : {}),
     ...(['executing','queued','recovering','attention'].includes(task.lifecycleStage) ? {lifecycleStage:task.lifecycleStage} : {}),
+    ...(task.lifecycleStage==='attention' && typeof task.inspection?.nextCheckAt==='string'
+      && task.inspection.requirementRevision===task.requirementRevision && task.inspection.controlRevision===task.controlRevision
+      && (task.inspection.contextRevision??0)===(task.contextRevision??0) && Number.isFinite(Date.parse(task.inspection.nextCheckAt))
+      ? {recoveryCheckAt:task.inspection.nextCheckAt} : {}),
     ...(task.pendingFollowUp === true ? {pendingFollowUp:true,
       ...(task.followUpPlan ? {followUpPlan:displayFields(task.followUpPlan,['action','owner','expectedAt','estimated','waitingFor'],secrets)} : {}),
     } : {}),

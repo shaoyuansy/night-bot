@@ -22,9 +22,18 @@ export function TaskFollowUpTime({ plan }: { plan?: TaskFollowUpPlan }) {
   return <><time dateTime={at}>{text}</time>{plan?.estimated ? '（预计）' : ''}{timestamp <= Date.now() ? '（已到）' : ''}</>;
 }
 
+export function taskFollowUpFields(task: Task, detail?: string): TaskFollowUpPlan | undefined {
+  if (!detail && task.pendingFollowUp && task.followUpPlan) return task.followUpPlan;
+  if (!detail) return undefined;
+  return detail === '已暂停'
+    ? {action: '等待明确恢复', waitingFor: task.waitingReason || '等待人工恢复'}
+    : {action: '核对原任务结果和剩余工作', owner: '小小鹏', expectedAt: task.recoveryCheckAt, waitingFor: task.waitingReason};
+}
+
 /** Read-only inspector: duration values are supplied by the task API. */
 export function TaskOverview({ task }: { task: Task }) {
   const presentation = taskPresentation(task);
+  const followUp = taskFollowUpFields(task, presentation.detail);
   const notice=task.milestone;
   const waiting=notice?.waitForDelivery && notice.state!=='delivered' && notice.state!=='not-reached' && task.controlState==='active';
   return <>
@@ -40,15 +49,14 @@ export function TaskOverview({ task }: { task: Task }) {
         <div><dt>创建时间</dt><dd><time dateTime={task.createdAt}>{dateTime(task.createdAt)}</time></dd></div>
         <div><dt>最近更新</dt><dd><time dateTime={task.updatedAt}>{dateTime(task.updatedAt)}</time></dd></div>
         {presentation.state === 'follow-up' && <>
-          <div><dt>下一步</dt><dd>{task.followUpPlan?.action || '未记录'}</dd></div>
-          {task.followUpPlan?.waitingFor && <div><dt>等待条件</dt><dd>{task.followUpPlan.waitingFor}</dd></div>}
-          <div><dt>跟进人</dt><dd>{task.followUpPlan?.owner || '未记录'}</dd></div>
-          <div><dt>检查时间</dt><dd><TaskFollowUpTime plan={task.followUpPlan} /></dd></div>
+          <div><dt>下一步</dt><dd>{followUp?.action || '未记录'}</dd></div>
+          {followUp?.waitingFor && <div><dt>等待条件</dt><dd>{followUp.waitingFor}</dd></div>}
+          <div><dt>跟进人</dt><dd>{followUp?.owner || '未记录'}</dd></div>
+          <div><dt>检查时间</dt><dd><TaskFollowUpTime plan={followUp} /></dd></div>
         </>}
         {notice && <div><dt>阶段通知</dt><dd>{waiting ? '等待通知送达' : notice.state === 'delivered' ? '已送达' : notice.state === 'not-reached' ? '未触发' : notice.state === 'failed' ? '发送失败' : notice.state === 'superseded' ? '通知已失效' : '送达未确认'}</dd></div>}
         {notice?.text && notice.state !== 'delivered' && <div><dt>阶段结果</dt><dd>{notice.text}</dd></div>}
         {waiting && <div><dt>后续步骤</dt><dd>通知送达后继续</dd></div>}
-        {presentation.state === 'attention' && presentation.detail === '已暂停' && <div><dt>恢复条件</dt><dd>{task.waitingReason || '等待人工恢复'}</dd></div>}
         {presentation.state === 'closed' && <div><dt>关闭原因</dt><dd>{task.closeReason || '未记录'}</dd></div>}
       </dl>
     </section>

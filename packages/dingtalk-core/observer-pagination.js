@@ -244,9 +244,11 @@ export function observerPage(db, q, instance) {
   lifecycleStage=`CASE WHEN i.state='running' AND i.archived=0 THEN 'executing'
     WHEN ${recovering} THEN 'recovering' WHEN ${queued} THEN 'queued'
     WHEN i.state NOT IN ('closed','cancelled','delivered') THEN 'attention' ELSE NULL END`
-  if (q.state === 'follow-up') conditions.push(pendingFollowUp.matches)
+  const nonterminal="i.state NOT IN ('closed','cancelled','delivered')"
+  const attention=`(${nonterminal} AND NOT ${progressing} AND NOT ${pendingFollowUp?.matches??'0'})`
+  if (q.state === 'follow-up') conditions.push('i.archived=0',nonterminal,`(${pendingFollowUp.matches} OR ${attention})`)
   else if (q.state === 'progressing') conditions.push(progressing,`NOT ${pendingFollowUp.matches}`)
-  else if (q.state === 'attention') conditions.push("i.state NOT IN ('closed','cancelled','delivered')",`NOT ${progressing}`,`NOT ${pendingFollowUp.matches}`)
+  else if (q.state === 'attention') conditions.push(attention)
   else if (q.state === 'not-running') conditions.push("i.state IN ('inactive','queued','paused','interrupted')")
   else if (q.state==='closed'||q.state==='cancelled') conditions.push("i.state IN ('closed','cancelled')")
   else if (q.state) { conditions.push('i.state=?'); args.push(q.state) }
