@@ -653,6 +653,54 @@ test('operator preview recovers a formerly missed evaluation without replaying a
   assert.ok(!(await inbox()).some(row=>row.taskEventId===event.id))
 })
 
+
+test('operator reviews the exact pinned pre-reopen receipt without accepting the replacement result',async t=>{
+ const f=await fixture(t,{channel:'chat-room'})
+ const scope={conversationId:f.conversationId,generation:f.generation,sourceId:f.sourceId,messageVersion:1,taskId:'b'}
+ const router=await f.query('router.get',scope)
+ await f.command('router.shared.adopt',{conversationId:f.conversationId,sessionId:'router-global-v1',expectedId:router.activeSessionId,expectedGeneration:f.generation,eventIds:[]})
+ await f.plan({tasks:[{taskId:'a',request:'Prepare A',workRole:'general',reportsFinal:false},{taskId:'b',request:'Check A',workRole:'verification',reportsFinal:true}]})
+ const {event:original}=await f.complete('a',{result:{action:'complete',summary:'A ready',evidence:['proof:a'],limitations:[]}})
+ const pending=await f.query('router.inbox',{conversationId:f.conversationId})
+ await f.command('router.settle',{...scope,operationId:'fixture-settle-initial',eventIds:pending.map(e=>e.id)})
+ // Model the state left by a pre-#545 unrelated Web reopen. The current
+ // reducer intentionally prevents causing this orphan again.
+ const db=new DatabaseSync(f.dbPath)
+ const frozen=db.prepare("SELECT id,body FROM dynamic_dependencies WHERE json_extract(body,'$.taskId')='b'").get()
+ db.prepare('DELETE FROM dynamic_dependencies WHERE id=?').run(frozen.id)
+ await f.command('task.reopen',{taskId:'a',expectedRequirementRevision:1,objective:'Prepare different C'})
+ const {event:replacement}=await f.complete('a',{result:{action:'complete',summary:'C ready',evidence:['proof:c'],limitations:[]}})
+ const prior=await f.query('task.get',{taskId:'a'})
+ db.prepare('UPDATE dynamic_tasks SET body=? WHERE id=?').run(JSON.stringify({...prior,webTaskOutcome:{requirementRevision:2,controlRevision:prior.controlRevision},
+   supplements:[{id:'legacy-web-input',requirementRevision:2,webTaskInput:{controlRevision:prior.controlRevision}}]}),'a')
+ db.prepare('INSERT INTO dynamic_dependencies(id,body) VALUES (?,?)').run(frozen.id,frozen.body)
+ db.close()
+ await f.reopen()
+ const preview=await f.query('router.dependency-recheck.inspect',scope)
+ assert.equal(preview.count,1)
+ const [reviewId]=(await f.command('router.dependency-recheck.enqueue',{...scope,digest:preview.digest})).result.eventIds
+ const projected=await f.query('router.dependency-recheck.task',{conversationId:f.conversationId,eventId:reviewId,taskId:'a'})
+ assert.equal(projected.dependencyCompletion.completionEventId,original.id)
+ assert.deepEqual(projected.dependencyCompletion.evidenceRefs,['proof:a'])
+ assert.doesNotMatch(JSON.stringify(projected),/proof:c|C ready/)
+ const args=await f.evaluation({operationId:'plain-stale',completionEventId:original.id,prerequisiteRequirementRevision:1})
+ await assert.rejects(f.command('router.evaluate',args),{code:'ROUTER_EVALUATION_STALE'})
+ await assert.rejects(f.command('router.evaluate',{...args,operationId:'wrong-event',recheckEventId:reviewId,completionEventId:replacement.id}),{code:'ROUTER_DEPENDENCY_RECHECK_SCOPE'})
+ await assert.rejects(f.command('router.evaluate',{...args,operationId:'wrong-proof',recheckEventId:reviewId,evidence:['proof:c']}),{code:'ROUTER_EVIDENCE_REFERENCE_INVALID'})
+ await f.command('router.evaluate',{...args,operationId:'exact-pinned-recovery',recheckEventId:reviewId})
+ const recovered=await f.query('router.dependency-historical-completion',{dependencyId:args.dependencyId,taskId:'b'})
+ assert.equal(recovered.id,original.id)
+ assert.deepEqual(recovered.result.evidence,['proof:a'])
+ assert.equal(await f.query('router.dependency-historical-completion',{dependencyId:args.dependencyId,taskId:'not-b'}),null)
+ await assert.rejects(f.query('router.dependency-recheck.inspect',scope),{code:'ROUTER_DEPENDENCY_RECHECK_EMPTY'})
+ assert.equal((await f.command('task.claim',{taskId:'b'})).result.task.taskId,'b')
+ {
+  const b=await f.query('router.dependencies',{taskId:'b'})
+  assert.equal(b[0].prerequisiteRequirementRevision,1)
+  assert.equal((await f.query('task.get',{taskId:'a'})).requirementRevision,2)
+ }
+})
+
 test('a dependency evaluation remains retrievable by operation after restart',async t=>{
  const f=await fixture(t)
  await f.plan();await f.complete()

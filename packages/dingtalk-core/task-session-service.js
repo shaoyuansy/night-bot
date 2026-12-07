@@ -1805,22 +1805,25 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
     const inputs=await mapIndependentReads(dependencies,readConcurrency(),async dependency=>{
       const evaluation=evaluations.find(row=>row.id===dependency.evaluationId)
       const prerequisite=await query('task.get',{taskId:dependency.prerequisiteTaskId})
-      const completion=prerequisite?.completion
-      const receipt=completion?await query('receipt.get',{id:completion.commandId}):null
-      const event=receipt?.completionEvent
+      const historical=evaluation?.historicalPrerequisite
+        ?await query('router.dependency-historical-completion',{dependencyId:dependency.id,taskId:task.taskId}):null
+      const completion=historical?{commandId:historical.commandId,requirementRevision:historical.requirementRevision,
+        controlRevision:historical.controlRevision,summary:historical.result.summary,result:historical.result}:prerequisite?.completion
+      const receipt=!historical&&completion?await query('receipt.get',{id:completion.commandId}):null
+      const event=historical??receipt?.completionEvent
       const authorization=await query('source.get',{sourceId:dependency.authorizationSourceId})
       // 只交接真实入边当前完成版本及其原评估，不把旧结果或全会话复制为新授权。
       if(dependency.state!=='satisfied'||!evaluation||evaluation.decision!=='satisfied'
         ||['taskId','conversationId','prerequisiteTaskId','prerequisiteRequirementRevision','requirementRevision','controlRevision','arrangementRevision','condition'].some(key=>evaluation[key]!==dependency[key])
         ||dependency.requirementRevision!==task.requirementRevision||dependency.controlRevision!==task.controlRevision||dependency.arrangementRevision!==(task.arrangementRevision??1)
         ||dependency.conversationId!==await workScope(task)||await workScope(prerequisite)!==dependency.conversationId
-        ||!completion||completion.requirementRevision!==dependency.prerequisiteRequirementRevision||prerequisite.requirementRevision!==dependency.prerequisiteRequirementRevision
+        ||!completion||completion.requirementRevision!==dependency.prerequisiteRequirementRevision||!historical&&prerequisite.requirementRevision!==dependency.prerequisiteRequirementRevision
         ||!event||event.id!==evaluation.completionEventId||event.kind!=='task.completed'||event.taskId!==prerequisite.taskId
         ||event.commandId!==completion.commandId||event.requirementRevision!==completion.requirementRevision||event.controlRevision!==completion.controlRevision||hash(event.result)!==hash(completion.result)
         ||!authorization||authorization.groupId!==dependency.conversationId||authorization.version!==dependency.authorizationSourceVersion)fail('ROUTER_EVALUATION_STALE')
       return {...dependency,evaluation,
         authorization:{sourceId:authorization.sourceId,messageVersion:authorization.version,actorId:authorization.actorId},
-        prerequisite:{taskId:prerequisite.taskId,requirementRevision:prerequisite.requirementRevision,completion},
+        prerequisite:{taskId:prerequisite.taskId,requirementRevision:completion.requirementRevision,completion},
         completionEvent:{id:event.id,kind:event.kind,taskId:event.taskId,requirementRevision:event.requirementRevision,controlRevision:event.controlRevision,recordedAt:event.recordedAt}}
     })
     if(dependencies.length&&!await query('task.dependencies-ready',{taskId:task.taskId}))fail('ROUTER_DEPENDENCY_PENDING')
