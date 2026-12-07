@@ -16,6 +16,7 @@ RUN node --input-type=module -e "import {rootCertificates} from 'node:tls'; impo
 WORKDIR /opt/night-bot
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY patches ./patches
+COPY packages/feishu-channel/package.json ./packages/feishu-channel/package.json
 RUN node --input-type=module -e "import p from './package.json' with {type:'json'}; if(p.packageManager !== 'pnpm@11.25.0') process.exit(1)" \
     && pnpm install --frozen-lockfile --prod
 
@@ -90,6 +91,8 @@ COPY bin ./bin
 COPY src ./src
 COPY skills ./skills
 COPY packages/dingtalk-core ./packages/dingtalk-core
+COPY packages/feishu-channel/package.json packages/feishu-channel/night-channel.json packages/feishu-channel/plugin.js ./packages/feishu-channel/
+COPY --from=build /opt/night-bot/packages/feishu-channel/node_modules ./packages/feishu-channel/node_modules
 COPY packages/web-console/night-channel.json packages/web-console/package.json ./packages/web-console/
 COPY packages/web-console/server ./packages/web-console/server
 COPY packages/web-console/src/edit-diff.ts ./packages/web-console/src/edit-diff.ts

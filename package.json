@@ -9,7 +9,7 @@
   },
   "scripts": {
     "start": "node bin/night-bot-run.js",
-    "test": "node scripts/test-pi.mjs default && pnpm check",
+    "test": "node scripts/test-pi.mjs default && pnpm --filter @night-bot/feishu-channel test && pnpm check",
     "check": "node scripts/check-coverage.mjs && node scripts/check-production-imports.mjs && node scripts/check-native-runtime.mjs",
     "test:runtime": "node scripts/test-pi.mjs runtime",
     "test:routing": "node scripts/test-pi.mjs routing",

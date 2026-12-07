@@ -1,0 +1,16 @@
+{
+  "apiVersion": 1,
+  "type": "feishu",
+  "entry": "plugin.js",
+  "displayName": "飞书",
+  "webConfig": {
+    "fields": [
+      {"name": "feishu_app_id", "label": "App ID", "type": "string", "required": true},
+      {"name": "feishu_app_secret_env", "label": "App Secret 环境变量", "type": "credential-ref"},
+      {"name": "feishu_bot_open_id", "label": "Bot Open ID（可选）", "type": "string"},
+      {"name": "feishu_domain", "label": "平台域名", "type": "string"},
+      {"name": "feishu_listen", "label": "启用长连接监听", "type": "boolean"},
+      {"name": "feishu_writes_authorized", "label": "授权发送与回读", "type": "boolean"}
+    ]
+  }
+}

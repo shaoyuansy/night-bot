@@ -80,6 +80,67 @@ test('原单成员占位符校验拒绝跨重启只结清failed，不回读不�
   assert.equal(sends, 0); assert.equal(reads, 0)
 })
 
+const transportRejection = (id, change = () => {}) => {
+  const error = Object.assign(new Error('CHANNEL_SEND_REJECTED: im.message.create (230002: Bot/User can NOT be out of the chat.)'), {
+    code: 'CHANNEL_SEND_REJECTED', knownNotSent: true, retryable: false, origin: 'feishu_api', operation: 'im.message.create', serverErrorCode: '230002',
+    proof: { kind: 'channel-send-rejected', origin: 'feishu_api', operation: 'im.message.create', platformCode: 230002, platformMessage: 'Bot/User can NOT be out of the chat.', httpStatus: 200,
+      conversationId: 'g', replyToMessageId: null, idempotencyKey: id } })
+  change(error); return error
+}
+
+test('传输层平台明确拒绝记录为已知未发送失败，不回读不重发；裸标记和被改动的证据不被采信', async t => {
+  const f = await fixture(t)
+  let sends = 0, reads = 0
+  const notifications = { async send() { sends++; throw transportRejection(f.notification.id) }, async readback() { reads++ } }
+  await assert.rejects(deliverTaskNotification({ notification: f.notification, command: f.command, notifications }), { code: 'CHANNEL_SEND_REJECTED' })
+  const failed = await f.read()
+  assert.equal(failed.state, 'failed'); assert.equal(failed.sendAttemptCount, 1); assert.ok(failed.ack == null && failed.receipt == null)
+  assert.equal(failed.deliveryError.knownNotSent, true); assert.equal(failed.deliveryError.retryable, false); assert.equal(failed.deliveryError.proof.kind, 'channel-send-rejected')
+  assert.equal(notificationDelivery.taskNotificationRecovery(failed).action, null)
+  await deliverTaskNotification({ notification: failed, command: f.command, notifications })
+  assert.equal(sends, 1); assert.equal(reads, 0)
+  const request = { conversationId: 'g', idempotencyKey: f.notification.id }
+  for (const change of [error => { delete error.proof }, error => { error.proof.conversationId = 'other' }, error => { error.proof.idempotencyKey = 'other' },
+    error => { error.proof.platformCode = 0 }, error => { error.proof.platformCode = '230002' }, error => { error.proof.kind = 'dws-uuid-conflict' },
+    error => { error.retryable = true }, error => { error.knownNotSent = undefined }, error => { error.code = 'FEISHU_SEND_UNKNOWN' }]) {
+    assert.equal(notificationDelivery.transportSendRejectionProof(transportRejection(f.notification.id, change), request), undefined)
+  }
+  assert.equal(notificationDelivery.transportSendRejectionProof(transportRejection(f.notification.id), { conversationId: 'other', idempotencyKey: f.notification.id }), undefined)
+})
+
+test('历史传输层平台明确拒绝凭原错误和发送许可结清failed，不回读不重发', async t => {
+  const f = await fixture(t), started = (await f.command('notification.start', { notificationId: f.notification.id })).result.notification
+  await f.command('notification.receipt', { notificationId: started.id, dispatchToken: started.dispatchToken,
+    state: 'unknown', error: notificationDelivery.notificationErrorDetail(transportRejection(started.id), 'send'), nextAttemptAt: '2099-01-01T00:00:00Z' })
+  await f.reopen()
+  const original = await f.read()
+  assert.equal(notificationDelivery.persistedTransportSendRejectionProof(original).kind, 'channel-send-rejected')
+  const invalid = [
+    row => { row.ack = { messageId: 'actual' } }, row => { row.receipt = { messageId: 'actual' } },
+    row => { row.sendAttemptCount = 2 }, row => { row.sendPermit.attempt = 2 }, row => { row.sendPermit.fence = 'other' },
+    row => { row.sendPermit.payloadDigest = 'a'.repeat(64) }, row => { row.sendPermit.notificationId = 'other' },
+    row => { row.deliveryError.phase = 'readback' }, row => { row.deliveryError.knownNotSent = false }, row => { row.deliveryError.retryable = true },
+    row => { row.deliveryError.code = 'FEISHU_SEND_UNKNOWN' }, row => { delete row.deliveryError.proof },
+    row => { row.deliveryError.proof.conversationId = 'other' }, row => { row.deliveryError.proof.idempotencyKey = 'other' },
+    row => { row.deliveryError.proof.platformCode = 0 }, row => { row.payload.conversationId = 'other' },
+  ]
+  for (const change of invalid) {
+    const row = structuredClone(original); change(row)
+    assert.equal(notificationDelivery.persistedTransportSendRejectionProof(row), undefined)
+  }
+  let sends = 0, reads = 0
+  const notifications = { async send() { sends++ }, async readback() { reads++ } }
+  await deliverTaskNotification({ notification: original, command: f.command, notifications })
+  await f.reopen()
+  const failed = await f.read()
+  assert.equal(failed.state, 'failed'); assert.equal(failed.sendAttemptCount, 1)
+  assert.equal(failed.deliveryError.knownNotSent, true); assert.equal(failed.deliveryError.retryable, false); assert.equal(failed.deliveryError.proof.kind, 'channel-send-rejected')
+  assert.match(failed.evidenceRef, /^notification-readback:/u)
+  assert.equal(notificationDelivery.taskNotificationRecovery(failed).action, null)
+  await deliverTaskNotification({ notification: failed, command: f.command, notifications })
+  assert.equal(sends, 0); assert.equal(reads, 0)
+})
+
 test('本地正文拒发持久化为已知未发送，不回读、不重试且不放宽安全校验', async t => {
   const f = await fixture(t, '报告对应 notice。')
   let sends = 0, reads = 0

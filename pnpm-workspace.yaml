@@ -1,3 +1,5 @@
+packages:
+  - packages/feishu-channel
 allowBuilds:
   # Published JS is used; the no-op/version-warning install hooks are unnecessary.
   '@google/genai': false

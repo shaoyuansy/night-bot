@@ -1,5 +1,6 @@
-// Only a synchronous Host pre-send fence can mint this proof; a transport or
-// model-supplied error code cannot turn an unknown external send into not-sent.
+// Only a synchronous Host pre-send fence can mint a resend-authorizing proof; a transport or
+// model-supplied error code cannot turn an unknown external send into not-sent. A transport may
+// only report a platform rejection bound to the original send, which settles as failed without resend.
 const hostCancelled = new WeakSet()
 export function cancelNotificationBeforeSend() {
   const error=Object.assign(new Error('PLATFORM_SCHEDULE_CANCELLED'),{code:'PLATFORM_SCHEDULE_CANCELLED',knownNotSent:true,retryable:false})
@@ -37,10 +38,31 @@ export function notificationRetryAt(notification, error, phase, now = Date.now()
   return new Date(now + Math.max(delay, serverDelay)).toISOString()
 }
 
-const knownPreSendRejection = (error, notification) => error.knownNotSent === true && !!quotedSendRejectionProof(error, {
+const knownPreSendRejection = (error, notification) => error.knownNotSent === true && !!(quotedSendRejectionProof(error, {
   groupId: notification.payload.conversationId, replyToMessageId: notification.payload.sourceMessageId,
   replyToSenderOpenDingTalkId: notification.payload.actorId, idempotencyKey: notification.id,
-})
+}) ?? transportSendRejectionProof(error, { conversationId: notification.payload.conversationId, idempotencyKey: notification.id }))
+
+// 传输层只有在平台明确拒绝时携带与原发送参数绑定的证据；该证据只能结清为未发送失败，
+// 不能像 Host 预发送证明那样授权重发，超时、断线或裸 knownNotSent 标记仍保持未知。
+export const transportSendRejectionProof = (error, request) => {
+  const proof = error?.proof
+  if (error?.knownNotSent !== true || error.retryable !== false || error.code !== 'CHANNEL_SEND_REJECTED' || !proof || proof.kind !== 'channel-send-rejected'
+    || !Number.isInteger(proof.platformCode) || proof.platformCode === 0 || typeof proof.origin !== 'string' || !proof.origin.trim()
+    || typeof proof.operation !== 'string' || !proof.operation.trim() || proof.conversationId !== request.conversationId
+    || proof.idempotencyKey !== request.idempotencyKey
+    || !(proof.replyToMessageId === null || typeof proof.replyToMessageId === 'string' && proof.replyToMessageId.trim())) return undefined
+  return proof
+}
+
+export const persistedTransportSendRejectionProof = notification => {
+  const id = notification?.id, permit = notification?.sendPermit, failure = notification?.deliveryError
+  if (notification?.state !== 'unknown' || notification.sendAttemptCount !== 1 || notification.ack != null || notification.receipt != null
+    || failure?.phase !== 'send' || typeof id !== 'string' || !id.trim() || !/^[a-f0-9]{64}$/u.test(notification.payloadDigest ?? '')
+    || permit?.notificationId !== id || permit.payloadDigest !== notification.payloadDigest || permit.attempt !== 1
+    || typeof notification.dispatchToken !== 'string' || !notification.dispatchToken.trim() || permit.fence !== notification.dispatchToken) return undefined
+  return transportSendRejectionProof(failure, { conversationId: notification.payload.conversationId, idempotencyKey: id })
+}
 
 export function taskNotificationRecovery(notification) {
   const expectedToken = createHash('sha256').update(JSON.stringify([
@@ -106,7 +128,7 @@ async function deliverNotification({ notification, notifications, command, onSta
     finally { await onStage(current, { ...stage, completedAt: new Date().toISOString() }) }
   }
   if (!notifications || notification.state === 'delivered') return
-  const persistedRejection = persistedUuidSendRejectionProof(notification) ?? persistedMentionSendRejectionProof(notification) ?? persistedReplySendRejectionProof(notification)
+  const persistedRejection = persistedUuidSendRejectionProof(notification) ?? persistedMentionSendRejectionProof(notification) ?? persistedReplySendRejectionProof(notification) ?? persistedTransportSendRejectionProof(notification)
   if (!readbackOnly && persistedRejection) {
     // 原尝试的完整参数拒绝证据只能结清为未发送失败，不能借升级重放历史提醒。
     await command('notification.reconcile', { notificationId: notification.id, state: 'failed', receipt: null,

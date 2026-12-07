@@ -37,6 +37,35 @@ by channel ID; account directories are namespaced only in private-account mode.
 System-account instances share the external CLI credential context. Instances are available by their explicit channel ID in `channels.plugins`;
 do not select a target by assuming a first-instance service alias.
 
+## 飞书可选插件
+
+`packages/feishu-channel` 提供类型 `feishu`，使用固定版本 `@larksuiteoapi/node-sdk` 的长连接接收事件。它不在默认核心中注册飞书字段，也不会仅因包存在而启用。显式配置示例：
+
+```json
+{
+  "channelPluginDirs": ["packages"],
+  "channelPlugins": [{
+    "type": "feishu",
+    "channelId": "feishu-room",
+    "enabled": true,
+    "config": {
+      "feishu_app_id": "YOUR_APP_ID",
+      "feishu_app_secret_env": "FEISHU_APP_SECRET",
+      "feishu_bot_open_id": "YOUR_BOT_OPEN_ID",
+      "feishu_domain": "feishu",
+      "feishu_listen": false,
+      "feishu_writes_authorized": false
+    }
+  }]
+}
+```
+
+App Secret 只从 `feishu_app_secret_env` 指定的环境变量读取，缺省变量名为 `FEISHU_APP_SECRET`；不接受配置文件中的 Secret 正文。`feishu_domain` 可为 `feishu` 或 `lark`。监听和发送授权缺省均为 `false`；启用实例仍需提供 App ID 和 Secret 环境变量。打开 `feishu_listen` 后才会读取 Bot open ID（若未配置）并启动 WebSocket，平台侧需订阅 `im.message.receive_v1`，并按实际动作开通发送/回复和单条消息读取权限。渠道 `status()` 的 `state` 只跟随 SDK 长连接生命周期：调用 `start()` 后为 `connecting`，首次握手成功才记 `ready`，断线重连期间为 `reconnecting`，失败为 `error` 并带 `lastError`。重连责任分两层且不会同时进行：会话内断线由 SDK 自动重连，插件不监听断线自行重连；只有初始化失败（如读取 Bot 信息）或 SDK 明确终止（`onError`，此时它的重连循环已结束）后，才由插件按 5 秒起、上限 60 秒的退避重建会话。这些失败只记录在渠道自身，不会阻断 Router、Web 和其他渠道启动。
+
+当前阶段仅接纳文本：`p2p` 映射为 `chat`，`group` 映射为 `chat-room`，群文本不按 @ 过滤，其他消息类型和非用户发送者不进入 Router。入站消息附带平台认证的 `mentions` 与 `mentionedAgent`，是否关联任务或回复由 Router 判断，不需要为此扩大飞书订阅范围。发送和引用回复使用由 `channelId + deliveryKey` 派生的固定 UUID；平台返回 message ID 后可回读原消息，缺少原回执时不换键重发。平台以业务错误码或 4xx 明确拒绝发送时，插件上报与本次发送参数绑定的未发送证据，通知记为 `failed`，不回读、不自动重发；超时、断线、5xx 等效果不明的情况保持 `unknown`，只回查原消息。`feishu_writes_authorized:true` 只开放已授权传输能力，仍由 Router 决定回复对象和内容。
+
+本阶段不声明附件、在线暂停或历史补拉能力；持久配置 `receivePaused:true` 会拒绝启动，不能把它当作已暂停。Docker 镜像包含该插件及其工作区依赖，可使用 `channelPluginDirs:["packages"]`，Secret 通过容器环境单独注入。包内测试使用假 SDK、脚本模型和隔离目录；默认发现、持久去重或本地回读通过均不等于真实飞书订阅、权限、@、送达和回读已现场验收。
+
 ## 钉钉专用 CLI 与离线配置
 
 `node bin/night-bot-dingtalk.js CONFIG` 提供 `list`、`add --channel-id ID --json CONFIG_JSON [--enabled true|false]`、`set --channel-id ID --json PATCH_JSON`、`enable`、`disable` 及显式 `env` 导入。`add/set` 的 JSON 只含公开 `dingtalk_*` 配置；`channelId/enabled` 属于实例外层。名称与 Prompt 通过 `dingtalk_name/dingtalk_prompt` 设置，不接受旧的 `groups[].responsibility`、`config.responsibility`、`accountMode`、`listen`、`writesAuthorized` 或任意扩展字段。

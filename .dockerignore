@@ -23,6 +23,10 @@
 !packages/
 !packages/dingtalk-core/
 !packages/dingtalk-core/**
+!packages/feishu-channel/
+!packages/feishu-channel/package.json
+!packages/feishu-channel/night-channel.json
+!packages/feishu-channel/plugin.js
 !packages/web-console/
 !packages/web-console/package.json
 !packages/web-console/pnpm-lock.yaml
