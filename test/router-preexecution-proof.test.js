@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {independentRouterFileEffect,independentlyVerifiedRouterFileEffect} from '../src/runtime/pi-router-recovery-view.js'
+import {createPiOfficialTools} from '../src/runtime/pi-official-tools.js'
 import {recordRouterNotStarted,routerCallNotStarted,routerPreexecutionFailure,isRouterPreexecutionFailure} from '../src/runtime/router-preexecution-proof.js'
 
 function fixture(){
@@ -93,4 +94,28 @@ test('independent file reads require a detached committed journal for the exact 
  assert.equal(await inspect(),false);assert.equal(reads,1)
  agents.delete(owner);native.header.generation++
  assert.equal(await inspect(),false);assert.equal(reads,2)
+})
+
+
+test('closed business admission records the exact rejected Router call without executing it',async()=>{
+ const f=fixture()
+ let executed=0,flushed=0
+ const registry={ctx:{get:()=>undefined},wireSchemas:()=>({schemas:[{name:f.call.name,parameters:{type:'object'}}]}),
+  contracts:new Map(),get:()=>({output:{}}),executionMode:()=>({kind:'parallel'}),executionEffect:()=> 'verified',
+  async execute(){executed++;return {isError:false,content:[],concludesTurn:true}}}
+ const tools=createPiOfficialTools({registry,owner:f.owner,businessAudit:{isLive:()=>true,async flush(){flushed++}},maxParallelToolCalls:1})
+ const [tool]=tools.customTools
+ await tool.execute('previous-round',{})
+ const rejected=await tool.execute(f.call.id,f.call.arguments)
+ f.result.message.content=rejected.content
+ f.entries.push(f.result)
+ assert.equal(rejected.isError,true)
+ assert.equal(rejected.details.executionEffect,'not-executed')
+ assert.equal(executed,1)
+ assert.equal(flushed,1)
+ assert.equal(f.check(),true)
+ tools.beginTurn()
+ assert.equal((await tool.execute('new-round',{})).isError,false)
+ assert.equal(executed,2)
+ await tools.close()
 })

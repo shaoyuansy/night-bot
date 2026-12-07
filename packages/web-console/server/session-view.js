@@ -198,6 +198,7 @@ const publicToolFailures = new Map([
   ['ToolNotFoundError:UNKNOWN_TOOL', '工具不可用，请检查工具配置。'],
   ['ToolTimeoutError:TOOL_TIMEOUT', '调用超时，请先核对执行状态，避免重复操作。'],
   ['AbortError:ABORTED', '调用已中断，请先核对执行状态。'],
+  ['BusinessAdmissionClosedError:BUSINESS_ADMISSION_CLOSED', '上一轮已结束，本次操作未执行。'],
   ['AbortError:ABORTED_BEFORE_DISPATCH', '调用在执行前已取消。'],
   ['AuthorizationDeclinedError:DECLINED', '本次操作未获批准，请核对授权。'],
 ])

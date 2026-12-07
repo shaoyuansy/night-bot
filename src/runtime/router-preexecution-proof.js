@@ -10,7 +10,7 @@ export function recordRouterNotStarted(owner,{toolName,callId,args,content,stage
  const calls=assistant?.message.content.filter(block=>block.type==='toolCall'&&block.name===toolName&&(callId===undefined||block.id===callId)&&isDeepStrictEqual(block.arguments,args))??[]
  const current=owner.admission.current()
  if(calls.length!==1||typeof current?.id!=='string'||manager.getSessionId()!==owner.id)return
- if(args===undefined||!['router-guard','schema-validation'].includes(stage))return
+ if(args===undefined||!['router-guard','schema-validation','closed-admission'].includes(stage))return
  const proof={version:1,sessionId:owner.id,packetId:current.id,assistantEntryId:assistant.id,callId:calls[0].id,toolName,argsHash:hash(args),contentHash:hash(content),stage}
  if(manager.getEntries().some(entry=>entry.type==='custom'&&entry.customType==='night.audit'&&entry.data?.domain==='router-tool'&&entry.data.kind==='not-started'&&isDeepStrictEqual(entry.data.payload,proof)))return
  owner.audit.append('router-tool/not-started',proof)
@@ -21,5 +21,5 @@ export function routerCallNotStarted(entries,{sessionId,packetId,assistant,call,
  const proofs=entries.filter((entry,index)=>index>before&&index<after&&entry.type==='custom'&&entry.customType==='night.audit'&&entry.data?.domain==='router-tool'&&entry.data.kind==='not-started'&&entry.data.payload?.sessionId===sessionId&&entry.data.payload?.assistantEntryId===assistant.id&&entry.data.payload?.callId===call.id)
  if(proofs.length!==1)return false
  const p=proofs[0].data.payload
- return p.version===1&&p.packetId===packetId&&p.toolName===call.name&&p.argsHash===hash(call.arguments)&&p.contentHash===hash(result.message.content)&&['router-guard','schema-validation'].includes(p.stage)
+ return p.version===1&&p.packetId===packetId&&p.toolName===call.name&&p.argsHash===hash(call.arguments)&&p.contentHash===hash(result.message.content)&&['router-guard','schema-validation','closed-admission'].includes(p.stage)
 }

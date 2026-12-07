@@ -178,3 +178,56 @@ test('ordinary input enters native steer during a background Router receipt',{ti
  release.resolve();await h.service.whenIdle()
  assert.deepEqual(h.sent.map(row=>[row.replyToMessageId,row.text]),[['live-channel-during-check','The reply reached this room.']])
 })
+
+test('a message arriving after successful settlement starts a new writable Router turn',{timeout:nativeTestTimeout(45000)},async t=>{
+ const first=Promise.withResolvers(),allowSettle=Promise.withResolvers(),settleEnded=Promise.withResolvers(),finishSdkTurn=Promise.withResolvers()
+ t.after(()=>{allowSettle.resolve();finishSdkTurn.resolve()})
+ let scope,plans=0,firstSettled=false,secondSettled=false
+ const handled=new Set()
+ const h=await residentRouterHost(t,async request=>{
+  const tools=requestTools(request)
+  if(tools.includes('task_result')&&!tools.includes('resident_router_settle'))
+    return {tool:'task_result',args:{decision:{action:'blocked',summary:'Test complete',evidence:[],limitations:[]}}}
+  const e=requestEnvelope(request,'Router 请求：')?.events?.[0]
+  if(!e?.source)return {text:'Done'}
+  if(handled.has(e.id)){
+    if(e.source.messageId==='arrival-after-settlement'&&!secondSettled){
+      secondSettled=true
+      return {tool:'resident_router_settle',args:{operationId:'settle-created-second',eventIds:[e.id]}}
+    }
+    return {text:'Done'}
+  }
+  handled.add(e.id)
+  if(e.source.messageId==='settled-before-arrival'){
+    scope=e.source.conversationId;first.resolve();await allowSettle.promise
+    return {tool:'resident_router_settle',args:{operationId:'finish-first',eventIds:[e.id],noTaskDispositions:[{eventId:e.id,outcome:'not-assigned',sourceQuote:e.source.text,reason:'Fixture read.'}]}}
+  }
+  assert.equal(e.source.messageId,'arrival-after-settlement')
+  plans++
+  return {tool:'resident_task_plan',args:{operationId:'create-after-settle',sourceId:e.sourceId,messageVersion:e.messageVersion,dependencies:[],
+    tasks:[{taskId:'create-after-settle',title:'Check the new source',objective:'Inspect only the input',requirements:[],handoff:'Read and report.'}]}}
+ },{config:{globalRouter:true},strictModelDecisions:true})
+ await h.receive(channelMessage('settled-before-arrival'));await first.promise
+ const sdk=h.host.ctx.agents.get(GLOBAL_ROUTER_SESSION).piSession.agent
+ const unsubscribe=sdk.subscribe(async e=>{
+   if(e.type==='tool_execution_end'&&e.toolName==='resident_router_settle'&&!firstSettled){
+     firstSettled=true;settleEnded.resolve()
+     // Reproduce a busy SDK after the prior business turn already closed.
+     await finishSdkTurn.promise
+   }
+ })
+ t.after(unsubscribe)
+ allowSettle.resolve();await settleEnded.promise
+ await h.receive(channelMessage('arrival-after-settlement',{text:'Please investigate this new case.'}))
+ try {
+   // The SDK is intentionally still writable only for its old round.
+   // The scheduler must leave the incoming item in its durable inbox.
+   await new Promise(resolve=>setTimeout(resolve,200))
+   assert.equal(Boolean(sdk.hasQueuedMessages()),false,'never steer into the concluded round')
+ } finally { finishSdkTurn.resolve() }
+ await h.service.whenIdle()
+ const task=(await h.query('task.get',{taskId:'create-after-settle'}))
+ assert.equal(task?.taskId,'create-after-settle')
+ assert.equal(plans,1)
+ assert.equal((await h.query('router.inbox',{conversationId:scope})).some(row=>row.source?.messageId==='arrival-after-settlement'),false)
+})

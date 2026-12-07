@@ -245,7 +245,14 @@ export function openGlobalRouterLifecycle({ctx,store,root,models,setupBusiness,o
   }
   function makeBinding(turn){
     return {conversationId:turn.row.id,generation:turn.row.generation,sessionId:GLOBAL_ROUTER_SESSION,global:true,
-      hasQueuedSteer:()=>turn.offeringSteer||turn.inputs?.slice(1).some(input=>handle?.agent.admission.status(input.packet.id)!=='admitted')}
+      tryConcludeTurn(){
+        if(turn.offeringSteer||turn.inputs?.slice(1).some(input=>handle?.agent.admission.status(input.packet.id)!=='admitted'))return false
+        // Seal this SDK turn synchronously with its decision to conclude.
+        // The inbox still owns arrivals; an in-flight selection can no longer
+        // steer them into a turn whose business effects are about to close.
+        turn.steerable=false
+        return true
+      }}
   }
   function bindTurn(owner,row,packet,batch,epoch,observation){
     const turn={row,packet,selfCheck:backgroundBatch(batch),foregroundEpoch:epoch,inference:true,
@@ -653,7 +660,7 @@ export function openGlobalRouterLifecycle({ctx,store,root,models,setupBusiness,o
     const worker=handle, lastPacket=turn.inputs.at(-1).packet.id
     const epoch=inboxEpoch, foregroundAtSelection=foregroundEpoch
     if(turn.steerEpoch===epoch&&turn.steerAfterPacket===lastPacket)return
-    const canOffer=()=>current===turn&&!turn.finishing&&!closed&&worker.session.isStreaming
+    const canOffer=()=>current===turn&&turn.steerable&&!turn.finishing&&!closed&&worker.session.isStreaming
     const operation=Promise.resolve().then(async()=>{
       const seen=new Set(turn.inputs.flatMap(input=>input.packet.source.eventIds))
       // A run owns one native Agent. Prior entries cannot change independently

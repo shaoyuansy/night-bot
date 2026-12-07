@@ -50,7 +50,7 @@ class ToolLeases {
  close(){this.closed=true;for(const ticket of this.queue.splice(0)){ticket.signal.removeEventListener('abort',ticket.abort);ticket.reject(stopped('Tool resource admission closed'))}this.pump();return this.drain()}
 }
 
-const resultFor=message=>({isError:true,content:[{type:'text',text:toolEffectText('not-executed',message)}],details:{businessAdmission:'closed',executionEffect:'not-executed'}})
+const resultFor=message=>({isError:true,content:[{type:'text',text:toolEffectText('not-executed',message)}],details:{businessAdmission:'closed',executionEffect:'not-executed',nativeResult:{isError:true,error:{info:{name:'BusinessAdmissionClosedError',code:'BUSINESS_ADMISSION_CLOSED'}}}}})
 const contextActors=new WeakMap()
 /** A factory capability using only the official context-only message API.
  * The actor/session pointer, not a string id, binds the destination. */
@@ -98,11 +98,21 @@ export function createPiOfficialTools({registry,owner,businessAudit,maxParallelT
   async execute(callId,args,signal,onUpdate){
    const operation=async()=>{
    const combined=signal?AbortSignal.any([signal,lifetime.signal]):lifetime.signal
-   if(concluded||fenced||!businessAudit.isLive())return resultFor('Tool effect admission closed for this business turn')
+   async function notAdmitted(){
+    const result=resultFor('Tool effect admission closed for this business turn')
+    // This path has not entered the registry. Keep the exact trusted proof so
+    // a sealed packet can be reviewed without treating a possible write as safe.
+    if(!fenced&&businessAudit.isLive()){
+     recordRouterNotStarted(owner,{toolName:schema.name,callId,args,content:result.content,stage:'closed-admission'})
+     await businessAudit.flush()
+    }
+    return result
+   }
+   if(concluded||fenced||!businessAudit.isLive())return notAdmitted()
    let release,result,executionEffect='not-executed'
    try{
     release=await leases.acquire(()=>registry.executionMode({name:schema.name,agent:owner,arguments:args}).kind,combined)
-    if(concluded||fenced||!businessAudit.isLive())return resultFor('Tool effect admission closed for this business turn')
+    if(concluded||fenced||!businessAudit.isLive())return await notAdmitted()
     // All durable effect receipts must settle inside this awaited pipeline. An
     // unawaited SDK event/result observer is not a receipt or an admission proof.
     executionEffect='unknown'
