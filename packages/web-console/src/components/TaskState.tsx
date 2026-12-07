@@ -1,5 +1,5 @@
 import { RiCheckboxCircleLine, RiFileSearchLine, RiPulseLine, RiSendPlaneLine } from '@remixicon/react';
-import type { Task } from '../api';
+import type { Task, TaskFollowUpPlan } from '../api';
 import { Badge } from './BoardPrimitives';
 
 function ClosedFlag({ size }: { size: number }) {
@@ -24,7 +24,7 @@ export function isTaskState(value: string | undefined): value is TaskState {
   return value !== undefined && Object.hasOwn(taskStates, value);
 }
 
-type TaskPresentation = { state: TaskState; detail?: string };
+type TaskPresentation = { state: TaskState; detail?: string; followUp?: TaskFollowUpPlan };
 
 // Incoming run and control states remain distinct from the task lifecycle.
 export function taskPresentation(task: Task): TaskPresentation {
@@ -34,14 +34,15 @@ export function taskPresentation(task: Task): TaskPresentation {
   const plan = task.followUpPlan;
   if (task.pendingFollowUp === true && typeof plan?.action === 'string' && plan.action.trim()
     && typeof plan.owner === 'string' && plan.owner.trim()
-    && typeof plan.expectedAt === 'string' && Number.isFinite(Date.parse(plan.expectedAt))) return {state: 'follow-up'};
+    && typeof plan.expectedAt === 'string' && Number.isFinite(Date.parse(plan.expectedAt))) return {state: 'follow-up', followUp: plan};
   if (task.lifecycleStage === 'recovering') return {state: 'running', detail: '恢复中'};
   if (task.lifecycleStage === 'executing' || !task.lifecycleStage && task.state === 'running') return {state: 'running'};
   if (task.lifecycleStage === 'queued' || !task.lifecycleStage && task.state === 'queued') return {state: 'running', detail: '排队'};
   if (task.state === 'interrupted' || task.state === 'recovering') return {state: 'follow-up', detail: '中断待核实'};
-  const detail = task.pendingFollowUp ? '跟进计划不完整' : task.state === 'completed' ? '待复核' : '缺少处置记录';
-  return {state: 'follow-up', detail};
-
+  if (task.state === 'completed') return task.pendingFollowUp
+    ? {state: 'review-pending', detail: '跟进计划不完整'}
+    : {state: 'review-pending'};
+  return {state: 'follow-up', detail: task.pendingFollowUp ? '跟进计划不完整' : '缺少处置记录'};
 }
 
 export function TaskLifecycleStatus({ presentation, showIcon = false }: { presentation: TaskPresentation; showIcon?: boolean }) {
