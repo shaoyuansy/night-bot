@@ -2762,6 +2762,25 @@ export async function openDynamicTaskStore({ dbPath, instanceId, initialize = fa
       else if (q.kind === 'notification.private-retraction') value = !!db.prepare(
         "SELECT 1 FROM dynamic_sources WHERE json_extract(body,'$.groupId')=? AND json_extract(body,'$.messageId')=? AND json_extract(body,'$.retracted')=1 LIMIT 1")
         .get(text(q.scopeId,'scopeId'),text(q.messageId,'messageId'))
+      else if (q.kind === 'notification.connected-recall-receipts') value = db.prepare(
+        `SELECT n.rowid AS sequence,n.body FROM dynamic_notifications n
+          JOIN dynamic_sources origin ON origin.id=json_extract(n.body,'$.payload.sourceId')
+          WHERE (? IS NULL OR n.rowid<?) AND json_extract(n.body,'$.state')='delivered'
+          AND json_extract(n.body,'$.kind') IN ('router-reply','platform-reply')
+          AND length(json_extract(n.body,'$.receipt.messageId'))>0
+          AND coalesce(json_extract(n.body,'$.payload.audience'),'')<>'operator'
+          AND json_extract(n.body,'$.payload.artifact') IS NULL
+          AND coalesce(json_array_length(n.body,'$.payload.artifactFiles'),0)=0
+          AND json_extract(n.body,'$.payload.taskDelivery') IS NULL
+          AND instr(lower(json_extract(n.body,'$.payload.text')),lower(?))>0
+          AND EXISTS (SELECT 1 FROM json_each(?) s
+            WHERE json_extract(s.value,'$.groupId')=json_extract(n.body,'$.payload.conversationId')
+              AND json_extract(s.value,'$.groupId')=json_extract(origin.body,'$.groupId')
+              AND json_extract(s.value,'$.nativeId')=json_extract(n.body,'$.receipt.conversationId')
+              AND json_extract(origin.body,'$.actorId') IN (SELECT value FROM json_each(s.value,'$.actorIds')))
+          ORDER BY n.rowid DESC LIMIT 11`)
+        .all(q.cursor??null,q.cursor??null,text(q.keyword,'keyword'),JSON.stringify(q.scopes))
+        .map(({sequence,body})=>({sequence,notice:JSON.parse(body)}))
       else if (q.kind === 'notification.directory-direct-receipts') value = all('dynamic_notifications',
         `WHERE json_extract(body,'$.state')='delivered' AND (
           (json_extract(body,'$.kind')='cross-channel-reply'

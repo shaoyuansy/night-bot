@@ -59,6 +59,19 @@ export function createMessageCorrection({channels,query,prepareReply,stateDirect
    throw failure('CHANNEL_CORRECTION_SOURCE_MISMATCH')
   return matches[0]
  }
+ const connectedTarget=async(payload,receipt,{to,principal},target,action)=>{
+  const oldGroup=payload.conversationId
+   const origin=payload.sourceId&&await query('source.get',{sourceId:payload.sourceId})
+   const from=ready(channels.groupContext(oldGroup))
+   const senderRecall=action==='recall'&&principal===to.identity&&from.context.type==='chat'
+   if(senderRecall)boundPrivateTarget(payload,receipt,{to,principal})
+   if(!origin||origin.groupId!==oldGroup||!principal||from.identity!==to.identity
+      ||!senderRecall&&from.context.participants[origin.actorId]!==principal||action==='edit'&&oldGroup!==target)
+    throw failure('CHANNEL_CORRECTION_SOURCE_MISMATCH')
+   if(receipt.conversationId&&receipt.conversationId!==from.context.conversationId)
+    throw failure('CHANNEL_CORRECTION_RECEIPT_MISMATCH')
+   return from
+ }
  const correct=async function({source,notificationId,messageId,action,text,recipientActorIds,generation},exec,validate){
   if(!['edit','recall','recall-and-resend'].includes(action))throw failure('CHANNEL_CORRECTION_INVALID')
   const old=await find({notificationId,messageId})
@@ -78,17 +91,7 @@ export function createMessageCorrection({channels,query,prepareReply,stateDirect
    const origin=principal!==payload.directRecipient.peerId&&originId?await query('source.get',{sourceId:originId}):undefined
    const originalRequester=origin?.groupId===source.groupId&&origin.actorId===source.actorId
    from=directTarget(payload,receipt,{to,principal},originalRequester)
-  }else{
-   const origin=payload.sourceId&&await query('source.get',{sourceId:payload.sourceId})
-   from=ready(channels.groupContext(oldGroup))
-   const senderRecall=action==='recall'&&principal===to.identity&&from.context.type==='chat'
-   if(senderRecall)boundPrivateTarget(payload,receipt,{to,principal})
-   if(!origin||origin.groupId!==oldGroup||!principal||from.identity!==to.identity
-      ||!senderRecall&&from.context.participants[origin.actorId]!==principal||action==='edit'&&oldGroup!==target)
-    throw failure('CHANNEL_CORRECTION_SOURCE_MISMATCH')
-   if(receipt.conversationId&&receipt.conversationId!==from.context.conversationId)
-    throw failure('CHANNEL_CORRECTION_RECEIPT_MISMATCH')
-  }
+  }else from=await connectedTarget(payload,receipt,{to,principal},target,action)
   if(action!=='recall-and-resend'&&recipientActorIds!==undefined)
    throw failure('CHANNEL_CORRECTION_AUDIENCE_REQUIRES_RESEND')
   if(action==='recall'&&text!==undefined)throw failure('CHANNEL_CORRECTION_TEXT_INVALID')
@@ -182,6 +185,31 @@ export function createMessageCorrection({channels,query,prepareReply,stateDirect
   }
   const rows=await query('notification.directory-direct-receipts',{channelIds,accountId:requester.to.identity,...senderAccount?{}:{peerId:requester.principal},keyword:keyword?.trim(),limit,...target?{scopeId:target.scopeId,conversationId:target.conversationId,offset}:{}})
   return {rows:(await Promise.all(rows.slice(0,limit).map(project))).filter(Boolean),...target&&rows.length>limit?{nextOffset:offset+limit}:{}}
+ }
+ correct.lookupConnectedRecall=async({source,keyword,cursor})=>{
+  if(typeof keyword!=='string'||!keyword.trim()||keyword.length>160||
+     cursor!==undefined&&(!Number.isSafeInteger(cursor)||cursor<1))throw failure('CHANNEL_CORRECTION_LOOKUP_INVALID')
+  const requester=authenticate(source)
+  if(!requester.principal)return {rows:[]}
+  const scopes=[]
+  for(const {scopeId,conversationType} of channels.routerDeliveryTargets?.()??[]){
+   if(conversationType!=='chat-room')continue
+   let from
+   try{from=ready(channels.groupContext(scopeId))}catch{continue}
+   if(from.identity!==requester.to.identity)continue
+   const actorIds=Object.entries(from.context.participants).filter(([,principal])=>principal===requester.principal).map(([actorId])=>actorId)
+   if(actorIds.length)scopes.push({groupId:scopeId,nativeId:from.context.conversationId,actorIds})
+  }
+  if(!scopes.length)return {rows:[]}
+  const notices=await query('notification.connected-recall-receipts',{scopes,keyword:keyword.trim(),cursor})
+  const rows=[]
+  for(const {notice:old} of notices.slice(0,10)){
+   let from
+   try{from=await connectedTarget(old.payload,old.receipt,requester,source.groupId,'recall')}catch{continue}
+   const recorded=isRecordedRecall(JSON.parse(await readRegular(correctionFile(from,old.receipt))??'{}'))
+   rows.push({notificationId:old.id,state:recorded?'recalled':'delivered',sentAt:old.receipt.sentAt??old.receipt.observedAt??old.updatedAt})
+  }
+  return {rows,...notices.length>10?{nextCursor:notices[9].sequence}:{}}
  }
  return correct
 }

@@ -70,3 +70,47 @@ for(const mode of ['edit','recall','recall-and-resend','unknown-recall','other-a
   assert.equal(h.sent.at(-1).replyToMessageId,undefined)
  }
 })
+
+test('Router finds its reply by content in another connected group for the same requester',{timeout:nativeTestTimeout(60000)},async t=>{
+ let h,oldId
+ const calls=[],queries=[]
+ h=await residentRouterHost(t,body=>{
+  const event=requestEnvelope(body,'Router 请求：')?.events.find(row=>row.source)
+  if(!event)return {text:'Idle'}
+  const source=event.source,id=source.messageId,last=body.messages.at(-1),result=h.results.at(-1)
+  const identity={sourceId:source.sourceId,messageVersion:source.version}
+  if(last?.role!=='tool'){
+   if(id==='original')return {tool:'resident_router_reply',args:{...identity,operationId:'old-cross-recall',text:'旧方案需要补蓝色样本，请不要再用。'}}
+   return {tool:'resident_reply_query',args:{connectedRecall:{...identity,keyword:'补蓝色样本'}}}
+  }
+  if(result?.name==='resident_reply_query'){
+   const rows=result.result.value.rows
+   queries.push({id,rows})
+   if(rows.length===1)return {tool:'resident_router_correct_message',args:{...identity,notificationId:rows[0].notificationId,action:'recall'}}
+  }
+  if(result?.name==='resident_router_settle')return {text:'Settled'}
+  return {tool:'resident_router_settle',args:{operationId:'settle:'+event.id,eventIds:[event.id],noTaskDispositions:[{eventId:event.id,sourceQuote:source.text,outcome:id==='original'?'handled-inline':'context-only',reason:'Processed.'}]}}
+ },{config:{globalRouter:true},readback:async envelope=>({messageId:'visible-1',conversationId:envelope.conversationId,visible:true}),channelIds:['resident-fixture','other-fixture'],correctionTransport:{
+  correctionIdentity:()=> 'test-bot',readCorrectionTarget:async()=>true,
+  correctMessage:async(envelope,_notice,request)=>{
+   calls.push({envelope,request})
+   return {messageId:request.messageId,conversationId:envelope.conversationId,recalled:true}
+  }
+ }})
+ await h.receive(channelMessage('original',{text:'原问题'}));await h.service.whenIdle()
+ const [old]=await h.query('notification.list');oldId=old.id
+ assert.equal(old.state,'delivered')
+ assert.equal(old.receipt.conversationId,'shared-room')
+ const target={channelId:'other-fixture',conversationId:'correct-room',text:'请撤回另一个群里让补蓝色样本的旧消息。'}
+ await h.receive(channelMessage('unauthorized',{...target,senderId:'bob'}));await h.service.whenIdle()
+ assert.deepEqual(queries[0],{id:'unauthorized',rows:[]})
+ await h.receive(channelMessage('authorized',target));await h.service.whenIdle()
+ const [candidate]=queries[1].rows
+ assert.equal(candidate.notificationId,oldId)
+ assert.equal(candidate.state,'delivered')
+ assert.doesNotMatch(JSON.stringify(candidate),/补蓝色样本|text/)
+ assert.equal(calls.length,1)
+ assert.equal(calls[0].request.messageId,'visible-1')
+ assert.equal(h.results.find(row=>row.name==='resident_router_correct_message').result.value.state,'recalled')
+ assert.equal(h.sent.length,1)
+})
