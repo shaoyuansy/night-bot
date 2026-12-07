@@ -676,13 +676,25 @@ test('insufficient evidence and explicit wait or continue never release B',async
   await assert.rejects(f.command('task.claim',{taskId:'b'}),/DEPENDENC/)
 })
 
-test('a prior completion and assessment cannot authorize B after A is reopened',async t=>{
+test('a new goal cannot overwrite a completion still pinned by an active dependent',async t=>{
   const f=await fixture(t);await f.plan();const {binding,wakeIds}=await f.complete('a',{},false),old=await f.evaluation()
-  await assert.rejects(f.command('task.reopen',{taskId:'a',expectedRequirementRevision:1,objective:'Verify missing proof under the same goal'}),/QUIESCENT/)
+  const reopen={taskId:'a',expectedRequirementRevision:1,objective:'Prepare independent C'}
+  await assert.rejects(f.command('task.reopen',reopen),/QUIESCENT/)
   await f.command('wake.ack',{binding,wakeIds});await f.command('task.drained',{binding})
-  await f.command('task.reopen',{taskId:'a',expectedRequirementRevision:1,objective:'Verify missing proof under the same goal'})
-  await assert.rejects(f.command('router.evaluate',old),/STALE|REVISION|DEPENDENC|VERSION/)
-  await assert.rejects(f.command('task.claim',{taskId:'b'}),/DEPENDENC/)
+  const before=await f.query('task.get',{taskId:'a'})
+  await assert.rejects(f.command('task.reopen',reopen),{code:'ROUTER_DEPENDENCY_PREREQUISITE_IN_USE'})
+  assert.deepEqual(await f.query('task.get',{taskId:'a'}),before)
+  await f.plan({operationId:'independent-c',tasks:[{taskId:'c',request:'Prepare independent C'}],dependencies:[]})
+  await f.command('router.evaluate',old)
+  assert.equal((await f.command('task.claim',{taskId:'b'})).result.task.taskId,'b')
+  assert.equal((await f.command('task.claim',{taskId:'c'})).result.task.taskId,'c')
+})
+
+test('a new prerequisite goal may replace an old one when no live task depends on it',async t=>{
+  const f=await fixture(t);await f.plan();await f.complete()
+  await f.command('task.control',{taskId:'b',control:'cancelled',expectedControlRevision:1})
+  await f.command('task.reopen',{taskId:'a',expectedRequirementRevision:1,objective:'Prepare independent C'})
+  assert.equal((await f.query('task.get',{taskId:'a'})).requirementRevision,2)
 })
 
 test('B cancellation defeats a previously prepared successful dependency evaluation',async t=>{
@@ -1561,7 +1573,7 @@ test('结果巡检按事件区分排队、未回报和已经失效的结果',asy
 
 test('上轮已冻结但未确认送达的通知，不能抵本轮已隔离的结果',async t=>{
   const {completionReplyId}=await import('../src/channels/router-task-context.js')
-  const f=await fixture(t,{channel:'chat-room'});await f.plan()
+  const f=await fixture(t,{channel:'chat-room'});await f.plan({tasks:[{taskId:'a',request:'Verify A'}],dependencies:[]})
   const cutoff='2000-01-01T00:00:00.000Z'
   const inspect=()=>f.query('router.outcome-inspection',{overdueBefore:cutoff})
   const {event:first}=await f.complete()

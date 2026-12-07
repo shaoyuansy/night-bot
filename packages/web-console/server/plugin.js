@@ -529,7 +529,7 @@ export async function createWebConsole({channels, paths, config, getApplication,
         return send(response,202,await tasks.sendTaskInput({taskId,sessionId,requestId,text:body.text,attachments}))
       }catch(error){
         const status={TASK_SESSION_NOT_FOUND:404,TASK_SESSION_WEB_ACTOR_REQUIRED:403,TASK_INPUT_SESSION_STALE:409,TASK_INPUT_UNAVAILABLE:409,
-          DYNAMIC_COMMAND_ID_CONFLICT:409,DYNAMIC_TASK_REVISION_STALE:409,DYNAMIC_TASK_NOT_ACTIVE:409,DYNAMIC_TASK_NOT_QUIESCENT:409,TASK_INPUT_INVALID:400}[error.code]
+          DYNAMIC_COMMAND_ID_CONFLICT:409,DYNAMIC_TASK_REVISION_STALE:409,DYNAMIC_TASK_NOT_ACTIVE:409,DYNAMIC_TASK_NOT_QUIESCENT:409,ROUTER_DEPENDENCY_PREREQUISITE_IN_USE:409,TASK_INPUT_INVALID:400}[error.code]
         if(status)fail(error.code,status)
         throw error
       }

@@ -51,8 +51,9 @@ export function TaskInputComposer({taskId, sessionId, draft, drafts}: {
       if (error instanceof AttachmentInputError) {
         settle(value, previous => ({...previous, attempt:retry, error:error.message}));
       } else if (!retry && error instanceof ApiError && ([400, 403, 404, 413, 429].includes(error.status)
-        || ['TASK_INPUT_SESSION_STALE', 'TASK_INPUT_UNAVAILABLE', 'DYNAMIC_COMMAND_ID_CONFLICT', 'DYNAMIC_TASK_REVISION_STALE', 'DYNAMIC_TASK_NOT_ACTIVE', 'DYNAMIC_TASK_NOT_QUIESCENT'].includes(error.code))) {
-        const message = error.code === 'TASK_INPUT_SESSION_STALE' ? mismatch : error.code === 'TASK_INPUT_UNAVAILABLE'
+        || ['TASK_INPUT_SESSION_STALE', 'TASK_INPUT_UNAVAILABLE', 'DYNAMIC_COMMAND_ID_CONFLICT', 'DYNAMIC_TASK_REVISION_STALE', 'DYNAMIC_TASK_NOT_ACTIVE', 'DYNAMIC_TASK_NOT_QUIESCENT', 'ROUTER_DEPENDENCY_PREREQUISITE_IN_USE'].includes(error.code))) {
+        const message = error.code === 'ROUTER_DEPENDENCY_PREREQUISITE_IN_USE' ? '这个已完成任务仍有后续任务依赖，请把新事项另行交办。'
+          : error.code === 'TASK_INPUT_SESSION_STALE' ? mismatch : error.code === 'TASK_INPUT_UNAVAILABLE'
           ? '当前任务不能接收消息。' : operationErrorText(error);
         settle(value, previous => ({...previous, attempt:undefined, error:`${message} 草稿与附件已保留。`}));
       } else {

@@ -927,7 +927,15 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
     })
   }
   function taskMutation(kind, task, {sameGoal,previousRequirementRevision}={}) {
+    const dependencies=rows('dependencies')
+    const carriesPrerequisite=kind==='task.reopen'&&sameGoal===true
     if(task.requirementRevision>previousRequirementRevision){
+      // A new goal must not make a live downstream task's pinned proof
+      // unreachable. Plan the new work separately instead; genuine rework
+      // of the prerequisite still carries its dependencies to the new revision.
+      if(kind==='task.reopen'&&!carriesPrerequisite&&dependencies.some(edge=>edge.prerequisiteTaskId===task.taskId
+        &&edge.prerequisiteRequirementRevision===previousRequirementRevision&&read('tasks',edge.taskId,true)?.status==='active'))
+        fail('ROUTER_DEPENDENCY_PREREQUISITE_IN_USE')
       if(kind==='task.reopen'&&sameGoal===true){
         task.metadata={...task.metadata,routerReplyScopeSince:task.metadata?.routerReplyScopeSince??previousRequirementRevision}
       }else if(task.metadata?.routerReplyScopeSince!==undefined){
@@ -936,10 +944,10 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       saveTask(task)
     }
     if(kind==='task.reopen')externalProgress.carryTiming(task,{sameGoal,previousRequirementRevision})
-    for(const row of rows('dependencies').filter(row=>row.taskId===task.taskId)) {
+    for(const row of dependencies.filter(row=>row.taskId===task.taskId)) {
       row.state='pending';row.requirementRevision=task.requirementRevision;row.controlRevision=task.controlRevision;row.arrangementRevision=task.arrangementRevision??1;delete row.evaluationId;write('dependencies',row)
     }
-    if(kind==='task.reopen'&&sameGoal===true)for(const row of rows('dependencies').filter(row=>row.prerequisiteTaskId===task.taskId&&row.prerequisiteRequirementRevision===previousRequirementRevision)) {
+    if(carriesPrerequisite)for(const row of dependencies.filter(row=>row.prerequisiteTaskId===task.taskId&&row.prerequisiteRequirementRevision===previousRequirementRevision)) {
       if(row.state==='satisfied'&&!read('tasks',row.taskId).drained)continue
       row.prerequisiteRequirementRevision=task.requirementRevision;row.state='pending';delete row.evaluationId;write('dependencies',row)
     }
