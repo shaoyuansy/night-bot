@@ -10,6 +10,7 @@ import {readTaskFileDelivery} from '../../../packages/dingtalk-core/task-final-d
 import {createNativeDwsObserver,nativeDwsCommands,nativeDwsObservation} from '../../../packages/dingtalk-core/native-dws-send.js'
 import {privateDirectory,atomicWrite,withLock,failure} from '../../runtime/files.js'
 import {prepareSecrets} from '../../runtime/paths.js'
+import {dingtalkBindingKey} from './dingtalk-config.js'
 import {resolveDingtalkBinding,verifyDingtalkBinding,searchDingtalkRecipients,resolveTarget} from './dingtalk-binding.js'
 import {dingtalkChannelPaths,openDingtalkIngress,assertDingtalkStoragePath,assertDingtalkTargetSwitch,readDingtalkBinding} from './dingtalk-storage.js'
 import {hash} from '../../memory/format.js'
@@ -165,11 +166,39 @@ export async function apply(ctx,config={},dependencies={}){
     }})
   const markCursorError=()=>{cursorError=true;health={...health,healthy:false,state:'error',lastError:'DINGTALK_CURSOR_PERSIST_FAILED'}}
   const writeCursor=operation=>operation.catch(error=>{markCursorError();throw error})
+  const earlyStore=()=>{
+    const writer=app.tasks.store?.channelIngress
+    if(!writer)throw failure('DINGTALK_INGRESS_RECEIPT_STORE_REQUIRED')
+    return writer
+  }
+  const liveReceipts=new WeakMap()
+  const earlyScope=()=>hash(JSON.stringify(['dingtalk-dws',channelId,dingtalkBindingKey(config.binding)]))
+  const boundedText=value=>typeof value==='string'?value.slice(0,65536):undefined
+  const recordIncoming=(message,retraction)=>{
+    assertTarget(message.groupId)
+    const quote=message.quotedMessage
+    const eventKey=hash(JSON.stringify([message.messageId,message.text,quote?.messageId,quote?.text??quote?.content,
+      retraction&&[retraction.senderId,retraction.at]]))
+    const rawActor=message.senderOpenDingTalkId
+    // Evidence from the verified subscription, not an authenticated message author.
+    const payload={text:boundedText(message.text),actorHint:typeof rawActor==='string'?rawActor.slice(0,256):null,
+      actorVerified:typeof rawActor==='string'&&!!rawActor&&message.senderIdentityVerified!==false,
+      ...quote?{quote:{messageId:boundedText(quote.messageId),text:boundedText(quote.text??quote.content)}}:{},
+      ...retraction?{recall:{senderId:boundedText(retraction.senderId),at:boundedText(retraction.at)}}:{}}
+    return earlyStore().record({scope:earlyScope(),eventKey,nativeId:message.messageId,occurredAt:message.occurredAt,payload})
+  }
+  const recordLive=message=>{liveReceipts.set(message,recordIncoming(message))}
+  const disposeIncoming=(eventKey,messageId,state='settled')=>{
+    if(eventKey!==undefined)earlyStore().dispose(earlyScope(),eventKey,messageId,state)
+  }
   const deferredResult=()=>({accepted:false,processing:'deferred',reason:'CHANNEL_NOTIFICATION_IDENTITY_PENDING'})
   const receiveHistoryMessage=async(raw,{type=config.conversationType,recheck=false,preserveRecorded=false}={})=>{
     const message=normalize(raw,raw.groupId??raw.conversationId)
-    if(type!==config.conversationType||type==='chat'&&!isBoundPrivateAuthor(config.binding,message.senderOpenDingTalkId))throw failure('DWS_CHAT_NOT_AUTHORIZED')
-    if(message?.groupId!==config.binding.conversationId||!message.messageId||!message.senderOpenDingTalkId)throw failure('DWS_PLUGIN_AUTHENTICATED_IDENTITY_REQUIRED')
+    if(type!==config.conversationType)throw failure('DWS_CHAT_NOT_AUTHORIZED')
+    if(message.groupId!==config.binding.conversationId||!message.messageId)throw failure('DWS_PLUGIN_AUTHENTICATED_IDENTITY_REQUIRED')
+    const eventKey=liveReceipts.get(raw)??recordIncoming(message,raw.retraction)
+    if(type==='chat'&&!isBoundPrivateAuthor(config.binding,message.senderOpenDingTalkId))throw failure('DWS_CHAT_NOT_AUTHORIZED')
+    if(!message.senderOpenDingTalkId)throw failure('DWS_PLUGIN_AUTHENTICATED_IDENTITY_REQUIRED')
     const sameAccountPrivate=type==='chat'&&message.senderOpenDingTalkId===config.binding.actorId
     if(recheck&&!ingressStore.snapshot().deferredMessages?.some(row=>row.messageId===message.messageId))return
     if(raw.retraction){
@@ -180,7 +209,10 @@ export async function apply(ctx,config={},dependencies={}){
     let channelInput=channelInputFor(message,retraction),identity=ctx.channels.identity(channelInput),verifiedSender=message.senderIdentityVerified!==false
     if(retraction)await writeCursor(ingressStore.recall({messageId:message.messageId,senderId:message.senderOpenDingTalkId,recallerId:raw.retraction.senderId,occurredAt:raw.retraction.at,...verifiedSender?{verifiedSender:true}:{}}))
     return ctx.channels.withInputTarget(identity.envelope,async()=>{
-      const consumed=(result,{retracted=channelInput.platformFlags?.retracted===true}={})=>writeCursor(ingressStore.consumed(message,{retracted})).then(()=>result)
+      const consumed=(result,{retracted=channelInput.platformFlags?.retracted===true}={})=>{
+        disposeIncoming(eventKey,message.messageId)
+        return writeCursor(ingressStore.consumed(message,{retracted})).then(()=>result)
+      }
       if(app.tasks.isOwnNotification({groupId:identity.sessionId,messageId:message.messageId}))return consumed({accepted:false,processing:'ignored',reason:'own-notification',channelType:type,conversationId:message.groupId})
       if(sameAccountPrivate&&!verifiedSender){
         // 历史投影没有 open ID；用原消息回读证明同账号作者，再继续接纳。
@@ -232,7 +264,10 @@ export async function apply(ctx,config={},dependencies={}){
         }
       }
       const defer=async(dependsOn,error=failure('CHANNEL_NOTIFICATION_IDENTITY_PENDING'))=>{
-        try{await writeCursor(ingressStore.deferred(message,dependsOn))}catch(cause){throw Object.assign(error,{cause})}
+        try{
+          await writeCursor(ingressStore.deferred(message,dependsOn))
+          disposeIncoming(eventKey,message.messageId,'deferred')
+        }catch(cause){throw Object.assign(error,{cause})}
         return deferredResult()
       }
       const quoteId=channelInput.quotedMessage?.messageId
@@ -260,9 +295,36 @@ export async function apply(ctx,config={},dependencies={}){
     const {pendingRecalls=[],deferredMessages=[]}=ingressStore.snapshot()
     for(const row of pendingRecalls)if(!deferredMessages.some(item=>item.messageId===row.messageId))await receiveRecall(row)
   }
+  let earlyAfter=0
   const retryDeferredIngress=async(conversationId,isCurrent)=>{
     const groupId=ctx.channels.identity({type:config.conversationType,channelId,conversationId,senderId:config.binding.peerId??config.binding.actorId,messageId:'namespace-only',text:'namespace-only'}).sessionId
     let readFailed=false
+    const firstReceipts=earlyStore().pending(earlyScope(),earlyAfter)
+    earlyAfter=firstReceipts.length===32?firstReceipts.at(-1).sequence:0
+    for(const row of firstReceipts){
+      if(closed||!isCurrent())return
+      const {nativeId:messageId,occurredAt,eventKey}=row
+      // The early receipt gives a native identity, not authority to replay the captured body.
+      // Old ids-only deferred/recall records still use their original exact recovery below.
+      if(ingressStore.snapshot().deferredMessages?.some(item=>item.messageId===messageId)
+        ||ingressStore.snapshot().pendingRecalls?.some(item=>item.messageId===messageId)){
+        disposeIncoming(eventKey,messageId,'deferred')
+        continue
+      }
+      try{
+        if(row.payload.recall){
+          const {senderId,at}=row.payload.recall
+          if(!row.payload.actorHint||!senderId||!at)throw failure('DINGTALK_RECALL_IDENTITY_INVALID')
+          await receiveRecall({messageId,occurredAt:at,senderId:row.payload.actorHint,recallerId:senderId,verifiedSender:row.payload.actorVerified})
+        }else{
+          const [raw]=await readExactDingtalkMessages(runner,config.binding,[{messageId,occurredAt}])
+          if(closed||!isCurrent())return
+          const result=await acceptHistoryMessage(raw)
+          disposeIncoming(eventKey,messageId,result?.processing==='deferred'?'deferred':'settled')
+        }
+        if(row.payload.recall)disposeIncoming(eventKey,messageId,ingressStore.snapshot().pendingRecalls?.some(item=>item.messageId===messageId)?'deferred':'settled')
+      }catch{readFailed=true;ctx.logger.warn('DINGTALK_DEFERRED_READ_FAILED')}
+    }
     for(const {messageId,dependsOn,occurredAt} of ingressStore.snapshot().deferredMessages??[]){
       if(closed||!isCurrent())return
       const {deferredMessages=[],pendingRecalls=[]}=ingressStore.snapshot()
@@ -417,7 +479,7 @@ export async function apply(ctx,config={},dependencies={}){
       await writeCursor(ingressStore.completedRange(range))
       if(!(Date.parse(ingressStore.snapshot().backfillThroughAt??'')>=Date.parse(range.end)))throw failure('DINGTALK_HISTORY_RECOVERY_FAILED')
     }
-    stopBridge=startDwsBridge({privatePeerIds:privatePeers,operatorRepliesEnabled:config.operatorNotifications===true,runtime:facade,adapter:dingtalkIngressAdapter(adapter,config,{runner,getFromAt:ingressFrom,retryDeferredIngress,completeGroupRange,onRecall:acceptHistoryMessage,beforeRangeRead:recoverRecalls}),logger:{info:()=>{},warn:()=>ctx.logger.warn('DWS_CHANNEL_IO_FAILED'),error:()=>ctx.logger.warn('DWS_CHANNEL_IO_FAILED')},humanUserId:config.humanUserId,currentDwsUserName:config.currentUserName,ingressState,saveIngressState:state=>ingressStore.saveBridgeState(state).catch(error=>{cursorError=true;health={...health,healthy:false,state:'error',lastError:'DINGTALK_CURSOR_PERSIST_FAILED'};throw error}),onHealthChange:value=>{health={...value,configured:true,state:closed?'stopped':cursorError?'error':value.ingress?.paused?'paused':value.ingress?.recovering?'recovering':'listening',...cursorError?{healthy:false,lastError:'DINGTALK_CURSOR_PERSIST_FAILED'}:{}}}})
+    stopBridge=startDwsBridge({privatePeerIds:privatePeers,operatorRepliesEnabled:config.operatorNotifications===true,runtime:facade,adapter:{...dingtalkIngressAdapter(adapter,config,{runner,getFromAt:ingressFrom,retryDeferredIngress,completeGroupRange,onRecall:acceptHistoryMessage,beforeRangeRead:recoverRecalls}),recordIncoming:recordLive},logger:{info:()=>{},warn:()=>ctx.logger.warn('DWS_CHANNEL_IO_FAILED'),error:()=>ctx.logger.warn('DWS_CHANNEL_IO_FAILED')},humanUserId:config.humanUserId,currentDwsUserName:config.currentUserName,ingressState,saveIngressState:state=>ingressStore.saveBridgeState(state).catch(error=>{cursorError=true;health={...health,healthy:false,state:'error',lastError:'DINGTALK_CURSOR_PERSIST_FAILED'};throw error}),onHealthChange:value=>{health={...value,configured:true,state:closed?'stopped':cursorError?'error':value.ingress?.paused?'paused':value.ingress?.recovering?'recovering':'listening',...cursorError?{healthy:false,lastError:'DINGTALK_CURSOR_PERSIST_FAILED'}:{}}}})
     // Shutdown also writes a paused checkpoint. Only the Host-selected user
     // preference keeps a new process paused; ordinary restarts resume recovery.
     // Explicit operator-approval subscriptions remain a separate control path.

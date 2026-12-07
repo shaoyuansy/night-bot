@@ -785,6 +785,18 @@ export function startDwsBridge({ runtime, adapter, logger, humanUserId, currentD
         try {
           if(event.conversation_id!==group.groupId)return
           const message = normalizeEvent(event)
+          if (adapter.recordIncoming) {
+            try { await adapter.recordIncoming(message) }
+            catch {
+              const error = new Error('DWS_INGRESS_RECEIPT_PERSIST_FAILED')
+              const retaining = retainDeferredMessage(message, error)
+              listenerFailed(entry, generation, subscription, { error })
+              subscription.stop()
+              await retaining
+              return
+            }
+            if (!isCurrent()) return
+          }
           entry.lastEventAt = now()
           delete entry.lastEventError
           publishHealth()

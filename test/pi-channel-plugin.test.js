@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import {DatabaseSync} from 'node:sqlite'
 import {readFile,access,writeFile,readdir,lstat,mkdir,mkdtemp,rm} from 'node:fs/promises'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
@@ -26,6 +27,8 @@ import {taskNotificationRecovery} from '../packages/dingtalk-core/notification-d
 import {selectDwsProfile,resolveDingtalkBinding} from '../src/channels/plugins/dingtalk-binding.js'
 
 
+const fixtureIntakeStore=()=>({query:async()=>undefined,channelIngress:{record:({eventKey})=>eventKey,pending:()=>[],dispose:()=>true}})
+
 test('core initializes without a DWS executable or plugin, and disabled plugins never register a transport',async t=>{
   const f=await memoryHost(t);assert.equal(f.host.ctx.get('dingtalkChannel'),undefined);assert.equal(f.host.ctx.channels.transports.size,0)
   await f.close();const config={...f.config,channelPlugins:[{type:'dingtalk-dws',enabled:false,config:{executable:'/missing/dws-must-never-run'}}]}
@@ -37,7 +40,7 @@ test('optional DWS plugin registers the typed boundary, preserves authenticated 
   await f.host.ctx.plugin({inject:['channels','runtimePaths'],apply:ctx=>applyDws(ctx,pluginConfig('dingtalk-dws',{dingtalk_group_id:'room-fixture'}),pluginDependencies(f,runner))})
   const plugin=f.host.ctx.channels.plugins.get('dingtalk-dws');assert.ok(plugin);if(plugin.accountPolicy.mode==='private')assert.ok(plugin.accountDirectory.startsWith(join(f.root,'data','secrets')));else{assert.equal(plugin.accountDirectory,undefined);assert.equal(plugin.accountPolicy.sharedAcrossInstances,true)}
   const historical=await f.host.ctx.channels.registerConversation({type:'chat-room',channelId:'dingtalk-dws',conversationId:'room-fixture',senderId:'authenticated-sender',messageId:'historical',text:'retained'})
-  await f.host.ctx.parallel('night/ready',{config:{resident:{taskSessions:{ingressEpoch:'2026-01-01T00:00:00Z'}}},runtime:{},tasks:{isOwnNotification:()=>false}})
+  await f.host.ctx.parallel('night/ready',{config:{resident:{taskSessions:{ingressEpoch:'2026-01-01T00:00:00Z'}}},runtime:{},tasks:{isOwnNotification:()=>false,store:fixtureIntakeStore()}})
   assert.equal(f.host.ctx.channels.groupContext(historical.sessionId).conversationName,'Verified room title')
   assert.ok(f.host.ctx.channels.externalProgressReaders(historical.sessionId).some(reader=>reader.id==='channel-message'))
   assert.equal(f.host.ctx.channels.externalProgressReaders('unbound-channel').length,0)
@@ -232,7 +235,7 @@ test('multiple DWS instances isolate transports and describe credential sharing;
   assert.equal(channels.plugins.size,2);assert.equal(channels.transports.size,2)
   if(channels.plugins.get('account-one').accountPolicy.mode==='private')assert.notEqual(channels.plugins.get('account-one').accountDirectory,channels.plugins.get('account-two').accountDirectory)
   else{assert.equal(channels.plugins.get('account-one').accountDirectory,undefined);assert.equal(channels.plugins.get('account-two').accountPolicy.sharedAcrossInstances,true)}
-  await f.host.ctx.parallel('night/ready',{config:{resident:{taskSessions:{ingressEpoch:'2026-01-01T00:00:00Z'}}},runtime:{},tasks:{isOwnNotification:()=>false}})
+  await f.host.ctx.parallel('night/ready',{config:{resident:{taskSessions:{ingressEpoch:'2026-01-01T00:00:00Z'}}},runtime:{},tasks:{isOwnNotification:()=>false,store:fixtureIntakeStore()}})
   await assert.rejects(channels.plugins.get('account-one').acceptHistoryMessage({groupId:'private',messageId:'m',senderOpenDingTalkId:'peer',text:'private'},{type:'chat'}),/CHAT_NOT_AUTHORIZED/)
   const raw={groupId:'shared',messageId:'same-message',senderOpenDingTalkId:'same-peer',text:'isolated account message',quotedMessage:{messageId:'quote-without-author',content:'unknown identity'}}
   const one=await channels.plugins.get('account-one').acceptHistoryMessage(raw),two=await channels.plugins.get('account-two').acceptHistoryMessage(raw)
@@ -571,7 +574,7 @@ for(const quoteMode of ['other-recipient','explicit','default'])test('default ap
 async function defaultDwsEcho(t,statusMode='success',{direct=false,beforeRouter,contextWindow}={}){
   const raceConversationId=direct?'private':'race-room'
   const stages=new Map(),sent=[],routed=[],historyReads=[],detailReads=[],streams=new Map(),statusGate=Promise.withResolvers(),contentGate=Promise.withResolvers()
-  const currentMessages=new Map(),observedVersions=new Set();let detailFailure=false
+  const currentMessages=new Map(),observedVersions=new Set(),exactReads=[];let detailFailure=false
   let app,plugin,otherPlugin,channels,ready=statusMode==='success',contentStarted=false,statusStarted=false,history=[],historyGate
   t.signal.addEventListener('abort',()=>{statusGate.resolve();contentGate.resolve()},{once:true})
   t.after(()=>{statusGate.resolve();contentGate.resolve()})
@@ -610,7 +613,8 @@ async function defaultDwsEcho(t,statusMode='success',{direct=false,beforeRouter,
       if(!ready&&statusMode==='error')return {exitCode:1,stdout:'',stderr:'fixture status unavailable'}
       value={contractVersion:'im.message-send-status.v1',success:true,openTaskId:'fixture-send',result:{sendStatus:ready?'SUCCESS':'PROCESSING',...(ready?{openConversationId:raceConversationId,openMessageId:'race-visible'}:{})},...(ready?{messageRef:{openConversationId:raceConversationId,openMessageId:'race-visible'}}:{})}
     }else if(args.includes('list-by-ids')){
-      const messages=flag(args,'--msg-ids').split(',').map(id=>currentMessages.get(id)).filter(Boolean)
+      const ids=flag(args,'--msg-ids').split(',');exactReads.push(...ids)
+      const messages=ids.map(id=>currentMessages.get(id)).filter(Boolean)
       value={success:true,decryptFailedCount:0,result:{messages:messages.reverse().map(message=>({...message,conversationId:message.groupId,createTime:message.occurredAt}))}}
     }else if(args.includes('+messages-mget')){
       const id=flag(args,'--msg-ids');detailReads.push(id)
@@ -652,12 +656,13 @@ async function defaultDwsEcho(t,statusMode='success',{direct=false,beforeRouter,
     assert.equal((await app.tasks.store.query({kind:'source.list'})).filter(source=>source.messageId===message.messageId&&source.groupId===identity.sessionId).length,0)
     assert.equal(routed.filter(id=>id===message.messageId).length,0)
   }
-  return {f,sent,routed,historyReads,detailReads,raw,identity,ingressFile,input,absent,
+  return {f,sent,routed,historyReads,detailReads,exactReads,raw,identity,ingressFile,input,absent,
     get app(){return app},get plugin(){return plugin},get otherPlugin(){return otherPlugin},get channels(){return channels},
     get statusStarted(){return statusStarted},get contentStarted(){return contentStarted},
     receive:message=>plugin.acceptHistoryMessage(message),
     current(...messages){for(const message of messages)currentMessages.set(message.messageId,message)},
     failDetails(value){detailFailure=value},
+    historyForRecovery(messages,gate){history=messages;historyGate=gate},
     recall(message,extra={}){streams.get(message.groupId).onStdoutLine(JSON.stringify({type:direct?'user_im_message_recall_o2o':'user_im_message_recall_group',conversation_id:message.groupId,message_id:message.messageId,sender_open_dingtalk_id:message.senderOpenDingTalkId,recaller_open_dingtalk_id:message.senderOpenDingTalkId,event_time:Date.now(),...extra}))},
     emit(message){streams.get(message.groupId).onStdoutLine(JSON.stringify({conversation_id:message.groupId,message_id:message.messageId,sender_open_dingtalk_id:message.senderOpenDingTalkId,sender_id:message.senderId,content:message.text,quotedMessage:message.quotedMessage,event_time:Date.parse(message.occurredAt)}))},
     release(){ready=true;statusGate.resolve();contentGate.resolve()},
@@ -882,6 +887,103 @@ for(const mode of ['timeout','error'])test('default optional DWS defers unresolv
   }finally{h.release()}
 })
 
+function durableTransportRows(h,messageId){
+  const db=new DatabaseSync(join(h.f.host.ctx.runtimePaths.state,'tasks.sqlite'),{readOnly:true})
+  try{
+    return db.prepare('SELECT state,body FROM dynamic_channel_ingress WHERE native_id=? ORDER BY sequence').all(messageId)
+      .map(row=>({state:row.state,...JSON.parse(row.body)}))
+  }finally{db.close()}
+}
+test('DWS commits inbound transport evidence before Router admission and recovers only its exact original identity after restart',{timeout:nativeTestTimeout(60000)},async t=>{
+  const h=await defaultDwsEcho(t)
+  const proof={...h.raw,messageId:'committed-before-admission',text:'原始正文',quotedMessage:{messageId:'quote-original',content:'引用文本'}}
+  const realReceive=h.channels.receive.bind(h.channels)
+  h.channels.receive=async (input,options)=>{
+    if(input.messageId===proof.messageId){
+      assert.deepEqual(durableTransportRows(h,proof.messageId),[{state:'received',text:'原始正文',
+        actorHint:proof.senderOpenDingTalkId,actorVerified:true,quote:{messageId:'quote-original',text:'引用文本'}}])
+      throw new Error('fixture interruption after durable transport receipt')
+    }
+    return realReceive(input,options)
+  }
+  try{
+    await assert.rejects(h.receive(proof),/fixture interruption/)
+    await assert.rejects(h.receive(proof),/fixture interruption/)
+    await h.absent(proof)
+    assert.equal(durableTransportRows(h,proof.messageId).length,1)
+    await h.restart([],{coldMessages:[proof]})
+    await eventually(async()=>{
+      const rows=(await h.app.tasks.store.query({kind:'source.list'})).filter(row=>row.messageId===proof.messageId)
+      return rows.length===1&&rows[0].routed===true
+    },'existing recovery gets the exact durable pending message from the provider',t.signal)
+    assert.ok(h.exactReads.includes(proof.messageId))
+    assert.equal(durableTransportRows(h,proof.messageId)[0].state,'settled')
+    assert.equal(h.sent.length,0)
+  }finally{h.release();await h.f.close()}
+})
+
+test('DWS failed first commit reconnects from the failed timestamp before advancing the cursor',{timeout:nativeTestTimeout(60000)},async t=>{
+  const h=await defaultDwsEcho(t),hold=Promise.withResolvers()
+  const db=new DatabaseSync(join(h.f.host.ctx.runtimePaths.state,'tasks.sqlite'))
+  db.exec('PRAGMA busy_timeout=3000')
+  const failed={...h.raw,messageId:'first-commit-io-failed',occurredAt:new Date(Date.now()-90000).toISOString(),
+    text:'Keep this original event',senderOpenDingTalkId:'human'}
+  try{
+    h.historyForRecovery([failed],hold)
+    const before=h.historyReads.length
+    db.exec("CREATE TRIGGER fixture_ingress_failure BEFORE INSERT ON dynamic_channel_ingress WHEN NEW.native_id='first-commit-io-failed' BEGIN SELECT RAISE(ABORT,'fixture failure'); END")
+    h.emit(failed)
+    await eventually(()=>h.historyReads.slice(before).some(range=>Date.parse(range.start)<=Date.parse(failed.occurredAt)),
+      'reader reconnects instead of jumping the failed timestamp',t.signal)
+    const cursor=JSON.parse(await readFile(h.ingressFile,'utf8'))
+    assert.ok(Date.parse(cursor.recoveryFromAt)<=Date.parse(failed.occurredAt))
+    assert.notEqual(cursor.consumedMessageId,failed.messageId)
+    assert.deepEqual(durableTransportRows(h,failed.messageId),[])
+    await h.absent(failed)
+    db.exec('DROP TRIGGER fixture_ingress_failure')
+    hold.resolve()
+    await eventually(()=>durableTransportRows(h,failed.messageId)[0]?.state==='settled','successful recovery settles the failed event',t.signal)
+    assert.equal(durableTransportRows(h,failed.messageId)[0].state,'settled')
+    assert.equal(h.sent.length,0)
+  }finally{db.exec('DROP TRIGGER IF EXISTS fixture_ingress_failure');db.close();hold.resolve();h.release();await h.f.close()}
+})
+
+test('DWS live pre-buffer evidence survives interrupted history and duplicate events without author proof',{timeout:nativeTestTimeout(60000)},async t=>{
+  const h=await defaultDwsEcho(t),interrupted=Promise.withResolvers(),unavailable=Promise.withResolvers()
+  const incoming={...h.raw,messageId:'buffered-unknown',senderOpenDingTalkId:undefined,senderId:undefined,
+    occurredAt:new Date(Date.now()-2000).toISOString(),text:'未验证的来源',quotedMessage:{messageId:'captured-reference',content:'先保留引用'}}
+  try{
+    await h.restart([],{holdHistory:interrupted})
+    h.emit(incoming)
+    await eventually(()=>durableTransportRows(h,incoming.messageId)[0]?.state==='received','the subscription commits before the live buffer opens',t.signal)
+    await h.absent({...incoming,senderOpenDingTalkId:'unmatched-test-sender'})
+    const before=durableTransportRows(h,incoming.messageId)
+    assert.deepEqual(before,[{state:'received',actorHint:null,actorVerified:false,text:'未验证的来源',
+      quote:{messageId:'captured-reference',text:'先保留引用'}}])
+    const restarted=h.restart([],{holdHistory:unavailable})
+    interrupted.reject(Error('first synthetic history interrupted'))
+    await restarted
+    h.emit(incoming);h.emit(incoming)
+    await eventually(()=>durableTransportRows(h,incoming.messageId).length===1,'duplicate events keep the first durable row',t.signal)
+    assert.deepEqual(durableTransportRows(h,incoming.messageId),before)
+    await h.absent({...incoming,senderOpenDingTalkId:'unmatched-test-sender'})
+    const resumed=h.restart([])
+    unavailable.reject(Error('only the durable record survives the second history interruption'))
+    await resumed
+    await eventually(()=>h.exactReads.includes(incoming.messageId),'the provider cannot prove the old author by native id',t.signal)
+    const independent={...h.raw,messageId:'trusted-after-unavailable-proof',senderOpenDingTalkId:'human',
+      occurredAt:new Date().toISOString(),text:'Independent verified message'}
+    h.emit(independent)
+    await eventually(async()=>{
+      const sources=(await h.app.tasks.store.query({kind:'source.list'})).filter(row=>row.messageId===independent.messageId)
+      return sources.length===1&&sources[0].routed===true&&durableTransportRows(h,independent.messageId)[0]?.state==='settled'
+    },'an unresolved exact read does not block an independent trusted live message',t.signal)
+    await h.absent({...incoming,senderOpenDingTalkId:'unmatched-test-sender'})
+    assert.equal(h.routed.filter(id=>id===incoming.messageId).length,0)
+    assert.equal(durableTransportRows(h,incoming.messageId).length,1)
+  }finally{interrupted.resolve();unavailable.resolve();h.release();await h.f.close()}
+})
+
 test('未知外发无 ACK 时同群实时和冷恢复历史仍结清路由',{timeout:nativeTestTimeout(45000)},async t=>{
   const h=await defaultDwsEcho(t,'no-ack'),holdHistory=Promise.withResolvers()
   const checkpoint=()=>readFile(h.ingressFile,'utf8').then(JSON.parse)
@@ -906,6 +1008,10 @@ test('未知外发无 ACK 时同群实时和冷恢复历史仍结清路由',{tim
     await eventually(()=>settled(delayedUnknown),'精确回读的其他发送者正式结清旧来源',t.signal)
     assert.ok(h.detailReads.includes(delayedUnknown.messageId))
     await h.absent(pending);await h.absent(quote);await h.absent({...ambiguous,senderOpenDingTalkId:ambiguous.senderId})
+    assert.equal(durableTransportRows(h,pending.messageId)[0].state,'deferred')
+    assert.equal(durableTransportRows(h,quote.messageId)[0].quote.messageId,pending.messageId)
+    assert.equal(durableTransportRows(h,ambiguous.messageId)[0].actorVerified,false)
+    assert.equal(durableTransportRows(h,live.messageId)[0].state,'settled')
     const before=await checkpoint()
     assert.deepEqual(before.deferredMessages,[{messageId:pending.messageId,occurredAt:pending.occurredAt},{messageId:quote.messageId,occurredAt:quote.occurredAt,dependsOn:pending.messageId},{messageId:ambiguous.messageId,occurredAt:ambiguous.occurredAt}])
     const historical={...live,messageId:'independent-history',occurredAt:pending.occurredAt}
@@ -913,7 +1019,8 @@ test('未知外发无 ACK 时同群实时和冷恢复历史仍结清路由',{tim
     await h.restart([live,ambiguous,historical],{holdHistory})
     const heldLive={...live,messageId:'cold-live',occurredAt:new Date().toISOString()}
     h.emit(heldLive)
-    await new Promise(resolve=>setImmediate(resolve));await h.absent(heldLive)
+    await eventually(()=>durableTransportRows(h,heldLive.messageId)[0]?.state==='received','live event commits before the history window drains',t.signal)
+    await h.absent(heldLive)
     holdHistory.resolve()
     await eventually(()=>settled(historical),'从更早的暂缓边界补到独立来源，并完成分诊',t.signal)
     await eventually(()=>settled(heldLive),'补完历史后，实时来源完成分诊',t.signal)
@@ -1075,7 +1182,7 @@ test('SG12 默认真实登录文件观察从待认证接绑定，恢复context�
  const context=await channels.registerConversation(input)
  await f.host.ctx.plugin({inject:['channels','runtimePaths'],apply:ctx=>applyDws(ctx,config,{runner:wire.runner,environment:{USERPROFILE:f.root,HOME:f.root,DWS_CONFIG_DIR:auth}})})
  const plugin=channels.plugins.get(config.channelId),epoch='2026-01-02T03:04:05.000Z'
- await f.host.ctx.parallel('night/ready',{config:{resident:{taskSessions:{ingressEpoch:epoch}}},runtime:{},tasks:{isOwnNotification:()=>false}})
+ await f.host.ctx.parallel('night/ready',{config:{resident:{taskSessions:{ingressEpoch:epoch}}},runtime:{},tasks:{isOwnNotification:()=>false,store:fixtureIntakeStore()}})
  assert.equal(plugin.health.state,'waiting-auth');assert.equal(channels.groupContext(context.sessionId).responsibility,undefined);assert.equal(channels.responsibility(context.sessionId),undefined)
  const ingressFile=dingtalkChannelPaths(paths,config.channelId).ingressFile
  assert.equal(JSON.parse(await readFile(ingressFile,'utf8')).firstStartedAt,epoch)
@@ -1105,7 +1212,7 @@ test('SG12 账号歧义、目标漂移与非认证错误失败关闭，不从首
   const fixture=boundDwsFixture();fixture.state.exitCode=exitCode
   const normalized={...config,enabled:true,channelId:'terminal-'+exitCode}
   await f.host.ctx.plugin({inject:['channels','runtimePaths'],apply:ctx=>applyDws(ctx,normalized,{runner:fixture.runner,environment:{USERPROFILE:f.root,HOME:f.root,DWS_CONFIG_DIR:auth}})})
-  await f.host.ctx.parallel('night/ready',{config:{resident:{taskSessions:{ingressEpoch:'2026-01-01T00:00:00Z'}}},runtime:{},tasks:{isOwnNotification:()=>false}})
+  await f.host.ctx.parallel('night/ready',{config:{resident:{taskSessions:{ingressEpoch:'2026-01-01T00:00:00Z'}}},runtime:{},tasks:{isOwnNotification:()=>false,store:fixtureIntakeStore()}})
   const plugin=f.host.ctx.channels.plugins.get(normalized.channelId)
   assert.equal(plugin.health.state,'error');assert.equal(plugin.health.lastError,'DINGTALK_QUERY_FAILED')
   await writeFile(file,JSON.stringify({profiles:[{corpId:'fixture-corp',userId:'fixture-user',lastLoginAt:'2026-10-03T00:00:00Z'}]}))
@@ -1189,7 +1296,7 @@ test('DWS durable deferred entries survive stale snapshots and complete pages wi
 })
 
 test('DWS lifecycle retains one observer across serial and concurrent ready and never recreates after stop',async t=>{
- const f=await memoryHost(t),wire=boundDwsFixture(),app={config:{resident:{taskSessions:{ingressEpoch:'2026-01-02T03:04:05.000Z'}}},runtime:{},tasks:{isOwnNotification:()=>false}}
+ const f=await memoryHost(t),wire=boundDwsFixture(),app={config:{resident:{taskSessions:{ingressEpoch:'2026-01-02T03:04:05.000Z'}}},runtime:{},tasks:{isOwnNotification:()=>false,store:fixtureIntakeStore()}}
  let opened=0,closed=0
  await f.host.ctx.plugin({inject:['channels','runtimePaths'],apply:ctx=>applyDws(ctx,pluginConfig('lifecycle-single'),{runner:wire.runner,environment:{USERPROFILE:f.root,HOME:f.root,DWS_CONFIG_DIR:f.root},observeLogin:async()=>{opened++;return async()=>{closed++}}})})
  const ready=()=>f.host.ctx.parallel('night/ready',app)
@@ -1201,7 +1308,7 @@ test('DWS lifecycle retains one observer across serial and concurrent ready and 
 test('DWS lifecycle stop joins in-flight observer creation and its exact asynchronous close tail',async t=>{
  const creating=Promise.withResolvers(),createRelease=Promise.withResolvers(),closing=Promise.withResolvers(),closeRelease=Promise.withResolvers()
  t.after(()=>{createRelease.resolve();closeRelease.resolve()})
- const f=await memoryHost(t),wire=boundDwsFixture(),app={config:{resident:{taskSessions:{ingressEpoch:'2026-01-02T03:04:05.000Z'}}},runtime:{},tasks:{isOwnNotification:()=>false}}
+ const f=await memoryHost(t),wire=boundDwsFixture(),app={config:{resident:{taskSessions:{ingressEpoch:'2026-01-02T03:04:05.000Z'}}},runtime:{},tasks:{isOwnNotification:()=>false,store:fixtureIntakeStore()}}
  let opened=0,closed=0,stopSettled=false
  await f.host.ctx.plugin({inject:['channels','runtimePaths'],apply:ctx=>applyDws(ctx,pluginConfig('lifecycle-inflight'),{runner:wire.runner,environment:{USERPROFILE:f.root,HOME:f.root,DWS_CONFIG_DIR:f.root},observeLogin:async()=>{opened++;creating.resolve();await createRelease.promise;return async()=>{closed++;closing.resolve();await closeRelease.promise}}})})
  const ready=f.host.ctx.parallel('night/ready',app)
@@ -1339,7 +1446,7 @@ test('Web新增钉钉复用真实Host配置事务，鉴权拒绝无写、四目�
   await f.boot()
   const wire=boundDwsFixture(),row=coldConfig.channelPlugins.find(row=>row.channelId===body.channelId)
   await f.host.ctx.plugin({inject:['channels','runtimePaths'],apply:ctx=>applyDws(ctx,{...validateDingtalkConfig(row.config),enabled:true,channelId:row.channelId},{runner:wire.runner,environment:{USERPROFILE:f.root,HOME:f.root,DWS_CONFIG_DIR:f.root}})})
-  await f.host.ctx.parallel('night/ready',{config:{resident:{taskSessions:{ingressEpoch:prior}}},runtime:{getGroup:()=>({messages:[],outbox:[]})},tasks:{isOwnNotification:()=>false}})
+  await f.host.ctx.parallel('night/ready',{config:{resident:{taskSessions:{ingressEpoch:prior}}},runtime:{getGroup:()=>({messages:[],outbox:[]})},tasks:{isOwnNotification:()=>false,store:fixtureIntakeStore()}})
   await eventually(()=>wire.streams.has('group'),'saved group starts a fake DWS subscription')
   assert.ok(wire.calls.some(args=>args[0]==='profile'))
   assert.equal(f.host.ctx.channels.plugins.get(row.channelId).notifications.canDisclose(),false)
@@ -1500,7 +1607,7 @@ async function ingressControlFixture(t,{type='chat-room',paused=false,listen=tru
   dependencies.observeLogin=async(_environment,callbacks)=>{onLogin=callbacks.onLogin;return async()=>{}}
   await f.host.ctx.plugin({inject:['channels','runtimePaths'],apply:ctx=>applyDws(ctx,config,dependencies)})
   plugin=channels.plugins.get(channelId)
-  await plugin.start({config:{resident:{taskSessions:{ingressEpoch:'2026-01-01T00:00:00.000Z'}}},runtime:{getGroup:sessionId=>({messages:Object.entries(channels.groupContext(sessionId)?.messageFacts??{}).map(([messageId,fact])=>({messageId,occurredAt:fact.occurredAt})),outbox:[]})},tasks:{isOwnNotification:()=>false}})
+  await plugin.start({config:{resident:{taskSessions:{ingressEpoch:'2026-01-01T00:00:00.000Z'}}},runtime:{getGroup:sessionId=>({messages:Object.entries(channels.groupContext(sessionId)?.messageFacts??{}).map(([messageId,fact])=>({messageId,occurredAt:fact.occurredAt})),outbox:[]})},tasks:{isOwnNotification:()=>false,store:fixtureIntakeStore()}})
  }
  await mount()
  return {f,state,streams,reads,received,conversationId,get plugin(){return plugin},get config(){return config},
@@ -1856,7 +1963,7 @@ test('DingTalk correction transport verifies native directory DM author and rece
   throw Error('unexpected command in isolated test')
  }}
  await f.host.ctx.plugin({inject:['channels','runtimePaths'],apply:ctx=>applyDws(ctx,pluginConfig('dingtalk-dws',{dingtalk_writes_authorized:true}),pluginDependencies(f,runner))})
- await f.host.ctx.parallel('night/ready',{config:{resident:{taskSessions:{ingressEpoch:'2026-01-01T00:00:00Z'}}},runtime:{},tasks:{isOwnNotification:()=>false}})
+ await f.host.ctx.parallel('night/ready',{config:{resident:{taskSessions:{ingressEpoch:'2026-01-01T00:00:00Z'}}},runtime:{},tasks:{isOwnNotification:()=>false,store:fixtureIntakeStore()}})
  const transport=f.host.ctx.channels.transports.get('dingtalk-dws')
  const envelope={channelId:'dingtalk-dws',conversationId:'directory-dm',type:'chat',directRecipient:{accountId:'self',peerId:'other-peer'}}
  const notice={kind:'cross-channel-reply',state:'delivered',payload:{channelDestination:envelope,directRecipient:envelope.directRecipient},receipt:{messageId:'dm-message',conversationId:'directory-dm'}}

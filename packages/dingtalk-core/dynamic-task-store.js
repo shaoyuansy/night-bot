@@ -488,6 +488,11 @@ export async function openDynamicTaskStore({ dbPath, instanceId, initialize = fa
       db.exec(`CREATE INDEX IF NOT EXISTS dynamic_daily_knowledge_time
         ON dynamic_sources(json_extract(body,'$.timestamp'))
         WHERE json_extract(body,'$.channel') IN ('im','chat-room')`)
+      db.exec(`CREATE TABLE IF NOT EXISTS dynamic_channel_ingress(
+        sequence INTEGER PRIMARY KEY, scope TEXT NOT NULL, event_key TEXT NOT NULL,
+        native_id TEXT NOT NULL, occurred_at TEXT NOT NULL, body TEXT NOT NULL CHECK(json_valid(body)),
+        state TEXT NOT NULL DEFAULT 'received' CHECK(state IN ('received','deferred','settled')), UNIQUE(scope,event_key));
+        CREATE INDEX IF NOT EXISTS dynamic_channel_ingress_pending ON dynamic_channel_ingress(scope,sequence) WHERE state='received'`)
       db.exec(sourceHistorySchema+routerWorkSchema+routerOutcomeInspectionIndex+routerPendingQueueIndex) // 安装身份和 owner 校验后才维护派生索引。
       // Recovery never authorizes a second send. Tool/process state must first be drained or reconciled.
       installTaskArchive(db, { indexes: !existed || paginationMigrate || migrate })
@@ -2487,6 +2492,29 @@ export async function openDynamicTaskStore({ dbPath, instanceId, initialize = fa
     async exportTaskArchive(taskId){if(closed)fail('DYNAMIC_STORE_CLOSED');return clone(transaction(()=>exportTaskLedger(db,taskId,routerLedger.taskScope)))},
     async importTaskArchive(snapshot){if(closed)fail('DYNAMIC_STORE_CLOSED');return clone(transaction(()=>importTaskLedger(db,snapshot)))},
     async maintain() { fail('INDEPENDENT_COORDINATION_RETIRED') },
+    // Transport receipt only. Never creates a source, actor, authorization or Router event.
+    channelIngress: Object.freeze({
+      record({scope,eventKey,nativeId,occurredAt,payload}){
+        if(!/^[a-f0-9]{64}$/.test(scope)||!/^[a-f0-9]{64}$/.test(eventKey)
+          ||typeof nativeId!=='string'||!nativeId||nativeId.length>256||typeof occurredAt!=='string'||!Number.isFinite(Date.parse(occurredAt)))fail('DYNAMIC_CHANNEL_INGRESS_INVALID')
+        const body=canonical(payload)
+        if(typeof body!=='string'||Buffer.byteLength(body)>512*1024)fail('DYNAMIC_CHANNEL_INGRESS_INVALID')
+        return transaction(()=>{
+          db.prepare('INSERT INTO dynamic_channel_ingress(scope,event_key,native_id,occurred_at,body) VALUES (?,?,?,?,?) ON CONFLICT(scope,event_key) DO NOTHING')
+            .run(scope,eventKey,nativeId,occurredAt,body)
+          return eventKey
+        })
+      },
+      pending(scope,after=0){
+        if(!/^[a-f0-9]{64}$/.test(scope)||!Number.isSafeInteger(after)||after<0)fail('DYNAMIC_CHANNEL_INGRESS_INVALID')
+        return db.prepare("SELECT sequence,event_key AS eventKey,native_id AS nativeId,occurred_at AS occurredAt,body FROM dynamic_channel_ingress WHERE scope=? AND state='received' AND sequence>? ORDER BY sequence LIMIT 32")
+          .all(scope,after).map(({body,...row})=>({...row,payload:JSON.parse(body)}))
+      },
+      dispose(scope,eventKey,nativeId,state){
+        if(!/^[a-f0-9]{64}$/.test(scope)||!/^[a-f0-9]{64}$/.test(eventKey)||typeof nativeId!=='string'||!nativeId||!['deferred','settled'].includes(state))fail('DYNAMIC_CHANNEL_INGRESS_INVALID')
+        return transaction(()=>db.prepare("UPDATE dynamic_channel_ingress SET state=? WHERE scope=? AND event_key=? AND native_id=? AND state!='settled'").run(state,scope,eventKey,nativeId).changes===1)
+      }
+    }),
     async command(command) {
       record(command); const id = text(command.id, 'id'), kind = text(command.kind, 'kind'), args = record(command.args ?? {})
       if (kind.startsWith('coordination.') || kind.startsWith('task.coordination.')) fail('INDEPENDENT_COORDINATION_RETIRED')

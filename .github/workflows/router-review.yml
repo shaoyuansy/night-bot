@@ -55,6 +55,9 @@ jobs:
       - run: npm install --global pnpm@11.25.0
       - run: pnpm install --frozen-lockfile
       - run: pnpm check
+      - run: >-
+          node --test --test-name-pattern 'DWS commits inbound|DWS failed first commit|DWS live pre-buffer'
+          test/pi-channel-plugin.test.js
       - run: node --test test/router-held-proof.test.js test/router-preexecution-proof.test.js test/work-learning.test.js test/pi-router-memory-write.test.js
       - run: node --experimental-test-module-mocks --test test/pi-native-store.test.js test/pi-session-names.test.js
       - run: >-
