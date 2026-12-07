@@ -15,6 +15,27 @@ export function priorSnapshot(value){
   if(!value||!['string','number'].includes(typeof value.revision))return null
   return contentSnapshot(value.text,value.revision,value.updatedAt)
 }
+const normalizeBody=value=>value.replace(/\s+/gu,' ').trim()
+const canonicalStamp=value=>typeof value==='string'&&Number.isFinite(Date.parse(value))
+  &&new Date(value).toISOString()===value?Date.parse(value):NaN
+
+// Persisted snapshots contain one predecessor, not a complete history. An
+// index-only edit keeps the older snapshot but increments revision, so a gap
+// cannot assign the latest entry metadata time to an earlier body change.
+export function verifiedLegacyBodyUpdatedAt(entry,now=Date.now()){
+  if(entry?.bodyUpdatedAt!==undefined||typeof entry?.text!=='string'
+    ||!Number.isSafeInteger(entry.revision)||entry.revision<2)return
+  const previous=priorSnapshot(entry.previous)
+  if(!previous||previous.revision!==entry.revision-1)return
+  const created=canonicalStamp(entry.createdAt),prior=canonicalStamp(previous.updatedAt),current=canonicalStamp(entry.updatedAt)
+  if(!Number.isSafeInteger(now)||!(created<=prior&&prior<current&&current<=now))return
+  if(normalizeBody(previous.text)!==normalizeBody(entry.text))return entry.updatedAt
+}
+export function bodyTimestampAfterWrite(prior,text,updatedAt){
+  if(!prior)return
+  return normalizeBody(prior.text)!==normalizeBody(text)?updatedAt
+    :prior.bodyUpdatedAt??verifiedLegacyBodyUpdatedAt(prior,Date.parse(updatedAt))
+}
 const sameIdentity=(left,right)=>left.ino===right.ino&&left.dev===right.dev
 const safeDirectory=info=>info.isDirectory()&&!info.isSymbolicLink()
 const forbidden=()=>failure('EVOLUTION_BODY_FORBIDDEN')

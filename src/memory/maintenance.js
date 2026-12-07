@@ -1,5 +1,5 @@
 import {refreshTemperature} from './temperature.js'
-import {contentSnapshot} from './previous.js'
+import {contentSnapshot,bodyTimestampAfterWrite} from './previous.js'
 import {reviewLessonMemoryKey} from './reflection-keys.js'
 import {STANDING_TOPIC,checkedInstructionScope} from './standing-instructions.js'
 import {randomUUID} from 'node:crypto'
@@ -266,7 +266,11 @@ export class MemoryMaintenance {
      const evidence=[...new Map(originals.flatMap(item=>item.context.evidence).map(item=>[JSON.stringify(item),item])).values()]
      entry.context=checkedMemoryContext({version:3,subject:base.context.subject,...output.content,evidence})
     }else if(base.context)entry.context=structuredClone(base.context)
-    if(prior)entry.previous=contentSnapshot(prior.entry.text,prior.entry.revision,prior.entry.updatedAt)
+    if(prior){
+     entry.previous=contentSnapshot(prior.entry.text,prior.entry.revision,prior.entry.updatedAt)
+     const bodyUpdatedAt=bodyTimestampAfterWrite(prior.entry,entry.text,now)
+     if(bodyUpdatedAt)entry.bodyUpdatedAt=bodyUpdatedAt
+    }
     entry.origins=[...new Map(originals.flatMap(item=>[...item.origins??[],...item.provenance?[item.provenance]:[]]).map(item=>[JSON.stringify(item),item])).values()]
     if(action.kind==='candidate')s.candidates.push(entry);else{const topic=s.topics.get(output.topic)??{topic:output.topic,entries:[]};topic.entries.push(entry);s.topics.set(output.topic,topic)}
     created.push({kind:action.kind,topic:output.topic,key:output.key,entry,id:identity({kind:action.kind,entry})})

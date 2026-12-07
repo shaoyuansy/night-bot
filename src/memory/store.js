@@ -1,5 +1,5 @@
 import {STANDING_TOPIC,checkedInstructionScope} from './standing-instructions.js'
-import {contentSnapshot,CONTENT_LIMIT,MATERIAL_TEXT_LIMIT,boundedRead} from './previous.js'
+import {contentSnapshot,CONTENT_LIMIT,MATERIAL_TEXT_LIMIT,boundedRead,verifiedLegacyBodyUpdatedAt,bodyTimestampAfterWrite} from './previous.js'
 import {memoryDirectory} from './scope.js'
 import {join,dirname,resolve} from 'node:path'
 import {readdir,unlink,lstat} from 'node:fs/promises'
@@ -178,24 +178,78 @@ export class MarkdownMemoryStore {
   // Keep the same lease, revision and redo protocol, but load only the fact
   // being changed. Other validated index descriptors are carried forward;
   // their Markdown and sources are validated when those facts are read.
-  async singleSnapshot(dir,scope,meta,{topic,key}){
-    const root=await this.rootIndex(dir,scope,meta,{categoryPath:categoryPath(topic)}),path=entryPath(topic,key)
-    const row=root.entries.find(row=>row.path===path),fileHashes=new Map(),entries=[]
-    if(row){
+  async singleSnapshot(dir,scope,meta,{topic,key,keys=[key],bodyTimestampRepair=false}){
+    const root=await this.rootIndex(dir,scope,meta,{categoryPath:categoryPath(topic)})
+    const fileHashes=new Map(),entries=[],selected=[]
+    for(const key of keys){
+      const row=root.byPath?.get(entryPath(topic,key))
+      if(!row)continue
       if(row.topic!==topic||row.key!==key)throw failure('MEMORY_INDEX_CHANGED')
       entries.push(await this.entry(dir,scope,row,{includePrevious:true,fileHashes}))
+      selected.push(row)
     }
-    return {meta,topics:new Map([[topic,{topic,entries}]]),candidates:await this.candidates(dir,scope),
-      files:new Set(['candidates.md',...fileHashes.keys(),...root.topics.filter(item=>item.topic===topic&&item.path).map(item=>item.path)]),fileHashes:new Map([...fileHashes,...root.topics.filter(item=>item.path).map(item=>[item.path,item.sha256])]),indexEntries:row?[row]:[],rows:root.entries}
+    return {meta,topics:new Map([[topic,{topic,entries}]]),candidates:bodyTimestampRepair?undefined:await this.candidates(dir,scope),
+      files:new Set(bodyTimestampRepair?[]:['candidates.md',...fileHashes.keys(),...root.topics.filter(item=>item.topic===topic&&item.path).map(item=>item.path)]),fileHashes:new Map([...fileHashes,...root.topics.filter(item=>item.path).map(item=>[item.path,item.sha256])]),indexEntries:selected,rows:root.entries}
   }
-  singleWrites(scope,state,{topic,key}){
-    const writes=new Map(),path=entryPath(topic,key)
-    const rows=state.rows.filter(row=>row.topic===topic&&row.path!==path)
-    const updated=state.topics.get(topic).entries[0]
-    if(updated)rows.push(writeLayeredEntry(writes,scope,topic,updated,state.indexEntries[0]))
+  singleWrites(scope,state,{topic,key,keys=[key],bodyTimestampRepair=false}){
+    const writes=new Map(),updated=state.topics.get(topic).entries
+    const prior=new Map(state.indexEntries.map(row=>[row.id,row]))
+    if(bodyTimestampRepair){
+      // Timestamp repair does not change any Markdown listing/candidate/count.
+      // Re-encode just repaired entries, then update their machine descriptors.
+      const changed=new Map()
+      for(const entry of updated)if(state.bodyTimestampRepairs.has(entry.id)){
+        const row=writeLayeredEntry(writes,scope,topic,entry,prior.get(entry.id))
+        changed.set(entry.id,{sha256:row.sha256,bodyUpdatedAt:row.bodyUpdatedAt})
+      }
+      const entryDescriptors=state.meta.entryDescriptors.map(row=>changed.has(row.id)?{...row,...changed.get(row.id)}:row)
+      writes.set('scope.json',JSON.stringify({...state.meta,entryDescriptors},null,2)+'\n')
+      return writes
+    }
+    const selectedPaths=new Set(keys.map(key=>entryPath(topic,key)))
+    const rows=state.rows.filter(row=>row.topic===topic&&!selectedPaths.has(row.path))
+    for(const entry of updated)rows.push(writeLayeredEntry(writes,scope,topic,entry,prior.get(entry.id)))
     return writeLayeredCategory(writes,scope,state.meta,topic,rows,state.candidates)
   }
   async transaction(scope,work){return this.runTransaction(scope,work)}
+  // Local operator repair with exact body evidence and the same lock/journal
+  // as an ordinary fact update. Preview opens only the selected category/bodies.
+  async reconcileLegacyBodyUpdatedAt(scope,{topic,key,expectedRevision,expectedDigest}){
+    const receipt=await this.reconcileLegacyBodyUpdatedAtBatch(scope,{topic,entries:[{key,expectedRevision}],expectedDigest})
+    return {...receipt.entries[0],...receipt.digest?{digest:receipt.digest}:{},
+      ...receipt.scopeRevision!==undefined?{scopeRevision:receipt.scopeRevision}:{}}
+  }
+  async reconcileLegacyBodyUpdatedAtBatch(scope,{topic,entries,expectedDigest}){
+    if(scope.kind!=='bot'||!label(topic)||!Array.isArray(entries)||!entries.length||entries.length>100
+      ||entries.some(row=>!label(row?.key)||!Number.isSafeInteger(row?.expectedRevision)||row.expectedRevision<2)
+      ||new Set(entries.map(row=>row.key)).size!==entries.length
+      ||expectedDigest!==undefined&&!/^[a-f0-9]{64}$/.test(expectedDigest))throw failure('MEMORY_BODY_TIMESTAMP_REPAIR_INVALID')
+    const selections=[...entries].sort((a,b)=>a.key.localeCompare(b.key))
+    return this.runTransaction(scope,s=>{
+      const found=new Map(s.topics.get(topic).entries.map(entry=>[entry.key,entry]))
+      const rows=new Map(s.indexEntries.map(row=>[row.id,row])),now=this.now()
+      const staged=selections.map(({key,expectedRevision})=>{
+        const entry=found.get(key)
+        if(!entry||entry.revision!==expectedRevision)throw failure('MEMORY_BODY_TIMESTAMP_REPAIR_STALE')
+        const view={topic,key,id:entry.id,revision:entry.revision,updatedAt:entry.updatedAt}
+        const bodyUpdatedAt=entry.bodyUpdatedAt??(active(entry,now)&&verifiedLegacyBodyUpdatedAt(entry,now))
+        const status=entry.bodyUpdatedAt!==undefined?'already-timestamped':bodyUpdatedAt?'eligible':'not-proven'
+        return {entry,view:{status,...view,...bodyUpdatedAt?{bodyUpdatedAt}:{}},sha256:rows.get(entry.id).sha256}
+      })
+      const updated=staged.filter(x=>x.view.status==='eligible')
+      const unsafe=staged.some(x=>x.view.status==='not-proven')
+      const digest=hash(JSON.stringify(['legacy-body-time-v1',scope.id,topic,staged.map(({view,sha256})=>[view,sha256])]))
+      const view=()=>staged.map(x=>x.view)
+      if(expectedDigest===undefined)return {entries:view(),eligible:updated.length,...!unsafe&&updated.length?{digest}:{}}
+      if(unsafe)throw failure('MEMORY_BODY_TIMESTAMP_REPAIR_STALE')
+      if(!updated.length)return {entries:view(),updated:0}
+      if(expectedDigest!==digest)throw failure('MEMORY_BODY_TIMESTAMP_REPAIR_STALE')
+      for(const row of updated){row.entry.bodyUpdatedAt=row.view.bodyUpdatedAt;row.view.status='updated'}
+      s.bodyTimestampRepairs=new Set(updated.map(({entry})=>entry.id))
+      s.mark()
+      return ()=>({entries:view(),updated:updated.length,scopeRevision:s.meta.revision})
+    },{topic,keys:selections.map(row=>row.key),bodyTimestampRepair:true})
+  }
   async runTransaction(scope,work,selection){return this.locked(scope,async(dir,meta)=>{
     const snapshot=selection?await this.singleSnapshot(dir,scope,meta,selection):await this.snapshot(dir,scope,meta);let changed=false
     const state={...snapshot,writes:[],mark:()=>changed=true},result=await work(state)
@@ -375,8 +429,7 @@ export class MarkdownMemoryStore {
         entry.migration={...migration,...retained?.length?{materials:retained}:{}}
       }
       if(prior){
-        const normalizeBody=value=>value.replace(/\s+/gu,' ').trim()
-        const date=normalizeBody(prior.text)!==normalizeBody(text)?now:prior.bodyUpdatedAt
+        const date=bodyTimestampAfterWrite(prior,text,now)
         if(date)entry.bodyUpdatedAt=date
         entry.previous=preserveBody?prior.previous:contentSnapshot(prior.text,prior.revision,prior.updatedAt)
       }
