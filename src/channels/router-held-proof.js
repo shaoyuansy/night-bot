@@ -18,11 +18,12 @@ function committedRouterTurn(native,{conversationId,generation,eventId,packetId}
   const end=suffix.findIndex(entry=>entry.type==='custom_message'&&entry.customType==='night.business-input')
   return {id,eventIds:input.details.source.eventIds,entries:end<0?suffix:suffix.slice(0,end)}
 }
-export function noEffectRouterPacket(native,scope,{staleReminderTaskId}={}){
+export function noEffectRouterPacket(native,scope,{staleReminderTaskId,requireInterrupted=false}={}){
   const turn=committedRouterTurn(native,scope)
   if(!turn)return
   const calls=new Map(),seen=new Set()
   const lastMessage=turn.entries.findLast(entry=>entry.type==='message'&&entry.message.role!=='system')
+  if(requireInterrupted&&!(lastMessage?.message.role==='assistant'&&['error','aborted'].includes(lastMessage.message.stopReason)))return
   for(const entry of turn.entries){
     if(entry.type==='custom'&&entry.customType==='night.audit'&&['task','job'].includes(entry.data?.domain))return
     if(entry.type!=='message')continue

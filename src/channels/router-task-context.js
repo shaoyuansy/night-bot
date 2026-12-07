@@ -148,6 +148,18 @@ export function completionResultView(result){
   detailAvailable:true,omittedFields:Object.keys(value).filter(key=>!['action','summary','evidence','limitations','artifactFiles','artifacts','deliveryFiles','workConclusion','nextStep'].includes(key)),truncated:evidence.truncated||limitations.truncated||JSON.stringify(value.evidence??[]).length>JSON.stringify(refs).length||JSON.stringify(value.limitations??[]).length>JSON.stringify(limitations.items.map(x=>clip(x,512))).length||typeof value.summary==='string'&&value.summary.length>2048,
   artifactCount:Array.isArray(value.artifactFiles)?value.artifactFiles.length:0}
 }
+const retryableOutcomeReadCodes=new Set(['ETIMEDOUT','ECONNRESET','ECONNREFUSED','EAI_AGAIN','SQLITE_BUSY','SQLITE_LOCKED'])
+export const interruptedOutcomeRead=error=>{
+ for(let e=error,i=0;e&&i<4;e=e.cause,i++)if(retryableOutcomeReadCodes.has(e.code))return true
+ return false
+}
+async function readCompletionReply(query,args){
+ try{return await query('router.reply-history',args)}
+ catch(error){
+  if(!interruptedOutcomeRead(error))throw error
+  return query('router.reply-history',args)
+ }
+}
 // Read projections only: current Host commands still recheck source, generation,
 // revisions, dependencies, effects and the original single execution session.
 export async function routerTaskContext(query,conversationId,taskId,{completionEvent}={}){
@@ -165,7 +177,7 @@ export async function routerTaskContext(query,conversationId,taskId,{completionE
    const source=await query('router.source-current',{conversationId,sourceId})
    if(source?.sourceId!==sourceId||source.conversationId!==conversationId||!Number.isSafeInteger(source.version)||source.retracted||source.authorizationRevoked||source.triageHold||source.archiveRestoreHold){sourceViews.push({sourceId,status:'unavailable'});continue}
    const receipts=await query('router.reply-history',{conversationId,sourceId,limit:3})
-   const notificationId=completionReplyId(conversationId,proof.id,sourceId,source.version),completionReply=await query('router.reply-history',{conversationId,notificationId,limit:1})
+   const notificationId=completionReplyId(conversationId,proof.id,sourceId,source.version),completionReply=await readCompletionReply(query,{conversationId,notificationId,limit:1})
    sourceViews.push({sourceId,messageId:source.messageId,messageVersion:source.version,actorId:source.actorId,status:'current',completionReply:{...completionReply,notificationId,replies:completionReply.replies.filter(row=>row.notificationId===notificationId&&row.sourceId===sourceId&&row.messageVersion===source.version&&row.completionEventId===proof.id)},replyHistory:{...receipts,replies:receipts.replies.filter(row=>row.sourceId===sourceId&&row.messageVersion===source.version)}})
   }
   const origin=sourceViews.find(source=>source.sourceId===outcomeOriginId(task))

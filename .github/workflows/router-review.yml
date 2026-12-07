@@ -62,6 +62,7 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm check
       - run: node --test test/observer-pagination.test.js
+      - run: node --test test/pi-router-ab-result-recovery.test.js
       - run: node --experimental-test-module-mocks --test test/pi-resource-temperature.test.js test/memory-body-timestamp-repair.test.js
       - run: node --test --test-name-pattern 'task view exposes only the current follow-up fields|task list HTTP defaults to ten rows' packages/web-console/test/server.test.js
       - run: node --test packages/web-console/test/resident-router-tool-activity.test.js packages/web-console/test/resident-activity-presentation.test.js
