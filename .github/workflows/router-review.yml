@@ -83,7 +83,7 @@ jobs:
           test/pi-global-router.test.js test/pi-resident-router.test.js
       - run: >-
           node --experimental-test-module-mocks --test
-          --test-name-pattern 'Router uses review evidence|Router reports a remaining gap|Router checks ordinary Work completion|while self-check inference is waiting'
+          --test-name-pattern 'Router uses review evidence|Router reports a remaining gap|Router checks ordinary Work completion|silent ordinary Work|while self-check inference is waiting'
           test/pi-router-outcome-assessment.test.js
       - run: >-
           node --experimental-test-module-mocks --test

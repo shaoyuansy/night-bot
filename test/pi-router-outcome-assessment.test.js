@@ -191,9 +191,12 @@ for(const mode of ['review','blocked','direct','memory','memory-denied'])test({
 })
 
 
-test('silent ordinary Work continues the original goal without sending a reply',{timeout:nativeTestTimeout(45000)},async t=>{
+for(const waiting of [false,true])test('silent ordinary Work '+(waiting?'tracks an external prerequisite':'continues the original goal')+' without sending a reply',{timeout:nativeTestTimeout(45000)},async t=>{
  const taskId='silent-acceptance'
  let original,rounds=0,firstResult,finalResult
+ const nextStep={action:'核对权限规则回执，收到后继续验收格式 B',owner:'Router',
+  waitingFor:'原需求负责人提供格式 B 的行级权限规则及配置来源',
+  expectedAt:new Date(Date.now()+3600000).toISOString(),estimated:true,waitKind:'reply'}
  const h=await residentRouterHost(t,async body=>{
   const texts=requestText(body).join('\n'),tools=requestTools(body),last=latestTool(body)
   if(tools.includes('task_result')){
@@ -202,7 +205,7 @@ test('silent ordinary Work continues the original goal without sending a reply',
    if(rounds===1)return {error:'400 litellm.ContentPolicyViolationError: synthetic first attempt'}
    if(rounds===3)assert.match(texts,/验收格式 B/)
    return call('task_result',{decision:{action:rounds===2?'blocked':'complete',summary:rounds===2?'格式 A 已通过。':'两种格式均已通过。',evidence:[],limitations:[],
-    ...(rounds===2?{nextStep:{action:'验收格式 B',owner:'验收执行人',deadline:'2026-12-07T09:00:00+08:00'}}:{})}})
+    ...(rounds===2?{nextStep:waiting?{action:nextStep.waitingFor,owner:'原需求负责人',deadline:nextStep.expectedAt}:{action:'验收格式 B',owner:'验收执行人',deadline:'2026-12-07T09:00:00+08:00'}}:{})}})
   }
   const events=requestEnvelope(body,'Router 请求：')?.events
   if(!events||last==='resident_router_settle')return {text:'Done'}
@@ -217,9 +220,17 @@ test('silent ordinary Work continues the original goal without sending a reply',
    firstResult=event
    assert.equal(event.suppressChannelOutcome,true)
    assert.match(texts,/未达标的 Work 结果.*打回原 Work/)
-   assert.equal(event.taskEvent.result.nextStep.action,'验收格式 B')
+   assert.match(texts,/结清一轮回执不等于结清原事项/)
+   assert.match(texts,/只抑制渠道发送，不抑制原任务的审核、续办、依赖评估和跟进/)
+   assert.match(texts,/明确缺什么、谁能补，由你负责跟进/)
+   assert.equal(event.taskEvent.result.nextStep.action,waiting?nextStep.waitingFor:'验收格式 B')
    assert.doesNotMatch(texts,/"taskOutcomeReplies":/)
    const task=await h.query('task.get',{taskId})
+   if(waiting){
+    if(last==='resident_progress_follow_up')return settle(events)
+    return call('resident_progress_follow_up',{operationId:'track-silent-dependency',taskId,
+     taskVersion:[task.requirementRevision,task.controlRevision,task.contextRevision??0],nextStep})
+   }
    return call('resident_task_action',{operationId:'continue-silently',taskId,kind:'reopen',sameGoal:true,continuationOutcomeId:event.id,continuation:'验收格式 B，仍不向渠道发消息。',expectedRequirementRevision:task.requirementRevision,expectedControlRevision:task.controlRevision})
   }
   finalResult=event
@@ -230,12 +241,22 @@ test('silent ordinary Work continues the original goal without sending a reply',
  await h.service.appendTaskContext({taskId,requestId:'silent-context',context:'继续按原目标验收，保持静默。',progressImpact:'preserve',suppressChannelOutcome:true,expectedRequirementRevision:before.requirementRevision,expectedControlRevision:before.controlRevision})
  await h.service.whenIdle()
  const task=await h.query('task.get',{taskId})
- assert.ok(firstResult&&finalResult)
- assert.equal(rounds,3)
+ assert.ok(firstResult&&(waiting||finalResult))
+ assert.equal(rounds,waiting?2:3)
  assert.equal(task.sessionId,before.sessionId)
- assert.equal(task.requirementRevision,before.requirementRevision+1)
+ assert.equal(task.requirementRevision,before.requirementRevision+(waiting?0:1))
  assert.equal(task.status,'completed')
- assert.deepEqual(h.results.filter(row=>row.name==='resident_task_action').map(row=>row.result.isError===true),[false])
+ assert.deepEqual(h.results.filter(row=>row.name==='resident_task_action').map(row=>row.result.isError===true),waiting?[]:[false])
+ if(waiting){
+  const conversationId=await h.query('router.work-scope',{taskId})
+  assert.deepEqual(h.results.filter(row=>row.name==='resident_progress_follow_up').map(row=>row.result.isError===true),[false])
+  assert.equal(task.control,'active')
+  assert.equal(task.completion.goalDeliveredAt,undefined)
+  const [receipt]=await h.query('router.batch-events',{conversationId,eventIds:[firstResult.id]})
+  assert.equal(receipt.state,'consumed')
+  await h.restart();await h.service.whenIdle()
+  assert.deepEqual((await h.query('router.external-progress.timing',{conversationId,taskId})).nextStep,nextStep)
+ }
  assert.equal(h.sent.length,0)
 })
 
