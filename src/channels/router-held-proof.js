@@ -22,11 +22,13 @@ export function noEffectRouterPacket(native,scope,{staleReminderTaskId}={}){
   const turn=committedRouterTurn(native,scope)
   if(!turn)return
   const calls=new Map(),seen=new Set()
+  const lastMessage=turn.entries.findLast(entry=>entry.type==='message')
   for(const entry of turn.entries){
     if(entry.type==='custom'&&entry.customType==='night.audit'&&['task','job'].includes(entry.data?.domain))return
     if(entry.type!=='message')continue
     const message=entry.message
     if(message.role==='assistant'){
+      if(entry===lastMessage&&message.stopReason==='aborted')continue
       for(const call of message.content.filter(block=>block.type==='toolCall')){
         if(seen.has(call.id))return
         seen.add(call.id)

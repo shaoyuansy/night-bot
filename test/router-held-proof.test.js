@@ -103,3 +103,15 @@ test('only the exact stale reminder no-dispatch receipt proves an admitted revie
  mixed.entries[0].details.source.eventIds.push('other')
  assert.equal(noEffectRouterPacket(mixed,scope,options),undefined)
 })
+
+test('foreground preemption can defer a read-only reminder with an undispatched terminal tool draft',()=>{
+ const read=tool('query','resident_task_lookup_context'),write=tool('planned','resident_task_plan')
+ const reads=[ask(read),result(read.id,read.name)]
+ const aborted=entry({role:'assistant',stopReason:'aborted',content:[write]})
+ assert.equal(noEffectRouterPacket(native(...reads,aborted),scope),'packet')
+ assert.equal(settledSelfCheckPacket(native(...reads,aborted),scope),undefined)
+ for(const entries of [[...reads,ask(write),aborted],[...reads,aborted,result(write.id,write.name)],
+   [...reads,aborted,{type:'custom',customType:'night.audit',data:{domain:'job'}}]]){
+   assert.equal(noEffectRouterPacket(native(...entries),scope),undefined)
+ }
+})
