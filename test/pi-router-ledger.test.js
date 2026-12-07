@@ -141,7 +141,7 @@ test('a schedule action retry after restart returns the same receipt and keeps t
   assert.equal(next.task.leaseEpoch,prior.leaseEpoch+1)
 })
 
-test('a same-goal continuation has one durable wake per evidence and step, across schedule and normal Router actions',async t=>{
+for(const ordinaryNext of [false,true])test('a same-goal continuation has one durable wake per evidence and step, across schedule and normal Router actions: '+(ordinaryNext?'ordinary next step':'scheduled next step'),async t=>{
   const f=await fixture(t,{channel:'chat-room'})
   await f.plan({dependencies:[]})
   const taskId='a',scheduleId='review-fixture',scope={conversationId:f.conversationId,generation:f.generation}
@@ -162,7 +162,8 @@ test('a same-goal continuation has one durable wake per evidence and step, acros
   const before=await wakes()
   await f.reopen()
   for(const call of [timed,ordinary]){
-    const {result}=await call(call.name+'-retry',{continuation:'Paraphrased handoff'})
+    const {result,dispatchEligible}=await call(call.name+'-retry',{continuation:'Paraphrased handoff'})
+    assert.equal(dispatchEligible,false,'a returned earlier run does not make current dispatch eligible')
     assert.equal(result.status,'already-continued')
     assert.equal(result.task.runSequence,first.result.task.runSequence)
     assert.deepEqual(await wakes(),before)
@@ -175,10 +176,13 @@ test('a same-goal continuation has one durable wake per evidence and step, acros
       nextStep:{action,owner:'Router',expectedAt,estimated:true}})
   }
   await register('Run the independent acceptance test','2027-01-01T12:00:00Z')
-  const next=await timed('new-step',{continuation:'Run the independent acceptance test'})
+  const advance=ordinaryNext?ordinary:timed
+  const next=await advance('new-step',{continuation:'Run the independent acceptance test'})
+  assert.notEqual(next.result.status,'already-continued','the verified distinct step does not reuse the old receipt')
+  assert.notEqual(next.result.task.lastRouterContinuation.stepId,first.result.task.lastRouterContinuation.stepId)
   assert.equal(next.result.task.sessionId,first.result.task.sessionId)
   assert.equal(next.result.task.runSequence,first.result.task.runSequence+1)
-  assert.equal((await f.query('router.schedule-tasks',{...scope,eventId})).continuations.count,2)
+  assert.equal((await f.query('router.schedule-tasks',{...scope,eventId})).continuations.count,ordinaryNext?1:2,'only the scheduled next action adds a schedule continuation')
   await f.complete(taskId)
   const follow=(await f.query('task.get',{taskId})).runSequence
   await register('Run  the independent acceptance test','2027-01-01T14:00:00Z')
