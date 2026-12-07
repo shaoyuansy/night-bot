@@ -1035,9 +1035,10 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
     })
   }
   function observeOutcomeGaps(after){
-    const page=db.prepare(`SELECT id, ${selfCheckCreatedAt} AS at, body FROM dynamic_router_inbox
-      WHERE ${outcomeGapRows} AND (${selfCheckCreatedAt},id)>(?,?)
-      ORDER BY ${selfCheckCreatedAt},id LIMIT ${outcomeGapPageSize}`).all(after?.at??'',after?.id??'')
+    const at=after?.at??''
+    const page=db.prepare(`SELECT id, ${selfCheckCreatedAt} AS at, body FROM dynamic_router_inbox INDEXED BY dynamic_router_outcome_gap_order
+      WHERE ${outcomeGapRows} AND ${selfCheckCreatedAt}>=? AND (${selfCheckCreatedAt},id)>(?,?)
+      ORDER BY ${selfCheckCreatedAt},id LIMIT ${outcomeGapPageSize}`).all(at,at,after?.id??'')
     const gaps=page.flatMap(({id,at,body})=>{
       const row=JSON.parse(body),event=row.taskEventId&&readEvent(row.taskEventId)
       if(!isCurrentOutcomeRow(row,event)||outcomeDisposition(row,event).kind!=='not-reported')return []
