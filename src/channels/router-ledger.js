@@ -1157,6 +1157,12 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       &&(task.status==='active'||task.status==='completed')
   }
   const reminderVersion=task=>[task.requirementRevision,task.controlRevision,task.contextRevision??0]
+  function taskReminderRevisionChanged(row,task){
+    const prior=row.selfCheck?.taskReminder?.version
+    return row.kind==='router.self-check'&&row.selfCheck?.followUpPlanId&&task?.taskId===row.taskId
+      &&selfScope(task)===row.conversationId&&Array.isArray(prior)&&prior.length===3&&prior.every(Number.isSafeInteger)
+      &&reminderVersion(task).some((part,i)=>part!==prior[i])
+  }
   function reminderStep(task,follow){
     const step=follow?.nextStep
     if(!reminderOpen(task)||!step||typeof step.action!=='string'||!step.action.trim()
@@ -1919,6 +1925,19 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       write('router_inbox',row)
       return changed({status:'recorded'})
     }
+    if(kind==='router.task-reminder.retire-stale'){
+      const conversation=conversationOf(a),row=read('router_inbox',required(a.eventId),true)
+      if(!row||row.conversationId!==conversation.id||row.state!=='pending'||row.sharedHold||row.deliveryHold
+        ||!taskReminderRevisionChanged(row,read('tasks',row.taskId,true))
+        ||selfCheckAcceptedTasks(row.id,[row.taskId]).length)return changed({retired:false})
+      // The scheduler has verified the actual admitted packet has no unresolved effects.
+      // Do not run the normal settlement side paths, replay anything, or update the task.
+      row.state='consumed';row.operationId='settle-stale-task-reminder:'+row.id
+      row.processedGeneration=conversation.generation;row.processedCursor=++conversation.cursor
+      row.followUpDisposition={decision:'plan-no-longer-current'}
+      write('router_inbox',row);write('conversations',conversation)
+      return changed({retired:true})
+    }
     if(kind==='router.lookup.submit'){
       if(a.selfCheckEventId!==undefined){
         conversationOf(a)
@@ -1928,6 +1947,11 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
             ||!canReviewSelfCheckGroup(event,a.taskIds,a.mode)||event.conversationId!==a.conversationId||event.state!=='pending'||event.sharedHold
             ||a.taskIds.some(id=>!event.selfCheck.taskIds.includes(id)||selfScope(read('tasks',id,true))!==a.conversationId))fail('ROUTER_SELF_CHECK_SCOPE')
           if(event.selfCheck.historicalReview)for(const id of a.taskIds)historicalReviewItem(event,read('tasks',id,true))
+          // An exact, superseded minute-reminder request is a receipt of no
+          // dispatch, not a lookup acceptance and not a task decision.
+          if(a.taskIds.length===1&&a.taskIds[0]===event.taskId
+            &&taskReminderRevisionChanged(event,read('tasks',event.taskId,true)))
+            return changed({status:'stale-task-reminder',eventId:event.id,taskId:event.taskId})
           const overlappingTaskIds=db.prepare(`SELECT DISTINCT task.value AS taskId FROM dynamic_router_actions action
             JOIN json_each(action.body,'$.result.lookup.taskIds') task
             WHERE json_extract(action.body,'$.result.lookup.selfCheckEventId')=?

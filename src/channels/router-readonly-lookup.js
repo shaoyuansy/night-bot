@@ -278,7 +278,7 @@ export function createRouterReadonlyLookups({ctx,query,command,models,schedule,t
    const pending=(async()=>{
     await command('router.lookup.submit',args,args.operationId)
     const receipt=(await query('router.action',{conversationId:args.conversationId,operationId:args.operationId})).result
-    if(receipt.status==='overlapping')return {...receipt,readOnly:true}
+    if(['overlapping','stale-task-reminder'].includes(receipt.status))return {...receipt,readOnly:true}
     const {lookup}=receipt,queue=queueFor(lookup)
     if(lookup.state==='pending'&&!queue.has(lookup.id)){
      const selfCheck=!!lookup.selfCheckEventId

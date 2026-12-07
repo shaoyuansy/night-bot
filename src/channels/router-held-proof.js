@@ -16,9 +16,9 @@ function committedRouterTurn(native,{conversationId,generation,eventId,packetId}
   // establish anything about this exact admitted turn.
   const suffix=entries.slice(entries.indexOf(input)+1)
   const end=suffix.findIndex(entry=>entry.type==='custom_message'&&entry.customType==='night.business-input')
-  return {id,entries:end<0?suffix:suffix.slice(0,end)}
+  return {id,eventIds:input.details.source.eventIds,entries:end<0?suffix:suffix.slice(0,end)}
 }
-export function noEffectRouterPacket(native,scope){
+export function noEffectRouterPacket(native,scope,{staleReminderTaskId}={}){
   const turn=committedRouterTurn(native,scope)
   if(!turn)return
   const calls=new Map(),seen=new Set()
@@ -39,7 +39,13 @@ export function noEffectRouterPacket(native,scope){
         // native memory result proves this invocation was an observation.
         const memoryRead=pending?.call.name==='read'&&message.toolName==='read'&&message.isError===false
           &&message.details?.nativeResult?.value?.kind==='night-router-memory-file'
-        if(!memoryRead&&(!pending||!native.header?.id||!routerCallNotStarted(turn.entries,{sessionId:native.header.id,packetId:turn.id,...pending,result:entry})))return
+        const receipt=message.details?.nativeResult?.value
+        const staleReminderCheck=turn.eventIds.length===1&&typeof staleReminderTaskId==='string'&&pending?.call.name==='resident_self_check_review'
+          &&message.toolName===pending.call.name&&message.isError===false
+          &&pending.call.arguments?.eventId===scope.eventId&&pending.call.arguments.taskIds?.length===1
+          &&pending.call.arguments.taskIds[0]===staleReminderTaskId
+          &&receipt?.status==='stale-task-reminder'&&receipt.eventId===scope.eventId&&receipt.taskId===staleReminderTaskId&&receipt.readOnly===true
+        if(!memoryRead&&!staleReminderCheck&&(!pending||!native.header?.id||!routerCallNotStarted(turn.entries,{sessionId:native.header.id,packetId:turn.id,...pending,result:entry})))return
         calls.delete(message.toolCallId)
       }
     }

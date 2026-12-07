@@ -425,6 +425,78 @@ test('one unresolved due receipt cannot hold a sibling or new ordinary source',{
  assert.equal(h.sent.length,0)
 })
 
+
+test('an admitted reminder superseded before review is consumed alone without a hold or a lookup',{timeout:nativeTestTimeout(45000)},async t=>{
+ let h,conversationId,changed=false,liveReviewAccepted=false,staleEvent,liveEvent
+ const staleTask='stale-between-admission-and-review',liveTask='same-version-review'
+ const reviewed=new Set()
+ const command=(kind,args,id)=>h.store.command({id,kind,args})
+ h=await residentRouterHost(t,async body=>{
+  const input=requestEnvelope(body,'Router 请求：')
+  if(!input)return {text:'Done'}
+  const event=input.events[0]
+  if(!event.selfCheck?.taskReminder)return lastCall(body)==='resident_router_settle'?{text:'Done'}:settle(input)
+  const isStaleFixture=event.taskId===staleTask
+  if(isStaleFixture){
+   staleEvent=event.id
+   if(!changed){
+    changed=true
+    // The model request already contains the admitted old version.
+    assert.deepEqual(event.selfCheck.taskReminder.version,[18,18,2])
+    await command('task.reopen',{taskId:staleTask,expectedRequirementRevision:18,expectedControlRevision:18,
+     sameGoal:true},'supersede-admitted-due')
+    retireSyntheticWorkWake(h,staleTask)
+   }
+  }else liveEvent=event.id
+  if(!reviewed.has(event.id)){
+   reviewed.add(event.id)
+   return call('resident_self_check_review',{eventId:event.id,taskIds:[event.taskId],mode:'summary'})
+  }
+  if(isStaleFixture)return {text:'Already superseded; no new work.'}
+  const last=body.messages.at(-1)
+  if(last?.role==='tool'&&JSON.stringify(last).includes('acceptedTaskIds'))liveReviewAccepted=true
+  return lastCall(body)==='resident_router_settle'?{text:'Done'}:settle(input)
+ },{config:{globalRouter:true},strictModelDecisions:true})
+ const seed=channelMessage('start-exact-stale-due')
+ await h.receive(seed);await h.service.whenIdle()
+ conversationId=h.host.ctx.channels.identity(seed).sessionId
+ const source=(await h.query('source.list')).find(row=>row.messageId===seed.messageId)
+ await h.service.routerSelfCheck(Date.now())
+ const {nextAt}=await h.query('router.self-check.clock')
+ for(const taskId of [staleTask,liveTask]){
+  await command('task.create',{taskId,ownerActorId:source.actorId,request:'Verify a saved record',
+   groupId:conversationId,conversationId,sourceRefs:[source.sourceId]},'fixture:'+taskId)
+  retireSyntheticWorkWake(h,taskId)
+  // Seed an already finished prior Work run without making an unrelated Work
+  // model call. The superseding change above still uses the real reopen path.
+  const taskVersion=taskId===staleTask?[18,18,2]:[1,1,0]
+  if(taskId===staleTask){
+   const db=new DatabaseSync(join(h.host.ctx.runtimePaths.state,'tasks.sqlite'))
+   try{db.prepare(`UPDATE dynamic_tasks SET body=json_set(body,'$.status','completed',
+    '$.requirementRevision',18,'$.controlRevision',18,'$.contextRevision',2,'$.runSequence',18,
+    '$.completion',json_object('commandId','fixture-old-result','result',json('{}'))) WHERE id=?`).run(taskId)}finally{db.close()}
+  }
+  await command('router.external-progress.follow-up',{conversationId,taskId,taskVersion,
+   nextStep:{action:'Read the existing work record',owner:'Router',expectedAt:new Date(nextAt).toISOString(),estimated:false}},'plan:'+taskId)
+ }
+ await h.service.routerSelfCheck(nextAt)
+ await h.service.whenIdle()
+ await eventually(()=>!!staleEvent&&!!liveEvent&&liveReviewAccepted,'newer stale retirement leaves the current-version review actionable')
+ const [stale,live]=await h.query('router.batch-events',{conversationId,eventIds:[staleEvent,liveEvent]})
+ assert.equal(stale.state,'consumed')
+ assert.equal(stale.followUpDisposition.decision,'plan-no-longer-current')
+ assert.equal(stale.sharedHold,undefined)
+ assert.equal(live.state,'consumed')
+ const checkReceipts=h.results.filter(row=>row.name==='resident_self_check_review'&&!row.result.isError)
+  .map(row=>row.result.value??JSON.parse(row.result.content[0].text))
+ const retiredReceipt=checkReceipts.find(row=>row.eventId===staleEvent)
+ assert.deepEqual(retiredReceipt,{status:'stale-task-reminder',eventId:staleEvent,taskId:staleTask,readOnly:true})
+ assert.ok(checkReceipts.some(row=>row.lookupId&&row.acceptedTaskIds?.includes(liveTask)))
+ const reopened=await h.query('task.get',{taskId:staleTask})
+ assert.deepEqual([reopened.requirementRevision,reopened.controlRevision,reopened.runSequence],[19,19,19])
+ assert.equal(h.sent.length,0)
+})
+
 test('lookup replies rank with user messages and preserve the aged work turn',()=>{
  const stamp=ms=>new Date(ms).toISOString(),now=120000
  const lookup={id:'lookup',lookupAt:stamp(115000)},correction={id:'correction',userAt:stamp(114000)}

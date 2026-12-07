@@ -326,8 +326,19 @@ export function openGlobalRouterLifecycle({ctx,store,root,models,setupBusiness,o
     return receipt.replayed!==true&&receipt.result.heldEventIds?.length>0
   }
 
+  async function retireStaleAdmittedReminder(row,event,packetId){
+    if(!event.selfCheck?.taskReminderStale||event.sharedHold||event.deliveryHold||!packetId)return false
+    const native=await persistence.readNative(GLOBAL_ROUTER_SESSION,{requireComplete:true}).catch(()=>null)
+    const scope={conversationId:row.id,generation:row.generation,packetId,eventId:event.id}
+    const admitted=new Set([packetId,...event.reviewedPacketIds??[]])
+    if(!native||[...admitted].some(id=>noEffectRouterPacket(native,{...scope,packetId:id},
+      {staleReminderTaskId:event.taskId})!==id))return false
+    return (await command('router.task-reminder.retire-stale',{...scope})).result.retired===true
+  }
+
   async function parkSelfCheck(row,events,packet){
-    const pending=events.filter(event=>event.state==='pending')
+    const pending=[]
+    for(const event of events)if(event.state==='pending'&&!await retireStaleAdmittedReminder(row,event,packet.id))pending.push(event)
     if(!pending.length)return
     const scope={conversationId:row.id,generation:row.generation,sessionId:GLOBAL_ROUTER_SESSION,packetId:packet.id}
     const native=await persistence.readNative(GLOBAL_ROUTER_SESSION,{requireComplete:true}).catch(()=>null)
@@ -551,7 +562,7 @@ export function openGlobalRouterLifecycle({ctx,store,root,models,setupBusiness,o
       const eligible=[]
       for(const event of events){
         if(await settleFinishedDependency(row,event)){handledAdmitted=true;continue}
-        if(event.selfCheck?.taskReminderStale&&!packetOf.has(event.id)){
+        if(event.selfCheck?.taskReminderStale&&!packetOf.has(event.id)&&!event.reviewedPacketIds?.length){
           await command('router.settle',{conversationId:row.id,generation:row.generation,
             eventIds:[event.id],operationId:'settle-stale-task-reminder:'+event.id})
           handledAdmitted=true;continue
@@ -562,7 +573,8 @@ export function openGlobalRouterLifecycle({ctx,store,root,models,setupBusiness,o
       if(!admitted.length)return eligible
       const holds=[]
       for(const event of admitted){
-        if(!pending&&await recoverAssessedOutcome(row,event,packetOf.get(event.id))){handledAdmitted=true;continue}
+        if(await retireStaleAdmittedReminder(row,event,packetOf.get(event.id))
+          ||!pending&&await recoverAssessedOutcome(row,event,packetOf.get(event.id))){handledAdmitted=true;continue}
         holds.push(event.id)
       }
       for(const packetId of new Set(holds.map(id=>packetOf.get(id)))){
@@ -630,7 +642,8 @@ export function openGlobalRouterLifecycle({ctx,store,root,models,setupBusiness,o
       }
       const ids=[]
       for(const event of unreconciled){
-        if(await settleFinishedDependency(row,event)||await recoverAssessedOutcome(row,event,packet.id))continue
+        if(await settleFinishedDependency(row,event)||await retireStaleAdmittedReminder(row,event,packet.id)
+          ||await recoverAssessedOutcome(row,event,packet.id))continue
         ids.push(event.id)
       }
       if(!ids.length)return true

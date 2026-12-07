@@ -81,3 +81,25 @@ test('completed native memory read does not hold an otherwise untouched Router t
    assert.equal(noEffectRouterPacket(native(...entries),scope),undefined)
  }
 })
+
+test('only the exact stale reminder no-dispatch receipt proves an admitted review had no effect',()=>{
+ const review={...tool('effect','resident_self_check_review'),arguments:{eventId:'event',taskIds:['task']}}
+ const receipt={status:'stale-task-reminder',eventId:'event',taskId:'task',readOnly:true}
+ const toolResult=(value,isError=false)=>entry({...result(review.id,review.name,isError).message,details:{nativeResult:{value}}})
+ const options={staleReminderTaskId:'task'}
+ assert.equal(noEffectRouterPacket(native(ask(review),toolResult(receipt)),scope,options),'packet')
+ assert.equal(noEffectRouterPacket(native(ask(review),toolResult(receipt)),scope),undefined)
+ for(const records of [
+  [ask(review),toolResult({...receipt,status:'pending'})],
+  [ask(review),toolResult({...receipt,eventId:'other'})],
+  [ask(review),toolResult({...receipt,taskId:'other'})],
+  [ask(review),toolResult(receipt,true)],
+  [ask(review),toolResult(receipt),ask(tool('unknown','resident_router_reply'))],
+  [ask(review),toolResult(receipt),{type:'custom',customType:'night.audit',data:{domain:'job'}}],
+ ]){
+  assert.equal(noEffectRouterPacket(native(...records),scope,options),undefined)
+ }
+ const mixed=native(ask(review),toolResult(receipt))
+ mixed.entries[0].details.source.eventIds.push('other')
+ assert.equal(noEffectRouterPacket(mixed,scope,options),undefined)
+})
