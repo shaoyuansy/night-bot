@@ -234,6 +234,8 @@ for(const waiting of [false,true])test('silent ordinary Work '+(waiting?'tracks 
    return call('resident_task_action',{operationId:'continue-silently',taskId,kind:'reopen',sameGoal:true,continuationOutcomeId:event.id,continuation:'验收格式 B，仍不向渠道发消息。',expectedRequirementRevision:task.requirementRevision,expectedControlRevision:task.controlRevision})
   }
   finalResult=event
+  assert.match(texts,/还没建发送单.*不得登记成等回执/)
+  assert.ok(texts.includes(JSON.stringify({status:event.suppressChannelOutcome?"suppressed":"not-queued"})))
   return settle(events,event.suppressChannelOutcome?{}:{noReplyOutcomeEventIds:[event.id]})
  },{config:{globalRouter:true,asyncOutcomeAssessment:true},strictModelDecisions:true})
  await h.receive(channelMessage('silent-acceptance',{text:'验收两种格式，不用回渠道。'}));await h.service.whenIdle()

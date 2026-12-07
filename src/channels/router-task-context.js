@@ -168,6 +168,11 @@ export async function routerTaskContext(query,conversationId,taskId,{completionE
    const notificationId=completionReplyId(conversationId,proof.id,sourceId,source.version),completionReply=await query('router.reply-history',{conversationId,notificationId,limit:1})
    sourceViews.push({sourceId,messageId:source.messageId,messageVersion:source.version,actorId:source.actorId,status:'current',completionReply:{...completionReply,notificationId,replies:completionReply.replies.filter(row=>row.notificationId===notificationId&&row.sourceId===sourceId&&row.messageVersion===source.version&&row.completionEventId===proof.id)},replyHistory:{...receipts,replies:receipts.replies.filter(row=>row.sourceId===sourceId&&row.messageVersion===source.version)}})
   }
+  const origin=sourceViews.find(source=>source.sourceId===outcomeOriginId(task))
+  const originReceipt=origin?.completionReply?.replies[0]
+  const channelDelivery=isAchievedWorkOutcome(proof)?originReceipt
+   ?{status:'receipt-recorded',notificationId:originReceipt.notificationId,receiptState:originReceipt.state}
+   :{status:completionEvent.suppressChannelOutcome||proof.suppressChannelOutcome||suppressChannelOutcome(task)?'suppressed':origin?.status==='current'?'not-queued':'origin-unavailable'}:undefined
   const reviewHandoff=outcomeContinuationText(task,proof)
   let beforeRework
   if(reviewHandoff){
@@ -181,7 +186,7 @@ export async function routerTaskContext(query,conversationId,taskId,{completionE
   }
   const requirementUpdates=isAchievedWorkOutcome(proof)?[]:await reviewRequirementUpdates(query,conversationId,task,proof)
   const returns=reviewReturnStreak(task,proof)
-  value.completion={...returns?{reviewReturnStreak:returns}:{},...requirementUpdates.length?{requirementUpdates}:{},...reviewHandoff?{reviewHandoff:outcomeSourceExcerpt(reviewHandoff)}:{},...beforeRework?{beforeRework}:{},status:'current',eventId:proof.id,commandId:proof.commandId,summary:clip(task.completion.summary),summaryTruncated:typeof task.completion.summary==='string'&&task.completion.summary.length>2048,
+  value.completion={...channelDelivery?{channelDelivery}:{},...returns?{reviewReturnStreak:returns}:{},...requirementUpdates.length?{requirementUpdates}:{},...reviewHandoff?{reviewHandoff:outcomeSourceExcerpt(reviewHandoff)}:{},...beforeRework?{beforeRework}:{},status:'current',eventId:proof.id,commandId:proof.commandId,summary:clip(task.completion.summary),summaryTruncated:typeof task.completion.summary==='string'&&task.completion.summary.length>2048,
    result:completionResultView(task.completion.result),sources:sourceViews,sourcesTruncated:sources.truncated,at:task.completion.at,
    evidenceStatus:'recorded-task-result-not-independent-verification'}
   value.completion.requiresFullRead=value.completion.summaryTruncated||value.completion.result.truncated||!!value.completion.result.omittedFields.length

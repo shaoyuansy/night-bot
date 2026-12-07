@@ -76,3 +76,28 @@ test('silent incomplete review receives verified scope correction without granti
  const achieved=await routerTaskContext(query,'room','task',{completionEvent:{...input,taskEvent:{...input.taskEvent,result:{action:'complete',workConclusion:'achieved'}}}})
  assert.equal(achieved.completion.requirementUpdates,undefined)
 })
+
+test('achieved completion distinguishes suppressed or unsent from an exact receipt',async()=>{
+ const achieved={...event,taskEvent:{...event.taskEvent,result:{action:'complete',workConclusion:'achieved'}}}
+ const notificationId=completionReplyId('room','event','source',1)
+ const make=({receiptState,receiptEvent='event',sourceUnavailable=false}={})=>async(kind,args)=>{
+  if(kind==='router.source-current'&&sourceUnavailable)return null
+  if(kind==='router.reply-history'&&args.notificationId&&receiptState)return {
+   replies:[{notificationId,sourceId:'source',messageVersion:1,completionEventId:receiptEvent,state:receiptState}],hasMore:false,nextCursor:null,
+  }
+  return fixture()(kind,args)
+ }
+ for(const [opts,result] of [
+  [{},{status:'not-queued'}],
+  [{sourceUnavailable:true},{status:'origin-unavailable'}],
+  [{receiptState:'unknown',receiptEvent:'different-event'},{status:'not-queued'}],
+  [{receiptState:'prepared'},{status:'receipt-recorded',notificationId,receiptState:'prepared'}],
+  [{receiptState:'unknown'},{status:'receipt-recorded',notificationId,receiptState:'unknown'}],
+  [{receiptState:'delivered'},{status:'receipt-recorded',notificationId,receiptState:'delivered'}],
+ ]){
+  const q=await routerTaskContext(make(opts),'room','task',{completionEvent:achieved})
+  assert.deepEqual(q.completion.channelDelivery,result)
+ }
+ const silent=await routerTaskContext(make(),'room','task',{completionEvent:{...achieved,suppressChannelOutcome:true}})
+ assert.deepEqual(silent.completion.channelDelivery,{status:'suppressed'})
+})
