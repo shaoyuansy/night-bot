@@ -155,6 +155,13 @@ test('real DWS runner -> adapter -> bridge -> plugin -> unified application -> d
   assert.ok(groupSend)
   assert.equal(groupSend[groupSend.indexOf('--content')+1],'<@peer> 群聊回复。\n\n保留正文段落。')
   assert.equal(groupSend[groupSend.indexOf('--at-open-dingtalk-ids')+1],'peer')
+  const crossReply={id:'cross-group-quote-key',kind:'cross-channel-reply',state:'prepared',payload:{conversationId:groupId,
+    channelDestination:{channelId:'dingtalk-dws',conversationId:'room',type:'chat-room'},text:'Cross-channel reply',
+    replyToMessageId:event.message_id,replyToActorId:groupActor,crossChannelQuoteVersion:channels.groupContext(groupId).messageFacts[event.message_id].version}}
+  const beforeCrossSend=calls.length
+  await channels.transportCall('send',crossReply)
+  const crossSend=calls.slice(beforeCrossSend).find(args=>args.includes('--ref-msg-id'))
+  assert.ok(crossSend,'cross-channel quote must not become a standalone group message');assert.equal(crossSend[crossSend.indexOf('--ref-msg-id')+1],event.message_id);assert.equal(crossSend[crossSend.indexOf('--ref-sender')+1],'peer')
   const notification={id:'private-send-key',payload:{conversationId:directId,actorId:peerActor,text:'private answer',sourceMessageId:'private-message'}}
   const ack=await channels.transportCall('send',notification)
   const send=calls.find(args=>args.includes('+messages-reply'));assert.ok(send,'actual quoted direct send must exist independently of private history reads');assert.equal(send[send.indexOf('--open-dingtalk-id')+1],'peer');assert.ok(!send.includes('--group'));assert.ok(send.includes('+messages-reply'));assert.equal(send[send.indexOf('--conversation-id')+1],'private');assert.equal(send[send.indexOf('--message-id')+1],'private-message')

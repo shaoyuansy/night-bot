@@ -78,7 +78,8 @@ const hash = value => createHash('sha256').update(JSON.stringify(value, (_key, i
 const fail = code => { throw Object.assign(new Error(code), { code }) }
 function channelReplyReceipt(notification){
   const {id,state,attachmentSizeNotice:max}=notification
-  return {id,state,...max?{attachments:{status:'oversized-not-sent',maxBytes:max,
+  const quote=notification.payload?.replyToMessageId
+  return {id,state,...quote&&state==='delivered'?{quoteVerified:notification.receipt?.quoteMessageId===quote}:{},...max?{attachments:{status:'oversized-not-sent',maxBytes:max,
     omittedCount:notification.payload.artifactFiles.filter(file=>file.artifact.size>max).length}}:{}}
 }
 const clean = value => JSON.parse(JSON.stringify(value))
