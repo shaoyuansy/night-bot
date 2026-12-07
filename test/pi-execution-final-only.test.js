@@ -3,18 +3,18 @@ import assert from 'node:assert/strict'
 import {residentRouterHost,channelMessage,eventually,requestEnvelope,requestTools,requestText} from './fixtures/resident-router-host.js'
 import {nativeTestTimeout} from './fixtures/native-lifecycle.js'
 
-for(const action of ['complete','detailed','scoped-recovery','end-to-end-recovery','unconfirmed-dependency','blocked','wait','natural-stop','policy-refusal','silent'])test('execution final-only Router delivery: '+action,{timeout:nativeTestTimeout(30000)},async t=>{
+for(const action of ['complete','detailed','scoped-recovery','end-to-end-recovery','unconfirmed-dependency','partial-status','blocked','wait','natural-stop','policy-refusal','silent'])test('execution final-only Router delivery: '+action,{timeout:nativeTestTimeout(30000)},async t=>{
  let h,planned=false,replied=false,source,executions=0
  const technical=action==='policy-refusal',privateError='400 litellm.ContentPolicyViolationError: fixture-private-provider-detail'
- const terminal=new Set(),inspections=new Set(),reports=['complete','detailed','scoped-recovery','end-to-end-recovery','unconfirmed-dependency','blocked'].includes(action)||technical
+ const terminal=new Set(),inspections=new Set(),reports=['complete','detailed','scoped-recovery','end-to-end-recovery','unconfirmed-dependency','partial-status','blocked'].includes(action)||technical
  const multi=action==='blocked',detailed=action==='detailed',investigation=['complete','detailed'].includes(action)
  const clusterOnly=action==='scoped-recovery',endToEnd=action==='end-to-end-recovery',recovery=clusterOnly||endToEnd
- const unconfirmed=action==='unconfirmed-dependency'
- const request=unconfirmed?'UAT 的 db/mongodb-example 还有业务依赖吗？谁维护？先不要缩容。':recovery?(clusterOnly?'UAT6 集群内服务恢复了吗？':'UAT6 外部网关和 Monte Carlo 端到端恢复了吗？'):multi?'这份清单里的 6 份材料都齐了吗？为什么收件方还没确认？请不要改外部系统或发附件。':investigation?'这批任务是怎么中断的？'+(detailed?'把统计范围及两条样本的时间和依据列出来。':''):'请核对这份材料。不要改外部系统或发附件。'
- const summary=unconfirmed?'查过可见的应用配置和连接日志，业务依赖和维护人仍未确认。':recovery?'UAT6 集群内服务已恢复。':multi?'清单上的 6 份材料都已核对。':investigation?'发出中断提示的 9 次，都是最后一次模型请求超时。':'Verified synthetic outcome'
- const evidence=unconfirmed?['检查过就绪节点的日志，短时间内新增连接均来自本机。','可见的应用配置没有直接引用。']:recovery?['集群内就绪和服务端点返回 200。','较早构建和推送成功，但当时要求 v1 的就绪探针收到了 v2 的响应。']:multi?['逐项回读清单，6 份材料均存在。']:investigation?['13:37 和 15:19 的最后一条模型请求日志都记录超时，未返回输出。','这批总共 27 次模型超时，其中 9 次发出中断提示。','已逐项排除排队、工具和投递。']:['Synthetic material checked']
- const limitations=unconfirmed?['既有连接无法归类。','监控无样本，不代表零连接。','维护人未确认。']:recovery?['本次只确认了集群内服务恢复，外部网关和 Monte Carlo 端到端业务未在本次复测中验证。']:multi?['没有收件方的确认记录，尚不能确定未确认的原因。','TASK_EFFECT_UNCERTAIN_NO_REPLAY']:investigation?['缺网关日志，无法定位超时发生在哪一段。','目前无法证明同因或存在统一的固定超时阈值。','本次只读，未改代码、重启或重跑。']:[]
- const replyText=unconfirmed?'我去查了 UAT 的 `db/mongodb-example`，还不能确认没有业务依赖，维护人也没确认。':clusterOnly?'UAT6 集群内服务已恢复。':endToEnd?'UAT6 集群内已恢复；外部网关和 Monte Carlo 端到端还没确认。下一步从外部入口跑一遍 Monte Carlo。':technical?'模型服务拒绝了这轮请求，核验尚未完成。':multi?'1. 6 份材料都齐了。\n2. 收件方没留确认记录，原因还不清楚。':investigation?(detailed?summary+evidence.slice(0,2).join(''):'这些任务都中断在最后一次模型请求超时。')+'下一步对照网关日志查超时发生在哪一段。':'这份测试材料已核对。'
+ const unconfirmed=action==='unconfirmed-dependency',partialStatus=action==='partial-status'
+ const request=partialStatus?'上周计划发的模块，还有哪些没提测？':unconfirmed?'UAT 的 db/mongodb-example 还有业务依赖吗？谁维护？先不要缩容。':recovery?(clusterOnly?'UAT6 集群内服务恢复了吗？':'UAT6 外部网关和 Monte Carlo 端到端恢复了吗？'):multi?'这份清单里的 6 份材料都齐了吗？为什么收件方还没确认？请不要改外部系统或发附件。':investigation?'这批任务是怎么中断的？'+(detailed?'把统计范围及两条样本的时间和依据列出来。':''):'请核对这份材料。不要改外部系统或发附件。'
+ const summary=partialStatus?'查到导入模块已提测；导出模块最终候选缺提测回执。':unconfirmed?'查过可见的应用配置和连接日志，业务依赖和维护人仍未确认。':recovery?'UAT6 集群内服务已恢复。':multi?'清单上的 6 份材料都已核对。':investigation?'发出中断提示的 9 次，都是最后一次模型请求超时。':'Verified synthetic outcome'
+ const evidence=partialStatus?['查到与导入模块当前候选对应的提测回执。']:unconfirmed?['检查过就绪节点的日志，短时间内新增连接均来自本机。','可见的应用配置没有直接引用。']:recovery?['集群内就绪和服务端点返回 200。','较早构建和推送成功，但当时要求 v1 的就绪探针收到了 v2 的响应。']:multi?['逐项回读清单，6 份材料均存在。']:investigation?['13:37 和 15:19 的最后一条模型请求日志都记录超时，未返回输出。','这批总共 27 次模型超时，其中 9 次发出中断提示。','已逐项排除排队、工具和投递。']:['Synthetic material checked']
+ const limitations=partialStatus?['目前没有导出模块最终候选的提测回执；不能据此断言没有提测。']:unconfirmed?['既有连接无法归类。','监控无样本，不代表零连接。','维护人未确认。']:recovery?['本次只确认了集群内服务恢复，外部网关和 Monte Carlo 端到端业务未在本次复测中验证。']:multi?['没有收件方的确认记录，尚不能确定未确认的原因。','TASK_EFFECT_UNCERTAIN_NO_REPLAY']:investigation?['缺网关日志，无法定位超时发生在哪一段。','目前无法证明同因或存在统一的固定超时阈值。','本次只读，未改代码、重启或重跑。']:[]
+ const replyText=partialStatus?'导入模块已提测；导出模块还缺最终候选的提测记录，暂不能判定没提测。':unconfirmed?'我去查了 UAT 的 `db/mongodb-example`，还不能确认没有业务依赖，维护人也没确认。':clusterOnly?'UAT6 集群内服务已恢复。':endToEnd?'UAT6 集群内已恢复；外部网关和 Monte Carlo 端到端还没确认。下一步从外部入口跑一遍 Monte Carlo。':technical?'模型服务拒绝了这轮请求，核验尚未完成。':multi?'1. 6 份材料都齐了。\n2. 收件方没留确认记录，原因还不清楚。':investigation?(detailed?summary+evidence.slice(0,2).join(''):'这些任务都中断在最后一次模型请求超时。')+'下一步对照网关日志查超时发生在哪一段。':'这份测试材料已核对。'
  h=await residentRouterHost(t,body=>{
   const tools=requestTools(body)
   if(requestText(body).some(text=>text.includes('NIGHT_BOT_TASK_REFLECTION')))return {text:'{"lessons":[]}'}
@@ -40,6 +40,7 @@ for(const action of ['complete','detailed','scoped-recovery','end-to-end-recover
    assert.equal(schema.question,undefined);assert.equal(schema.audience,undefined)
    if(action==='natural-stop')return {text:'Normal stop with no structured result'}
    if(action==='policy-refusal')return {error:privateError}
+   if(partialStatus)return {tool:'task_result',args:{decision:{action:'blocked',summary,evidence,limitations,nextStep:{action:'查导出模块候选的提测回执',owner:'Router',deadline:'2099-01-01T00:00:00Z'}}}}
    return {tool:'task_result',args:{decision:{action:action==='silent'?'blocked':detailed||recovery||unconfirmed?'complete':action,summary,evidence,limitations}}}
   }
   if(!tools.includes('resident_router_settle'))return {text:'No work'}
@@ -50,6 +51,13 @@ for(const action of ['complete','detailed','scoped-recovery','end-to-end-recover
   for(const event of input.events)if(['task.completed','task.blocked','task.waiting'].includes(event.kind))terminal.add(event.id)
   for(const event of input.events)if(event.kind==='task.inspection')inspections.add(event.id)
   const outcome=input.events.find(event=>['task.completed','task.blocked'].includes(event.kind)||technical&&event.kind==='task.inspection')
+  if(outcome&&partialStatus&&replied&&h.results.at(-1)?.name==='resident_router_reply'){
+   const row=requestText(body).flatMap(text=>text.split('\n')).find(line=>line.startsWith('{"asOf":')&&line.includes('"sourceTaskLinks"'))
+   const t=JSON.parse(row).taskIndex.tasks.find(row=>row.taskId===outcome.taskId)
+   return {tool:'resident_progress_follow_up',args:{operationId:'partial-follow-up',taskId:t.taskId,
+    taskVersion:[t.requirementRevision,t.controlRevision,t.contextRevision??0],
+    nextStep:{action:'查导出模块候选的提测回执',owner:'Router',expectedAt:'2099-01-01T00:00:00Z',estimated:true}}}
+  }
   if(outcome&&reports&&!replied){
    replied=true
    if(technical){
@@ -110,6 +118,11 @@ for(const action of ['complete','detailed','scoped-recovery','end-to-end-recover
     const closeoutGuide=requestText(body).find(text=>text.includes(context))?.split(context)[1]
     assert.match(closeoutGuide??'',/按上面的原问题从头写，不以内部摘要为底稿/u)
     assert.match(closeoutGuide,/每个判断说一次/u)
+    if(partialStatus){
+     assert.equal(outcome.taskEvent.result.workConclusion,'not-achieved')
+     assert.match(closeoutGuide??'',/先按原提问回报，再处置剩余事项/u)
+     assert.match(prompt,/不能只登记待跟进就结清/u)
+    }
     const textField=body.tools.find(tool=>tool.function.name==='resident_router_reply').function.parameters.properties.text
     assert.match(textField.description,/原问题没问的指标、阈值和排除项/u)
     assert.deepEqual(reply,{operationId:outcome.taskEventId,sourceId:source.sourceId,messageVersion:source.version,outcomeEventId:outcome.taskEventId})
@@ -118,7 +131,7 @@ for(const action of ['complete','detailed','scoped-recovery','end-to-end-recover
    }
   }
   return {tool:'resident_router_settle',args:{operationId:'settle:'+input.events.map(event=>event.id).join(','),eventIds:input.events.map(event=>event.id)}}
- },{config:{inspectionIntervalMs:0},transportCapabilities:{quotedReplies:['chat-room'],standaloneMarkdown:true}})
+ },{config:{inspectionIntervalMs:0,...partialStatus?{globalRouter:true}:{}},strictModelDecisions:partialStatus,transportCapabilities:{quotedReplies:['chat-room'],standaloneMarkdown:true}})
  await h.receive(channelMessage('final-only',{text:request}));await h.service.whenIdle()
  assert.equal(executions,1);assert.equal(terminal.size,technical?0:1);assert.equal(h.sent.length,reports?1:0)
  if(reports){
@@ -143,7 +156,7 @@ for(const action of ['complete','detailed','scoped-recovery','end-to-end-recover
  }
  const task=await h.query('task.get',{taskId:'final-only-task'})
  {
-  const [event]=await h.query('router.batch-events',{conversationId:task.groupId,eventIds:[...technical?inspections:terminal]})
+  const [event]=await h.query('router.batch-events',{conversationId:partialStatus?await h.query('router.work-scope',{taskId:task.taskId}):task.groupId,eventIds:[...technical?inspections:terminal]})
   assert.equal(event.state,'consumed')
   assert.equal(event.outcomeDisposition.kind,reports?'notification-frozen':'not-reported')
   if(investigation||recovery||unconfirmed){
@@ -156,6 +169,13 @@ for(const action of ['complete','detailed','scoped-recovery','end-to-end-recover
    assert.equal(notice.payload.sourceId,source.sourceId);assert.equal(notice.payload.sourceVersion,source.version)
    assert.deepEqual(notice.payload.recipientActorIds,[source.actorId])
   }
+ }
+ if(partialStatus){
+  const replyIndex=h.results.findIndex(row=>row.name==='resident_router_reply')
+  const followUpIndex=h.results.findIndex(row=>row.name==='resident_progress_follow_up')
+  assert.ok(replyIndex>=0&&followUpIndex>replyIndex)
+  assert.equal(h.results[followUpIndex].result.isError,false)
+  assert.equal(h.results.some(row=>row.name==='resident_task_delivered'),false)
  }
  assert.equal(task.drained,true);assert.equal(task.status,technical?'active':'completed');assert.equal(task.humanRequests?.length??0,0)
  if(technical){
