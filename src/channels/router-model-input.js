@@ -43,7 +43,7 @@ export function routerModelEvent(event,{compactCompletion=false,fullSelfCheckIds
   }
   if(event.outcomeAssessment)view.outcomeAssessment={review:event.outcomeAssessment.review,...event.outcomeReviewRequested?(event.outcomeAssessment.failureCode?{failureCode:event.outcomeAssessment.failureCode}:{}):{decision:event.outcomeAssessment.decision}}
   if(event.kind==='router.dependency-recheck')view.dependencyRecheck=event.dependencyRecheck
-  if(event.kind==='router.lookup.completed'||event.kind==='router.self-check.completed')view.lookupResult=pick(event.lookupResult,['lookupId','sourceId','messageVersion','state','completedAt','summary','limitations','selfCheckDiagnostics','nextCursor','retryCursor'])
+  if(event.kind==='router.lookup.completed'||event.kind==='router.self-check.completed')view.lookupResult=pick(event.lookupResult,['lookupId','sourceId','messageVersion','state','completedAt','summary','limitations','recordedWork','selfCheckDiagnostics','nextCursor','retryCursor'])
   if(event.kind==='router.lookup.completed'&&event.lookupResult?.state==='completed'){
     if(event.lookupResult.linkEvidence)view.lookupResult.linkEvidence=event.lookupResult.linkEvidence
     if(event.lookupResult.history?.length)view.lookupResult.olderEvidenceTaskIds=event.lookupResult.history.map(item=>item.taskId)

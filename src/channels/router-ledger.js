@@ -1,7 +1,7 @@
 import {taskIsClosed} from '../tasks/lifecycle-status.js'
 import {normalizeHistoricalClose} from './router-operator-close.js'
 import {createExternalProgressLedger,externalProgressSchema,progressGoalKey} from './router-external-progress.js'
-import {LOOKUP_TIMEOUT_MS,LOOKUP_LINK_EVIDENCE_BYTES} from './router-lookup-constants.js'
+import {LOOKUP_TIMEOUT_MS,LOOKUP_LINK_EVIDENCE_BYTES,lookupTaskReadable} from './router-lookup-constants.js'
 import {GLOBAL_ROUTER_SCOPE,GLOBAL_ROUTER_SESSION} from './router-identity.js'
 import {ROUTER_SELF_CHECK_TIMEOUT_MS,ROUTER_TASK_REMINDER_INTERVAL,ROUTER_SELF_CHECK_BATCH_MS,ROUTER_SELF_CHECK_PAGE_SIZE,ROUTER_SELF_CHECK_CLOCK,selfCheckEvent,canReviewSelfCheckGroup,unavailableSelfCheckPage,selfCheckReviewCandidate,selfCheckIdleCandidate,taskGoalDelivered,selfCheckTaskScope,STANDALONE_SELF_CHECK_SCOPE} from './router-self-check.js'
 import {collaborationKey,peerRoles,peerAvailable,sameCollaboration} from '../tasks/peer-work.js'
@@ -11,6 +11,7 @@ import {inspectionHoldsExecution,inspectionIsCurrent,taskWaitIdentity,MIN_WAIT_R
 import {checkArrangementRange,queryArrangementHistory} from './router-arrangement-history.js'
 import {queryTaskIndex,queryReplyHistory} from './conversation-context.js'
 import {createHash} from 'node:crypto'
+import {containsSecret} from '../memory/format.js'
 import {assessmentOperationId,reassessedReplyId,crossChannelReplyId,normalizeDeliveryDestination,blockedReplyId,completionReplyId,completionResultView,currentOutcomeBinding,isOutcomeChannelSource,isTaskOutcome,outcomeHandoffSources,outcomeOverviewRefs,outcomeSourceExcerpt,outcomeContinuationText,previousReworkResult,outcomeOriginId,suppressChannelOutcome,isAchievedWorkOutcome} from './router-task-context.js'
 import {querySourceHistory,queryCurrentSource,queryWorkCurrentSource,queryWorkSourceHistory,queryRouterInboxHistory,sourceHistorySchema} from './source-history.js'
 import {normalizeRouterHandoff,recordRouterHandoff,ROUTER_HANDOFF_POLICY} from './router-handoff.js'
@@ -512,6 +513,26 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
   }
   const lookupSnapshotMatches=(task,snap)=>task.requirementRevision===snap.requirementRevision&&task.controlRevision===snap.controlRevision
     &&(task.contextRevision??0)===snap.contextRevision&&(task.runSequence??0)===snap.runSequence&&task.status===snap.status&&(task.leaseEpoch??0)===snap.leaseEpoch
+    &&(snap.drained===undefined||task.drained===snap.drained)
+  const canProjectLookupTask=(task,conversationId)=>lookupTaskReadable(task,taskScope(task),conversationId)
+  function recentLookupWork(lookup,taskId){
+    if(lookup?.selfCheckEventId||lookup?.arrangement||lookup?.historyCursor||!lookup?.taskIds?.includes(taskId)
+      ||!currentMaterialSource(lookup.conversationId,lookup.sourceId,lookup.messageVersion))return null
+    const task=read('tasks',taskId,true)
+    if(!canProjectLookupTask(task,lookup.conversationId))return null
+    const prior=db.prepare(`SELECT body FROM dynamic_task_events
+      WHERE json_extract(body,'$.taskId')=? AND json_extract(body,'$.kind')='task.completed'
+      AND json_extract(body,'$.runSequence')<=?
+      ORDER BY sequence DESC LIMIT 1`).get(taskId,task.runSequence??0)
+    const event=prior&&JSON.parse(prior.body),summary=event?.result?.summary
+    if(!Number.isSafeInteger(event?.runSequence)||event.runSequence<1||typeof event.recordedAt!=='string'
+      ||!Number.isFinite(Date.parse(event.recordedAt))||typeof summary!=='string'||!summary.trim()||containsSecret(summary))return null
+    return {taskId,runSequence:event.runSequence,recordedAt:event.recordedAt,currentRunSequence:task.runSequence??0,
+      ...typeof task.drained==='boolean'?{currentExecutionDrained:task.drained}:{},
+      relation:task.status==='completed'&&task.completion?.commandId===event.commandId?'current-completion':'earlier-completion',
+      sameRequirement:event.requirementRevision===task.requirementRevision,
+      ...['complete','blocked','wait','continue'].includes(event.result.action)?{action:event.result.action}:{},summary:summary.trim().slice(0,320)}
+  }
   function projectedLookup(row){
     const result=row.lookupResult
     if(row.kind!=='router.lookup.completed'||result?.state!=='completed')return result
@@ -519,7 +540,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
     const current=currentMaterialSource(row.conversationId,sourceId,messageVersion)
     const valid=current&&Array.isArray(result.snapshots)&&result.snapshots.every(snap=>{
       const task=read('tasks',snap.taskId,true)
-      return task&&taskScope(task)===row.conversationId&&lookupSnapshotMatches(task,snap)
+      return canProjectLookupTask(task,row.conversationId)&&lookupSnapshotMatches(task,snap)
     })
     // Keep durable receipt and event byte-identical; only redact a stale
     // projected callback. The stale summary may also contain a raw link.
@@ -1739,9 +1760,12 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
           const taskId=a.taskIds?.length===1?a.taskIds[0]:undefined
           const next=prior?.result?.history?.find(item=>item.taskId===taskId)
           const snap=prior?.result?.snapshots?.find(item=>item.taskId===taskId)
+          const task=taskId&&read('tasks',taskId,true)
           if(a.lookupFocus!==undefined||arrangement||!taskId||event?.kind!=='router.lookup.completed'||event.conversationId!==a.conversationId
             ||event.state!=='pending'||event.sharedHold||event.deliveryHold||prior?.state!=='completed'||!prior.lookupFocus
-            ||prior.sourceId!==a.sourceId||prior.messageVersion!==a.messageVersion||!next||!snap||!lookupSnapshotMatches(read('tasks',taskId),snap))
+            ||prior.diagnostics?.some(row=>row.code==='POLICY_REFUSAL')
+            ||prior.sourceId!==a.sourceId||prior.messageVersion!==a.messageVersion||!next||!snap
+            ||!canProjectLookupTask(task,a.conversationId)||!lookupSnapshotMatches(task,snap))
             fail('ROUTER_LOOKUP_HISTORY_SCOPE')
           historyPage={lookupFocus:prior.lookupFocus,historyCursor:next.nextCursor}
         }
@@ -1804,7 +1828,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       if(a.status==='completed'&&fresh){
         if(typeof a.summary!=='string'||!a.summary.trim()||a.summary.length>4000||!Array.isArray(a.limitations)||a.limitations.length>4||a.limitations.some(text=>typeof text!=='string'||text.length>300)||!Array.isArray(a.snapshots)||a.snapshots.length!==lookup.taskIds.length||new Set(a.snapshots.map(row=>row.taskId)).size!==a.snapshots.length)fail('ROUTER_LOOKUP_RESULT_INVALID')
         const acceptedIds=new Set(lookup.taskIds)
-        for(const snap of a.snapshots){const task=read('tasks',snap.taskId,true);if(!acceptedIds.has(snap.taskId)||!task||(lookup.selfCheckEventId?selfScope(task):taskScope(task))!==a.conversationId)fail('ROUTER_LOOKUP_SCOPE');if(!lookupSnapshotMatches(task,snap))lookup.state='stale'}
+        for(const snap of a.snapshots){const task=read('tasks',snap.taskId,true);if(!acceptedIds.has(snap.taskId)||!task||(lookup.selfCheckEventId?selfScope(task):taskScope(task))!==a.conversationId)fail('ROUTER_LOOKUP_SCOPE');if(!lookupSnapshotMatches(task,snap)||!lookup.selfCheckEventId&&!canProjectLookupTask(task,a.conversationId))lookup.state='stale'}
         if(lookup.mode==='evidence-page'&&a.nextCursor!==null&&(typeof a.nextCursor!=='string'||!a.nextCursor||a.nextCursor.length>300||a.nextCursor===lookup.cursor))fail('ROUTER_LOOKUP_RESULT_INVALID')
         if(a.linkEvidenceTruncated!==undefined&&(a.linkEvidenceTruncated!==true||lookup.selfCheckEventId||lookup.arrangement))fail('ROUTER_LOOKUP_RESULT_INVALID')
         if(a.linkEvidence!==undefined&&(lookup.selfCheckEventId||lookup.arrangement||!Array.isArray(a.linkEvidence)
@@ -1814,7 +1838,14 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
         if(a.history!==undefined&&(!lookup.lookupFocus||!Array.isArray(a.history)||new Set(a.history.map(item=>item?.taskId)).size!==a.history.length
           ||a.history.some(item=>!item||!acceptedIds.has(item.taskId)||typeof item.nextCursor!=='string'||!item.nextCursor||item.nextCursor.length>300||item.nextCursor===lookup.historyCursor)))
           fail('ROUTER_LOOKUP_RESULT_INVALID')
-        if(lookup.state==='completed')lookup.result={summary:a.summary,limitations:a.limitations,snapshots:a.snapshots,
+        if(a.includeRecordedWork!==undefined&&(a.includeRecordedWork!==true||lookup.selfCheckEventId||lookup.arrangement))fail('ROUTER_LOOKUP_RESULT_INVALID')
+        const refused=!lookup.selfCheckEventId&&lookup.diagnostics?.some(row=>row.code==='POLICY_REFUSAL')
+        const recordedWork=lookup.state==='completed'&&a.includeRecordedWork===true&&!refused
+          ?lookup.taskIds.slice(0,6).map(taskId=>recentLookupWork(lookup,taskId)).filter(Boolean):[]
+        if(lookup.state==='completed')lookup.result=refused
+          ?{summary:'本次未能核实执行详情。',limitations:[],snapshots:a.snapshots}
+          :{summary:a.summary,limitations:a.limitations,snapshots:a.snapshots,
+          ...recordedWork.length?{recordedWork}:{},
           ...a.history?.length?{history:a.history.map(({taskId,nextCursor})=>({taskId,nextCursor}))}:{},
           ...a.linkEvidenceTruncated?{linkEvidenceTruncated:true}:{},
           ...a.linkEvidence?.length?{linkEvidence:a.linkEvidence.map(({taskId,entryId,toolName,url})=>({taskId,entryId,toolName,url}))}:{},
@@ -3141,6 +3172,11 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       })
       const last=found[limit-1]
       return {tasks,nextCursor:found.length>limit?{eventId:event.id,occurrence:last.occurrence,sourceId:last.sourceKey,taskId:last.taskKey}:null}
+    }
+    if(q.kind==='router.lookup.recorded-work'){
+      const row=read('router_actions',required(q.lookupId),true),lookup=row?.result?.lookup
+      if(row?.conversationId!==q.conversationId||lookup?.state!=='pending')fail('ROUTER_LOOKUP_SCOPE')
+      return recentLookupWork(lookup,required(q.taskId))
     }
     if(q.kind==='router.batch-events'){
       required(q.conversationId)

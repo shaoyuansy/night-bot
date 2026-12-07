@@ -1,6 +1,9 @@
 export const LOOKUP_TIMEOUT_MS=600_000
 export const LOOKUP_LINK_EVIDENCE_BYTES=4*1024
 
+export const lookupTaskReadable=(task,scope,conversationId)=>!!task&&scope===conversationId
+ &&!task.archivedAt&&!task.archiveRestoreHold&&!task.archiveRestore?.reviewRequired
+
 /** One opportunity per task per round; reserve a fair share for each first
  * candidate before spending the remainder on tasks with more evidence. */
 export function lookupLinkEvidence(groups){
