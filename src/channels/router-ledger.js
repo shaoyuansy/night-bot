@@ -1199,6 +1199,10 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       return {decision:'continuation-recorded',operationId:continuation.operationId}
     if(event.kind==='router.self-check'&&plan.investigation?.eventId===event.id)return {decision:'investigation-accepted'}
     if(selfCheckAcceptedTasks(event.id,[root.taskId]).length)return {decision:'review-accepted'}
+    if(root.selfCheck.taskReminder.readOnlyOperatorCheck){
+      if(!decision)fail('ROUTER_FOLLOW_UP_DISPOSITION_REQUIRED')
+      return decision
+    }
     const dependencies=heldDependencies.all(task.taskId).map(({body})=>JSON.parse(body))
     if(dependencies.length&&current.expectedAt!==root.selfCheck.taskReminder.expectedAt
       &&current.expectedAt>root.selfCheck.occurrenceAt)return {decision:'follow-up-rescheduled'}
@@ -1214,6 +1218,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
     if(!decision)fail('ROUTER_FOLLOW_UP_DISPOSITION_REQUIRED')
     return decision
   }
+  const taskReminderId=(taskId,step)=>'task-reminder:'+hash([taskId,step])
   function emitTaskReminders(now){
     const at=new Date(now).toISOString(),conversations=new Set()
     // The due index contains only unsent plans. Persist the exact event and
@@ -1241,8 +1246,10 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       if(!step||step.expectedAt>at)continue
       const originId=outcomeOriginId(task),origin=originId&&read('sources',originId,true)
       const original=origin?.sourceId&&{sourceId:origin.sourceId,messageVersion:origin.version,actorId:origin.actorId}
-      const event=enqueue(scope,'task-reminder:'+hash([task_id,step]),{kind:'router.self-check',taskId:task_id,
-        selfCheck:{occurrenceAt:at,plannedAt:step.expectedAt,taskIds:[task_id],followUpPlanId:followUpStepId(follow.nextStep),taskReminder:{...step,title:evidenceText(task.title,160),...original?{original}:{}}}})
+      const readOnlyOperatorCheck=externalProgress.reminderMetadata(task_id,plan).operatorCheck===true
+      const event=enqueue(scope,taskReminderId(task_id,step),{kind:'router.self-check',taskId:task_id,
+        ...readOnlyOperatorCheck?{suppressChannelOutcome:true}:{},
+        selfCheck:{occurrenceAt:at,plannedAt:step.expectedAt,taskIds:[task_id],followUpPlanId:followUpStepId(follow.nextStep),taskReminder:{...step,...readOnlyOperatorCheck?{readOnlyOperatorCheck:true}:{},title:evidenceText(task.title,160),...original?{original}:{}}}})
       externalProgress.markReminderSent(task_id)
       if(event.state==='pending')conversations.add(scope)
     }
@@ -1497,6 +1504,69 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
     const {id,...result}=row
     return result
   }
+  const followUpId=key=>'router-operator-follow-up:'+key
+  function operatorFollowUpItems(items){
+    const text=(value,limit)=>typeof value==='string'&&value.trim()===value&&value.length>0&&value.length<=limit
+    if(!Array.isArray(items)||!items.length||items.length>20)fail('ROUTER_OPERATOR_FOLLOW_UP_ARGUMENT_INVALID')
+    const normalized=items.map(item=>{
+      if(!item||typeof item!=='object'||Array.isArray(item)||Object.keys(item).length!==6
+        ||!text(item.taskId,256)||!text(item.scope,512)||!text(item.action,700)||!text(item.owner,200)
+        ||!Array.isArray(item.version)||item.version.length!==5||item.version.some(n=>!Number.isSafeInteger(n)||n<0)
+        ||typeof item.expectedAt!=='string'||!Number.isFinite(Date.parse(item.expectedAt))
+        ||new Date(item.expectedAt).toISOString()!==item.expectedAt)fail('ROUTER_OPERATOR_FOLLOW_UP_ARGUMENT_INVALID')
+      assertNoConversationReplySecrets(item.action)
+      assertNoConversationReplySecrets(item.owner)
+      externalProgress.normalizeNextStep({action:item.action,owner:item.owner,expectedAt:item.expectedAt,estimated:true})
+      const {taskId,scope,version,action,owner,expectedAt}=item
+      return {taskId,scope,version,action,owner,expectedAt}
+    }).sort((a,b)=>a.taskId<b.taskId?-1:a.taskId>b.taskId?1:0)
+    if(new Set(normalized.map(item=>item.taskId)).size!==items.length)fail('ROUTER_OPERATOR_FOLLOW_UP_ARGUMENT_INVALID')
+    return normalized
+  }
+  function operatorPlanUsable(task,scope,now){
+    const step=reminderStep(task,externalProgress.followUp(task,scope))
+    if(!step)return false
+    if(step.expectedAt>=now||externalProgress.reminderMetadata(task.taskId).reminderSent!==1)return true
+    const event=read('router_inbox','router-event:'+hash([scope,taskReminderId(task.taskId,step)]),true)
+    if(event?.conversationId!==scope)return false
+    if(event.state==='pending')return true
+    // A consumed root may still have a live, authorized read-only review in flight.
+    return !!db.prepare(`SELECT 1 FROM dynamic_router_actions a
+      WHERE json_extract(a.body,'$.result.lookup.selfCheckEventId')=?
+        AND json_extract(a.body,'$.result.lookup.state')='pending'
+        AND EXISTS(SELECT 1 FROM json_each(a.body,'$.result.lookup.taskIds') WHERE value=?)
+      LIMIT 1`).get(event.id,task.taskId)
+      ||!!db.prepare(`SELECT 1 FROM dynamic_router_inbox i
+        WHERE json_extract(i.body,'$.selfCheck.round')=? AND json_extract(i.body,'$.kind')='router.self-check.completed'
+          AND json_extract(i.body,'$.state')='pending'
+          AND EXISTS(SELECT 1 FROM json_each(i.body,'$.selfCheck.taskIds') WHERE value=?)
+        LIMIT 1`).get(event.id,task.taskId)
+  }
+  function operatorFollowUpPlan({items}){
+    const now=new Date().toISOString()
+    const proposals=operatorFollowUpItems(items).map(item=>{
+      const task=read('tasks',item.taskId,true)
+      let state='eligible'
+      if(!reminderOpen(task)||selfScope(task)!==item.scope||!item.version.every((part,i)=>part===[...reminderVersion(task),task.runSequence??0,task.leaseEpoch??0][i]))state='not-current'
+      else if(item.expectedAt<=now)state='not-future'
+      else if(!reminderStep(task,{nextStep:item}))state='invalid-plan'
+      else if(operatorPlanUsable(task,item.scope,now))state='plan-present'
+      else {
+        const pending=blockers(task.taskId)
+        if(pending.executions.length||pending.operations.length)state='busy'
+      }
+      return {...item,state}
+    })
+    return {digest:digest({operation:'operator-task-follow-up',items:proposals}),total:proposals.length,
+      counts:historicalReviewCounts(proposals),items:proposals}
+  }
+  function operatorFollowUpStatus(key){
+    if(typeof key!=='string'||! /^[a-f0-9]{64}$/.test(key))fail('ROUTER_OPERATOR_FOLLOW_UP_ARGUMENT_INVALID')
+    const row=read('router_upgrade_audit',followUpId(key),true)
+    if(!row)fail('ROUTER_OPERATOR_FOLLOW_UP_NOT_FOUND')
+    const {id,requestIdentity,...result}=row
+    return result
+  }
   const selfCheckClock=()=>read('router_upgrade_audit',ROUTER_SELF_CHECK_CLOCK,true)??null
   function command(kind, a, commandId) {
     if(kind.startsWith('router.external-progress.')){
@@ -1520,6 +1590,25 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
         }
       }
       return externalProgress.command(kind,a,commandId)
+    }
+    if(kind==='router.operator-follow-up.start'){
+      if(typeof a.digest!=='string'||! /^[a-f0-9]{64}$/.test(a.digest))fail('ROUTER_OPERATOR_FOLLOW_UP_ARGUMENT_INVALID')
+      const items=operatorFollowUpItems(a.items),id=followUpId(a.digest),requestIdentity=digest(items)
+      const prior=read('router_upgrade_audit',id,true)
+      if(prior){
+        if(prior.requestIdentity!==requestIdentity)fail('ROUTER_OPERATOR_FOLLOW_UP_STALE')
+        return changed(operatorFollowUpStatus(a.digest))
+      }
+      const preview=operatorFollowUpPlan({items})
+      if(preview.digest!==a.digest)fail('ROUTER_OPERATOR_FOLLOW_UP_STALE')
+      if(preview.counts.eligible!==preview.total)fail('ROUTER_OPERATOR_FOLLOW_UP_INELIGIBLE')
+      const saved=items.map(({taskId,scope,version,action,owner,expectedAt})=>{
+        const nextStep={action,owner,expectedAt,estimated:true}
+        externalProgress.scheduleOperatorCheck(read('tasks',taskId),scope,nextStep)
+        return {taskId,scope,version,nextStep}
+      })
+      write('router_upgrade_audit',{id,digest:a.digest,requestIdentity,savedAt:new Date().toISOString(),total:saved.length,items:saved})
+      return changed(operatorFollowUpStatus(a.digest))
     }
     if(kind==='router.historical-close.start'){
       if(typeof a.digest!=='string'||!(/^[a-f0-9]{64}$/).test(a.digest))fail('ROUTER_HISTORICAL_CLOSE_DIGEST_INVALID')
@@ -1985,7 +2074,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       const selfCheck=lookup.selfCheckEventId?{taskIds:lookup.taskIds,requestEventId:lookup.selfCheckEventId,
         ...selfCheckDeliveryWindow(lookup,Date.now(),Number.isSafeInteger(a.selfCheckBatchMs)&&a.selfCheckBatchMs>=0&&a.selfCheckBatchMs<=ROUTER_SELF_CHECK_BATCH_MS?a.selfCheckBatchMs:ROUTER_SELF_CHECK_BATCH_MS),...lookup.mode?{mode:lookup.mode}:{},...historicalReview?{historicalReview}:{},...taskReminderReview?{taskReminderReview}:{},...request?.followUpPlanId?{followUpPlanId:request.followUpPlanId}:{}}:undefined
       const pageUnavailable=lookup.mode==='evidence-page'&&lookup.state==='failed'&&lookup.selfCheckDiagnostics?.code==='ROUTER_SELF_CHECK_EVIDENCE_UNAVAILABLE'
-      const event=fresh?enqueue(a.conversationId,'lookup:'+lookup.id,{kind:selfCheck?'router.self-check.completed':'router.lookup.completed',...historicalReview?{suppressChannelOutcome:true}:{},...selfCheck?{selfCheck}:{},lookupResult:{lookupId:lookup.id,...selfCheck?{}:{sourceId:lookup.sourceId,messageVersion:lookup.messageVersion},state:lookup.state,completedAt:lookup.completedAt,...lookup.selfCheckDiagnostics?{selfCheckDiagnostics:lookup.selfCheckDiagnostics}:{},...pageUnavailable?{retryCursor:lookup.cursor??null}:{},...lookup.result??{}}}):undefined
+      const event=fresh?enqueue(a.conversationId,'lookup:'+lookup.id,{kind:selfCheck?'router.self-check.completed':'router.lookup.completed',...(historicalReview||taskReminderReview?.readOnlyOperatorCheck)?{suppressChannelOutcome:true}:{},...selfCheck?{selfCheck}:{},lookupResult:{lookupId:lookup.id,...selfCheck?{}:{sourceId:lookup.sourceId,messageVersion:lookup.messageVersion},state:lookup.state,completedAt:lookup.completedAt,...lookup.selfCheckDiagnostics?{selfCheckDiagnostics:lookup.selfCheckDiagnostics}:{},...pageUnavailable?{retryCursor:lookup.cursor??null}:{},...lookup.result??{}}}):undefined
       return changed({lookup,...event?{event}:{}})
     }
     if(kind==='router.schedule.bind'||kind==='router.schedule.revoke'){
@@ -3077,6 +3166,8 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
         fail('ROUTER_HISTORICAL_REVIEW_NOT_FOUND')
       return historicalReviewStatus(run)
     }
+    if(q.kind==='router.operator-follow-up.check')return operatorFollowUpPlan(q)
+    if(q.kind==='router.operator-follow-up.status')return operatorFollowUpStatus(q.digest)
     if(q.kind==='router.historical-close.check')return operatorClosePlan(q)
     if(q.kind==='router.historical-close.status')return operatorCloseStatus(q.digest)
     if(q.kind==='router.historical-review.check'){

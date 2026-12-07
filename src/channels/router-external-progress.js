@@ -92,7 +92,7 @@ export function createExternalProgressLedger({db,changed,conversationOf,taskFor,
    if(!task)return
    const body=savedBody??db.prepare('SELECT body FROM dynamic_task_progress_followup WHERE task_id=?').get(task.taskId)?.body
    if(!body)return
-   const {reminderSent,...follow}=JSON.parse(body)
+   const {reminderSent,operatorCheck,...follow}=JSON.parse(body)
    if(follow.conversationId!==scope)return
    return {...follow,
      nextAt:follow.taskVersion[0]===task.requirementRevision?follow.nextAt:undefined,
@@ -137,6 +137,18 @@ export function createExternalProgressLedger({db,changed,conversationOf,taskFor,
  }
  return {
   followUp,
+  normalizeNextStep:nextStepRecord,
+  reminderMetadata(taskId,savedBody){
+   const body=savedBody??db.prepare('SELECT body FROM dynamic_task_progress_followup WHERE task_id=?').get(taskId)?.body
+   if(body){const {reminderSent,operatorCheck}=JSON.parse(body);return {reminderSent,operatorCheck}}
+   return {}
+  },
+  scheduleOperatorCheck(task,scope,nextStep){
+   const prior=followUp(task,scope)
+   setFollowUp(task.taskId,{...prior,conversationId:scope,taskVersion:version(task),taskGoal:progressGoalKey(task),
+    ...reviewEvidenceKey?{plannedEvidenceKey:reviewEvidenceKey(task,scope)}:{},
+    nextStep:nextStepRecord(nextStep),continuationStep:stepIdentity(nextStep),operatorCheck:true})
+  },
   markReminderSent(taskId){
    db.prepare("UPDATE dynamic_task_progress_followup SET body=json_set(body,'$.reminderSent',1) WHERE task_id=?").run(taskId)
   },

@@ -256,7 +256,9 @@ export function openGlobalRouterLifecycle({ctx,store,root,models,setupBusiness,o
   }
   function bindTurn(owner,row,packet,batch,epoch,observation){
     const turn={row,packet,selfCheck:backgroundBatch(batch),foregroundEpoch:epoch,inference:true,
-      steerable:true,steerEpoch:-1,inputs:[{row,packet,batch,observation,foregroundEpoch:epoch}]}
+      // A read-only operator check must not lend its turn to writable inputs.
+      steerable:!batch.some(event=>event.selfCheck?.taskReminder?.readOnlyOperatorCheck||event.selfCheck?.taskReminderReview?.readOnlyOperatorCheck),
+      steerEpoch:-1,inputs:[{row,packet,batch,observation,foregroundEpoch:epoch}]}
     turn.binding=makeBinding(turn)
     current=turn
     const stop=owner.session.subscribe(event=>{

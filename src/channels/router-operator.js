@@ -32,6 +32,11 @@ function historicalCloseScope({action,digest,items,reason,operatorStop}){
   ||action==='status'&&(items!==undefined||reason!==undefined||operatorStop!==undefined))throw fail('ROUTER_HISTORICAL_CLOSE_ARGUMENT_INVALID')
  return {action,...digest===undefined?{}:{digest},...action==='status'?{}:normalizeHistoricalClose({items,reason,operatorStop})}
 }
+function followUpScope({action,digest,items}){
+ if(!['check','start','status'].includes(action)||(action==='check'?digest!==undefined:typeof digest!=='string'||! /^[a-f0-9]{64}$/.test(digest))
+   ||(action==='status'?items!==undefined:!Array.isArray(items)))throw fail('ROUTER_OPERATOR_FOLLOW_UP_ARGUMENT_INVALID')
+ return {action,...digest===undefined?{}:{digest},...action==='status'?{}:{items}}
+}
 function localRequest(request){
  if(!['127.0.0.1','::1','::ffff:127.0.0.1'].includes(request.socket?.remoteAddress)||request.headers.origin!==undefined)return false
  try{
@@ -71,6 +76,9 @@ export function createRouterOperatorHttp({auth,getTasks}){
    }else if(input.command==='historical-close'){
     if(Object.keys(input).some(k=>!['command','action','digest','items','reason','operatorStop'].includes(k)))throw fail('ROUTER_OPERATOR_REQUEST_INVALID')
     result=await tasks.historicalRouterClose(historicalCloseScope(input))
+   }else if(input.command==='follow-up'){
+    if(Object.keys(input).some(k=>!['command','action','digest','items'].includes(k)))throw fail('ROUTER_OPERATOR_REQUEST_INVALID')
+    result=await tasks.operatorTaskFollowUp(followUpScope(input))
    }else if(input.command==='historical-review'){
     if(Object.keys(input).some(k=>!['command','action','digest','taskId','taskIds'].includes(k)))throw fail('ROUTER_OPERATOR_REQUEST_INVALID')
     result=await tasks.historicalRouterReview(historicalReviewScope(input))
@@ -91,6 +99,16 @@ export async function runRouterOperatorCli(config,args,{signal,configPath}={}){
  if(command==='dependency-recheck'){
   if(extra.length||values.proposal||!!values.check===(values.digest!==undefined)||!/^\d+$/.test(values.version??''))throw fail('ROUTER_OPERATOR_COMMAND_INVALID')
   body={command,...dependencyScope({conversationId,sourceId:values.source,messageVersion:Number(values.version),taskId:values.task,digest:values.digest,materialPath:values['material-path']})}
+ }else if(command==='follow-up'){
+  if(extra.length||['check','source','version','task','task-list'].some(name=>values[name]!==undefined)
+   ||(conversationId==='status'?values.proposal!==undefined:!values.proposal))throw fail('ROUTER_OPERATOR_COMMAND_INVALID')
+  let items
+  if(values.proposal){
+   const json=await readFile(values.proposal,'utf8')
+   if(Buffer.byteLength(json)>30000)throw fail('ROUTER_OPERATOR_REQUEST_TOO_LARGE')
+   try{items=JSON.parse(json.replace(/^\uFEFF/,''))}catch{throw fail('ROUTER_OPERATOR_FOLLOW_UP_ARGUMENT_INVALID')}
+  }
+  body={command,...followUpScope({items,action:conversationId,digest:values.digest})}
  }else if(command==='historical-close'){
   if(extra.length||['check','source','version','task','task-list'].some(name=>values[name]!==undefined)
    ||(conversationId==='status'?values.proposal!==undefined:!values.proposal))throw fail('ROUTER_OPERATOR_COMMAND_INVALID')
@@ -133,7 +151,7 @@ export async function runRouterOperatorCli(config,args,{signal,configPath}={}){
   return result
  }catch(error){
   // 断线/取消不证明服务端未执行；不自动重试已发出的续办。
-  const mutating=body.command==='resume'||body.command==='dependency-recheck'&&body.digest||['historical-review','historical-close'].includes(body.command)&&body.action==='start'
+  const mutating=body.command==='resume'||body.command==='dependency-recheck'&&body.digest||['historical-review','historical-close','follow-up'].includes(body.command)&&body.action==='start'
   if(mutating&&(!response||response.ok))throw fail('ROUTER_OPERATOR_RESULT_UNKNOWN')
   throw fail(safeError(error))
  }

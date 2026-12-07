@@ -2744,6 +2744,16 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
       for(const scope of scopes)void kickGroup(scope).catch(()=>{})
       return status
     },
+    async operatorTaskFollowUp({action,digest,items}){
+      if(closed||config.globalRouter!==true)fail('ROUTER_OPERATOR_FOLLOW_UP_UNAVAILABLE')
+      if(hostAgents?.currentInitiator?.()!==undefined)fail('TASK_SESSION_HOST_CONTEXT_REQUIRED')
+      if(action==='check')return query('router.operator-follow-up.check',{items})
+      if(action==='status')return query('router.operator-follow-up.status',{digest})
+      if(action!=='start')fail('ROUTER_OPERATOR_FOLLOW_UP_ARGUMENT_INVALID')
+      // A unique command per request lets the ledger verify payload on a known digest replay.
+      const {result}=await command('router.operator-follow-up.start',{digest,items})
+      return result
+    },
     async historicalRouterClose({action,digest,items,reason,operatorStop}){
       if(closed||config.globalRouter!==true)fail('ROUTER_HISTORICAL_CLOSE_UNAVAILABLE')
       if(hostAgents?.currentInitiator?.()!==undefined)fail('TASK_SESSION_HOST_CONTEXT_REQUIRED')
