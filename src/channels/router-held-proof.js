@@ -22,7 +22,7 @@ export function noEffectRouterPacket(native,scope,{staleReminderTaskId}={}){
   const turn=committedRouterTurn(native,scope)
   if(!turn)return
   const calls=new Map(),seen=new Set()
-  const lastMessage=turn.entries.findLast(entry=>entry.type==='message')
+  const lastMessage=turn.entries.findLast(entry=>entry.type==='message'&&entry.message.role!=='system')
   for(const entry of turn.entries){
     if(entry.type==='custom'&&entry.customType==='night.audit'&&['task','job'].includes(entry.data?.domain))return
     if(entry.type!=='message')continue
@@ -65,7 +65,7 @@ export function settledSelfCheckPacket(native,scope){
   if(!turn)return
   const calls=new Map()
   const seen=new Set()
-  const lastMessage=turn.entries.findLast(entry=>entry.type==='message')
+  const lastMessage=turn.entries.findLast(entry=>entry.type==='message'&&entry.message.role!=='system')
   let effect=false
   for(const entry of turn.entries){
     if(entry.type==='custom'&&entry.customType==='night.audit'&&['task','job'].includes(entry.data?.domain))return

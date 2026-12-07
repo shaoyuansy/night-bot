@@ -110,6 +110,9 @@ test('foreground preemption can defer a read-only reminder with an undispatched 
  const aborted=entry({role:'assistant',stopReason:'aborted',content:[write]})
  assert.equal(noEffectRouterPacket(native(...reads,aborted),scope),'packet')
  assert.equal(settledSelfCheckPacket(native(...reads,aborted),scope),undefined)
+ const system=entry({role:'system',content:'The foreground turn interrupted this run'})
+ assert.equal(noEffectRouterPacket(native(...reads,aborted,system),scope),'packet')
+ assert.equal(noEffectRouterPacket(native(...reads,ask(write),aborted,system),scope),undefined)
  for(const entries of [[...reads,ask(write),aborted],[...reads,aborted,result(write.id,write.name)],
    [...reads,aborted,{type:'custom',customType:'night.audit',data:{domain:'job'}}]]){
    assert.equal(noEffectRouterPacket(native(...entries),scope),undefined)
