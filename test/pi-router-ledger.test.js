@@ -67,6 +67,55 @@ async function fixture(t,{channel}={}) {
     async reopen(){await store.close();store=await openDynamicTaskStore({...config,initialize:false})}}
 }
 
+test('outcome gap observation sees one consumed current result, never pending work or a valid follow-up',async t=>{
+  const f=await fixture(t,{channel:'chat-room'})
+  await f.plan()
+  const {event}=await f.complete()
+  const [outcome]=(await f.query('router.inbox',{conversationId:f.conversationId})).filter(row=>row.taskEventId===event.id)
+  const observe=after=>f.query('router.outcome-gaps.observe',{...after&&{after}})
+  assert.deepEqual(await observe(),{examined:0,gaps:[],next:null})
+  await f.command('router.settle',{conversationId:f.conversationId,generation:f.generation,operationId:'settle-gap',eventIds:[outcome.id]})
+  const before=await f.query('task.get',{taskId:'a'})
+  const expected={id:outcome.id,at:outcome.createdAt,taskId:'a',conversationId:f.conversationId,taskEventId:event.id}
+  assert.deepEqual(await observe(),{examined:1,gaps:[expected],next:null})
+  assert.deepEqual(await observe(expected),{examined:0,gaps:[],next:null})
+  await f.reopen()
+  assert.deepEqual((await observe()).gaps,[expected])
+  assert.deepEqual(await f.query('task.get',{taskId:'a'}),before)
+  assert.deepEqual(await f.query('notification.list'),[])
+  await f.command('router.external-progress.follow-up',{conversationId:f.conversationId,
+    taskId:'a',taskVersion:[before.requirementRevision,before.controlRevision,before.contextRevision??0],
+    nextStep:{action:'Read the existing report at the agreed time',owner:'Router',expectedAt:new Date(Date.now()+60000).toISOString(),estimated:false}})
+  assert.deepEqual((await observe()).gaps,[])
+  await f.command('source.record-direct',{source:{sourceId:'retracted-outcome-gap',groupId:f.conversationId,messageId:'user-order',
+    actorId:'alice',version:2,text:'Withdrawn',retracted:true}})
+  assert.deepEqual((await observe()).gaps,[])
+})
+
+test('outcome gap observation pages past old and held rows without losing the next valid result',async t=>{
+  const f=await fixture(t,{channel:'chat-room'})
+  await f.plan()
+  const {event}=await f.complete()
+  const [outcome]=(await f.query('router.inbox',{conversationId:f.conversationId})).filter(row=>row.taskEventId===event.id)
+  await f.command('router.settle',{conversationId:f.conversationId,generation:f.generation,operationId:'settle-paged-gap',eventIds:[outcome.id]})
+  const db=new DatabaseSync(f.dbPath)
+  try{
+    const insert=db.prepare('INSERT INTO dynamic_router_inbox(id,body) VALUES(?,?)')
+    for(let n=0;n<33;n++){
+      const id='old-result-'+String(n).padStart(2,'0')
+      insert.run(id,JSON.stringify({id,eventId:id,kind:'task.completed',taskEventId:'obsolete-event',state:'consumed',
+        trackOutcome:true,createdAt:'2000-01-01T00:00:00.000Z',outcomeDisposition:{kind:'not-reported'},
+        conversationId:f.conversationId,...n===0&&{sharedHold:{packetId:'older-hold'}}}))
+    }
+  }finally{db.close()}
+  const first=await f.query('router.outcome-gaps.observe')
+  assert.deepEqual(first,{examined:32,gaps:[],next:{at:'2000-01-01T00:00:00.000Z',id:'old-result-32'}})
+  const second=await f.query('router.outcome-gaps.observe',{after:first.next})
+  assert.equal(second.examined,1)
+  assert.deepEqual(second.gaps.map(x=>x.id),[outcome.id])
+  assert.equal(second.next,null)
+})
+
 test('a silent partial Work round stays pending until its real follow-up is saved',async t=>{
  const f=await fixture(t,{channel:'im'}),{command,query,conversationId,generation}=f
  const scope={conversationId,generation},inbox=()=>query('router.inbox',{conversationId})

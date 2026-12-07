@@ -66,6 +66,10 @@ const selfCheckRecentCandidate=`json_extract(body,'$.state') IN ('pending','cons
 const scheduleSourceId=(body="body")=>`json_extract(${body},'$.requestIdentity.routerSchedule.scheduleId')`
 const scheduleOccurrence=(body="body")=>`julianday(json_extract(${body},'$.requestIdentity.routerSchedule.occurrenceAt'))`
 const scheduleTaskOrigin=(body="body")=>`coalesce(json_extract(${body},'$.metadata.authorizationSourceId'),json_extract(${body},'$.metadata.work.sourceId'),json_extract(${body},'$.sourceRefs[0]'))`
+const outcomeGapRows = `${outcomeCandidates} AND json_extract(body,'$.state')='consumed'
+ AND json_extract(body,'$.kind')='task.completed' AND json_extract(body,'$.sharedHold') IS NULL
+ AND json_extract(body,'$.deliveryHold') IS NULL`
+const outcomeGapPageSize=32
 export const routerOutcomeInspectionIndex = externalProgressSchema+`CREATE TABLE IF NOT EXISTS dynamic_task_routine_review(
  task_id TEXT PRIMARY KEY, evidence_key TEXT NOT NULL, reviewed_at TEXT NOT NULL
 );
@@ -82,6 +86,8 @@ CREATE INDEX IF NOT EXISTS dynamic_router_schedule_task_origin_v2
  ON dynamic_tasks(${scheduleTaskOrigin()},id);
 CREATE INDEX IF NOT EXISTS dynamic_router_outcome_pending_decision
  ON dynamic_router_inbox(json_extract(body,'$.state'),json_extract(body,'$.createdAt')) WHERE ${outcomeCandidates};
+CREATE INDEX IF NOT EXISTS dynamic_router_outcome_gap_order
+ ON dynamic_router_inbox(${selfCheckCreatedAt},id) WHERE ${outcomeGapRows};
 CREATE INDEX IF NOT EXISTS dynamic_router_self_check_recent
  ON dynamic_router_inbox(${selfCheckCreatedAt},id) WHERE ${selfCheckRecentCandidate};
 CREATE INDEX IF NOT EXISTS dynamic_router_self_check_scope_recent
@@ -1027,6 +1033,25 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       const code=row.deliveryHold?'ROUTER_OUTCOME_HELD':row.state==='consumed'?'ROUTER_OUTCOME_NOT_REPORTED':'ROUTER_OUTCOME_OVERDUE'
       return [{id:'router-outcome:'+row.id,code,taskEventId:event.id,conversationId:row.conversationId,taskId:row.taskId,at:row.createdAt}]
     })
+  }
+  function observeOutcomeGaps(after){
+    const page=db.prepare(`SELECT id, ${selfCheckCreatedAt} AS at, body FROM dynamic_router_inbox
+      WHERE ${outcomeGapRows} AND (${selfCheckCreatedAt},id)>(?,?)
+      ORDER BY ${selfCheckCreatedAt},id LIMIT ${outcomeGapPageSize}`).all(after?.at??'',after?.id??'')
+    const gaps=page.flatMap(({id,at,body})=>{
+      const row=JSON.parse(body),event=row.taskEventId&&readEvent(row.taskEventId)
+      if(!isCurrentOutcomeRow(row,event)||outcomeDisposition(row,event).kind!=='not-reported')return []
+      const task=read('tasks',row.taskId,true)
+      if(!task?.drained||task.recovering||task.archivedAt||task.status!=='completed'||task.control!=='active'
+        ||taskGoalDelivered(task)||task.completion?.internalSettledAt||task.metadata?.internalReview
+        ||task.metadata?.progressReassessment||task.archiveRestoreHold||task.archiveRestore?.reviewRequired)return []
+      const decision=workRoundDisposition(row,event)
+      if(decision&&decision.kind!=='required')return []
+      if(reminderStep(task,externalProgress.followUp(task,row.conversationId)))return []
+      return [{id,at,taskId:row.taskId,conversationId:row.conversationId,taskEventId:event.id}]
+    })
+    const last=page.at(-1)
+    return {examined:page.length,gaps,next:page.length===outcomeGapPageSize?{at:last.at,id:last.id}:null}
   }
   function taskMutation(kind, task, {sameGoal,previousRequirementRevision}={}) {
     const dependencies=rows('dependencies')
@@ -3517,6 +3542,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       return teamOutcome(task,readEvent(q.eventId??`task-completed:${task.completion.commandId}`))
     }
     if(q.kind==='router.outcome-inspection')return inspectOutcomes(q.overdueBefore)
+    if(q.kind==='router.outcome-gaps.observe')return observeOutcomeGaps(q.after)
     if(q.kind==='router.held-review.next'){
       const conversation=conversationOf(q)
       const candidates=q.eventId===undefined?pendingInbox(conversation.id,false):[read('router_inbox',q.eventId,true)]

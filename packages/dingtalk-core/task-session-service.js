@@ -222,7 +222,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
   const responsibilityFor=()=>''
   const reflection=ctx.get?.('reflection')
   let dailyMaintenanceFlight,dailyTasksReviewFlight
-  let nextSelfCheckAt=0,selfCheckFlight,taskReminderTimer
+  let nextSelfCheckAt=0,selfCheckFlight,taskReminderTimer,outcomeGapFlight,outcomeGapAfter
   const stopReflection=config.globalRouter===true?undefined:reflection?.attachStore(store,{ownerActorId:config.ownerActorId,responsibilityFor,onReview:archives?(taskId,report)=>archives.recordReview(taskId,report):undefined,model:{provider:config.provider,model:config.model,...config.reasoningEffort?{reasoningEffort:config.reasoningEffort}:{}}})
 
   if (residentStore.retireIndependentCoordination)
@@ -1408,12 +1408,25 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
       return receipt
     })
   }
+  function observeOutcomeGaps(){
+    if(closed)return
+    return outcomeGapFlight??=(async()=>{
+      const page=await query('router.outcome-gaps.observe',{after:outcomeGapAfter})
+      if(closed)return
+      outcomeGapAfter=page.next
+      const gaps=page.gaps.filter(gap=>!residentRouter.isProcessingEvent(gap.id))
+      ctx.logger?.debug?.('router outcome gaps observed',{examined:page.examined,gaps:gaps.length,
+        inFlight:page.gaps.length-gaps.length,oldestAt:gaps[0]?.at??null,gapEventIds:gaps.map(gap=>gap.id),more:!!page.next})
+    })().catch(()=>ctx.logger?.warn?.('ROUTER_OUTCOME_GAP_OBSERVATION_FAILED'))
+      .finally(()=>{outcomeGapFlight=undefined})
+  }
   function routerSelfCheck(now=Date.now()){
     if(closed||config.globalRouter!==true||now<nextSelfCheckAt)return Promise.resolve()
     return selfCheckFlight??=(async()=>{
       const result=(await command('router.self-check.tick',{now})).result
       nextSelfCheckAt=result.nextAt??now+ROUTER_TASK_REMINDER_INTERVAL
       for(const id of result.conversations)void kickGroup(id).catch(()=>{})
+      void observeOutcomeGaps()
     })().finally(()=>{selfCheckFlight=undefined})
   }
   const routerScheduleService=()=>ctx.get('schedule')
@@ -2982,7 +2995,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
       await attempt(()=>Promise.allSettled(scheduleOriginJobs.values()))
       await attempt(()=>detachRouterSchedule?.())
       await attempt(()=>detachIngress?.())
-      await attempt(()=>Promise.allSettled([dailyMaintenanceFlight,dailyTasksReviewFlight,selfCheckFlight].filter(Boolean)))
+      await attempt(()=>Promise.allSettled([dailyMaintenanceFlight,dailyTasksReviewFlight,selfCheckFlight,outcomeGapFlight].filter(Boolean)))
       await attempt(()=>workLearning.close())
       await attempt(()=>reflection?.whenIdle())
       materialShutdown.abort()

@@ -52,8 +52,9 @@ test('minute task reminder in the actual scheduler reaches one Router and yields
  const foreground=Promise.withResolvers(),release=Promise.withResolvers()
  t.after(()=>release.resolve())
  const lookup=Promise.withResolvers(), allowLookup=Promise.withResolvers()
- let blockReminderLookup=false
- t.after(()=>allowLookup.resolve())
+ const observation=Promise.withResolvers(), releaseObservation=Promise.withResolvers()
+ let blockReminderLookup=false,blockObservation=false
+ t.after(()=>{allowLookup.resolve();releaseObservation.resolve()})
  const seen=[]
  const requests=[]
  const h=await residentRouterHost(t,async body=>{
@@ -68,6 +69,9 @@ test('minute task reminder in the actual scheduler reaches one Router and yields
   seen.push(e.source?.messageId??e.kind)
   return settle(input)
  },{config:{globalRouter:true},strictModelDecisions:true,wrapStore:store=>({...store,async query(query){
+   if(blockObservation&&query.kind==='router.outcome-gaps.observe'){
+     observation.resolve();await releaseObservation.promise
+   }
    if(blockReminderLookup&&query.kind==='router.inbox-page'&&query.lane==='self-check'){
      lookup.resolve();await allowLookup.promise
    }
@@ -91,7 +95,9 @@ test('minute task reminder in the actual scheduler reaches one Router and yields
  // Prove priority before the reminder is offered, not after it already
  // entered Pi. An already-offered packet must not be removed or reordered.
  blockReminderLookup=true
+ blockObservation=true
  await h.service.routerSelfCheck(nextAt)
+ await observation.promise
  await lookup.promise
  await h.receive(channelMessage('correction',{conversationId:'reminder-room'}))
  blockReminderLookup=false
@@ -99,6 +105,7 @@ test('minute task reminder in the actual scheduler reaches one Router and yields
  release.resolve()
  await h.service.whenIdle()
  assert.deepEqual(seen.slice(-3),['busy','correction','router.self-check'])
+ releaseObservation.resolve()
  assert.equal(requests.length,1)
  assert.equal(requests[0].expectedAt,new Date(nextAt).toISOString())
  assert.deepEqual(requests[0].original,{sourceId:source.sourceId,messageVersion:source.version,actorId:source.actorId})
