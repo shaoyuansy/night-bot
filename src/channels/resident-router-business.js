@@ -637,7 +637,7 @@ export function registerResidentRouterTools(agentCtx,binding,{query,command,resp
       const fromExternal=admitted.some(event=>event.kind==='router.external-progress.completed')
       const byOutcome=args.continuationOutcomeId!==undefined,byReminder=args.selfCheckEventId!==undefined
       const byExternal=args.externalProgressEventId!==undefined||args.watchId!==undefined
-      const reject=code=>{throw routerPreexecutionFailure(code)}
+      const reject=(code,guidance)=>{throw routerPreexecutionFailure(code,guidance)}
       if(Number(byOutcome)+Number(byReminder)+Number(byExternal)>1)reject('ROUTER_CONTINUATION_SOURCE_CONFLICT')
       // Native steer can admit unrelated background events alongside the selected source.
       const sourceSelected=args.sourceId!==undefined&&admitted.some(event=>event.kind==='source.message'&&!event.deliveryHold&&!event.sharedHold
@@ -685,10 +685,14 @@ export function registerResidentRouterTools(agentCtx,binding,{query,command,resp
       if(args.continuation!==undefined||args.continuationOutcomeId!==undefined){
         const picked=args.continuationOutcomeId===undefined&&outcomes.length===1?outcomes[0]
           :outcomes.find(event=>event.id===args.continuationOutcomeId)
+        if(!picked&&byOutcome&&admitted.some(event=>!event.deliveryHold&&event.id===args.continuationOutcomeId
+          &&event.taskId!==args.taskId&&['task.completed','task.blocked'].includes(event.kind)))reject('ROUTER_OUTCOME_CONTINUATION_SCOPE',
+          'A task result can continue only the Work task named by that result. Correct taskId for the original Work, or use the related task’s own current authorized input to continue it.')
         if(!picked||typeof args.continuation!=='string'||!args.continuation.trim()
           ||args.kind!=='reopen'||args.sameGoal!==true
           ||Object.keys(args).some(key=>!['operationId','kind','taskId','expectedRequirementRevision','expectedControlRevision','expectedContextRevision','sameGoal','continuation','continuationOutcomeId'].includes(key)))
-          reject('ROUTER_OUTCOME_CONTINUATION_SCOPE')
+          reject('ROUTER_OUTCOME_CONTINUATION_SCOPE',
+            'Choose the current result for the same task and pass kind=reopen, sameGoal=true and a continuation note, without source or goal-change arguments.')
         await current(exec)
         outcomeContinuation={eventId:picked.id,text:args.continuation,...args.expectedContextRevision!==undefined?{expectedContextRevision:args.expectedContextRevision}:{}}
       }
@@ -1033,7 +1037,7 @@ export function registerResidentRouterTools(agentCtx,binding,{query,command,resp
       const released=recoveries.some(rotation=>rotation.recovery.unknownSourceIds.length)?await query('router.held-review.released',{conversationId}):[]
       const held=new Set(recoveries.flatMap(rotation=>rotation.recovery.unknownSourceIds.filter(sourceId=>!released.some(review=>review.sourceId===sourceId&&review.handoffId===rotation.id))))
       const heldTasks=new Set(recoveries.flatMap(rotation=>rotation.recovery.unknownTaskIds??[]))
-      const refuse=()=>{throw routerPreexecutionFailure('ROUTER_PRIOR_SESSION_EFFECT_UNKNOWN')}
+      const refuse=()=>{throw routerPreexecutionFailure('ROUTER_PRIOR_SESSION_EFFECT_UNKNOWN','The earlier attempt is unresolved. Inspect its receipt without replaying.')}
       const reply=tool.name==='resident_router_reply'?await boundTextOutcome(args,exec.agent):undefined
       // An attachment source is provenance, not the identity of a new read.
       // Keep the requesting message fenced and let the material ledger

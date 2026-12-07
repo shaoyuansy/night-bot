@@ -1,7 +1,7 @@
 import {createHash} from 'node:crypto'
 import {isDeepStrictEqual} from 'node:util'
 const marked=new WeakSet(),hash=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex')
-export function routerPreexecutionFailure(code){const error=Object.assign(new Error(code),{code});marked.add(error);return error}
+export function routerPreexecutionFailure(code,guidance){const error=Object.assign(new Error(guidance?code+' '+guidance:code),{code});marked.add(error);return error}
 export const isRouterPreexecutionFailure=error=>marked.has(error)
 // Only trusted Host code calls this; ordinary tool error details are not proofs.
 export function recordRouterNotStarted(owner,{toolName,callId,args,content,stage}){

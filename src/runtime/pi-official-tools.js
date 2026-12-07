@@ -119,8 +119,7 @@ export function createPiOfficialTools({registry,owner,businessAudit,maxParallelT
     result=await registry.execute({agent:owner,name:schema.name,callId,arguments:args,signal:combined,businessAudit,onPartialValidator:check=>setPiLiveToolValidation(owner,callId,check),onPartialWithdraw:()=>withdrawPiLiveTool(owner,callId),onPartial:async result=>{if(combined.aborted||concluded||fenced||!businessAudit.isLive())return;await onUpdate?.(result)}})
     executionEffect=registry.executionEffect(result)??'unknown'
     const routerNotStarted=registry.isProvenRouterNotStarted?.(result,owner,callId,schema.name,args)
-    const next=routerNotStarted?'The earlier attempt is unresolved. Inspect its receipt without replaying.':undefined
-    if(routerNotStarted){recordRouterNotStarted(owner,{toolName:schema.name,callId,args,content:toolEffectContent(executionEffect,result.content,next),stage:'router-guard'});await businessAudit.flush()}
+    if(routerNotStarted){recordRouterNotStarted(owner,{toolName:schema.name,callId,args,content:toolEffectContent(executionEffect,result.content),stage:'router-guard'});await businessAudit.flush()}
     if(result.concludesTurn)concluded=true
     if(result.additionalContexts?.length){
      try{
@@ -141,7 +140,7 @@ export function createPiOfficialTools({registry,owner,businessAudit,maxParallelT
      }
     }
     const content=await officialContent(result.content,registry.ctx,combined)
-    return{content:result.isError?toolEffectContent(executionEffect,content,next):content,details:{nativeResult:diagnosticResult(result),...executionEffect==='unknown'&&!result.isError?{}:{executionEffect}},isError:result.isError===true,...result.isError?{}:{structuredContent:result.value},...result.concludesTurn?{terminate:true}:{}}
+    return{content:result.isError?toolEffectContent(executionEffect,content):content,details:{nativeResult:diagnosticResult(result),...executionEffect==='unknown'&&!result.isError?{}:{executionEffect}},isError:result.isError===true,...result.isError?{}:{structuredContent:result.value},...result.concludesTurn?{terminate:true}:{}}
    }catch(error){
     // Pi still owns failure handling. Keep the original reason and distinguish
     // transport/admission failure from what the tool may have done.
