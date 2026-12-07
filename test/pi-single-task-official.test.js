@@ -1,8 +1,9 @@
 import {bindBusinessNotices,enqueueBusinessNotice} from '../src/runtime/pi-business-notices.js'
+import {createHash} from 'node:crypto'
 import {tmpdir} from 'node:os'
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {mkdtemp,mkdir,rm} from 'node:fs/promises'
+import {mkdtemp,mkdir,readFile,rm,writeFile} from 'node:fs/promises'
 import {join} from 'node:path'
 import {setTimeout as delay} from 'node:timers/promises'
 import {Context} from '@deepseek-ai/cordis'
@@ -66,7 +67,7 @@ async function fixture(t,plan,{effect=async()=>({ok:true}),isCurrent=async()=>tr
  ctx.agents.setFactory({createAgent:(_owner,options)=>build(options,false),resume:(_owner,options)=>build(options,true)})
  const sessions=createSingleTaskSessions({ctx,isCurrent,getWorkspaceDir:async()=>root})
  t.after(async()=>{await sessions.close();await ctx.fiber.dispose();await rm(root,{recursive:true,force:true})})
- return{ctx,persistence,sessions,requests,actors,get effects(){return effects},binding:{taskId:'task',sessionId:'single',sessionBound:false,requirementRevision:1,controlRevision:1,contextRevision:0,leaseEpoch:1},input:{task:{objective:'Create proof'},sources:[],materials:[],blockers:[]},provider:model.provider,model:model.id}
+ return{root,ctx,persistence,sessions,requests,actors,get effects(){return effects},binding:{taskId:'task',sessionId:'single',sessionBound:false,requirementRevision:1,controlRevision:1,contextRevision:0,leaseEpoch:1},input:{task:{objective:'Create proof'},sources:[],materials:[],blockers:[]},provider:model.provider,model:model.id}
 }
 const run=(f,extra={})=>f.sessions.run({binding:f.binding,input:f.input,provider:f.provider,model:f.model,onSessionBound:async()=>{},submit:async()=>({accepted:true}),...extra})
 
@@ -315,4 +316,45 @@ test('execution cannot ask during work and can finish with a truthful blocked re
  const stored=await f.persistence.readNative('single')
  const outcomes=stored.entries.filter(entry=>entry.message?.role==='toolResult'&&entry.message.toolName==='task_result')
  assert.equal(outcomes.length,2);assert.equal(outcomes[0].message.isError,true);assert.ok(!outcomes[1].message.isError)
+})
+
+
+test('native Work checks the selected prerequisite artifact using exactly the bytes it read',async t=>{
+ for(const replaced of [false,true])await t.test(replaced?'post-claim replacement fails':'original bytes are usable',async t=>{
+  const original='sample count: 30',sha256=createHash('sha256').update(original).digest('hex')
+  let path,selected
+  const f=await fixture(t,async(context,n)=>{
+   if(n===1){
+    const json=context.messages.flatMap(message=>Array.isArray(message.content)?message.content:[])
+     .filter(block=>block.type==='text').map(block=>{try{return JSON.parse(block.text)}catch{return null}})
+     .find(body=>body?.task?.dependencies)
+    const edge=json?.task?.dependencies[0]
+    assert.deepEqual(edge?.verifiedArtifact,{path,sha256})
+    assert.doesNotMatch(JSON.stringify(edge),/hidden-review|hidden-authority/)
+    assert.match(getCurrentSystemPrompt(context.messages),/compute from those same checked bytes/)
+    selected=edge.verifiedArtifact
+    if(replaced)await writeFile(path,'sample count: 999')
+    return {calls:[{name:'write',arguments:{a:1,b:2}}]}
+   }
+   const reply=context.messages.findLast(message=>message.role==='toolResult'&&message.toolName==='write')
+   const result=JSON.parse(reply.content.find(block=>block.type==='text').text)
+   assert.deepEqual(result,replaced?{verified:false}:{verified:true,count:30})
+   return {calls:[{name:'task_result',arguments:{decision:replaced
+    ?{action:'blocked',summary:'Exact fingerprint no longer matches',evidence:['Read bytes did not match the selected artifact'],limitations:[],
+      nextStep:{action:'Restore the original artifact',owner:'Fixture',deadline:'2099-01-01T00:00:00Z'}}
+    :decision}}]}
+  },{effect:async()=>{
+   const bytes=await readFile(selected.path)
+   if(createHash('sha256').update(bytes).digest('hex')!==selected.sha256)return {verified:false}
+   return {verified:true,count:Number(bytes.toString().split(': ')[1])}
+  }})
+  path=join(f.root,'sample.txt')
+  await writeFile(path,original)
+  f.input.task={...f.input.task,metadata:{routerOwned:true,routerInputPolicy:'faithful-handoff-v1'},dependencies:[{
+   state:'satisfied',evaluation:{decision:'satisfied',materialReview:{path,sha256,priorEvaluationId:'hidden-review'}},
+   authorization:{sourceId:'hidden-authority'},prerequisite:{completion:{result:{artifacts:[path],summary:'Recorded file'}}}
+  }]}
+  assert.equal((await run(f)).status,'submitted')
+  assert.equal(f.effects,1)
+ })
 })

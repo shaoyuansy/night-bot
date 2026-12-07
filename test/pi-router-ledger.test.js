@@ -2,9 +2,10 @@ import {createHash} from 'node:crypto'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {DatabaseSync} from 'node:sqlite'
-import {mkdtemp,rm} from 'node:fs/promises'
+import {mkdir,mkdtemp,rm,writeFile} from 'node:fs/promises'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
+import {verifyDependencyArtifact} from '../src/tasks/dependency-artifact.js'
 import {openDynamicTaskStore} from '../packages/dingtalk-core/dynamic-task-store.js'
 import {observeContinuationClaim,routerTaskReceipt} from '../src/channels/router-task-view.js'
 import {validateTaskLedger,ledgerDigest} from '../src/tasks/ledger-archive.js'
@@ -25,7 +26,7 @@ async function registerRoutineDue(f,taskIds,now){
 
 async function fixture(t,{channel}={}) {
   const root=await mkdtemp(join(tmpdir(),'night-router-ledger-'))
-  const config={dbPath:join(root,'tasks.sqlite'),initialize:true,instanceId:'router-ledger',ownerActorId:'operator',webActorId:'operator'}
+  const config={dbPath:join(root,'tasks.sqlite'),initialize:true,instanceId:'router-ledger',ownerActorId:'operator',webActorId:'operator',verifyDependencyArtifact:(taskId,path)=>verifyDependencyArtifact(root,taskId,path)}
   let store=await openDynamicTaskStore(config),sequence=0
   t.after(async()=>{await store.close();await rm(root,{recursive:true,force:true})})
   const command=(kind,args,id='test-'+(++sequence))=>store.command({id,kind,args})
@@ -62,7 +63,7 @@ async function fixture(t,{channel}={}) {
       requirementRevision:b.requirementRevision,controlRevision:b.controlRevision,
       arrangementRevision:dependency.arrangementRevision,decision:'satisfied',evidence:['proof:a'],...extra}
   }
-  return {get store(){return store},dbPath:config.dbPath,command,query,plan,complete,evaluation,conversationId,sourceId,generation,
+  return {get store(){return store},root,dbPath:config.dbPath,command,query,plan,complete,evaluation,conversationId,sourceId,generation,
     async reopen(){await store.close();store=await openDynamicTaskStore({...config,initialize:false})}}
 }
 
@@ -660,7 +661,8 @@ test('operator reviews the exact pinned pre-reopen receipt without accepting the
  const router=await f.query('router.get',scope)
  await f.command('router.shared.adopt',{conversationId:f.conversationId,sessionId:'router-global-v1',expectedId:router.activeSessionId,expectedGeneration:f.generation,eventIds:[]})
  await f.plan({tasks:[{taskId:'a',request:'Prepare A',workRole:'general',reportsFinal:false},{taskId:'b',request:'Check A',workRole:'verification',reportsFinal:true}]})
- const {event:original}=await f.complete('a',{result:{action:'complete',summary:'A ready',evidence:['proof:a'],limitations:[]}})
+ const materialPath=join(f.root,'tasks','a','work','sample.txt')
+ const {event:original}=await f.complete('a',{result:{action:'complete',summary:'A ready',evidence:['proof:a'],artifacts:[materialPath],limitations:[]}})
  const pending=await f.query('router.inbox',{conversationId:f.conversationId})
  await f.command('router.settle',{...scope,operationId:'fixture-settle-initial',eventIds:pending.map(e=>e.id)})
  // Model the state left by a pre-#545 unrelated Web reopen. The current
@@ -687,12 +689,32 @@ test('operator reviews the exact pinned pre-reopen receipt without accepting the
  await assert.rejects(f.command('router.evaluate',args),{code:'ROUTER_EVALUATION_STALE'})
  await assert.rejects(f.command('router.evaluate',{...args,operationId:'wrong-event',recheckEventId:reviewId,completionEventId:replacement.id}),{code:'ROUTER_DEPENDENCY_RECHECK_SCOPE'})
  await assert.rejects(f.command('router.evaluate',{...args,operationId:'wrong-proof',recheckEventId:reviewId,evidence:['proof:c']}),{code:'ROUTER_EVIDENCE_REFERENCE_INVALID'})
- await f.command('router.evaluate',{...args,operationId:'exact-pinned-recovery',recheckEventId:reviewId})
+ const waited=await f.command('router.evaluate',{...args,decision:'wait',operationId:'initial-wait',recheckEventId:reviewId})
+ await f.command('router.settle',{...scope,operationId:'settle-first',eventIds:[reviewId],recheckEventId:reviewId})
+ await assert.rejects(f.query('router.dependency-recheck.inspect',scope),{code:'ROUTER_DEPENDENCY_RECHECK_EMPTY'})
+ const materialScope={...scope,materialPath}
+ await assert.rejects(f.query('router.dependency-recheck.inspect',materialScope),{code:'ROUTER_DEPENDENCY_RECHECK_EMPTY'})
+ await mkdir(join(f.root,'tasks','a','work'),{recursive:true})
+ await writeFile(materialPath,'original sample')
+ const second=await f.query('router.dependency-recheck.inspect',materialScope)
+ await writeFile(materialPath,'changed sample')
+ await assert.rejects(f.command('router.dependency-recheck.enqueue',{...materialScope,digest:second.digest}),{code:'ROUTER_DEPENDENCY_RECHECK_STALE'})
+ await writeFile(materialPath,'original sample')
+ const [secondId]=(await f.command('router.dependency-recheck.enqueue',{...materialScope,digest:second.digest})).result.eventIds
+ const materialResult=await f.query('router.dependency-recheck.task',{conversationId:f.conversationId,eventId:secondId,taskId:'a'})
+ assert.deepEqual(materialResult.dependencyCompletion.evidenceRefs,['proof:a',materialPath])
+ await assert.rejects(f.command('router.evaluate',{...args,operationId:'missing-new-proof',recheckEventId:secondId}),{code:'ROUTER_EVIDENCE_REFERENCE_INVALID'})
+ await f.command('router.evaluate',{...args,operationId:'exact-pinned-recovery',recheckEventId:secondId,evidence:[materialPath]})
+ assert.equal((await f.query('router.evaluations',{taskId:'b'})).some(row=>row.id===waited.result.evaluation.id),true)
+ await assert.rejects(f.query('router.dependency-recheck.inspect',materialScope),{code:'ROUTER_DEPENDENCY_RECHECK_EMPTY'})
  const recovered=await f.query('router.dependency-historical-completion',{dependencyId:args.dependencyId,taskId:'b'})
  assert.equal(recovered.id,original.id)
  assert.deepEqual(recovered.result.evidence,['proof:a'])
  assert.equal(await f.query('router.dependency-historical-completion',{dependencyId:args.dependencyId,taskId:'not-b'}),null)
  await assert.rejects(f.query('router.dependency-recheck.inspect',scope),{code:'ROUTER_DEPENDENCY_RECHECK_EMPTY'})
+ await writeFile(materialPath,'changed after decision')
+ await assert.rejects(f.command('task.claim',{taskId:'b'}),/DEPENDENC/)
+ await writeFile(materialPath,'original sample')
  assert.equal((await f.command('task.claim',{taskId:'b'})).result.task.taskId,'b')
  {
   const b=await f.query('router.dependencies',{taskId:'b'})

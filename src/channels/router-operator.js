@@ -13,10 +13,11 @@ function proposal(value){
  if(!value||typeof value!=='object'||Array.isArray(value)||Object.keys(value).length!==proposalKeys.length||proposalKeys.some(key=>!Object.hasOwn(value,key))||!Number.isSafeInteger(value.generation)||value.generation<1||proposalKeys.filter(key=>key!=='generation').some(key=>typeof value[key]!=='string'||!value[key]||value[key].length>512)||! /^[a-f0-9]{64}$/.test(value.inboxDigest)||! /^[a-f0-9]{64}$/.test(value.checkpointRevision))throw fail('ROUTER_OPERATOR_PROPOSAL_INVALID')
  return value
 }
-function dependencyScope({conversationId,sourceId,messageVersion,taskId,digest}){
+function dependencyScope({conversationId,sourceId,messageVersion,taskId,digest,materialPath}){
  if([conversationId,sourceId,taskId].some(id=>typeof id!=='string'||!id||id.length>512)||!Number.isSafeInteger(messageVersion)||messageVersion<1
+   ||materialPath!==undefined&&(typeof materialPath!=='string'||!materialPath||materialPath.length>2048||materialPath.includes('\0'))
    ||digest!==undefined&&(typeof digest!=='string'||! /^[a-f0-9]{64}$/.test(digest)))throw fail('ROUTER_DEPENDENCY_RECHECK_ARGUMENT_INVALID')
- return {conversationId,sourceId,messageVersion,taskId,...digest===undefined?{}:{digest}}
+ return {conversationId,sourceId,messageVersion,taskId,...digest===undefined?{}:{digest},...materialPath===undefined?{}:{materialPath}}
 }
 function historicalReviewScope({action,digest,taskId,taskIds}){
  if(!['check','start','status'].includes(action)||(action==='check'?digest!==undefined:typeof digest!=='string'||! /^[a-f0-9]{64}$/.test(digest))
@@ -65,7 +66,7 @@ export function createRouterOperatorHttp({auth,getTasks}){
     const expected=proposal(input.proposal)
     result=await (input.command==='check'?tasks.checkRouterBatch(expected):tasks.resumeRouterBatch(expected))
    }else if(input.command==='dependency-recheck'){
-    if(Object.keys(input).some(k=>!['command','conversationId','sourceId','messageVersion','taskId','digest'].includes(k)))throw fail('ROUTER_OPERATOR_REQUEST_INVALID')
+    if(Object.keys(input).some(k=>!['command','conversationId','sourceId','messageVersion','taskId','digest','materialPath'].includes(k)))throw fail('ROUTER_OPERATOR_REQUEST_INVALID')
     result=await tasks.recheckRouterDependencies(dependencyScope(input))
    }else if(input.command==='historical-close'){
     if(Object.keys(input).some(k=>!['command','action','digest','items','reason','operatorStop'].includes(k)))throw fail('ROUTER_OPERATOR_REQUEST_INVALID')
@@ -82,13 +83,14 @@ export function createRouterOperatorHttp({auth,getTasks}){
 
 /** 只连接已有 Host；inspect/check 不启动 Host，不触发恢复或模型请求。 */
 export async function runRouterOperatorCli(config,args,{signal,configPath}={}){
- const {values,positionals}=parseArgs({args,options:{proposal:{type:'string'},check:{type:'boolean'},source:{type:'string'},version:{type:'string'},task:{type:'string'},digest:{type:'string'},'task-list':{type:'string'}},allowPositionals:true,strict:true})
+ const {values,positionals}=parseArgs({args,options:{proposal:{type:'string'},check:{type:'boolean'},source:{type:'string'},version:{type:'string'},task:{type:'string'},digest:{type:'string'},'material-path':{type:'string'},'task-list':{type:'string'}},allowPositionals:true,strict:true})
  const [command,conversationId,...extra]=positionals
  let body
+ if(command!=='dependency-recheck'&&values['material-path']!==undefined)throw fail('ROUTER_OPERATOR_COMMAND_INVALID')
  if(command!=='historical-review'&&values['task-list']!==undefined)throw fail('ROUTER_OPERATOR_COMMAND_INVALID')
  if(command==='dependency-recheck'){
   if(extra.length||values.proposal||!!values.check===(values.digest!==undefined)||!/^\d+$/.test(values.version??''))throw fail('ROUTER_OPERATOR_COMMAND_INVALID')
-  body={command,...dependencyScope({conversationId,sourceId:values.source,messageVersion:Number(values.version),taskId:values.task,digest:values.digest})}
+  body={command,...dependencyScope({conversationId,sourceId:values.source,messageVersion:Number(values.version),taskId:values.task,digest:values.digest,materialPath:values['material-path']})}
  }else if(command==='historical-close'){
   if(extra.length||['check','source','version','task','task-list'].some(name=>values[name]!==undefined)
    ||(conversationId==='status'?values.proposal!==undefined:!values.proposal))throw fail('ROUTER_OPERATOR_COMMAND_INVALID')

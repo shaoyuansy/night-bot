@@ -15,6 +15,7 @@ import {inspectionVersion,taskInspectionReason,inspectionHoldsExecution,taskProv
 import {cancelNotificationBeforeSend} from './notification-delivery.js'
 import {bindTaskMaterialPaths,resolveTaskMaterialPaths} from '../../src/tasks/material-paths.js'
 import {MAX_TASK_ATTACHMENT_BYTES,MAX_TASK_ATTACHMENT_INLINE_BYTES,TASK_ATTACHMENT_TIMEOUT_MS} from '../../src/tasks/material-limits.js'
+import {verifyDependencyArtifact} from '../../src/tasks/dependency-artifact.js'
 import {hashBoundedRegularFile} from '../../src/runtime/bounded-regular-file.js'
 import {SessionManager} from '@earendil-works/pi-coding-agent'
 import {committedLiveSupplementAdmissions} from '../../src/tasks/input-origin.js'
@@ -137,6 +138,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
   const store = suppliedStore ?? await openDynamicTaskStore({ dbPath: config.dbPath, instanceId: config.instanceId,
     initialize: config.initialize === true, migrate: config.migrate === true, ingressEpoch: config.ingressEpoch, webActorId: config.webActorId, ownerActorId: config.ownerActorId,
     resourceCatalog: await readExecutionResourceCatalog(root), startupObserver,
+    verifyDependencyArtifact:(taskId,path)=>verifyDependencyArtifact(root,taskId,path),
     privateFileRecipient: source => ctx.get('channels')?.privateFileRecipient(source) })
   try {
     createExecutionResourceCatalog(await store.query({ kind: 'resource.catalog' }))
@@ -2723,10 +2725,10 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
       ctx.get('channels').assertGroupTarget(conversationId)
       return query('router.operator.request',{conversationId,requestId,actorId:config.webActorId})
     },
-    async recheckRouterDependencies({conversationId,sourceId,messageVersion,taskId,digest}){
+    async recheckRouterDependencies({conversationId,sourceId,messageVersion,taskId,digest,materialPath}){
       if(hostAgents?.currentInitiator?.()!==undefined)fail('TASK_SESSION_HOST_CONTEXT_REQUIRED')
       ctx.get('channels').assertGroupTarget(conversationId)
-      const scope={conversationId,sourceId,messageVersion,taskId}
+      const scope={conversationId,sourceId,messageVersion,taskId,...materialPath===undefined?{}:{materialPath}}
       if(digest===undefined)return query('router.dependency-recheck.inspect',scope)
       const receipt=await command('router.dependency-recheck.enqueue',{...scope,digest})
       void hostScheduler(()=>residentRouter.schedule(conversationId)).catch(error=>recordRouterFailure(conversationId,error))

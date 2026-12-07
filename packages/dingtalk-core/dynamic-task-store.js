@@ -146,7 +146,7 @@ function durableMarker(path, value, initial = false) {
 
 /** New-instance initialization is explicit. An ingress epoch can only be bound to a new ledger.
  * Current Night ledgers upgrade in place only through their own explicit schema gates. */
-export async function openDynamicTaskStore({ dbPath, instanceId, initialize = false, migrate = false, migrationExpectedDigest, paginationMigrate = false, ingressEpoch, webActorId, ownerActorId, resourceCatalog: configuredResourceCatalog, startupObserver, privateFileRecipient, ...unsupported } = {}) {
+export async function openDynamicTaskStore({ dbPath, instanceId, initialize = false, migrate = false, migrationExpectedDigest, paginationMigrate = false, ingressEpoch, webActorId, ownerActorId, resourceCatalog: configuredResourceCatalog, startupObserver, privateFileRecipient, verifyDependencyArtifact, ...unsupported } = {}) {
   if (Object.hasOwn(unsupported, 'legacyDbPath')) fail('DYNAMIC_LEGACY_IMPORT_RETIRED')
   const startup = createStartupMetrics(startupObserver)
   if (migrationExpectedDigest !== undefined && !/^[a-f0-9]{64}$/.test(migrationExpectedDigest)) fail('DYNAMIC_ARGUMENT_INVALID', 'migrationExpectedDigest')
@@ -556,7 +556,7 @@ export async function openDynamicTaskStore({ dbPath, instanceId, initialize = fa
     return { events, nextCursor: events.at(-1)?.sequence ?? after, hasMore: rows.length > limit }
   }
   const topicFacts = topicFactLedger({ db, get: (table, id) => get(table, id, true), put })
-  const routerLedger = createRouterLedger({db,get,put,all,reduce,wake,saveTask,blockers,taskHumanWait,digest})
+  const routerLedger = createRouterLedger({db,get,put,all,reduce,wake,saveTask,blockers,taskHumanWait,digest,verifyDependencyArtifact})
   function annotateAttachmentSize(notification,max,mixed){
     notification.attachmentOriginalPayloadDigest=notification.payloadDigest
     notification.payload.text=attachmentSizeNotice(notification.payload.text,max,mixed)

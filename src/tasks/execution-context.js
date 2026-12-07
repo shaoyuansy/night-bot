@@ -10,6 +10,11 @@ const routerHandoffSourceFields=['sourceId','messageId','version','actorId','act
 const verifiedSourceFields=['sourceId','messageId','version','actorId','actorRole','senderId','senderName','channelId','channelType','mentionedAgent','mentions','groupId','conversationId','channel','text','timestamp','resources','quote','authorizationRevoked','triageHold','archiveRestoreHold','platformFlags']
 const project=(value,keys)=>Object.fromEntries(keys.filter(key=>value[key]!==undefined).map(key=>[key,value[key]]))
 
+const dependencyArtifact=({evaluation,state})=>{
+ const material=evaluation?.materialReview
+ return state==='satisfied'&&evaluation?.decision==='satisfied'&&typeof material?.path==='string'
+  &&/^[a-f0-9]{64}$/.test(material.sha256)?{path:material.path,sha256:material.sha256}:undefined
+}
 const peerMessages=input=>(input.wakes??[]).filter(item=>item.kind==='task.peer.message'&&item.payload.targetRequirementRevision===input.task.requirementRevision).map(item=>project(item.payload,['senderTaskId','senderRole','messageId','text']))
 const peerRequestDecisions=input=>(input.wakes??[]).filter(item=>item.kind==='task.peer.decision'
   &&item.payload.targetRequirementRevision===input.task.requirementRevision&&item.payload.targetControlRevision===input.task.controlRevision)
@@ -22,7 +27,10 @@ export function executionTaskBrief(task){
   for(const key of ['title','objective','request','requirements'])delete brief[key]
   brief.inputPolicy=task.metadata.routerInputPolicy
   if(sourceOnlyTaskInput(task)&&task.metadata.routerSourceSelection)brief.sourceSelection=task.metadata.routerSourceSelection
-  if(brief.dependencies)brief.dependencies=brief.dependencies.map(({condition,evaluation,...facts})=>facts)
+  if(brief.dependencies)brief.dependencies=brief.dependencies.map(edge=>{
+   const {condition,evaluation,...facts}=edge,verifiedArtifact=dependencyArtifact(edge)
+   return verifiedArtifact?{...facts,verifiedArtifact}:facts
+  })
  }
  if(task.metadata?.routerOwned){
   for(const key of ['groupId','conversationId','ownerActorId','sourceRefs'])delete brief[key]

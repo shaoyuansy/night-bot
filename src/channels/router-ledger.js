@@ -109,7 +109,7 @@ const required = value => typeof value === 'string' && value.length ? value : fa
 const bounded = (value, max = 15) => Number.isSafeInteger(value ?? max) && (value ?? max) > 0 && (value ?? max) <= max ? value ?? max : fail('ROUTER_ARGUMENT_INVALID')
 
 // 仅由任务账本事务调用；不持有第二个数据库或模型历史。
-export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, blockers, taskHumanWait, digest}) {
+export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, blockers, taskHumanWait, digest, verifyDependencyArtifact}) {
   const rows = name => all(`dynamic_${name}`)
   const read = (name, id, optional = false) => get(`dynamic_${name}`, id, optional)
   const write = (name, row) => put(`dynamic_${name}`, row)
@@ -662,7 +662,8 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       prerequisiteRequirementRevision:edge.prerequisiteRequirementRevision,requirementRevision:edge.requirementRevision,
       controlRevision:edge.controlRevision,arrangementRevision:edge.arrangementRevision}
   }
-  const recheckKey=(source,edge)=>`dependency-recheck:${hash([source.sourceId,source.version,edge])}`
+  const recheckKey=(source,edge)=>`dependency-recheck:${hash([source.sourceId,source.version,edge.materialReview
+    ?{dependencyId:edge.dependencyId,priorEvaluationId:edge.materialReview.priorEvaluationId}:edge])}`
   const inboxByEvent=(conversationId,eventId)=>read('router_inbox',`router-event:${hash([conversationId,eventId])}`,true)
   function pinnedHistoricalCompletion(edge,prior,source){
     // The local operator may restore an old edge, not create a new authority.
@@ -695,10 +696,12 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       ||evaluation.historicalPrerequisite.controlRevision!==prior?.controlRevision)return
     const event=pinnedHistoricalCompletion(edge,prior,source)
     if(event?.id!==evaluation.completionEventId)return
+    const material=evaluation.materialReview
+    if(material&&verifyDependencyArtifact?.(prior.taskId,material.path)!==material.sha256)return
     return event
   }
-  function initialDependencyEdge(edge,{historical=false}={}){
-    if(!edge||edge.state!=='pending'||edge.evaluationId)return
+  function initialDependencyEdge(edge,{historical=false,materialPath}={}){
+    if(!edge||edge.state!=='pending'||edge.evaluationId&&!materialPath)return
     const {taskId,prerequisiteTaskId,conversationId,authorizationSourceId,authorizationSourceVersion}=edge
     const task=read('tasks',taskId,true),prior=read('tasks',prerequisiteTaskId,true),source=read('sources',authorizationSourceId,true)
     if(!task||!prior||taskScope(task)!==conversationId||taskScope(prior)!==conversationId||task.status!=='active'
@@ -717,7 +720,24 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
     // Archive-review holds are transient; verify the current event binding without treating a hold as supersession.
     if(event?.kind!=='task.completed'||!historical&&(!outcomeBinding({...prior,archiveRestoreHold:false,archiveRestore:undefined},event,conversationId)
       ||digest(event.result)!==digest(prior.completion.result)))return
+    let materialReview
+    if(materialPath){
+      const waiting=read('completion_evaluations',edge.evaluationId??'',true)
+      const initialProof={dependencyId:edge.id,prerequisiteTaskId,completionEventId:event.id,condition:edge.condition,historical:true,
+        prerequisiteRequirementRevision:edge.prerequisiteRequirementRevision,requirementRevision:edge.requirementRevision,
+        controlRevision:edge.controlRevision,arrangementRevision:edge.arrangementRevision}
+      const originalReview=inboxByEvent(conversationId,recheckKey(source,initialProof))
+      if(!historical||task.leaseEpoch!==0||waiting?.decision!=='wait'||waiting.materialReview||!waiting.historicalPrerequisite
+        ||waiting.historicalPrerequisite.requirementRevision!==prior.requirementRevision||waiting.historicalPrerequisite.controlRevision!==prior.controlRevision
+        ||waiting.dependencyId!==edge.id||waiting.completionEventId!==event.id||waiting.evidence?.includes(materialPath)
+        ||originalReview?.state!=='consumed'||originalReview.sharedHold||originalReview.deliveryHold||!originalReview.evaluations?.includes(waiting.id)
+        ||!event.result.artifacts?.includes(materialPath))return
+      const sha256=verifyDependencyArtifact?.(prior.taskId,materialPath)
+      if(!sha256)return
+      materialReview={priorEvaluationId:waiting.id,path:materialPath,sha256}
+    }
     const proof={dependencyId:edge.id,prerequisiteTaskId,completionEventId:event.id,condition:edge.condition,...historical?{historical:true}:{},
+      ...materialReview?{materialReview}:{},
       prerequisiteRequirementRevision:edge.prerequisiteRequirementRevision,requirementRevision:edge.requirementRevision,
       controlRevision:edge.controlRevision,arrangementRevision:edge.arrangementRevision}
     return {task,prior,source,origin,proof,event,original:inboxByEvent(conversationId,event.id)}
@@ -738,7 +758,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
   }
   function initialReview(row){
     const {sourceId,messageVersion,...expected}=row.dependencyRecheck
-    const edge=read('dependencies',expected.dependencyId,true),found=initialDependencyEdge(edge,{historical:expected.historical===true})
+    const edge=read('dependencies',expected.dependencyId,true),found=initialDependencyEdge(edge,{historical:expected.historical===true,materialPath:expected.materialReview?.path})
     if(!found||edge.taskId!==row.taskId||edge.conversationId!==row.conversationId||found.source.sourceId!==sourceId
       ||found.source.version!==messageVersion||digest(found.proof)!==digest(expected))return {state:'stale'}
     return {state:!edge.archiveRestoreHold&&initialDependencyReady(found)?'ready':'waiting',found}
@@ -747,10 +767,11 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
     const scope=dependencyRecheckTarget(a),{conversation,source,task}=scope
     const edges=heldDependencies.all(task.taskId).flatMap(({body})=>{
       const edge=JSON.parse(body)
-      const first=initialDependencyEdge(edge)??initialDependencyEdge(edge,{historical:true})
+      const first=a.materialPath?initialDependencyEdge(edge,{historical:true,materialPath:a.materialPath})
+        :initialDependencyEdge(edge)??initialDependencyEdge(edge,{historical:true})
       const initialAssessment=!!first&&(!first.original||first.proof.historical)&&!edge.archiveRestoreHold&&first.source.sourceId===source.sourceId
         &&first.source.version===source.version&&initialDependencyReady(first)
-      const found=initialAssessment?first.proof:dependencyRecheckEdge(edge,scope)
+      const found=initialAssessment?first.proof:a.materialPath?null:dependencyRecheckEdge(edge,scope)
       if(!found)return []
       // An existing receipt, including wait, rules out re-enqueue on the same proof.
       const key=recheckKey(source,found)
@@ -2538,7 +2559,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       conversationOf(a)
       const row=read('dependencies',a.dependencyId),task=read('tasks',row.taskId),prior=read('tasks',row.prerequisiteTaskId),source=sourceOf({sourceId:row.authorizationSourceId,messageVersion:row.authorizationSourceVersion,conversationId:a.conversationId},true)
       const event=readEvent(a.completionEventId)
-      let historical=false
+      let historical=false,materialReview
       if(a.recheckEventId!==undefined){
         const review=read('router_inbox',a.recheckEventId,true),scope=review?.dependencyRecheck
         if(review?.kind!=='router.dependency-recheck'||review.state!=='pending'||review.sharedHold||review.deliveryHold||review.taskId!==task.taskId
@@ -2546,6 +2567,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
         if(review.initialAssessment){
           if(initialReview(review).state!=='ready')fail('ROUTER_DEPENDENCY_RECHECK_STALE')
           historical=scope.historical===true
+          materialReview=scope.materialReview
         }else{
           const {sourceId,messageVersion,...expected}=scope
           const current=dependencyRecheckEdge(row,dependencyRecheckTarget({conversationId:a.conversationId,taskId:review.taskId,sourceId,messageVersion}))
@@ -2559,10 +2581,14 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
         || task.requirementRevision!==a.requirementRevision || row.requirementRevision!==task.requirementRevision || task.controlRevision!==a.controlRevision || row.controlRevision!==task.controlRevision || row.arrangementRevision!==a.arrangementRevision || (task.arrangementRevision ?? 1)!==a.arrangementRevision)fail('ROUTER_EVALUATION_STALE')
       if(prior.status!=='completed' || prior.control!=='active' || !prior.drained || task.status!=='active' || task.control!=='active' || taskHumanWait(prior) || taskHumanWait(task) || blockers(prior.taskId).operations.length || blockers(task.taskId).operations.length)fail('ROUTER_DEPENDENCY_BLOCKED')
       if(!['satisfied','continue','wait'].includes(a.decision) || !Array.isArray(a.evidence) || a.decision==='satisfied'&&!a.evidence.length)fail('ROUTER_EVIDENCE_REQUIRED')
-      if(a.decision==='satisfied'){const refs=dependencyEvidenceRefs(historical?event.result:prior.completion?.result);if(a.evidence.some(ref=>typeof ref!=='string'||!refs.includes(ref)))fail('ROUTER_EVIDENCE_REFERENCE_INVALID')}
+      if(a.decision==='satisfied'){
+        const refs=dependencyEvidenceRefs(historical?event.result:prior.completion?.result)
+        if(materialReview)refs.push(materialReview.path)
+        if(materialReview&&!a.evidence.includes(materialReview.path)||a.evidence.some(ref=>typeof ref!=='string'||!refs.includes(ref)))fail('ROUTER_EVIDENCE_REFERENCE_INVALID')
+      }
       if(row.state==='satisfied')return changed({dependency:row,evaluation:read('completion_evaluations',row.evaluationId)})
       const id=`completion-evaluation:${hash([row.id,a.completionEventId,a.operationId])}`
-      const evaluation={id,taskId:task.taskId,conversationId:a.conversationId,dependencyId:row.id,completionEventId:event.id,prerequisiteTaskId:prior.taskId,prerequisiteRequirementRevision:row.prerequisiteRequirementRevision,...historical?{historicalPrerequisite:{requirementRevision:prior.requirementRevision,controlRevision:prior.controlRevision}}:{},requirementRevision:task.requirementRevision,controlRevision:task.controlRevision,arrangementRevision:row.arrangementRevision,condition:row.condition,decision:a.decision,evidence:a.evidence}
+      const evaluation={id,taskId:task.taskId,conversationId:a.conversationId,dependencyId:row.id,completionEventId:event.id,prerequisiteTaskId:prior.taskId,prerequisiteRequirementRevision:row.prerequisiteRequirementRevision,...historical?{historicalPrerequisite:{requirementRevision:prior.requirementRevision,controlRevision:prior.controlRevision}}:{},requirementRevision:task.requirementRevision,controlRevision:task.controlRevision,arrangementRevision:row.arrangementRevision,condition:row.condition,decision:a.decision,evidence:a.evidence,...materialReview?{materialReview}:{}}
       write('completion_evaluations',evaluation);row.evaluationId=id;row.state=a.decision==='satisfied'?'satisfied':'pending';write('dependencies',row)
       const inbox=a.recheckEventId===undefined?rows('router_inbox').find(item=>item.conversationId===a.conversationId&&item.taskEventId===event.id)
         :read('router_inbox',a.recheckEventId)
@@ -3095,7 +3121,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
         if(found.proof.historical){
           const event=found.event
           return {task:{taskId,requirementRevision:event.requirementRevision,controlRevision:event.controlRevision,completion:{result:event.result,summary:event.result.summary}},
-            dependencyCompletion:{completionEventId:event.id,prerequisiteRequirementRevision:event.requirementRevision,evidenceRefs:dependencyEvidenceRefs(event.result)}}
+            dependencyCompletion:{completionEventId:event.id,prerequisiteRequirementRevision:event.requirementRevision,evidenceRefs:[...dependencyEvidenceRefs(event.result),...found.proof.materialReview?[found.proof.materialReview.path]:[]]}}
         }
         return {task:{taskId,requirementRevision,controlRevision,completion:{result:completion.result,summary:completion.summary}},
           dependencyCompletion:dependencyCompletionEvidence(found.prior,found.proof.completionEventId)}
