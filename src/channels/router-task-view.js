@@ -31,18 +31,22 @@ export function routerTaskSummary(task){
   if(task.humanRequests){const pending=task.humanRequests.filter(row=>row.status==='waiting-reply');value.pendingQuestions=list(pending,'pendingQuestions',row=>({...pick(row,['requestId','status','requirementRevision','contextRevision','controlRevision']),question:preview(row.question,'pendingQuestions[].question')}));value.pendingQuestionCount=pending.length}
   return {...value,projection:'summary',detailAvailable:true,...truncated.length?{truncatedFields:[...new Set(truncated)]}:{}}
 }
-// This is an observation of a task lease already read at ordinary action admission,
-// not evidence that this call or this wake was the one that acquired it.
+// This is a recorded claim for the current task version, not a fresh
+// liveness probe or evidence that the current caller acquired the claim.
+export function currentTaskClaim(task){
+  if(!task||task.drained!==false||task.recovering||task.archivedAt||task.status!=='active'||task.control!=='active'
+    ||!Number.isSafeInteger(task.leaseEpoch)||task.leaseEpoch<1||!task.leaseClaimedAt
+    ||task.claimRequirementRevision!==task.requirementRevision||task.claimControlRevision!==task.controlRevision
+    ||task.claimContextRevision!==(task.contextRevision??0))return null
+  return pick(task,['runSequence','leaseEpoch','leaseClaimedAt','requirementRevision','controlRevision','contextRevision'])
+}
 export function observeContinuationClaim(receipt,task){
   const prior=receipt?.result?.task
   if(!prior||!(receipt.replayed===true||receipt.result.status==='already-continued')
     ||!prior.sessionId||task?.taskId!==prior.taskId||task.sessionId!==prior.sessionId
-    ||progressGoalKey(task)!==progressGoalKey(prior)||task.drained!==false||task.recovering
-    ||task.archivedAt||task.status!=='active'||task.control!=='active'
-    ||!Number.isSafeInteger(task.leaseEpoch)||task.leaseEpoch<1||!task.leaseClaimedAt
-    ||task.claimRequirementRevision!==task.requirementRevision||task.claimControlRevision!==task.controlRevision
-    ||task.claimContextRevision!==(task.contextRevision??0))return receipt
-  return {...receipt,observedContinuationClaim:pick(task,['runSequence','leaseEpoch','leaseClaimedAt','requirementRevision','controlRevision','contextRevision'])}
+    ||progressGoalKey(task)!==progressGoalKey(prior))return receipt
+  const claim=currentTaskClaim(task)
+  return claim?{...receipt,observedContinuationClaim:claim}:receipt
 }
 export function routerTaskReceipt(receipt,{continuation=false}={}){
   if(!receipt?.result)return receipt

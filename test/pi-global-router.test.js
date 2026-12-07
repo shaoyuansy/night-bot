@@ -268,9 +268,10 @@ for(const replan of [false,true])test('a due review callback chooses continuatio
  assert.equal(h.sent.length,0)
 })
 
-for(const mode of ['clear-obsolete','update-real-gap','keep-unconfirmed'])test('due review maintains only real pending work: '+mode,{timeout:nativeTestTimeout(45000)},async t=>{
+for(const mode of ['clear-obsolete','update-real-gap','keep-unconfirmed','close-verified-internal-handoff'])test('due review maintains only real pending work: '+mode,{timeout:nativeTestTimeout(45000)},async t=>{
  const taskId='follow-up-disposition-'+mode,requested=new Set()
  const result={
+  'close-verified-internal-handoff':'Both files already match the original text. The two intended internal recipients each read their own file and completed their separate checks. No external delivery is required.',
   'clear-obsolete':'A separate verified read already answered the inventory question. The interrupted call itself remains unknown; there is no open inventory step.',
   'update-real-gap':'Partial publication is verified. A different remaining component lacks the same-version acceptance sample. Do not repeat the reviewed stage.',
   'keep-unconfirmed':'The promised file is not yet independently available. An update was sent, but the file condition has not been met.',
@@ -302,6 +303,10 @@ for(const mode of ['clear-obsolete','update-real-gap','keep-unconfirmed'])test('
    assert.match(text,/独立核实的结果不会结清旧未知效果/)
    assert.match(text,/登记等待前.*现在能做.*必须等外部/)
    assert.match(text,/什么观察结果算满足/)
+   if(mode==='close-verified-internal-handoff'&&last!=='resident_task_close')return call('resident_task_close',{
+    eventId:event.id,taskId,taskVersion:[snap.requirementRevision,snap.controlRevision,snap.contextRevision??0],
+    reason:'Both recipients read the verified files and delivered the internal checks; no remaining preparation work.'})
+   if(mode==='close-verified-internal-handoff')return settle(input)
    if(mode==='keep-unconfirmed'&&!bareRejected)return call('resident_router_settle',{operationId:'bare-settle',eventIds:[event.id]})
    if(mode!=='keep-unconfirmed'&&last!=='resident_progress_follow_up')return call('resident_progress_follow_up',{
     operationId:'maintain-original-plan',taskId,taskVersion:[snap.requirementRevision,snap.controlRevision,snap.contextRevision],
@@ -332,12 +337,24 @@ for(const mode of ['clear-obsolete','update-real-gap','keep-unconfirmed'])test('
  await h.service.routerSelfCheck(nextAt);await h.service.whenIdle()
  await eventually(()=>callbackId,'the native review uses the original task plan');await h.service.whenIdle()
  const actions=h.results.filter(row=>row.name==='resident_progress_follow_up')
- assert.equal(actions.length,mode==='keep-unconfirmed'?0:1)
+ assert.equal(actions.length,['keep-unconfirmed','close-verified-internal-handoff'].includes(mode)?0:1)
  assert.ok(actions.every(row=>row.result.isError===false))
  if(mode==='keep-unconfirmed'){
   assert.ok(bareRejected)
   const [done]=await h.query('router.batch-events',{conversationId,eventIds:[callbackId]})
   assert.equal(done.state,'consumed');assert.equal(done.followUpDisposition.decision,'waiting')
+ }
+ if(mode==='close-verified-internal-handoff'){
+  const [closed]=h.results.filter(row=>row.name==='resident_task_close')
+  assert.equal(closed?.result.isError,false)
+  const current=await h.query('task.get',{taskId})
+  assert.equal(current.status,'closed')
+  assert.equal(current.completion.goalDeliveredAt,undefined)
+  assert.equal(current.sessionId,original.sessionId)
+  const [receipt]=await h.query('router.batch-events',{conversationId,eventIds:[callbackId]})
+  assert.equal(receipt.state,'consumed')
+  assert.equal(h.sent.length,0)
+  return
  }
  const newTiming=await h.query('router.external-progress.timing',{conversationId,taskId})
  assert.equal(newTiming.deliveryAt,deliveryAt)

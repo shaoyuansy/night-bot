@@ -38,6 +38,8 @@ test('Router distinguishes a cross-group receipt from body access and resolves n
    assert.ok(requestText(body).some(value=>value.includes('有就直接用，不重新搜')))
    assert.ok(requestText(body).some(value=>value.includes('本会话找不到就用已获准的 resident_inbox_query')))
    assert.ok(requestText(body).some(value=>value.includes('明确点名别人负责的下一步，不当成 Bot 获得执行授权')))
+   assert.ok(requestText(body).some(value=>value.includes('产品反馈的用户使用问题修复后，用户场景复验由已明确的产品负责人接续')))
+   assert.ok(requestText(body).some(value=>value.includes('撤掉 Bot 代做计划，不标记复验通过')))
    if(id==='context-has-list'){
     assert.match(source.text,/PROJ-41.*PROJ-42/u)
     contextOnly=true

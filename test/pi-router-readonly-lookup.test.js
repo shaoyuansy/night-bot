@@ -17,7 +17,7 @@ const input=body=>requestEnvelope(body,'Router 请求：')
 const system=body=>body.messages.filter(row=>['system','developer'].includes(row.role)).map(row=>row.content).join('\n')
 const done=body=>body.messages.at(-1)?.role==='tool'&&body.messages.findLast(row=>row.role==='assistant')?.tool_calls?.at(-1)?.function?.name==='resident_router_settle'
 
-for(const scenario of ['prior-result','no-result','policy-refusal','native-reply','archive-before-read'])test('ordinary lookup reconciles recorded Work after a changing journal: '+scenario,{timeout:nativeTestTimeout(45000)},async t=>{
+for(const scenario of ['prior-result','no-result','policy-refusal','native-reply','archive-before-read','current-state-pair'])test('ordinary lookup reconciles recorded Work after a changing journal: '+scenario,{timeout:nativeTestTimeout(45000)},async t=>{
  const {createRouterReadonlyLookups}=await import('../src/channels/router-readonly-lookup.js')
  const oldProof='The previous acceptance request returned 503; full acceptance did not pass.'
  const taskId='lookup-live-task-'+scenario,sourceMsg='lookup-progress-'+scenario
@@ -79,6 +79,15 @@ for(const scenario of ['prior-result','no-result','policy-refusal','native-reply
    const db=new DatabaseSync(join(h.host.ctx.runtimePaths.state,'tasks.sqlite'))
    try{db.prepare("DELETE FROM dynamic_wakes WHERE json_extract(body,'$.taskId')=?").run(taskId)}finally{db.close()}
   }
+  const blockedId=taskId+'-blocked'
+  if(scenario==='current-state-pair'){
+   await command('task.claim',{taskId},'claim-reopened-work')
+   await command('task.create',{taskId:blockedId,groupId:conversationId,conversationId,sourceRefs:[source.sourceId],ownerActorId:source.actorId,request:'Verify a separate blocked test target'},'create-blocked')
+   await initializeMemoryTaskWorkspace(h.store,h.host.ctx.runtimePaths.workspaces,blockedId)
+   const {result:{binding,wakeIds}}=await command('task.claim',{taskId:blockedId},'claim-blocked')
+   await command('task.complete',{binding,summary:'The current import referenced an unavailable test fixture.',result:{action:'blocked',summary:'The current import referenced an unavailable test fixture.',evidence:[],limitations:[]}},'complete-blocked')
+   await command('wake.ack',{binding,wakeIds},'ack-blocked');await command('task.drained',{binding},'drain-blocked')
+  }
   const before=await h.query('task.get',{taskId})
   assert.equal(before.status,'active')
   if(scenario==='native-reply'){
@@ -109,7 +118,7 @@ for(const scenario of ['prior-result','no-result','policy-refusal','native-reply
   })
   try{
    const receipt=await worker.submit({operationId:'lookup:'+scenario,conversationId,generation:(await h.query('router.get',{conversationId})).generation,
-    sourceId:source.sourceId,messageVersion:source.version,taskIds:[taskId]})
+    sourceId:source.sourceId,messageVersion:source.version,taskIds:scenario==='current-state-pair'?[taskId,blockedId]:[taskId]})
    const event=await eventually(async()=>(await h.query('router.inbox',{conversationId})).find(e=>e.lookupResult?.lookupId===receipt.lookupId),
     'lookup leaves one real durable callback')
    const result=routerModelEvent(event).lookupResult
@@ -120,10 +129,21 @@ for(const scenario of ['prior-result','no-result','policy-refusal','native-reply
     return
    }
    assert.equal(result.state,'completed')
-   assert.equal(modelCalls,1);assert.equal(reads,2,'same journal read retried once')
+   assert.equal(modelCalls,1);assert.equal(reads,scenario==='current-state-pair'?4:2,'each journal read retried once')
    assert.equal(modelInput.tasks[0].drained,before.drained)
    assert.deepEqual(action.result.lookup.diagnostics,[
     {stage:'history',code:'PI_SESSION_CHANGED'},{stage:'summary',code:scenario==='policy-refusal'?'POLICY_REFUSAL':'ROUTER_LOOKUP_RESULT_INVALID'}])
+   if(scenario==='current-state-pair'){
+    assert.equal(modelInput.tasks[0].currentClaimAt,before.leaseClaimedAt)
+    assert.equal(modelInput.tasks[1].completionAction,'blocked')
+    assert.match(result.summary,/已有本轮执行领取记录/u)
+    assert.match(result.summary,/本轮执行已结束，交付目标未达成/u)
+    assert.match(result.summary,/unavailable test fixture/)
+    assert.doesNotMatch(result.summary,/实际运行状态未确认|：已完成/u)
+    assert.equal(h.sent.length,0)
+    assert.deepEqual(await h.query('task.get',{taskId}),before)
+    return
+   }
    if(scenario==='prior-result'){
     const [proof]=result.recordedWork
     assert.equal(proof.taskId,taskId);assert.equal(proof.relation,'earlier-completion')
