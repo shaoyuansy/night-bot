@@ -388,25 +388,28 @@ for(const variant of ['origin','renamed-group','directory','attachments','delaye
 
 
 test('contextual sends keep private identity, group mentions and quotes in the selected target',{timeout:nativeTestTimeout(35000)},async t=>{
+  let targetScope
   const h=await residentRouterHost(t,body=>{
     const event=requestEnvelope(body,'Router 请求：')?.events[0],last=lastCall(body)
     if(!event||last==='resident_router_settle')return {text:'Done'}
     if(last==='resident_channel_send')return settle(event,event.source?.messageId==='bad-quote'?'context-only':'handled-inline')
     const id=event.source?.messageId
     if(id==='private-target')return send(event,'已接入私聊','单独核查结果。')
-    return call('resident_channel_send',{eventId:event.id,destination:'target-room',text:'群里核查结果。',
+    assert.match(requestText(body).join('\n'),/目标和引用 ID 已明确时由 Router 直接发送，不再预查/)
+    return call('resident_channel_send',{eventId:event.id,destination:targetScope,text:'群里核查结果。',
       recipientNames:['测试组员'],replyToMessageId:id==='bad-quote'?id:'fixture-target'})
   },{config:{globalRouter:true},strictModelDecisions:true,channelIds:['resident-fixture','other-connector'],
     transportCapabilities:{conversationTypes:['chat','chat-room'],quotedReplies:['chat','chat-room']}})
-  await h.host.ctx.channels.registerConversation({...resultMessage(),senderName:'测试组员'})
+  targetScope=(await h.host.ctx.channels.registerConversation({...resultMessage(),senderName:'测试组员'})).sessionId
   await h.host.ctx.channels.registerConversation({...resultMessage(),type:'chat',conversationId:'private-fixture',conversationName:'已接入私聊',senderId:'private-peer'})
-  for(const [id,text] of [['private-target','把核查结果单独发给之前约定的人。'],['group-target','发到之前约定的群，引用对应消息并提及负责人。'],['bad-quote','发到刚刚的群，引用这条。']]){
+  for(const [id,text] of [['private-target','把核查结果单独发给之前约定的人。'],['group-target','发到目标会话 '+targetScope+'，引用 fixture-target 并提及负责人。'],['bad-quote','发到刚刚的群，引用这条。']]){
     await h.receive(channelMessage(id,{text}));await h.service.whenIdle()
   }
   assert.deepEqual(h.sent.map(x=>[x.type,x.conversationId,x.senderId,x.replyToMessageId,x.recipientIds]),[
     ['chat','private-fixture','private-peer',undefined,[]],
     ['chat-room','target-room',undefined,'fixture-target',['fixture-destination-member']]
   ])
+  assert.ok(!h.results.some(row=>row.name==='resident_source_query'),'a known target quote needs no origin history lookup')
   assert.match(JSON.stringify(h.results.at(-2)?.result),/CHANNEL_TARGET_QUOTE_INVALID/)
 })
 

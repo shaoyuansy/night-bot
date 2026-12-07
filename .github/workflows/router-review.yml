@@ -97,7 +97,7 @@ jobs:
           test/pi-router-outcome-assessment.test.js
       - run: >-
           node --experimental-test-module-mocks --test
-          --test-name-pattern 'explicit immediate text'
+          --test-name-pattern 'explicit immediate text|contextual sends keep private'
           test/pi-router-cross-channel.test.js
       - run: >-
           node --test --test-name-pattern 'A single inbox filter|Router distinguishes a cross-group receipt'
