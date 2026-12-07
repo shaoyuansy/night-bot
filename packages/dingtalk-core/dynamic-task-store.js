@@ -492,7 +492,8 @@ export async function openDynamicTaskStore({ dbPath, instanceId, initialize = fa
         sequence INTEGER PRIMARY KEY, scope TEXT NOT NULL, event_key TEXT NOT NULL,
         native_id TEXT NOT NULL, occurred_at TEXT NOT NULL, body TEXT NOT NULL CHECK(json_valid(body)),
         state TEXT NOT NULL DEFAULT 'received' CHECK(state IN ('received','deferred','settled')), UNIQUE(scope,event_key));
-        CREATE INDEX IF NOT EXISTS dynamic_channel_ingress_pending ON dynamic_channel_ingress(scope,sequence) WHERE state='received'`)
+        CREATE INDEX IF NOT EXISTS dynamic_channel_ingress_pending ON dynamic_channel_ingress(scope,sequence) WHERE state='received';
+        CREATE INDEX IF NOT EXISTS dynamic_channel_ingress_native ON dynamic_channel_ingress(scope,native_id)`)
       db.exec(sourceHistorySchema+routerWorkSchema+routerOutcomeInspectionIndex+routerPendingQueueIndex) // 安装身份和 owner 校验后才维护派生索引。
       // Recovery never authorizes a second send. Tool/process state must first be drained or reconciled.
       installTaskArchive(db, { indexes: !existed || paginationMigrate || migrate })
@@ -2509,6 +2510,14 @@ export async function openDynamicTaskStore({ dbPath, instanceId, initialize = fa
         if(!/^[a-f0-9]{64}$/.test(scope)||!Number.isSafeInteger(after)||after<0)fail('DYNAMIC_CHANNEL_INGRESS_INVALID')
         return db.prepare("SELECT sequence,event_key AS eventKey,native_id AS nativeId,occurred_at AS occurredAt,body FROM dynamic_channel_ingress WHERE scope=? AND state='received' AND sequence>? ORDER BY sequence LIMIT 32")
           .all(scope,after).map(({body,...row})=>({...row,payload:JSON.parse(body)}))
+      },
+      readDeferred(scope,eventKey,nativeId){
+        if(!/^[a-f0-9]{64}$/.test(scope)||!/^[a-f0-9]{64}$/.test(eventKey)||typeof nativeId!=='string'||!nativeId)fail('DYNAMIC_CHANNEL_INGRESS_INVALID')
+        const row=db.prepare(`SELECT occurred_at AS occurredAt,body FROM dynamic_channel_ingress AS r
+          WHERE r.scope=? AND r.event_key=? AND r.native_id=? AND r.state='deferred'
+          AND NOT EXISTS (SELECT 1 FROM dynamic_channel_ingress AS sibling WHERE sibling.scope=r.scope AND sibling.native_id=r.native_id
+           AND (json_type(sibling.body,'$.quote') IS NOT NULL OR json_type(sibling.body,'$.recall') IS NOT NULL))`).get(scope,eventKey,nativeId)
+        return row&&{occurredAt:row.occurredAt,payload:JSON.parse(row.body)}
       },
       dispose(scope,eventKey,nativeId,state){
         if(!/^[a-f0-9]{64}$/.test(scope)||!/^[a-f0-9]{64}$/.test(eventKey)||typeof nativeId!=='string'||!nativeId||!['deferred','settled'].includes(state))fail('DYNAMIC_CHANNEL_INGRESS_INVALID')

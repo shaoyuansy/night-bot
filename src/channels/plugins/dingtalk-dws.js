@@ -174,11 +174,12 @@ export async function apply(ctx,config={},dependencies={}){
   const liveReceipts=new WeakMap()
   const earlyScope=()=>hash(JSON.stringify(['dingtalk-dws',channelId,dingtalkBindingKey(config.binding)]))
   const boundedText=value=>typeof value==='string'?value.slice(0,65536):undefined
+  const incomingKey=(message,retraction)=>hash(JSON.stringify([message.messageId,message.text,message.quotedMessage?.messageId,
+    message.quotedMessage?.text??message.quotedMessage?.content,retraction&&[retraction.senderId,retraction.at]]))
+  const priorIntake=(message,retraction)=>earlyStore().readDeferred?.(earlyScope(),incomingKey(message,retraction),message.messageId)
   const recordIncoming=(message,retraction)=>{
     assertTarget(message.groupId)
-    const quote=message.quotedMessage
-    const eventKey=hash(JSON.stringify([message.messageId,message.text,quote?.messageId,quote?.text??quote?.content,
-      retraction&&[retraction.senderId,retraction.at]]))
+    const quote=message.quotedMessage,eventKey=incomingKey(message,retraction)
     const rawActor=message.senderOpenDingTalkId
     // Evidence from the verified subscription, not an authenticated message author.
     const payload={text:boundedText(message.text),actorHint:typeof rawActor==='string'?rawActor.slice(0,256):null,
@@ -196,6 +197,9 @@ export async function apply(ctx,config={},dependencies={}){
     const message=normalize(raw,raw.groupId??raw.conversationId)
     if(type!==config.conversationType)throw failure('DWS_CHAT_NOT_AUTHORIZED')
     if(message.groupId!==config.binding.conversationId||!message.messageId)throw failure('DWS_PLUGIN_AUTHENTICATED_IDENTITY_REQUIRED')
+    // An IDs-only legacy cursor is not a transport receipt and cannot gain
+    // observational authority from retrying its first history projection.
+    const retainedIntake=!recheck||priorIntake(message,raw.retraction)?.payload.actorVerified===true
     const eventKey=liveReceipts.get(raw)??recordIncoming(message,raw.retraction)
     if(type==='chat'&&!isBoundPrivateAuthor(config.binding,message.senderOpenDingTalkId))throw failure('DWS_CHAT_NOT_AUTHORIZED')
     if(!message.senderOpenDingTalkId)throw failure('DWS_PLUGIN_AUTHENTICATED_IDENTITY_REQUIRED')
@@ -275,7 +279,16 @@ export async function apply(ctx,config={},dependencies={}){
       if(!retraction&&dependsOn!==message.messageId&&deferredMessages.some(row=>row.messageId===dependsOn))return defer(dependsOn)
       let result
       try{result=await ctx.channels.receive(channelInput,{deferNotificationIdentity:true,verifiedSender})}
-      catch(error){if(error.code==='CHANNEL_NOTIFICATION_IDENTITY_PENDING')return defer(undefined,error);throw error}
+      catch(error){
+        if(error.code!=='CHANNEL_NOTIFICATION_IDENTITY_PENDING')throw error
+        const held=await defer(undefined,error)
+        if(retainedIntake&&!retraction&&!quoteId&&verifiedSender&&message.senderOpenDingTalkId===config.binding.actorId
+          &&typeof app.tasks.observeDeferredChannelIngress==='function'){
+          try{await app.tasks.observeDeferredChannelIngress({conversationId:identity.sessionId,scope:earlyScope(),eventKey,nativeId:message.messageId})}
+          catch{ctx.logger.warn('DINGTALK_INGRESS_EVIDENCE_FAILED')}
+        }
+        return held
+      }
       return consumed(result)
     })
   }
@@ -335,6 +348,18 @@ export async function apply(ctx,config={},dependencies={}){
         if(app.tasks.isOwnNotification({groupId,messageId})){await writeCursor(ingressStore.consumed({messageId,occurredAt}));continue}
         const raw=await adapter.readMessage(conversationId,messageId)
         if(closed||!isCurrent())return
+        // The ordinary history projection can omit the verified open ID.
+        // Keep the old deferred path; only refine an exact unquoted candidate.
+        if(!dependsOn&&(!raw.senderOpenDingTalkId||raw.senderIdentityVerified===false)&&!raw.quotedMessage){
+          let exact
+          try{[exact]=await readExactDingtalkMessages(runner,config.binding,[{messageId,occurredAt}])}catch{}
+          if(closed||!isCurrent())return
+          if(exact&&exact.senderOpenDingTalkId===config.binding.actorId&&!exact.quotedMessage
+            &&priorIntake(normalize(exact,conversationId))?.payload.actorVerified===true){
+            await acceptHistoryMessage(exact,{recheck:true})
+            continue
+          }
+        }
         if(!Number.isFinite(messageTimestamp(raw.createTime??raw.occurredAt)))throw failure('DINGTALK_HISTORY_IDENTITY_INVALID')
         await acceptHistoryMessage(raw,{recheck:true})
       }catch{readFailed=true;ctx.logger.warn('DINGTALK_DEFERRED_READ_FAILED')}

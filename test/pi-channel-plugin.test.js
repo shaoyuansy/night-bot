@@ -894,6 +894,28 @@ function durableTransportRows(h,messageId){
       .map(row=>({state:row.state,...JSON.parse(row.body)}))
   }finally{db.close()}
 }
+test('DWS unresolved origin queues only a scoped durable intake observation',{timeout:nativeTestTimeout(45000)},async t=>{
+  const h=await defaultDwsEcho(t),message={...h.raw,messageId:'intake-observation-test',text:'Fixture original statement',senderOpenDingTalkId:'same-account'}
+  try{
+    await h.receive({...h.raw,messageId:'warm-ingress-target',senderOpenDingTalkId:'human'})
+    const receive=h.channels.receive.bind(h.channels)
+    h.channels.receive=(input,options)=>{
+      if(input.messageId===message.messageId)throw Object.assign(Error('synthetic unresolved own identity'),{code:'CHANNEL_NOTIFICATION_IDENTITY_PENDING'})
+      return receive(input,options)
+    }
+    assert.equal((await h.receive(message)).processing,'deferred')
+    assert.equal((await h.receive(message)).processing,'deferred')
+    assert.equal(durableTransportRows(h,message.messageId)[0].state,'deferred')
+    const inbox=(await h.app.tasks.store.query({kind:'router.inbox',conversationId:h.identity.sessionId})).filter(row=>row.kind==='router.intake-evidence')
+    assert.equal(inbox.length,1)
+    assert.equal(inbox[0].intakeEvidence.authorization,false)
+    assert.equal(inbox[0].source,undefined)
+    assert.equal(await h.app.tasks.store.query({kind:'router.intake-evidence.read',conversationId:'other-scope',eventId:inbox[0].id}),null)
+    await h.absent(message)
+    assert.equal(h.sent.length,0)
+  }finally{h.release();await h.f.close()}
+})
+
 test('DWS commits inbound transport evidence before Router admission and recovers only its exact original identity after restart',{timeout:nativeTestTimeout(60000)},async t=>{
   const h=await defaultDwsEcho(t)
   const proof={...h.raw,messageId:'committed-before-admission',text:'原始正文',quotedMessage:{messageId:'quote-original',content:'引用文本'}}

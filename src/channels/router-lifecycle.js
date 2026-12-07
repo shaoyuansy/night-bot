@@ -4,7 +4,7 @@ import {createHash} from 'node:crypto'
 import {isDeepStrictEqual} from 'node:util'
 import {sessionWorkspace} from '../../packages/dingtalk-core/session-workspaces.js'
 import {conversationSource} from './message-safety.js'
-import {routerModelBody,routerModelBatch,routerModelEvent,followUpSettlementArgs,redactHistoricalRouterLookups,refreshActiveRouterLookups} from './router-model-input.js'
+import {routerModelBody,routerModelBatch,routerModelEvent,followUpSettlementArgs,intakeEvidenceSettlementArgs,redactHistoricalRouterLookups,refreshActiveRouterLookups} from './router-model-input.js'
 import {pendingBusinessInputs} from '../runtime/pi-business-inputs.js'
 import {residentOperationId} from './resident-router-business.js'
 import {independentlyVerifiedRouterFileEffect,unresolvedRouterCalls} from '../runtime/pi-router-recovery-view.js'
@@ -40,7 +40,7 @@ function buildRouterPacketViews(row,batch,legacyProgressIdentity=false){
       const {progressOnly,...input}=original
       return {...legacyProgressIdentity?original:input,...event.source?{source:withoutTiming(event.source)}:{}}
     })}
-    const packet={id,source:{kind:'conversation-router',conversationId:row.id,generation:row.generation,eventIds:batch.map(event=>event.id),...(batch.every(event=>event.kind==='operator.message')?{webOnly:true}:{}),...(batch[0]?.kind==='router.follow-up'?{followUpOnly:true}:{}),...(batch[0]?.kind==='router.dependency-recheck'?{dependencyRecheckOnly:true}:{}),...traceSourcesMetadata(batch.filter(event=>event.kind==='source.message'&&event.source).map(event=>event.source)),...traceTaskEventsMetadata(batch)},content:[{type:'text',text:'Router 请求：'+JSON.stringify({...body,events:body.events.map(event=>event.source===undefined?event:{...event,source:conversationSource(event.source)})})}]}
+    const packet={id,source:{kind:'conversation-router',conversationId:row.id,generation:row.generation,eventIds:batch.map(event=>event.id),...(batch.every(event=>event.kind==='operator.message')?{webOnly:true}:{}),...(batch[0]?.kind==='router.intake-evidence'?{intakeEvidenceOnly:true}:{}),...(batch[0]?.kind==='router.follow-up'?{followUpOnly:true}:{}),...(batch[0]?.kind==='router.dependency-recheck'?{dependencyRecheckOnly:true}:{}),...traceSourcesMetadata(batch.filter(event=>event.kind==='source.message'&&event.source).map(event=>event.source)),...traceTaskEventsMetadata(batch)},content:[{type:'text',text:'Router 请求：'+JSON.stringify({...body,events:body.events.map(event=>event.source===undefined?event:{...event,source:conversationSource(event.source)})})}]}
     // Bind the compact view to every immutable ledger field, including fields
     // omitted from model text. Delivery progress alone may change during recovery.
     const identityBody={...body,events:body.events.map(event=>({...event,...event.triageReply?{triageReply:triageReplyIdentity(event.triageReply)}:{}}))}
@@ -305,9 +305,9 @@ export function openRouterLifecycle({ctx,store,root,models,setupBusiness,settle,
             }
           }
           await validate()
-          const scoped=admittedPacket.source.followUpOnly?followUpSettlementArgs(admittedPacket.source,args):args
+          const scoped=admittedPacket.source.intakeEvidenceOnly?intakeEvidenceSettlementArgs(admittedPacket.source,args):admittedPacket.source.followUpOnly?followUpSettlementArgs(admittedPacket.source,args):args
           if(!scoped)fail('ROUTER_PACKET_ID_CONFLICT')
-          const receipt=await settle({conversationId,generation:row.generation,...scoped,...admittedPacket.source.webOnly?{webOnly:true}:{},operationId},'router-settle-recovery:'+hash([row.activeSessionId,call.callEntryId,call.callId]))
+          const receipt=await settle({conversationId,generation:row.generation,...scoped,...admittedPacket.source.webOnly?{webOnly:true}:{},operationId:admittedPacket.source.intakeEvidenceOnly?'settle:'+admittedPacket.source.eventIds[0]:operationId},'router-settle-recovery:'+hash([row.activeSessionId,call.callEntryId,call.callId]))
           await validate();return receipt
         })}catch(error){
           try{await handle.dispose()}catch(cleanup){throw new AggregateError([error,cleanup],'Router settlement recovery cleanup failed')}
@@ -521,7 +521,8 @@ export function openRouterLifecycle({ctx,store,root,models,setupBusiness,settle,
     const conversationId=row.id,ids=packet.source.eventIds
     if(!Array.isArray(ids)||!ids.length||new Set(ids).size!==ids.length)fail('ROUTER_PACKET_ID_CONFLICT')
     const pendingInbox=await query('router.inbox',{conversationId,limit:30,deliverable:true});assertOpen()
-    const inbox=pendingInbox.filter(event=>(event.kind==='operator.message')===(packet.source.webOnly===true))
+    const inbox=pendingInbox.filter(event=>(event.kind==='operator.message')===(packet.source.webOnly===true)
+      &&(event.kind==='router.intake-evidence')===(packet.source.intakeEvidenceOnly===true))
     const pendingCount=await query('router.inbox-count',{conversationId,deliverable:true});assertOpen()
     // 不漏掉分页外的后续取消；联合续轮仍受原批次消息数与编码预算约束。
     if(pendingCount!==pendingInbox.length||inbox.filter(event=>['source.message','operator.message'].includes(event.kind)).length>15||!isDeepStrictEqual(ids,inbox.slice(0,ids.length).map(event=>event.id))||routerModelBatch(row,inbox).length!==inbox.length)fail('ROUTER_RESUME_BATCH_STALE')

@@ -4,7 +4,7 @@ import {isDeepStrictEqual} from 'node:util'
 import {sessionWorkspace} from '../../packages/dingtalk-core/session-workspaces.js'
 import {pendingBusinessInputs} from '../runtime/pi-business-inputs.js'
 import {independentlyVerifiedRouterFileEffect} from '../runtime/pi-router-recovery-view.js'
-import {routerModelBatch,routerModelEvent,redactHistoricalRouterLookups,refreshActiveRouterLookups} from './router-model-input.js'
+import {routerModelBatch,routerModelEvent,redactHistoricalRouterLookups,refreshActiveRouterLookups,refreshRouterIntakeEvidence} from './router-model-input.js'
 import {routerPacketViews,sameRouterPacket} from './router-lifecycle.js'
 import {sourceStageTiming} from './source-stage-timing.js'
 import {scopeOf} from '../native-scope.js'
@@ -49,7 +49,7 @@ function matchesRouterPacket(owner,views,packet){
 /** A single native Pi transcript; each inference only sees turns from its
  * authenticated channel. A Bot-wide compaction summary is never sent into a
  * scoped request. The durable source ledger can read older same-scope context. */
-export function scopedRouterMessages(messages,conversationId,webOnly,packetId){
+export function scopedRouterMessages(messages,conversationId,webOnly,packetId,intakeEvidenceOnly=false){
   let visible=false
   const scoped=messages.filter(message=>{
     // Pi has already rebuilt request-scoped application sections on these
@@ -60,6 +60,7 @@ export function scopedRouterMessages(messages,conversationId,webOnly,packetId){
       visible=(source?.kind==='conversation-router'||source?.kind==='conversation-router-held-review')
         &&source.conversationId===conversationId
         &&(source.webOnly===true)===webOnly
+        &&(source.intakeEvidenceOnly===true)===intakeEvidenceOnly
       return visible
     }
     return visible&&(message.role==='assistant'||message.role==='toolResult'
@@ -144,9 +145,11 @@ export function openGlobalRouterLifecycle({ctx,store,root,models,setupBusiness,o
           const turn=current
           if(!turn)throw fail('ROUTER_SCOPE_REQUIRED')
           const active=activeBusinessInput(turn).messages.map(packet=>packet.id)
-          const scoped=scopedRouterMessages(messages,turn.row.id,turn.packet.source.webOnly===true,active)
-          const result=await refreshActiveRouterLookups(scoped,(id,source)=>active.includes(id)&&source.conversationId===turn.row.id,
-            (conversationId,eventIds)=>query('router.batch-events',{conversationId,eventIds}),signal)
+          const scoped=scopedRouterMessages(messages,turn.row.id,turn.packet.source.webOnly===true,active,turn.packet.source.intakeEvidenceOnly===true)
+          const activePacket=(id,source)=>active.includes(id)&&source.conversationId===turn.row.id
+          const result=turn.packet.source.intakeEvidenceOnly===true
+            ?await refreshRouterIntakeEvidence(scoped,activePacket,(conversationId,eventId)=>query('router.intake-evidence.read',{conversationId,eventId}),signal)
+            :await refreshActiveRouterLookups(scoped,activePacket,(conversationId,eventIds)=>query('router.batch-events',{conversationId,eventIds}),signal)
           if(current!==turn)throw fail('ROUTER_SCOPE_REQUIRED')
           return result
         },
@@ -646,6 +649,7 @@ export function openGlobalRouterLifecycle({ctx,store,root,models,setupBusiness,o
   function kickSteer(turn){
     if(!turn?.steerable||turn.finishing||turn.steering||turn.overflow||closed||!handle?.session.isStreaming||
       handle.agent.admission.status(turn.inputs.at(-1).packet.id)!=='admitted')return
+    if(turn.inputs.some(input=>input.packet.source.intakeEvidenceOnly===true))return
     const worker=handle, lastPacket=turn.inputs.at(-1).packet.id
     const epoch=inboxEpoch, foregroundAtSelection=foregroundEpoch
     if(turn.steerEpoch===epoch&&turn.steerAfterPacket===lastPacket)return
@@ -673,7 +677,7 @@ export function openGlobalRouterLifecycle({ctx,store,root,models,setupBusiness,o
             const page=await query('router.inbox-page',{conversationId,lane,...cursor})
             if(!canOffer())return
             for(const event of page.events){
-              if(seen.has(event.id)||event.deliveryHold||event.sharedHold||event.dependencyReviewState==='waiting'||event.dependencyReviewState==='stale'||event.selfCheck?.taskReminderStale)continue
+              if(event.kind==='router.intake-evidence'||seen.has(event.id)||event.deliveryHold||event.sharedHold||event.dependencyReviewState==='waiting'||event.dependencyReviewState==='stale'||event.selfCheck?.taskReminderStale)continue
               if(outcomeAssessment&&!await outcomeAssessment.ready(conversationId,event))continue
               events.push(event)
               if(events.length>MAX_STEER_BATCH_SIZE)break pages

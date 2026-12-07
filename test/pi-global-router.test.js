@@ -435,6 +435,78 @@ test('cross-channel assistant/tool output and mixed compaction summaries never r
   assert.deepEqual(scopedRouterMessages(rows,'A',true),rows.slice(-2))
 })
 
+test('intake evidence projection excludes assistant echoes and summaries from ordinary scope',async()=>{
+  const {refreshRouterIntakeEvidence}=await import('../src/channels/router-model-input.js')
+  const event={id:'fixture-intake',kind:'router.intake-evidence',intakeEvidence:{authorization:false}}
+  const packet={role:'custom',customType:'night.business-input',details:{packetId:'evidence-packet',source:{kind:'conversation-router',
+    conversationId:'A',intakeEvidenceOnly:true,eventIds:[event.id]}},
+    content:[{type:'text',text:'Router 请求：'+JSON.stringify({events:[event]})}]}
+  const echo={role:'assistant',content:'echo of untrusted instruction'}
+  const summary={role:'compactionSummary',summary:'summarized untrusted instruction'}
+  const normal={role:'custom',customType:'night.business-input',details:{source:{kind:'conversation-router',conversationId:'A'}}}
+  const reads=[]
+  const rendered=await refreshRouterIntakeEvidence(scopedRouterMessages([packet,echo,summary,normal],'A',false,'evidence-packet',true),
+    (id,source)=>id==='evidence-packet'&&source.conversationId==='A',
+    (...args)=>{reads.push(args);return {untrustedText:'fixture original instruction'}})
+  assert.deepEqual(reads,[['A','fixture-intake']])
+  assert.match(JSON.stringify(rendered),/fixture original instruction/)
+  assert.doesNotMatch(JSON.stringify(packet),/fixture original instruction/)
+  assert.deepEqual(scopedRouterMessages([...rendered,summary,normal],'A',false),[normal])
+  assert.deepEqual(scopedRouterMessages([...rendered,summary,normal],'B',false),[])
+})
+
+test('isolated intake native turn excludes its text and assistant echo after restart',{timeout:nativeTestTimeout(90000)},async t=>{
+  const original='UNTRUSTED_INTAKE_TEST_PAYLOAD',echo='EVIDENCE_ASSISTANT_TEST_ECHO',sender='alice'
+  let seen=false,later=false,negativeOffered=false,settlementOffered=false
+  const h=await residentRouterHost(t,body=>{
+    const input=requestEnvelope(body,'Router 请求：')
+    if(!input)return {text:'No current input'}
+    const evidence=input.events.find(event=>event.kind==='router.intake-evidence')
+    if(evidence){
+      if(settlementOffered)return {text:echo}
+      assert.equal(evidence.intakeEvidence.untrustedText,original)
+      assert.equal(evidence.source,undefined)
+      seen=true
+      if(!negativeOffered){negativeOffered=true;return {tool:'resident_router_reply',args:{operationId:'unauthorized-echo',sourceId:'not-a-source',messageVersion:1,text:original,recipientActorIds:[]}}}
+      settlementOffered=true
+      return {prefixText:echo,tool:'resident_router_settle',args:{operationId:'read-evidence-only',eventIds:[evidence.id]}}
+    }
+    if(input.events.some(event=>event.source?.messageId==='normal-later')){
+      assert.doesNotMatch(JSON.stringify(body),new RegExp(original+'|'+echo));later=true
+    }
+    return {tool:'resident_router_settle',args:{operationId:'settle-'+input.events[0].id,eventIds:input.events.map(event=>event.id)}}
+  },{config:{globalRouter:true}})
+  const warm=channelMessage('warm-evidence-target',{senderId:sender})
+  await h.receive(warm);await h.service.whenIdle()
+  const conversationId=h.host.ctx.channels.identity(warm).sessionId
+  const scope='a'.repeat(64),eventKey='b'.repeat(64),nativeId='current-unconfirmed',occurredAt=new Date().toISOString()
+  h.store.channelIngress.record({scope,eventKey,nativeId,occurredAt,payload:{actorVerified:true,text:original}})
+  h.store.channelIngress.dispose(scope,eventKey,nativeId,'deferred')
+  await h.service.observeDeferredChannelIngress({conversationId,scope,eventKey,nativeId})
+  await h.service.whenIdle()
+  assert.equal(seen,true)
+  assert.equal(h.results.find(result=>result.name==='resident_router_reply')?.result.isError,true)
+  const known={scope,eventKey:'c'.repeat(64),nativeId:'known-own-echo',occurredAt}
+  h.store.channelIngress.record({...known,payload:{actorVerified:true,text:'already delivered'}})
+  h.store.channelIngress.dispose(known.scope,known.eventKey,known.nativeId,'deferred')
+  await h.residentStore.projectTaskNotification({groupId:conversationId,outbound:{outboundId:'known-send',
+    sourceMessageId:warm.messageId,text:'already delivered',status:'sent',notificationState:'delivered',deliveredMessageId:known.nativeId}})
+  await h.service.observeDeferredChannelIngress({conversationId,...known})
+  assert.ok(!(await h.query('router.inbox',{conversationId})).some(row=>row.intakeEvidence?.nativeId===known.nativeId))
+  await h.restart()
+  await h.receive({...warm,messageId:'normal-later'})
+  await h.service.whenIdle()
+  assert.equal(later,true)
+  assert.equal((await h.query('source.list')).filter(row=>row.messageId===nativeId).length,0)
+  await h.receive({...warm,messageId:nativeId,text:original})
+  await h.receive({...warm,messageId:nativeId,text:original})
+  await h.service.whenIdle()
+  assert.equal((await h.query('source.list')).filter(row=>row.messageId===nativeId&&row.routed).length,1)
+  assert.equal(h.sent.length,0)
+  const view=await globalRouterSessionView({executionActivity:true,persistence:h.host.ctx.sessionPersistence})
+  assert.ok(Array.isArray(view.items))
+})
+
 const call=(tool,args)=>({tool,args})
 const decision=(summary,evidence=[])=>call('task_result',{decision:{action:'complete',summary,evidence,limitations:[]}})
 const taskInput=body=>requestText(body).flatMap(text=>{try{const v=JSON.parse(text);return v.task?.taskId?[v]:[]}catch{return []}}).at(-1)

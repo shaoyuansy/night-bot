@@ -12,6 +12,13 @@ export function followUpSettlementArgs(packetSource,args){
   return {eventIds:[id],followUpEventId:id}
 }
 
+export function intakeEvidenceSettlementArgs(source,args){
+  const id=source.eventIds?.[0]
+  if(source.kind!=='conversation-router'||source.intakeEvidenceOnly!==true||source.eventIds?.length!==1||!id
+    ||args.eventIds?.length!==1||args.eventIds[0]!==id)return null
+  return {eventIds:[id],intakeEvidenceOnly:true}
+}
+
 /** Model input is a business view, never a replacement for the durable inbox.
  * Keep user text, quotes and attachments exact. Delivery receipts, retry tokens,
  * duplicate identifiers and source-processing bookkeeping stay with the Host.
@@ -44,6 +51,7 @@ export function routerModelEvent(event,{compactCompletion=false,fullSelfCheckIds
   }
   if(event.kind==='router.self-check.completed'&&event.lookupResult?.snapshots)view.lookupResult.snapshots=event.lookupResult.snapshots
   if(event.kind==='router.materials.completed')Object.assign(view,pick(event,['materialsResult','materialsRequest']))
+  if(event.kind==='router.intake-evidence')view.intakeEvidence=pick(event.intakeEvidence,['nativeId','occurredAt','reason','authorization'])
   if(event.kind==='operator.message')view.operator=pick(event.operator,['requestId','actorId','text','destination'])
   if(event.kind==='source.retracted'){
     view.retraction=event.retraction
@@ -131,6 +139,25 @@ export function redactHistoricalRouterLookups(messages,isCurrent){
     return message
   })
 }
+export async function refreshRouterIntakeEvidence(messages,isCurrent,readEvidence,signal){
+  return Promise.all(messages.map(async message=>{
+    const source=message.details?.source
+    if(!routerPacketMessage(message)||source?.intakeEvidenceOnly!==true||source.eventIds?.length!==1
+      ||!isCurrent(message.details.packetId,source))return message
+    signal?.throwIfAborted()
+    const evidence=await readEvidence(source.conversationId,source.eventIds[0])
+    signal?.throwIfAborted()
+    const play=text=>{
+      const body=parseRouterBody(text),event=body?.events?.[0]
+      if(body?.events?.length!==1||event.kind!=='router.intake-evidence'||event.id!==source.eventIds[0])return text
+      return routerPacketPrefix+JSON.stringify({...body,events:[{...event,intakeEvidence:{...event.intakeEvidence,
+        state:evidence?'unverified':'unavailable',...evidence??{}}}]})
+    }
+    const content=typeof message.content==='string'?play(message.content):
+      Array.isArray(message.content)?message.content.map(block=>block?.type==='text'?{...block,text:play(block.text)}:block):message.content
+    return {...message,content}
+  }))
+}
 export async function refreshActiveRouterLookups(messages,isCurrent,readEvents,signal){
   return Promise.all(messages.map(async message=>{
     if(!routerPacketMessage(message)||!isCurrent(message.details.packetId,message.details.source))return message
@@ -176,6 +203,7 @@ export function routerModelBatch(row,inbox,userBatchSize=ROUTER_MODEL_USER_BATCH
     if(batch.length&&(event.kind==='router.self-check.completed'||batch[0].kind==='router.self-check.completed')
       &&(event.kind!==batch[0].kind||!event.selfCheck?.readyAt||event.selfCheck.readyAt!==batch[0].selfCheck?.readyAt||event.selfCheck.round!==batch[0].selfCheck?.round))break
     if(batch.length&&(event.outcomeAssessment||batch[0].outcomeAssessment))break
+    if(batch.length&&[event.kind,batch[0].kind].includes('router.intake-evidence'))break
     if(batch.length&&(event.kind==='operator.message')!==(batch[0].kind==='operator.message'))break
     if(batch.length&&(event.suppressChannelOutcome===true)!==(batch[0].suppressChannelOutcome===true))break
     if(['source.message','operator.message'].includes(event.kind)&&users>=userBatchSize)break

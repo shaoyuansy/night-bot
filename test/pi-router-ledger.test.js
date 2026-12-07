@@ -65,6 +65,53 @@ async function fixture(t,{channel}={}) {
     async reopen(){await store.close();store=await openDynamicTaskStore({...config,initialize:false})}}
 }
 
+test('intake evidence is deduplicated, scope-bound and cannot authorize a source or a task',async t=>{
+ const f=await fixture(t,{channel:'chat-room'})
+ const args={conversationId:f.conversationId,scope:'1'.repeat(64),eventKey:'2'.repeat(64),nativeId:'fixture-evidence',
+   occurredAt:'2026-12-07T02:38:10.000Z'}
+ const text='uncertain'+String.fromCharCode(0)+' text'
+ f.store.channelIngress.record({...args,payload:{actorVerified:true,text}})
+ f.store.channelIngress.dispose(args.scope,args.eventKey,args.nativeId,'deferred')
+ const inserted=(await f.command('router.intake-evidence.enqueue',args)).result
+ const target={conversationId:f.conversationId,eventId:inserted.eventId}
+ assert.deepEqual(await f.query('router.intake-evidence.read',target),{untrustedText:'uncertain  text',truncated:false})
+ assert.equal(await f.query('router.intake-evidence.read',{...target,conversationId:'another'}),null)
+ const settle={conversationId:f.conversationId,generation:f.generation,eventIds:[inserted.eventId],operationId:'evidence-only'}
+ await assert.rejects(f.command('router.settle',settle),{code:'ROUTER_INTAKE_EVIDENCE_SCOPE'})
+ await f.command('router.settle',{...settle,intakeEvidenceOnly:true})
+ await f.reopen()
+ assert.equal(await f.query('router.intake-evidence.read',target),null)
+ const events=await f.query('router.batch-events',{conversationId:f.conversationId,eventIds:[inserted.eventId]})
+ assert.equal(events[0].intakeDisposition,'seen-as-evidence')
+ assert.equal(events[0].source,undefined)
+ assert.equal((await f.command('router.intake-evidence.enqueue',args)).result.status,'consumed')
+ assert.deepEqual(await f.query('task.list'),[])
+ assert.deepEqual(await f.query('notification.list'),[])
+})
+
+test('intake evidence settlement is unavailable after a stale receipt or stronger quote projection',async t=>{
+ const f=await fixture(t,{channel:'chat-room'})
+ const base={conversationId:f.conversationId,scope:'5'.repeat(64),occurredAt:'2026-12-07T02:38:10.000Z'}
+ for(const [position,kind] of ['stale','quote'].entries()){
+  const args={...base,eventKey:String(position+6).repeat(64),nativeId:'fixture-'+kind}
+  f.store.channelIngress.record({...args,payload:{actorVerified:true,text:'Typed read-only candidate'}})
+  f.store.channelIngress.dispose(args.scope,args.eventKey,args.nativeId,'deferred')
+  const {eventId}=(await f.command('router.intake-evidence.enqueue',args)).result
+  const target={conversationId:f.conversationId,eventId}
+  assert.ok(await f.query('router.intake-evidence.read',target))
+  if(kind==='stale')f.store.channelIngress.dispose(args.scope,args.eventKey,args.nativeId,'settled')
+  else f.store.channelIngress.record({...args,eventKey:'f'.repeat(64),payload:{actorVerified:true,text:'Exact provider source',
+    quote:{messageId:'parent-original',text:'must not be admitted'}}})
+  assert.equal(f.store.channelIngress.readDeferred(args.scope,args.eventKey,args.nativeId),undefined)
+  assert.equal(await f.query('router.intake-evidence.read',target),null)
+  await f.command('router.settle',{conversationId:f.conversationId,generation:f.generation,eventIds:[eventId],
+    intakeEvidenceOnly:true,operationId:'evidence-'+kind})
+  const [event]=await f.query('router.batch-events',{conversationId:f.conversationId,eventIds:[eventId]})
+  assert.equal(event.intakeDisposition,'unavailable')
+  assert.equal(event.state,'consumed')
+ }
+})
+
 test('continuation evidence separates existing receipts, a queued wake, a current claim and a paused stale result',async t=>{
  const f=await fixture(t,{channel:'chat-room'})
  await f.plan({dependencies:[]})
