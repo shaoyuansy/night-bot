@@ -31,10 +31,32 @@ export function routerTaskSummary(task){
   if(task.humanRequests){const pending=task.humanRequests.filter(row=>row.status==='waiting-reply');value.pendingQuestions=list(pending,'pendingQuestions',row=>({...pick(row,['requestId','status','requirementRevision','contextRevision','controlRevision']),question:preview(row.question,'pendingQuestions[].question')}));value.pendingQuestionCount=pending.length}
   return {...value,projection:'summary',detailAvailable:true,...truncated.length?{truncatedFields:[...new Set(truncated)]}:{}}
 }
-export function routerTaskReceipt(receipt){
+// This is an observation of a task lease already read at ordinary action admission,
+// not evidence that this call or this wake was the one that acquired it.
+export function observeContinuationClaim(receipt,task){
+  const prior=receipt?.result?.task
+  if(!prior||!(receipt.replayed===true||receipt.result.status==='already-continued')
+    ||!prior.sessionId||task?.taskId!==prior.taskId||task.sessionId!==prior.sessionId
+    ||progressGoalKey(task)!==progressGoalKey(prior)||task.drained!==false||task.recovering
+    ||task.archivedAt||task.status!=='active'||task.control!=='active'
+    ||!Number.isSafeInteger(task.leaseEpoch)||task.leaseEpoch<1||!task.leaseClaimedAt
+    ||task.claimRequirementRevision!==task.requirementRevision||task.claimControlRevision!==task.controlRevision
+    ||task.claimContextRevision!==(task.contextRevision??0))return receipt
+  return {...receipt,observedContinuationClaim:pick(task,['runSequence','leaseEpoch','leaseClaimedAt','requirementRevision','controlRevision','contextRevision'])}
+}
+export function routerTaskReceipt(receipt,{continuation=false}={}){
   if(!receipt?.result)return receipt
+  const {observedContinuationClaim,...base}=receipt
   const result={...receipt.result}
+  if(continuation&&result.task){
+    // A stored Router operation can return through a new command ID without replayed=true.
+    // No authoritative replay marker only proves a recorded receipt, not a fresh action.
+    const existing=receipt.replayed===true||result.status==='already-continued'
+    result.continuationEvidence={receipt:existing?'existing':'recorded',
+      ...typeof result.wakeId==='string'?{recordedWakeId:result.wakeId}:{},
+      ...existing&&observedContinuationClaim?{taskClaimBeforeAction:observedContinuationClaim}:{}}
+  }
   if(result.task)result.task=routerTaskSummary(result.task)
   if(Array.isArray(result.tasks))result.tasks=result.tasks.map(routerTaskSummary)
-  return {...receipt,result}
+  return {...base,result}
 }

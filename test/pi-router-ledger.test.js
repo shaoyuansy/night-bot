@@ -5,6 +5,7 @@ import {mkdtemp,rm} from 'node:fs/promises'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {openDynamicTaskStore} from '../packages/dingtalk-core/dynamic-task-store.js'
+import {observeContinuationClaim,routerTaskReceipt} from '../src/channels/router-task-view.js'
 import {validateTaskLedger,ledgerDigest} from '../src/tasks/ledger-archive.js'
 import {initializeMemoryTaskWorkspace} from './fixtures/memory-host.js'
 
@@ -64,6 +65,44 @@ async function fixture(t,{channel}={}) {
     async reopen(){await store.close();store=await openDynamicTaskStore({...config,initialize:false})}}
 }
 
+test('continuation evidence separates existing receipts, a queued wake, a current claim and a paused stale result',async t=>{
+ const f=await fixture(t,{channel:'chat-room'})
+ await f.plan({dependencies:[]})
+ const taskId='a'
+ await f.complete(taskId)
+ const action=async operationId=>{
+  const task=await f.query('task.get',{taskId})
+  const receipt=await f.command('router.task-action',{
+   conversationId:f.conversationId,generation:f.generation,
+   kind:'task.reopen',sameGoal:true,operationId,
+   action:{taskId,expectedRequirementRevision:task.requirementRevision,expectedControlRevision:task.controlRevision},
+  })
+  return routerTaskReceipt(observeContinuationClaim(receipt,task),{continuation:true})
+ }
+ const first=await action('accept-real-continuation')
+ assert.equal(first.dispatchEligible,false,'this internal flag is not the start or acceptance signal')
+ assert.equal(first.result.continuationEvidence.receipt,'recorded')
+ assert.equal(first.result.continuationEvidence.recordedWakeId,undefined,'the reopen receipt does not carry a wake ID; do not invent it')
+ assert.equal(first.result.continuationEvidence.taskClaimBeforeAction,undefined)
+ const queued=await f.query('wake.list',{taskId})
+ const pending=queued.filter(wake=>wake.state==='pending'&&wake.kind==='task.reopen')
+ assert.equal(pending.length,1,'the accepted reopen is durably queued but not claimed')
+ const claim=(await f.command('task.claim',{taskId})).result
+ assert.equal(claim.wakeIds.includes(pending[0].id),true)
+ const retry=await action('reconsider-same-continuation')
+ assert.equal(retry.result.continuationEvidence.receipt,'existing')
+ assert.equal(retry.result.task.leaseEpoch,first.result.task.leaseEpoch,'the old receipt snapshot remains historical')
+ assert.equal(retry.result.continuationEvidence.taskClaimBeforeAction.leaseEpoch,claim.binding.leaseEpoch)
+ assert.equal(retry.result.continuationEvidence.taskClaimBeforeAction.controlRevision,claim.binding.controlRevision)
+ assert.deepEqual((await f.query('wake.list',{taskId})).map(w=>w.id),queued.map(w=>w.id),'old receipt did not enqueue another wake')
+ await f.command('task.control',{taskId,control:'paused',expectedControlRevision:claim.binding.controlRevision,reason:'Pause original verification'})
+ await assert.rejects(f.command('task.complete',{binding:claim.binding,summary:'late stale result',result:{evidence:['old'],limitations:[]}}),{code:'DYNAMIC_TASK_REVISION_STALE'})
+ const paused=await f.query('task.get',{taskId})
+ assert.equal(paused.control,'paused')
+ assert.equal(paused.runSequence,claim.task.runSequence)
+ assert.equal(paused.completion?.goalDeliveredAt,undefined)
+ assert.ok(!(await f.query('task.events')).events.some(event=>event.summary==='late stale result'))
+})
 test('dependency completion readback preserves canonical references without accepting lookalikes or artifacts',async t=>{
   const f=await fixture(t);await f.plan()
   const refs=['Full original sentence: two available source rows were checked.', 'proof:exact', 'work/note.md', 'proof:id']
@@ -121,10 +160,21 @@ test('a schedule action retry after restart returns the same receipt and keeps t
   const {result:{eventId}}=await f.command('router.schedule.enqueue',{scheduleId,occurrenceAt:new Date(Date.now()+1000).toISOString(),instruction:'Check again'})
   const args={...scope,eventId,taskId,kind:'resume',operationId:'resume',expectedRequirementRevision:prior.requirementRevision,expectedControlRevision:prior.controlRevision}
   await assert.rejects(f.command('router.schedule.continue',{...args,expectedControlRevision:prior.controlRevision+1}),/DYNAMIC_TASK_REVISION_STALE/)
-  const first=await f.command('router.schedule.continue',args)
+  const first=await f.command('router.schedule.continue',args,'first-schedule-continuation-command')
+  assert.deepEqual(routerTaskReceipt(first,{continuation:true}).result.continuationEvidence,
+    {receipt:'recorded',recordedWakeId:first.result.wakeId})
+  const wakesBeforeRestart=await f.query('wake.list',{taskId})
   await f.reopen()
   const retry=await f.command('router.schedule.continue',args)
   assert.equal(retry.result.wakeId,first.result.wakeId)
+  assert.equal(retry.replayed,false,'outer command identity changed independently of the Router operation')
+  assert.deepEqual(routerTaskReceipt(retry,{continuation:true}).result.continuationEvidence,
+    {receipt:'recorded',recordedWakeId:first.result.wakeId},'without an explicit replay marker, do not claim another start')
+  assert.deepEqual(await f.query('wake.list',{taskId}),wakesBeforeRestart)
+  const exact=await f.command('router.schedule.continue',args,'first-schedule-continuation-command')
+  assert.equal(exact.replayed,true)
+  assert.deepEqual(routerTaskReceipt(exact,{continuation:true}).result.continuationEvidence,
+    {receipt:'existing',recordedWakeId:first.result.wakeId})
   const newIdRetry=await f.command('router.schedule.continue',{...args,operationId:'different-operation-id'})
   assert.equal(newIdRetry.result.status,'already-continued')
   assert.equal(newIdRetry.result.wakeId,first.result.wakeId)

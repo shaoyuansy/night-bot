@@ -4,6 +4,7 @@ import {createWorkLearningQueue,workLearningCandidate} from '../../src/memory/wo
 import {withRouterPrinciplesVersion} from '../../src/settings/execution-principles.js'
 import {createRouterOutcomeAssessment} from '../../src/channels/router-outcome-assessment.js'
 import {crossChannelReplyId,reassessedReplyId} from '../../src/channels/router-task-context.js'
+import {observeContinuationClaim} from '../../src/channels/router-task-view.js'
 import {routerTaskProgress} from '../../src/channels/router-progress.js'
 import {createMessageCorrection} from '../../src/channels/message-correction.js'
 import {currentTaskMilestone,taskMilestoneId} from '../../src/tasks/milestone-notification.js'
@@ -1117,13 +1118,13 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
       if(args.replaceActiveGoalQuote!==undefined)action.replaceActiveGoalQuote=args.replaceActiveGoalQuote
       const hostLiveBinding=args.kind==='supplement'?taskSessions.liveBinding?.(task.taskId):undefined
       const receipt=await command('router.task-action',{conversationId:args.conversationId,generation:args.generation,sourceId:source.sourceId,messageVersion:source.version,operationId:args.operationId,kind:'task.'+args.kind,action,inputSource:args.sourceId!==undefined,...(args.handoff!==undefined?{handoff:args.handoff}:{}),...(hostLiveBinding?{hostLiveBinding}:{}),...(args.sameGoal!==undefined?{sameGoal:args.sameGoal}:{}),...args.assessmentRef?{assessmentRef:args.assessmentRef}:{},...args.continuationKey!==undefined?{continuationKey:args.continuationKey}:{},...args.continuation!==undefined?{continuation:args.continuation}:{}},'router-action:'+args.operationId)
-      if(receipt.result.status==='already-continued')return receipt
+      if(receipt.result.status==='already-continued')return observeContinuationClaim(receipt,task)
       // 重放只补排空尚未退出的原租约，不能取消后续已经合法启动的新轮次。
       const originalLease=!task.drained&&task.leaseEpoch===receipt.result.task.leaseEpoch&&task.requirementRevision===receipt.result.task.requirementRevision&&task.controlRevision===receipt.result.task.controlRevision
       if(!(args.kind==='supplement'||args.kind==='resume'&&args.humanRequestId!==undefined)&&(!receipt.replayed||originalLease))await cancelLiveTask(task.taskId,oldTask,oldExecutions)
       if(!receipt.replayed)failures.delete(task.taskId)
       if(args.kind==='supplement')deliverRouterSupplement(task.taskId,hostLiveBinding)
-      void hostScheduler(()=>schedulePending());return receipt
+      void hostScheduler(()=>schedulePending());return observeContinuationClaim(receipt,task)
     })
   }
   // Compare old frozen requests through one read projection; never mutate their payload/digest.

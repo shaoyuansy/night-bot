@@ -299,7 +299,7 @@ test('Router registers a generic reader, checks it in the background, and contin
  assert.equal(h.sent.length,1)
 })
 
-for(const recurring of [false,true])test(recurring?'Router checks real external progress at the planned waiting date without a separately scheduled reassessment':'at its deadline Router sends a fresh Work to find replacement evidence with no external reader', {timeout:nativeTestTimeout(50000)},async t=>{
+for(const [recurring,restartOnly] of [[false,false],[true,false],[false,true]])test(restartOnly?'an isolated review closes only its Work; original result and callback evidence survive Router restart':recurring?'Router checks real external progress at the planned waiting date without a separately scheduled reassessment':'at its deadline Router sends a fresh Work to find replacement evidence with no external reader', {timeout:nativeTestTimeout(50000)},async t=>{
  const parent='deliver-today',helper='find-replacement'
  const fixtureDelivery=new Date(Date.now()+86400000).toISOString()
  const fixtureReview=new Date(Date.now()-1000).toISOString()
@@ -354,10 +354,10 @@ for(const recurring of [false,true])test(recurring?'Router checks real external 
    const fresh=row.externalProgress.reassessment
    assert.equal(fresh.taskId,parent)
    assert.equal(row.externalProgress.internalWorkTaskId,helper)
-   helperReceipt={eventId:row.id,status:'processed'}
+   helperReceipt={eventId:row.id,conversationId:input.conversationId}
    assert.equal(row.externalProgress.evidence.summary,'Current work moved to a replacement candidate')
    if(last==='resident_task_close')return settle()
-   if(last==='resident_task_action')return call('resident_task_close',{eventId:row.id,taskId:helper,
+   if(restartOnly||last==='resident_task_action')return call('resident_task_close',{eventId:row.id,taskId:helper,
     taskVersion:[1,1,0],reason:'Fresh investigation evidence received; no remaining work in this subtask.'})
    return call('resident_task_action',{operationId:'continue-after-discovery',taskId:parent,kind:'reopen',sameGoal:true,externalProgressEventId:row.id,
     expectedRequirementRevision:1,expectedControlRevision:1,continuation:'Verify and deliver the replacement candidate.'})
@@ -377,6 +377,35 @@ for(const recurring of [false,true])test(recurring?'Router checks real external 
  await h.service.routerSelfCheck(Date.now())
  const clock=await h.query('router.self-check.clock')
  await h.service.routerSelfCheck(clock.nextAt)
+ if(restartOnly){
+  await eventually(async()=>(await h.query('task.get',{taskId:helper}))?.status==='closed','only the isolated Work is closed')
+  await h.service.whenIdle()
+  const before=await h.query('task.get',{taskId:parent})
+  assert.equal(before.status,'completed')
+  assert.equal(before.completion.result.action,'blocked')
+  assert.equal(before.completion.goalDeliveredAt,undefined)
+  assert.equal(h.sent.length,0)
+  await h.restart()
+  await h.service.whenIdle()
+  const after=await h.query('task.get',{taskId:parent})
+  assert.equal(after.status,before.status)
+  assert.equal(after.sessionId,before.sessionId)
+  assert.equal(after.runSequence,before.runSequence)
+  assert.deepEqual(after.completion,before.completion)
+  assert.equal((await h.query('task.get',{taskId:helper})).status,'closed')
+  const [callback]=await h.query('router.batch-events',{conversationId:helperReceipt.conversationId,eventIds:[helperReceipt.eventId]})
+  assert.equal(callback.state,'consumed')
+  assert.equal(callback.externalProgress.reassessment.taskId,parent)
+  assert.equal(callback.externalProgress.evidence.summary,'Current work moved to a replacement candidate')
+  assert.equal(callback.externalProgress.internalWorkTaskId,undefined,'a consumed callback does not grant permission to close again')
+  const [proof]=after.internalReviewEvidence
+  assert.equal(proof.taskId,helper)
+  assert.equal(proof.eventId,helperReceipt.eventId)
+  assert.equal(proof.completionCommandId,(await h.query('task.get',{taskId:helper})).completion.commandId)
+  assert.deepEqual(proof.taskVersion,[before.requirementRevision,before.controlRevision,before.contextRevision??0])
+  assert.equal(h.sent.length,0)
+  return
+ }
  await eventually(()=>continuation,'the replacement evidence returns to Router and continues the original Work')
  await h.service.whenIdle()
  assert.equal(continuation,'Verify and deliver the replacement candidate.')
