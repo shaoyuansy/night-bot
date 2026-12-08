@@ -510,3 +510,48 @@ for(const decision of ['continue','processed','defer','progress','late'])test(`r
  assert.equal(reviews.filter(input=>input.eventId).length,1)
  assert.equal(h.sent.length,expectedSends)
 })
+
+test('a prior Router hold cannot prevent recording a current historical review outcome', {timeout:nativeTestTimeout(90000)}, async t=>{
+ const taskId='historic-held-work'
+ let h,heldSource,taskBefore,reviewEventId
+ const wrapStore=store=>({...store,query:async q=>{
+  const rows=await store.query(q)
+  return q.kind==='router.rotations'&&heldSource
+   ?[...rows,{id:'old-historic-turn',state:'published',recovery:{reason:'ROUTER_BATCH_NO_PROGRESS',unknownSourceIds:[heldSource],unknownTaskIds:[taskId]}}]:rows
+ }})
+ h=await residentRouterHost(t,async body=>{
+  if(requestTools(body).includes('task_result'))return {tool:'task_result',args:{decision:{action:'complete',summary:'Recorded the partial result',evidence:[],limitations:[]}}}
+  const input=requestEnvelope(body,'Router 请求：')
+  if(!input?.events?.length)return {text:'Done'}
+  const event=input.events[0],calls=body.messages.flatMap(m=>m.tool_calls??[]).map(c=>c.function?.name)
+  if(event.source?.messageId==='historic-held-source'&&!calls.includes('resident_task_plan'))
+   return {tool:'resident_task_plan',args:{operationId:'historic-held-plan',sourceId:event.sourceId,messageVersion:event.messageVersion,tasks:[{taskId,title:'Historical task',objective:'Check the original result',requirements:[],handoff:'Check the original result.'}],dependencies:[]}}
+  if(event.kind==='router.self-check'&&event.selfCheck?.historicalReview){
+   reviewEventId=event.id
+   if(!calls.includes('resident_self_check_tasks'))return {tool:'resident_self_check_tasks',args:{eventId:event.id}}
+   if(!calls.includes('resident_task_close'))return {tool:'resident_task_close',args:{eventId:event.id,taskId,taskVersion:[taskBefore.requirementRevision,taskBefore.controlRevision,taskBefore.contextRevision??0],reason:'Do not close while the prior action is still unresolved.'}}
+   if(!calls.includes('resident_historical_review_record'))return {tool:'resident_historical_review_record',args:{eventId:event.id,taskId,state:'blocked',reason:'The final delivery receipt is missing.'}}
+  }
+  if(body.messages.at(-1)?.role==='tool'&&body.messages.findLast(m=>m.role==='assistant')?.tool_calls?.at(-1)?.function?.name==='resident_router_settle')return {text:'Done'}
+  return {tool:'resident_router_settle',args:{operationId:'settle:'+event.id,eventIds:input.events.map(x=>x.id)}}
+ },{wrapStore,config:{globalRouter:true}})
+ await h.receive(channelMessage('historic-held-source'));await h.service.whenIdle()
+ taskBefore=await h.query('task.get',{taskId})
+ assert.equal(taskBefore?.status,'completed')
+ heldSource=taskBefore.sourceRefs[0]
+ assert.ok(heldSource)
+ const taskIds=[taskId],{digest}=await h.query('router.historical-review.check',{taskIds})
+ const started=await h.service.historicalRouterReview({action:'start',taskIds,digest})
+ assert.equal(started.counts.pending,1)
+ await h.service.whenIdle()
+ assert.ok(h.results.some(r=>r.name==='resident_historical_review_record'&&!r.result.isError),JSON.stringify(h.results.map(r=>({name:r.name,error:r.result.isError,code:r.result.details?.nativeResult?.code}))))
+ assert.match(JSON.stringify(h.results.find(r=>r.name==='resident_task_close')?.result),/ROUTER_PRIOR_SESSION_EFFECT_UNKNOWN/)
+ const status=await h.query('router.historical-review.status',{digest,taskId})
+ assert.equal(status.task.state,'blocked')
+ assert.equal(status.counts.pending??0,0)
+ const conversationId=await h.query('router.work-scope',{taskId})
+ const [review]=await h.query('router.batch-events',{conversationId,eventIds:[reviewEventId]})
+ assert.equal(review.state,'consumed')
+ assert.equal((await h.query('task.get',{taskId})).controlRevision,taskBefore.controlRevision)
+ assert.equal(h.sent.length,0)
+})

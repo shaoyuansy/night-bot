@@ -1097,10 +1097,9 @@ export function registerResidentRouterTools(agentCtx,binding,{query,command,resp
       const taskId=args.taskId??args.taskDelivery?.taskId
       // 普通调度继续使用事务和执行层校验；独立的新依赖安排须核对当前明确来源。
       const scheduling=tool.name==='resident_task_action'&&args.kind!=='arrange'
-      // This updates only current, drained completion metadata, with an
-      // event-scoped stable receipt; it cannot complete or replay Work.
-      const completionMarker=tool.name==='resident_task_delivered'
-      if(taskId&&!scheduling&&!materialFetch&&!completionMarker){
+      // These event-scoped ledger decisions do not replay Work or a channel send.
+      const lifecycleRecord=['resident_task_delivered','resident_historical_review_record'].includes(tool.name)
+      if(taskId&&!scheduling&&!materialFetch&&!lifecycleRecord){
         const task=await query('task.get',{taskId})
         if(heldTasks.has(taskId)||task?.sourceRefs?.some(id=>held.has(id))){
           const relevant=recoveries.filter(rotation=>rotation.recovery.unknownTaskIds?.includes(taskId)
@@ -1136,7 +1135,7 @@ export function registerResidentRouterTools(agentCtx,binding,{query,command,resp
         if(sameMaintenanceTarget(name,prior))return true
         if(name!==tool.name)return false
         if(args.operationId!==undefined&&prior.operationId===args.operationId)return true
-        if(completionMarker)return prior.eventId===args.eventId&&prior.taskId===args.taskId
+        if(lifecycleRecord)return prior.eventId===args.eventId&&prior.taskId===args.taskId
         if(materialFetch)return (prior.requestSourceId??prior.sourceId)===args.requestSourceId
           &&(prior.requestMessageVersion??prior.messageVersion)===args.requestMessageVersion
           &&prior.taskId===args.taskId&&prior.sourceId===args.sourceId&&prior.messageVersion===args.messageVersion
