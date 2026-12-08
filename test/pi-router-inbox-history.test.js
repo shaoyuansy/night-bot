@@ -35,6 +35,8 @@ test('Router distinguishes a cross-group receipt from body access and resolves n
   const asks={requestSourceId:source.sourceId,requestMessageVersion:source.version}
   if(!last){
    assert.ok(tools.includes('resident_inbox_query'),JSON.stringify({id,tools}))
+   assert.ok(requestText(body).some(value=>value.includes('「已完成」「已中断」是执行轮次的事实，不是任务状态')))
+   assert.ok(requestText(body).some(value=>value.includes('权限变化、补文件或让重新查看同一交付物，是原任务的进展')))
    assert.ok(requestText(body).some(value=>value.includes('有就直接用，不重新搜')))
    assert.ok(requestText(body).some(value=>value.includes('本会话找不到就用已获准的 resident_inbox_query')))
    assert.ok(requestText(body).some(value=>value.includes('明确点名别人负责的下一步，不当成 Bot 获得执行授权')))
@@ -314,6 +316,32 @@ test('unattributed legacy receipts recover only on exact authenticated replay',{
  await h.service.whenIdle()
  assert.equal(oldProcessed,1)
  assert.equal(h.sent.length,0)
+})
+
+
+test('inbox keyword finds a current readable original by its linked task title, not a foreign or archived one',async()=>{
+ const {queryRouterInboxHistory,sourceHistorySchema}=await import('../src/channels/source-history.js')
+ const db=new DatabaseSync(':memory:')
+ try{
+  for(const table of ['dynamic_sources','dynamic_source_links','dynamic_tasks','dynamic_reuse_audiences'])
+   db.exec(`CREATE TABLE ${table}(id TEXT PRIMARY KEY,body TEXT NOT NULL)`)
+  db.exec(sourceHistorySchema)
+  const put=(table,id,body)=>db.prepare(`INSERT OR REPLACE INTO ${table}(id,body) VALUES (?,?)`).run(id,JSON.stringify(body))
+  const source={sourceId:'original',groupId:'origin-group',messageId:'original',actorId:'alice',version:1,channel:'chat-room',inboxAccountKey:'account',routed:true,text:'都学习一下'}
+  const task={title:'学习矩阵计算讲解',status:'completed',sourceRefs:['original']}
+  put('dynamic_sources','original',source)
+  put('dynamic_source_links','original-link',{conversationId:'origin-group',sourceId:'original',messageVersion:1,taskId:'matrix-original'})
+  put('dynamic_tasks','matrix-original',task)
+  const find=(options={})=>queryRouterInboxHistory(db,{scopeId:'origin-group',actorId:'alice',accountKey:'account',keyword:'矩阵计算讲解',...options}).rows
+  assert.deepEqual(find().map(row=>[row.sourceId,row.taskIds]),[['original',['matrix-original']]])
+  assert.deepEqual(find({actorId:'bob',includeReceipts:true}),[])
+  assert.deepEqual(find({accountKey:'another-bot'}),[])
+  put('dynamic_tasks','matrix-original',{...task,archivedAt:'2026-12-08T04:00:00Z'})
+  assert.deepEqual(find(),[])
+  put('dynamic_tasks','matrix-original',task)
+  put('dynamic_sources','original-v2',{...source,sourceId:'original-v2',version:2,retracted:true})
+  assert.deepEqual(find(),[])
+ }finally{db.close()}
 })
 
 test('shareable progress filters before paging, even after twenty private items',async()=>{
