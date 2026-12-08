@@ -3306,6 +3306,54 @@ test('mixed Router batch selects each explicit continuation receipt instead of t
  assert.equal(continued.length,1)
 })
 
+test('mixed Router batch resumes the original Work on new permission evidence before replying',{timeout:nativeTestTimeout(45000)},async t=>{
+ const taskId='original-document-review',serviceGoal='Read the uploaded document',fresh='The document download permission has now been enabled.'
+ let originalSession,runs=0,prior;
+ const h=await residentRouterHost(t,body=>{
+  const work=taskInput(body),last=lastCall(body);
+  if(work){
+   if(last==='task_result')return {text:'Recorded'};
+   assert.equal(work.task.taskId,taskId)
+   originalSession??=work.task.sessionId
+   assert.equal(work.task.sessionId,originalSession)
+   if(++runs===1)return decision('The document was blocked by the old permission.')
+   assert.ok(requestText(body).some(text=>text.includes(fresh)))
+   return decision('The document was read using the updated permission.')
+  }
+  const input=requestEnvelope(body,'Router 请求：')
+  if(!input||last==='resident_router_settle')return {text:'Settled'}
+  const next=input.events.find(row=>row.source)
+  const settleTurn=extra=>call('resident_router_settle',{operationId:'settle-permission-'+input.events[0].id,eventIds:input.events.map(row=>row.id),...extra});
+  if(!next)return settleTurn({noReplyOutcomeEventIds:input.events.filter(row=>row.trackOutcome).map(row=>row.id)});
+  if(next.source.text===serviceGoal){
+   if(last==='resident_task_plan')return settleTurn()
+   return call('resident_task_plan',{operationId:'create-original-document-review',sourceId:next.sourceId,messageVersion:next.messageVersion,
+    dependencies:[],tasks:[{taskId,title:serviceGoal,objective:serviceGoal,requirements:[],handoff:serviceGoal}]})
+  }
+  if(next.source.text===fresh){
+   if(last==='resident_task_action'){
+    assert.equal(Boolean(receipt(body)?.isError),false)
+    return settleTurn()
+   }
+   assert.match(requestText(body).join('\n'),/先取得本次续办回执/)
+   return call('resident_task_action',{operationId:'reopen-on-new-permission',kind:'reopen',taskId,sameGoal:true,
+    sourceId:next.sourceId,messageVersion:next.messageVersion,expectedRequirementRevision:prior.requirementRevision,
+    expectedControlRevision:prior.controlRevision,handoff:fresh+' Verify it and finish the original document review.'})
+  }
+  return settleTurn()
+ },{config:{globalRouter:true},strictModelDecisions:true})
+ await h.receive(channelMessage('orig-doc',{text:serviceGoal}));await h.service.whenIdle()
+ prior=await h.query('task.get',{taskId})
+ assert.equal(runs,1)
+ assert.equal(prior.status,'completed')
+ await h.receive(channelMessage('updated-doc-permission',{text:fresh}));await h.service.whenIdle()
+ const latest=await h.query('task.get',{taskId})
+ assert.equal(runs,2,JSON.stringify(h.results.filter(row=>row.result.isError).slice(-5)))
+ assert.equal(latest.sessionId,originalSession)
+ assert.equal(latest.runSequence,prior.runSequence+1)
+ assert.equal((await h.query('task.list')).length,1)
+})
+
 test('mixed Router batch reads an exact prior task in its original scope without granting channel effects',async()=>{
  const toolsByName=new Map(),tools={register:t=>toolsByName.set(t.name,t),get:()=>null,view:()=>({restrictableNames:new Set()}),restrict(){},guard(){}}
  const binding={conversationId:'current-room',sessionId:'router',generation:1,global:true}
@@ -3322,6 +3370,7 @@ test('mixed Router batch reads an exact prior task in its original scope without
    if(kind==='router.source-latest')return true
    if(kind==='task.get')return args.taskId===task.taskId?task:null
    if(kind==='router.work-scope')return 'original-room'
+   if(kind==='router.task-review-status'){assert.deepEqual(args.taskIds,[task.taskId]);return []}
    if(['router.dependencies','router.team-outcome','task.reported-delivery-files'].includes(kind)){
     reads.push([kind,args.conversationId]);return []
    }

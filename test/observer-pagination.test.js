@@ -119,12 +119,13 @@ test('follow-up pages only current plans and leaves exceptions visible in all ta
  const saved=db.prepare('INSERT INTO dynamic_task_progress_followup VALUES (?,?)')
  const now='2026-12-04T12:00:00.000Z',old='2026-12-03T12:00:00.000Z',future='2026-12-05T12:00:00.000Z'
  const task={groupId:'scope',conversationId:'scope',status:'completed',control:'active',drained:true,requirementRevision:1,controlRevision:2,updatedAt:now}
- const nextStep={action:'核实测试结果',owner:'Router',expectedAt:future,estimated:false}
+ const nextStep={action:'核实测试结果',owner:'Router',expectedAt:future,estimated:false,waitKind:'scheduled'}
  const add=(id,patch={},follow={})=>{
   put('tasks',id,{...task,...patch,taskId:id})
   if(follow!==null)saved.run(id,JSON.stringify({conversationId:'scope',taskVersion:[1,2,0],nextStep,...follow}))
  }
- add('a-past',{}, {nextStep:{...nextStep,expectedAt:old,waitKind:'reply',waitingFor:'等对方回复'}})
+ put('notifications','sent-receipt',{kind:'router-reply',state:'delivered',deliveredAt:old,payload:{conversationId:'scope',completionBinding:{taskId:'a-past',commandId:'done-a'},replyToActorId:'supplier'}})
+ add('a-past',{completion:{commandId:'done-a'}}, {nextStep:{...nextStep,expectedAt:old,waitKind:'reply',assistanceReceipt:{notificationId:'sent-receipt',recipientActorId:'supplier'},waitingFor:'等对方回复'}})
  add('b-current',{ownerActorId:'original-requester'}, {nextStep:{...nextStep,owner:'验收跟进人',estimated:true},deliveryAt:'2027-03-01T00:00:00.000Z',nextAt:'2027-02-01T00:00:00.000Z'})
  add('c-routed',{groupId:'work-group',metadata:{routerOwned:true}}, {})
  put('router_work_routes','c-routed',{conversationId:'scope'})
@@ -136,6 +137,12 @@ test('follow-up pages only current plans and leaves exceptions visible in all ta
   db.prepare('INSERT INTO dynamic_task_routine_review VALUES (?,?)').run(id,now)
   db.prepare('INSERT INTO dynamic_external_progress VALUES (?,?,?)').run(id,'scope',JSON.stringify({taskId:id,conversationId:'scope',actorId:'owner',taskVersion:id==='f-watch'?[1,2,0]:[1,2,1]}))
  }
+ add('x-unsent-assistance',{completion:{commandId:'done-a'}}, {nextStep:{...nextStep,waitKind:'reply',assistanceReceipt:{notificationId:'sent-receipt',recipientActorId:'wrong-recipient'}}})
+ add('x-unbound-prerequisite',{}, {nextStep:{...nextStep,waitKind:'prerequisite'}})
+ put('notifications','intent-receipt',{kind:'cross-channel-reply',state:'delivered',deliveredAt:old,payload:{crossChannelRequest:{conversationId:'scope',effectId:'task-completed:done-f'},channelDestination:{type:'chat'},actorId:'supplier'}})
+ add('g-sent-intent',{completion:{commandId:'done-f'}}, {assistanceExpectedNotificationId:'intent-receipt',nextStep:{...nextStep,waitKind:'reply',assistanceIntent:{recipientActorId:'supplier'}}})
+ put('notifications','file-delivery',{kind:'cross-channel-reply',state:'delivered',deliveredAt:old,payload:{crossChannelRequest:{conversationId:'scope',effectId:'task-completed:done-file'},channelDestination:{type:'chat-room'},recipientActorIds:['supplier'],crossChannelFileSelection:{taskId:'x-file-not-assistance'}}})
+ add('x-file-not-assistance',{completion:{commandId:'done-file'}}, {assistanceExpectedNotificationId:'file-delivery',nextStep:{...nextStep,waitKind:'reply',assistanceIntent:{recipientActorId:'supplier'}}})
  add('x-no-plan',{},null)
  add('x-time-only',{}, {nextStep:undefined,nextAt:future})
  add('x-stale',{}, {taskVersion:[1,2,3]})
@@ -165,16 +172,16 @@ test('follow-up pages only current plans and leaves exceptions visible in all ta
  assert.deepEqual(first.items.map(x=>x.taskId),['a-past','b-current'])
  assert.equal(first.nextOffset,2)
  assert.deepEqual(second.items.map(x=>x.taskId),['c-routed','d-future'])
- assert.deepEqual(last.items.map(x=>x.taskId),['e-standalone','f-watch'])
+ assert.deepEqual(last.items.map(x=>x.taskId),['e-standalone','g-sent-intent'])
  assert.equal(last.nextOffset,null)
  for(const item of [...first.items,...second.items,...last.items])assert.equal(item.pendingFollowUp,true)
  assert.equal(first.items[0].state,'completed')
  assert.deepEqual(first.items[0].followUpPlan,{action:nextStep.action,owner:nextStep.owner,expectedAt:old,estimated:false,waitingFor:'等对方回复'})
  assert.deepEqual(first.items[1].followUpPlan,{action:nextStep.action,owner:'验收跟进人',expectedAt:future,estimated:true})
- assert.equal(last.items[1].followUpPlan.expectedAt,old,'a watched task still shows the actual recorded reminder, not a substitute or future timestamp')
+ assert.equal(allTasks.find(task=>task.taskId==='f-watch').pendingFollowUp,undefined)
  assert.deepEqual(page({collection:'tasks',taskId:'b-current',archived:'all',limit:1}).items[0].followUpPlan,first.items[1].followUpPlan)
  assert.equal(page({collection:'tasks',taskId:'a-past',archived:'all',limit:1}).items[0].pendingFollowUp,true)
- for(const taskId of ['x-stale','x-unrelated','x-blank','x-time-only','x-delivered']){
+ for(const taskId of ['x-stale','x-unrelated','x-blank','x-time-only','x-delivered','x-unsent-assistance','x-unbound-prerequisite','x-file-not-assistance']){
   const item=page({collection:'tasks',taskId,archived:'all',limit:1}).items[0]
   assert.ok(item)
   assert.equal(item.followUpPlan,undefined,taskId)
@@ -203,7 +210,7 @@ test('lifecycle categories page real progress, current plans and exceptions with
  for(const taskId of ['queued-dependency','with-plan'])put('dependencies','dep:'+taskId,{taskId,state:'pending'})
  const expectedAt='2026-12-01T00:00:00.000Z'
  db.prepare('INSERT INTO dynamic_task_progress_followup VALUES (?,?)').run('with-plan',JSON.stringify({conversationId:'g',taskVersion:[1,1,0],
-  nextStep:{action:'Check original dependency',owner:'Router',expectedAt,estimated:false}}))
+  nextStep:{action:'Check original dependency',owner:'Router',expectedAt,estimated:false,waitKind:'scheduled'}}))
  const progressing=page({collection:'tasks',state:'progressing',limit:2})
  assert.equal(progressing.total,3)
  assert.deepEqual([...progressing.items,...page({collection:'tasks',state:'progressing',limit:2,offset:2,revision:progressing.revision}).items]

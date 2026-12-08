@@ -11,7 +11,7 @@ function ClosedFlag({ size }: { size: number }) {
 
 export const taskStates = {
   running: {label: '推进中', icon: RiPulseLine},
-  completed: {label: '已完成', icon: RiCheckboxCircleLine},
+  review: {label: '待复核', icon: RiCheckboxCircleLine},
   'follow-up': {label: '待跟进', icon: RiCheckboxCircleLine},
   'peer-wait': {label: '内部协作', icon: RiGroupLine},
   delivered: {label: '已交付', icon: RiSendPlaneLine},
@@ -39,9 +39,9 @@ export function taskPresentation(task: Task): TaskPresentation {
   if (task.lifecycleStage === 'executing' || !task.lifecycleStage && task.state === 'running') return {state: 'running'};
   if (task.lifecycleStage === 'queued' || !task.lifecycleStage && task.state === 'queued') return {state: 'running', detail: '排队'};
   if (task.lifecycleStage === 'peer-wait') return {state: 'peer-wait'};
-  if (task.state === 'interrupted') return {detail: '已中断'};
+  if (task.pendingReview) return {state: 'review'};
   if (task.state === 'recovering') return {state: 'running', detail: '恢复中'};
-  if (task.state === 'completed') return {state: 'completed'};
+  if (task.state === 'completed' || task.state === 'interrupted') return {detail: '账本断点'};
   return {};
 }
 
@@ -61,7 +61,7 @@ export function TaskStateGlyph({ state }: { state: TaskState }) {
 
 export function TaskStateBadge({ state, showIcon = false }: { state: TaskState; showIcon?: boolean }) {
   const { label, icon: Icon } = taskStates[state];
-  return <Badge className={stateClass(state)} tone={state === 'running' ? 'info' : state === 'completed' || state === 'follow-up' ? 'success' : 'neutral'}>
+  return <Badge className={stateClass(state)} tone={state === 'running' ? 'info' : state === 'follow-up' ? 'success' : 'neutral'}>
     {showIcon && state !== 'running' && <span className="task-state-badge-icon" aria-hidden="true"><Icon size={14} /></span>}
     {label}
   </Badge>;

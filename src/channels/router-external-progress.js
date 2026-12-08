@@ -519,7 +519,7 @@ export function createExternalProgressJobs({ctx,command,query,wake}){
 
 const short=(maxLength)=>({type:'string',minLength:1,maxLength}),integer={type:'integer',minimum:0}
 const schema=(required,properties)=>({type:'object',additionalProperties:false,required,properties})
-export const nextStepParameters={anyOf:[schema(['action','owner','expectedAt','estimated'],{action:short(700),owner:short(200),expectedAt:short(40),estimated:{type:'boolean'},waitingFor:short(700),waitKind:short(80),assistanceIntent:schema(['eventId','destinationScopeId','recipientActorId'],{eventId:short(300),destinationScopeId:short(300),recipientActorId:short(250)}),assistanceReceipt:schema(['notificationId','recipientActorId'],{notificationId:short(300),recipientActorId:short(250)})}),{type:'null'}]}
+export const nextStepParameters={anyOf:[schema(['action','owner','expectedAt','estimated','waitKind'],{action:short(700),owner:short(200),expectedAt:short(40),estimated:{type:'boolean'},waitingFor:short(700),waitKind:{type:'string',enum:followUpWaitKinds},assistanceIntent:schema(['eventId','destinationScopeId','recipientActorId'],{eventId:short(300),destinationScopeId:short(300),recipientActorId:short(250)}),assistanceReceipt:schema(['notificationId','recipientActorId'],{notificationId:short(300),recipientActorId:short(250)})}),{type:'null'}]}
 const collaboratorsParameters={type:'array',maxItems:20,items:schema(['name','responsibility'],
  {name:short(200),responsibility:short(500),actorId:short(250)})}
 export function externalProgressTools({service,conversationId,generation,query,command,current,currentEvents}){

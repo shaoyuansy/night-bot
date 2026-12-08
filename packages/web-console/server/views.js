@@ -85,6 +85,7 @@ export function taskView(task, secrets = []) {
       && task.inspection.requirementRevision===task.requirementRevision && task.inspection.controlRevision===task.controlRevision
       && (task.inspection.contextRevision??0)===(task.contextRevision??0) && Number.isFinite(Date.parse(task.inspection.nextCheckAt))
       ? {recoveryCheckAt:task.inspection.nextCheckAt} : {}),
+    ...(task.pendingReview === true ? {pendingReview:true} : {}),
     ...(task.pendingFollowUp === true ? {pendingFollowUp:true,
       ...(task.followUpPlan ? {followUpPlan:displayFields(task.followUpPlan,['action','owner','expectedAt','estimated','waitingFor'],secrets)} : {}),
     } : {}),

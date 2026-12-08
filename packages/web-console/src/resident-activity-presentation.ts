@@ -38,6 +38,18 @@ function taskOutcome(task: Data): TaskSummary['outcome'] {
   }
 }
 
+function taskLedgerLabel(row:Data) {
+  const completion=objectValue(row.completion)?row.completion:{};
+  const state=row.state??row.status;
+  if(row.control==='cancelled'||state==='cancelled'||state==='closed')return '已关闭';
+  if(state==='delivered'||typeof completion.goalDeliveredAt==='string')return '已交付';
+  if(row.pendingFollowUp===true||state==='follow-up')return '待跟进';
+  if(state==='peer-wait'||row.lifecycleStage==='peer-wait')return '内部协作';
+  if(row.pendingReview===true)return '待复核';
+  if(state==='queued'||row.lifecycleStage==='queued')return '排队';
+  if(state==='running'||row.lifecycleStage==='executing'||state==='active'&&row.drained===false)return '执行中';
+}
+
 export function residentTaskQuery(value: Data): ResidentTaskQuery | null {
   if (value.task !== undefined && value.tasks !== undefined) return null;
   const rows = value.task !== undefined ? [value.task] : Array.isArray(value.tasks) ? value.tasks : null;
@@ -50,9 +62,9 @@ export function residentTaskQuery(value: Data): ResidentTaskQuery | null {
     if (!title) return null;
     const outcome=taskOutcome(row);
     const control=row.control === 'active' ? undefined : label('control',row.control);
-    tasks.push({title,state:label('status',row.status) ?? label('state',row.state),
+    tasks.push({title,state:taskLedgerLabel(row),
       control,copy:actionCopy({},row),outcome});
-    const details = residentFields(omit(row,['title','status','objective','requirements','handoff',...(control ? ['control'] : []),
+    const details = residentFields(omit(row,['title','status','state','pendingReview','objective','requirements','handoff',...(control ? ['control'] : []),
       ...(row.status === undefined || row.status === row.state ? ['state'] : [])]));
     if (details.length) records.push(rows.length > 1 ? [{label:title,groups:[details]}] : details);
   }
@@ -102,7 +114,7 @@ export function residentTaskAction(request?: Data, receipt?: Data): ResidentActi
   const task=resultTask ?? rootTask ?? {};
   if (!request && !text(task.title)) return null;
   const title=text(task.title) ?? text(input.title);
-  const state=label('status',task.status) ?? label('state',task.state);
+  const state=taskLedgerLabel(task);
   const control=label('control',task.control) ?? label('control',input.control);
   const output=receipt ?? {};
   const taskExtra=omit(task,[...taskKeys,...recordKeys]);
