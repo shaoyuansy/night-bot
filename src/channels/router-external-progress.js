@@ -11,6 +11,7 @@ const stamp=value=>{
   if(typeof value!=='string'||!Number.isFinite(Date.parse(value)))fail('ROUTER_PROGRESS_TIME_INVALID')
   return new Date(value).toISOString()
 }
+export const followUpWaitKinds=['reply','prerequisite','scheduled']
 export const progressGoalKey=task=>hash([task.objective,task.title,task.requirements,task.request])
 const zonedStamp=value=>{
  if(typeof value!=='string'||!/(?:Z|[+-]\d{2}:\d{2})$/u.test(value))fail('ROUTER_PROGRESS_TIME_INVALID')
@@ -28,7 +29,7 @@ const nextStepRecord=value=>{
  if(!value||typeof value!=='object'||Array.isArray(value)||Object.keys(value).some(key=>!['action','owner','expectedAt','estimated','waitingFor','waitKind','assistanceReceipt','assistanceIntent'].includes(key))
    ||!text(value.action,700)||!text(value.owner,200)||typeof value.estimated!=='boolean'
    ||value.waitingFor!==undefined&&!text(value.waitingFor,700)
-   ||value.waitKind!==undefined&&!['reply','external-progress'].includes(value.waitKind))fail('ROUTER_PROGRESS_INVALID')
+   ||value.waitKind!==undefined&&!text(value.waitKind,80))fail('ROUTER_PROGRESS_INVALID')
  const intent=value.assistanceIntent
  if(intent!==undefined&&(value.waitKind!=='reply'||value.assistanceReceipt!==undefined||!intent||typeof intent!=='object'||Array.isArray(intent)
    ||Object.keys(intent).some(key=>!['eventId','destinationScopeId','recipientActorId'].includes(key))
@@ -210,7 +211,7 @@ export function createExternalProgressLedger({db,changed,conversationOf,taskFor,
   },
   bindInvestigation(task,scope,{taskId,eventId,occurrenceAt,plannedAt}){
    const prior=followUp(task,scope)
-   const deadline=prior?.nextStep?.waitKind==='external-progress'?plannedAt??occurrenceAt:prior?.nextAt
+   const deadline=['scheduled','external-progress'].includes(prior?.nextStep?.waitKind)?plannedAt??occurrenceAt:prior?.nextAt
    if(!openTask(task)||!deadline||deadline>occurrenceAt||prior.investigation?.deadline===deadline)fail('ROUTER_PROGRESS_REASSESSMENT_STALE')
    setFollowUp(task.taskId,{...prior,investigation:{taskId,eventId,deadline}})
    return deadline
@@ -518,7 +519,7 @@ export function createExternalProgressJobs({ctx,command,query,wake}){
 
 const short=(maxLength)=>({type:'string',minLength:1,maxLength}),integer={type:'integer',minimum:0}
 const schema=(required,properties)=>({type:'object',additionalProperties:false,required,properties})
-export const nextStepParameters={anyOf:[schema(['action','owner','expectedAt','estimated'],{action:short(700),owner:short(200),expectedAt:short(40),estimated:{type:'boolean'},waitingFor:short(700),waitKind:{enum:['reply','external-progress']},assistanceIntent:schema(['eventId','destinationScopeId','recipientActorId'],{eventId:short(300),destinationScopeId:short(300),recipientActorId:short(250)}),assistanceReceipt:schema(['notificationId','recipientActorId'],{notificationId:short(300),recipientActorId:short(250)})}),{type:'null'}]}
+export const nextStepParameters={anyOf:[schema(['action','owner','expectedAt','estimated'],{action:short(700),owner:short(200),expectedAt:short(40),estimated:{type:'boolean'},waitingFor:short(700),waitKind:short(80),assistanceIntent:schema(['eventId','destinationScopeId','recipientActorId'],{eventId:short(300),destinationScopeId:short(300),recipientActorId:short(250)}),assistanceReceipt:schema(['notificationId','recipientActorId'],{notificationId:short(300),recipientActorId:short(250)})}),{type:'null'}]}
 const collaboratorsParameters={type:'array',maxItems:20,items:schema(['name','responsibility'],
  {name:short(200),responsibility:short(500),actorId:short(250)})}
 export function externalProgressTools({service,conversationId,generation,query,command,current,currentEvents}){
@@ -528,7 +529,7 @@ export function externalProgressTools({service,conversationId,generation,query,c
   {name:'resident_external_progress_readers',description:'列出已配置的只读外部核查入口。没有合适入口时记录缺项，不猜对象、不调用写工具。',
     isConcurrencySafe:()=>true,parameters:schema([],{}),execute:async(_,exec)=>{await current(exec);return {readers:service.readers(conversationId)}}},
   mutator(async args=>(await command('router.external-progress.follow-up',{...scope,...args},'progress-follow-up:'+hash([conversationId,args.operationId]))).result,
-   {name:'resident_progress_follow_up',description:'为未交付任务登记或更新待推进计划。只有 nextStep 中具体动作、责任人、时间均明确且到期，才会提醒 Router；旧的 nextAt 单独传入不唤醒。只有实际推进交付、已经派出本次摸底，或明确调整原计划才改时间，不因旧对象有更新、检查失败或返回无变化而推迟。deliveryAt 单独记录用户明确要求的交付时间（ISO 含时区，从原消息的日期和渠道时区解读；用户取消时传 null），不等于下次重新摸底时间。补记 Router 自己预估的时间才传 deliveryAtEstimated=true，用户给定的时间不标为预估。三者可独立修改。nextStep 记实际下一步、时间（ISO 含时区）及是否预估。只有真正依赖外部时才设等待；waitingFor 写缺少的具体对象、证据以及满足标准，与 action 分开。能核查、补齐或验收的动作现在做，不登记成等待；owner 填实际执行下一步的人，不猜人。等人回复或补材料时，owner 填实际回复者或提供者，action 写对方要做的事；Router 负责协调但不是 owner。人未确定先安排定位，请求未送达先发或查送达；两种情况都不能登记成等待，也不能改用 external-progress 挂起。请人跨会话协助时，在发信前用 assistanceIntent 登记当前 Work 结果事件、已核实目标会话及协助人，此时立即继续发信，不是等回复；确认送达后，改为 assistanceReceipt。waitKind=reply 的其余用法只等已核对送达的指定请求；通过当前任务结果跨会话发给协助人时，将已送达的精确 notificationId 和已核实的 recipientActorId 作为 assistanceReceipt 并记录同一协助人，不能用向交办人查询的回执替代。waitingFor 写具体缺项和收到什么才算满足，expectedAt 到期后先核对是否已回复，再由 Router 决定后续。waitKind=external-progress 表示需要核实外部进展，waitingFor 写可核查对象和条件；到期提醒本身不查外部。不替外部人员承诺完成时间。传 null 清除。taskVersion 依次为需求、控制、上下文版本。 collaborators 是已确认需要协作的人及各自负责的事项，和发起人、下一步责任人分开。actorId 仅在已核实时填写；登记不等于通知。不传则保留，传空数组清空。',
+   {name:'resident_progress_follow_up',description:'为未交付任务登记或更新待推进计划。只有 nextStep 中具体动作、责任人、时间均明确且到期，才会提醒 Router；旧的 nextAt 单独传入不唤醒。只有实际推进交付、已经派出本次摸底，或明确调整原计划才改时间，不因旧对象有更新、检查失败或返回无变化而推迟。deliveryAt 单独记录用户明确要求的交付时间（ISO 含时区，从原消息的日期和渠道时区解读；用户取消时传 null），不等于下次重新摸底时间。补记 Router 自己预估的时间才传 deliveryAtEstimated=true，用户给定的时间不标为预估。三者可独立修改。nextStep 记实际下一步、时间（ISO 含时区）及是否预估。只有真正依赖外部时才设等待；waitingFor 写缺少的具体对象、证据以及满足标准，与 action 分开。能核查、补齐或验收的动作现在做，不登记成等待；owner 填实际执行下一步的人，不猜人。等人回复或补材料时，owner 填实际回复者或提供者，action 写对方要做的事；Router 负责协调但不是 owner。人未确定先安排定位，请求未送达先发或查送达；两种情况都不能登记成等待，也不能改用定时跟进挂起。请人跨会话协助时，在发信前用 assistanceIntent 登记当前 Work 结果事件、已核实目标会话及协助人，此时立即继续发信，不是等回复；确认送达后，改为 assistanceReceipt。waitKind=reply 的其余用法只等已核对送达的指定请求；通过当前任务结果跨会话发给协助人时，将已送达的精确 notificationId 和已核实的 recipientActorId 作为 assistanceReceipt 并记录同一协助人，不能用向交办人查询的回执替代。waitingFor 写具体缺项和收到什么才算满足，expectedAt 到期后先核对是否已回复，再由 Router 决定后续。查账只认 reply（等人协助）、prerequisite（等已绑定的前置任务）和 scheduled（等约定时间再执行或核查）；缺失或其他类型会提示 Router 处理，不当作有效等待。到期提醒本身不查外部。不替外部人员承诺完成时间。传 null 清除。taskVersion 依次为需求、控制、上下文版本。 collaborators 是已确认需要协作的人及各自负责的事项，和发起人、下一步责任人分开。actorId 仅在已核实时填写；登记不等于通知。不传则保留，传空数组清空。',
     parameters:schema(['operationId','taskId','taskVersion'],{operationId:short(250),taskId:short(300),selfCheckEventId:short(300),nextAt:short(40),nextStep:nextStepParameters,collaborators:collaboratorsParameters,deliveryAt:{anyOf:[short(40),{type:'null'}]},deliveryAtEstimated:{type:'boolean'},taskVersion:{type:'array',items:integer,minItems:3,maxItems:3}})}),
   mutator(async args=>{
     if(!service.readers(conversationId).some(reader=>reader.id===args.reader))fail('ROUTER_PROGRESS_READER_UNAVAILABLE')

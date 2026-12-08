@@ -164,8 +164,8 @@ test('Host sends one internal wait-binding gap to Router before the check time, 
       taskVersion:[task.requirementRevision,task.controlRevision,task.contextRevision??0],nextStep})
   }
   const expectedAt=new Date(now+3600000).toISOString()
-  await plan('a',{action:'Hand off the candidate',owner:'Integration work',expectedAt,estimated:true,waitingFor:'Source isolation ready'})
-  await plan('c',{action:'Use the final build',owner:'Build work',expectedAt,estimated:true,waitingFor:'Candidate published'})
+  await plan('a',{action:'Hand off the candidate',owner:'Integration work',expectedAt,estimated:true,waitingFor:'Source isolation ready',waitKind:'prerequisite'})
+  await plan('c',{action:'Use the final build',owner:'Build work',expectedAt,estimated:true})
   const tick=now=>f.command('router.self-check.tick',{now})
   const gaps=async()=>(await f.query('router.inbox',{conversationId:f.conversationId})).filter(event=>event.selfCheck?.taskReminder?.waitBindingGap)
   const first=await tick(now)
@@ -180,9 +180,10 @@ test('Host sends one internal wait-binding gap to Router before the check time, 
   await tick(now+60000)
   assert.deepEqual((await gaps()).map(row=>row.id),[gap.id])
   assert.deepEqual(await f.query('notification.list'),[])
-  await plan('a',{action:'Read the report at the agreed time',owner:'Router',expectedAt,estimated:false})
+  await plan('a',{action:'Read the report at the agreed time',owner:'Router',expectedAt,estimated:false,waitKind:'scheduled'})
   await tick(now+120000)
   assert.deepEqual((await gaps()).map(row=>row.taskId).sort(),['a','c'])
+  assert.equal((await gaps()).find(row=>row.taskId==='c').selfCheck.taskReminder.waitBindingGap,'missing-wait-kind')
   await tick(now+180000)
   assert.equal((await gaps()).length,2)
   assert.deepEqual(await f.query('notification.list'),[])
@@ -197,6 +198,22 @@ test('Host sends one internal wait-binding gap to Router before the check time, 
   assert.notEqual(due[0].id,cGap.id)
   await tick(Date.parse(expectedAt)+120000)
   assert.deepEqual((await gaps()).filter(row=>row.taskId==='c'&&row.state==='pending').map(row=>row.id),[due[0].id])
+})
+
+test('legacy unrecognized wait kind is reported, not inferred as a scheduled action',async t=>{
+  const f=await fixture(t,{channel:'chat-room'})
+  await f.plan()
+  await f.complete()
+  const task=await f.query('task.get',{taskId:'a'})
+  const now=Date.now()
+  const nextStep={action:'Apply the result later',owner:'Work',estimated:true,expectedAt:new Date(now+3600000).toISOString()}
+  const save=step=>f.command('router.external-progress.follow-up',{conversationId:f.conversationId,taskId:'a',
+    taskVersion:[task.requirementRevision,task.controlRevision,task.contextRevision??0],nextStep:step})
+  await save({...nextStep,waitKind:'new-arbitrary-kind'})
+  await f.command('router.self-check.tick',{now})
+  const gap=(await f.query('router.inbox',{conversationId:f.conversationId})).find(row=>row.selfCheck?.taskReminder?.waitBindingGap)
+  assert.equal(gap.selfCheck.taskReminder.waitBindingGap,'invalid-wait-kind')
+  assert.deepEqual(await f.query('notification.list'),[])
 })
 
 test('outcome gap observation pages past old and held rows without losing the next valid result',async t=>{
@@ -381,7 +398,7 @@ test('exact due plan dispositions do not get inferred from bare settlement or an
   const task=await f.query('task.get',{taskId})
   await f.command('router.external-progress.follow-up',{conversationId:f.conversationId,taskId,
    taskVersion:[task.requirementRevision,task.controlRevision,task.contextRevision??0],
-   nextStep:{action:'Check the versioned artifact',owner:'Reviewer',expectedAt:new Date(due).toISOString(),estimated:false}})
+   nextStep:{action:'Check the versioned artifact',owner:'Reviewer',expectedAt:new Date(due).toISOString(),estimated:false,waitKind:'scheduled'}})
  }
  await f.command('router.self-check.tick',{now})
  await f.command('router.self-check.tick',{now:due})

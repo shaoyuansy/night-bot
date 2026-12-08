@@ -31,7 +31,7 @@ for(const mode of ['read-timeout','cold-before-requeue','model-unavailable'])tes
    const isA=text.some(s=>s.includes('KEEP_A_WAITING'))
    const k=isA?idA:idB;runs.set(k,(runs.get(k)??0)+1)
    if(isA){aEntered.resolve();await releaseA.promise}else bFinished=true
-   return {tool:'task_result',args:{decision:{action:'blocked',summary:isA?'A_VERIFIED':'B_VERIFIED',evidence:['fixture read'],limitations:[],nextStep:{action:'Verify remaining fixture',owner:'Router',deadline:'2099-01-01T00:00:00Z'}}}}
+   return {tool:'task_result',args:{decision:{action:'blocked',summary:isA?'A_VERIFIED':'B_VERIFIED',evidence:['fixture read'],limitations:[]}}}
   }
   const packet=requestEnvelope(body,'Router 请求：');if(!packet||!tools.includes('resident_router_settle'))return {text:'No work.'}
   if(tail.role==='tool'&&last==='resident_router_settle')return {text:'Settled.'}
@@ -54,7 +54,7 @@ for(const mode of ['read-timeout','cold-before-requeue','model-unavailable'])tes
   if(ready){
    const t=await h.query('task.get',{taskId:ready.taskId})
    followed.add(ready.taskEventId)
-   return {tool:'resident_progress_follow_up',args:{operationId:'follow-'+ready.taskId,taskId:ready.taskId,taskVersion:[t.requirementRevision,t.controlRevision,t.contextRevision??0],nextStep:{action:'Verify remaining fixture',owner:'Router',expectedAt:'2099-01-01T00:00:00Z',estimated:false}}}
+   return {tool:'resident_progress_follow_up',args:{operationId:'follow-'+ready.taskId,taskId:ready.taskId,taskVersion:[t.requirementRevision,t.controlRevision,t.contextRevision??0],nextStep:{action:'Verify remaining fixture',owner:'Router',expectedAt:'2099-01-01T00:00:00Z',estimated:false,waitKind:'scheduled'}}}
   }
   return {tool:'resident_router_settle',args:{operationId:'settle:'+packet.events.map(x=>x.id).join(','),eventIds:packet.events.map(x=>x.id)}}
  },{wrapStore,config:{globalRouter:true,inspectionIntervalMs:0},transportCapabilities:{quotedReplies:['chat-room']}})

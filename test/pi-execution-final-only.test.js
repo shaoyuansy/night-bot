@@ -40,7 +40,7 @@ for(const action of ['complete','detailed','scoped-recovery','end-to-end-recover
    assert.equal(schema.question,undefined);assert.equal(schema.audience,undefined)
    if(action==='natural-stop')return {text:'Normal stop with no structured result'}
    if(action==='policy-refusal')return {error:privateError}
-   if(partialStatus)return {tool:'task_result',args:{decision:{action:'blocked',summary,evidence,limitations,nextStep:{action:'查导出模块的提测回执',owner:'Router',deadline:'2099-01-01T00:00:00Z'}}}}
+   if(partialStatus)return {tool:'task_result',args:{decision:{action:'blocked',summary,evidence,limitations}}}
    return {tool:'task_result',args:{decision:{action:action==='silent'?'blocked':detailed||recovery||unconfirmed?'complete':action,summary,evidence,limitations}}}
   }
   if(!tools.includes('resident_router_settle'))return {text:'No work'}
@@ -56,7 +56,7 @@ for(const action of ['complete','detailed','scoped-recovery','end-to-end-recover
    const t=JSON.parse(row).taskIndex.tasks.find(row=>row.taskId===outcome.taskId)
    return {tool:'resident_progress_follow_up',args:{operationId:'partial-follow-up',taskId:t.taskId,
     taskVersion:[t.requirementRevision,t.controlRevision,t.contextRevision??0],
-    nextStep:{action:'查导出模块的提测回执',owner:'Router',expectedAt:'2099-01-01T00:00:00Z',estimated:true}}}
+    nextStep:{action:'查导出模块的提测回执',owner:'Router',expectedAt:'2099-01-01T00:00:00Z',estimated:true,waitKind:'scheduled'}}}
   }
   if(outcome&&reports&&!replied){
    replied=true

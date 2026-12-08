@@ -1,6 +1,6 @@
 import {taskIsClosed} from '../tasks/lifecycle-status.js'
 import {normalizeHistoricalClose} from './router-operator-close.js'
-import {createExternalProgressLedger,externalProgressSchema,progressGoalKey} from './router-external-progress.js'
+import {createExternalProgressLedger,externalProgressSchema,followUpWaitKinds,progressGoalKey} from './router-external-progress.js'
 import {LOOKUP_TIMEOUT_MS,LOOKUP_LINK_EVIDENCE_BYTES,lookupTaskReadable} from './router-lookup-constants.js'
 import {GLOBAL_ROUTER_SCOPE,GLOBAL_ROUTER_SESSION} from './router-identity.js'
 import {ROUTER_SELF_CHECK_TIMEOUT_MS,ROUTER_TASK_REMINDER_INTERVAL,ROUTER_SELF_CHECK_BATCH_MS,ROUTER_SELF_CHECK_PAGE_SIZE,ROUTER_SELF_CHECK_CLOCK,selfCheckEvent,canReviewSelfCheckGroup,unavailableSelfCheckPage,selfCheckReviewCandidate,selfCheckIdleCandidate,taskGoalDelivered,selfCheckTaskScope,STANDALONE_SELF_CHECK_SCOPE} from './router-self-check.js'
@@ -1402,7 +1402,11 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
   }
   function waitBindingGap(task,follow){
     const step=follow?.nextStep
-    if(task.status!=='completed'||!step?.waitingFor||step.assistanceIntent||step.assistanceReceipt||step.waitKind)return
+    if(task.status!=='completed'||!step)return
+    if(step.waitKind==null)return 'missing-wait-kind'
+    if(!followUpWaitKinds.includes(step.waitKind))return 'invalid-wait-kind'
+    if(step.waitKind==='reply'&&!step.assistanceIntent&&!step.assistanceReceipt)return 'missing-assistance-receipt'
+    if(step.waitKind!=='prerequisite')return
     const bound=heldDependencies.all(task.taskId).some(({body})=>{
       const edge=JSON.parse(body)
       return !edge.archiveRestoreHold&&edge.prerequisiteTaskId&&edge.requirementRevision===task.requirementRevision
@@ -1420,7 +1424,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
     return false
   }
   function emitWaitBindingGap(now){
-    const candidates=db.prepare("SELECT f.task_id,f.body FROM dynamic_task_progress_followup f JOIN dynamic_tasks t ON t.id=f.task_id WHERE json_type(f.body,'$.nextStep.waitingFor')='text' AND json_type(f.body,'$.nextStep.waitKind') IS NULL AND coalesce(json_extract(f.body,'$.operatorCheck'),0)<>1 AND json_extract(t.body,'$.drained')=1 AND json_extract(t.body,'$.control')='active' AND json_extract(t.body,'$.status')='completed' ORDER BY json_extract(t.body,'$.updatedAt'),f.task_id")
+    const candidates=db.prepare("SELECT f.task_id,f.body FROM dynamic_task_progress_followup f JOIN dynamic_tasks t ON t.id=f.task_id WHERE json_type(f.body,'$.nextStep')='object' AND coalesce(json_extract(f.body,'$.operatorCheck'),0)<>1 AND json_extract(t.body,'$.drained')=1 AND json_extract(t.body,'$.control')='active' AND json_extract(t.body,'$.status')='completed' ORDER BY json_extract(t.body,'$.updatedAt'),f.task_id")
     for(const {task_id,body} of candidates.iterate()){
       const task=read('tasks',task_id,true),scope=task&&selfScope(task)
       if(!scope)continue
@@ -3494,7 +3498,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
         const follow=externalProgress.followUp(task,q.conversationId)
         if(!currentPlannedReview(check,task,follow)||!waitReviewAvailable(task,follow,check.selfCheck.occurrenceAt))return []
         return [{taskId:id,title:task.title?.slice(0,160),...internalReviewWork(task)&&internalResultProcessed(task,q.conversationId)?{internalResultProcessed:true}:{},...task.internalReviewEvidence?.length?{internalReviewEvidence:task.internalReviewEvidence.slice(-5)}:{},
-          ...follow?.nextStep?{nextStep:follow.nextStep}:{},...task.drained&&task.completion?.commandId?{completionCommandId:task.completion.commandId}:{},deliveryAt:follow?.deliveryAt??null,reassessAt:follow?.nextStep?.waitKind==='external-progress'?check.selfCheck.plannedAt??check.selfCheck.occurrenceAt:follow?.nextAt??null,
+          ...follow?.nextStep?{nextStep:follow.nextStep}:{},...task.drained&&task.completion?.commandId?{completionCommandId:task.completion.commandId}:{},deliveryAt:follow?.deliveryAt??null,reassessAt:['scheduled','external-progress'].includes(follow?.nextStep?.waitKind)?check.selfCheck.plannedAt??check.selfCheck.occurrenceAt:follow?.nextAt??null,
           ...follow?.deliveryAt&&follow.deliveryAtEstimated===true?{deliveryAtEstimated:true}:{},
           reassessmentTaskId:follow?.investigation?.taskId??null,reassessmentFor:follow?.investigation?.deadline??null,
           reassessmentRunning:follow?.investigation?reassessmentInFlight(follow.investigation.taskId):false,status:task.status,control:task.control,running:task.drained===false,
@@ -3994,6 +3998,13 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
   }
   function assistanceReceiptValid(task,scope,{notificationId,recipientActorId}){
     const notice=read('notifications',notificationId,true),p=notice?.payload,request=p?.crossChannelRequest
+    if(notice?.kind==='router-reply'){
+      const binding=p?.completionBinding,event=binding?.eventId&&readEvent(binding.eventId)
+      return notice.state==='delivered'&&!!notice.deliveredAt&&p.conversationId===scope&&!p.atAll
+        &&binding?.taskId===task.taskId&&binding.commandId===task.completion?.commandId
+        &&!!event&&(event.contextRevision??0)===(task.contextRevision??0)&&outcomeBinding(task,event,scope)
+        &&(p.recipientActorIds?.includes(recipientActorId)||p.replyToActorId===recipientActorId)
+    }
     if(notice?.kind!=='cross-channel-reply'||notice.state!=='delivered'||!notice.deliveredAt
       ||request?.conversationId!==scope||!request.eventId||!crossChannelSourceCurrent(request)
       ||p.artifact||p.crossChannelFileSelection||p.atAll)return false

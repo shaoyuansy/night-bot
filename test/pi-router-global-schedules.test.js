@@ -231,7 +231,7 @@ test('bound schedules continue the original Work in two channel scopes, includin
         const [task]=tasks
         if(event.id===secondDecisionEvent)return call('resident_progress_follow_up',{operationId:'register-second:'+scheduleId,taskId:targetTaskId,
           taskVersion:[task.requirementRevision,task.controlRevision,task.contextRevision??0],
-          nextStep:{action:'Verify the independent second fixture case.',owner:'Router',expectedAt:'2027-01-01T12:00:00Z',estimated:true}})
+          nextStep:{action:'Verify the independent second fixture case.',owner:'Router',expectedAt:'2027-01-01T12:00:00Z',estimated:true,waitKind:'scheduled'}})
         return call('resident_task_action',{operationId:'continue:'+scheduleId,taskId:targetTaskId,kind:'reopen',sameGoal:true,
           expectedRequirementRevision:task.requirementRevision,expectedControlRevision:task.controlRevision,continuation:nextStep})
       }
@@ -615,8 +615,7 @@ for(const variant of ['original','edited','batched','legacy-batched','changed-go
      if(variant==='follow-up-outcome'&&work.task.taskId===taskId&&continuation===proof){
        scheduledRuns.push({continuation,sessionId:work.task.sessionId})
        return call('task_result',{decision:{action:'blocked',summary:'Acceptance is waiting on the sample',
-         evidence:['local check'],limitations:['acceptance case not run'],
-         nextStep:{action:nextAcceptance,owner:'Router',deadline:followUpPlan.expectedAt,deadlineEstimated:true}}})
+         evidence:['local check'],limitations:['acceptance case not run']}})
      }
      if(variant==='continue-outcome'&&work.task.taskId===taskId&&continuation){
        assert.ok([proof,nextAcceptance].includes(continuation),continuation)
@@ -734,7 +733,7 @@ for(const variant of ['original','edited','batched','legacy-batched','changed-go
        expectedRequirementRevision:event.taskEvent.requirementRevision,expectedControlRevision:event.taskEvent.controlRevision,continuation:nextAcceptance}
      return call('resident_progress_follow_up',{operationId:'register-remaining-acceptance',taskId,
        taskVersion:[event.taskEvent.requirementRevision,event.taskEvent.controlRevision,event.taskEvent.contextRevision??0],
-       nextStep:{action:nextAcceptance,owner:'Router',expectedAt:'2027-01-01T12:00:00Z',estimated:true}})
+       nextStep:{action:nextAcceptance,owner:'Router',expectedAt:'2027-01-01T12:00:00Z',estimated:true,waitKind:'scheduled'}})
    }
    return settle(input)
  },{config:{globalRouter:true},...fault?{wrapStore:store=>({...store,command:async input=>{

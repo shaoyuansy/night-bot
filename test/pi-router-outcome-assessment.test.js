@@ -41,7 +41,7 @@ for(const mode of ['review','blocked','direct','memory','memory-denied'])test({
  const rework=usesMemory?'保留格式 A 回执；格式 B 未验收。用已获准的离线样本 '+sample+' 做只读校验，以读回一致和 B-02 新回执为通过。不得修改权限或外发。':'格式 B 缺验收，首轮报告只有格式 A 回执 A-01；保留 A 的结果，停止格式 C 服务支线。用格式 B 样本 B-02 运行验收，以读回一致且有测试回执 B-02 为通过。'
  let source,rounds=0,sentFinal=false,originalSessionId,firstResultEventId
  const waitingPlan={action:'查原样本是否已收到，收到后继续验收格式 B。',owner:'Router',
-  expectedAt:new Date(Date.now()+2*86400000).toISOString(),estimated:true,waitKind:'external-progress',waitingFor:'格式 B 的验收样本'}
+  expectedAt:new Date(Date.now()+2*86400000).toISOString(),estimated:true,waitKind:'scheduled',waitingFor:'格式 B 的验收样本'}
  let currentPlanAccepted=false,memoryRead=false,fixtureRetested=false
  const memoryReads=[]
  const reviewed=new Set()
@@ -77,8 +77,7 @@ for(const mode of ['review','blocked','direct','memory','memory-denied'])test({
     }
    }
    const unmet=rounds===1||noNewPath
-   return call('task_result',{decision:{action:unmet?'blocked':'complete',summary:rounds===1?incomplete:noNewPath?finalText:'两种格式都通过验收。',evidence:rounds===1?['格式 A 测试回执 A-01']:noNewPath?['样本 B-02 未取得，未验证']:['格式 B 样本 B-02 读回一致，测试回执 B-02 已记录'],limitations:[],
-    ...(unmet?{nextStep:{action:'使用样本 B-02 验收格式 B',owner:'验收执行人',deadline:'2026-12-07T09:00:00+08:00'}}:{})}})
+   return call('task_result',{decision:{action:unmet?'blocked':'complete',summary:rounds===1?incomplete:noNewPath?finalText:'两种格式都通过验收。',evidence:rounds===1?['格式 A 测试回执 A-01']:noNewPath?['样本 B-02 未取得，未验证']:['格式 B 样本 B-02 读回一致，测试回执 B-02 已记录'],limitations:[]}})
   }
   const events=requestEnvelope(body,'Router 请求：')?.events
   if(!events||['resident_router_settle','resident_task_outcome_review'].includes(last))return {text:'Done'}
@@ -119,7 +118,8 @@ for(const mode of ['review','blocked','direct','memory','memory-denied'])test({
     assert.match(texts,/打回原 Work.*推进原目标/)
     assert.match(texts,/计划缺失、过期或等待条件已变.*resident_progress_follow_up.*taskVersion.*确认写入再结清/)
     assert.match(texts,/仍有效就沿用，不重复查或写.*没有已核实的人不编造.*外部效果未知.*不重放/)
-    assert.equal(result.taskEvent.result.nextStep.action,'使用样本 B-02 验收格式 B')
+    assert.equal(result.taskEvent.result.nextStep,undefined)
+    assert.ok(result.taskEvent.result.evidence.includes('格式 A 测试回执 A-01')||result.taskEvent.result.evidence.includes('样本 B-02 未取得，未验收'))
    }
    if(firstRun)originalSessionId=(await h.query('task.get',{taskId:'two-formats'})).sessionId
    if(firstRun&&!memoryDenied){
@@ -204,8 +204,7 @@ for(const waiting of [false,true])test('silent ordinary Work '+(waiting?'tracks 
    rounds++
    if(rounds===1)return {error:'400 litellm.ContentPolicyViolationError: synthetic first attempt'}
    if(rounds===3)assert.match(texts,/验收格式 B/)
-   return call('task_result',{decision:{action:rounds===2?'blocked':'complete',summary:rounds===2?'格式 A 已通过。':'两种格式均已通过。',evidence:[],limitations:[],
-    ...(rounds===2?{nextStep:waiting?{action:nextStep.waitingFor,owner:'原需求负责人',deadline:nextStep.expectedAt}:{action:'验收格式 B',owner:'验收执行人',deadline:'2026-12-07T09:00:00+08:00'}}:{})}})
+   return call('task_result',{decision:{action:rounds===2?'blocked':'complete',summary:rounds===2?'格式 A 已通过。':'两种格式均已通过。',evidence:[],limitations:rounds===2?[waiting?nextStep.waitingFor:'格式 B 尚未验收']:[]}})
   }
   const events=requestEnvelope(body,'Router 请求：')?.events
   if(!events||last==='resident_router_settle')return {text:'Done'}
@@ -223,7 +222,8 @@ for(const waiting of [false,true])test('silent ordinary Work '+(waiting?'tracks 
    assert.match(texts,/结清一轮回执不等于结清原事项/)
    assert.match(texts,/只抑制渠道发送，不抑制原任务的审核、续办、依赖评估和跟进/)
    assert.match(texts,/明确缺什么、谁能补，由你负责跟进/)
-   assert.equal(event.taskEvent.result.nextStep.action,waiting?nextStep.waitingFor:'验收格式 B')
+   assert.equal(event.taskEvent.result.nextStep,undefined)
+   assert.deepEqual(event.taskEvent.result.limitations,[waiting?nextStep.waitingFor:'格式 B 尚未验收'])
    assert.doesNotMatch(texts,/"taskOutcomeReplies":/)
    const task=await h.query('task.get',{taskId})
    if(waiting){
@@ -480,7 +480,7 @@ test('three accepted result returns surface the same-task retrospective before a
   const texts=requestText(body).join('\n'),last=latestTool(body),tools=requestTools(body)
   if(tools.includes('task_result')){
    if(last==='task_result')return {text:'Work finished'}
-   return call('task_result',{decision:{action:'blocked',summary:'The target output format is still ambiguous.',evidence:['Formats A and B differ.'],limitations:[],nextStep:{action:'Confirm whether A or B is the expected output',owner:'Requester',deadline:'2026-12-07T09:00:00+08:00'}}})
+   return call('task_result',{decision:{action:'blocked',summary:'The target output format is still ambiguous.',evidence:['Formats A and B differ.'],limitations:[]}})
   }
   const events=requestEnvelope(body,'Router 请求：')?.events
   if(!events||last==='resident_router_settle')return {text:'Done'}
@@ -496,7 +496,7 @@ test('three accepted result returns surface the same-task retrospective before a
    else assert.match(texts,new RegExp('"reviewReturnStreak":'+(run-1)))
    if(run<=2)assert.doesNotMatch(texts,/准备第三次打回前先复盘/)
    else assert.match(texts,/准备第三次打回前先复盘/)
-   if(run>1&&run<4&&last!=='resident_progress_follow_up')return call('resident_progress_follow_up',{operationId:'new-evidence-'+run,taskId:id,taskVersion:[task.requirementRevision,task.controlRevision,task.contextRevision??0],nextStep:{action:'核对另一个已找到的验收来源 '+run,owner:'原执行会话',expectedAt:new Date(Date.now()+86400000).toISOString(),estimated:true,waitKind:'external-progress',waitingFor:'新找到的格式证据来源 '+run}})
+   if(run>1&&run<4&&last!=='resident_progress_follow_up')return call('resident_progress_follow_up',{operationId:'new-evidence-'+run,taskId:id,taskVersion:[task.requirementRevision,task.controlRevision,task.contextRevision??0],nextStep:{action:'核对另一个已找到的验收来源 '+run,owner:'原执行会话',expectedAt:new Date(Date.now()+86400000).toISOString(),estimated:true,waitKind:'scheduled',waitingFor:'新找到的格式证据来源 '+run}})
    if(run<4)return call('resident_task_action',{operationId:'return-'+run,kind:'reopen',taskId:id,sameGoal:true,continuationOutcomeId:result.id,continuation:'Check source '+run+' for the expected format; preserve previous evidence.',expectedRequirementRevision:task.requirementRevision,expectedControlRevision:task.controlRevision})
    assert.match(texts,/原交办的已核实回复对象集中问具体问题/)
    assert.equal(task.metadata.routerOutcomeContinuation.reviewReturnStreak,3)

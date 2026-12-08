@@ -149,7 +149,7 @@ test('a due no-progress reply returns to initiator A after B supplements, not ne
  const {nextAt}=await h.query('router.self-check.clock')
  await act('follow-up-id','router.external-progress.follow-up',{conversationId,taskId,
   taskVersion:[task.requirementRevision,task.controlRevision,task.contextRevision],
-  nextStep:{action:'Verify the acceptance record',owner:'Carol',expectedAt:new Date(nextAt).toISOString(),estimated:false},
+  nextStep:{action:'Verify the acceptance record',owner:'Carol',expectedAt:new Date(nextAt).toISOString(),estimated:false,waitKind:'scheduled'},
   collaborators:[{name:'Bob',actorId:support.actorId,responsibility:'Supply latest acceptance record'}]})
  await h.service.routerSelfCheck(nextAt);await h.service.whenIdle()
  assert.deepEqual(seen?.original,{sourceId:origin.sourceId,messageVersion:1,actorId:origin.actorId})
@@ -191,7 +191,7 @@ test('a due reminder review returns decision evidence guidance without auto-pagi
  const {nextAt}=await h.query('router.self-check.clock')
  await h.store.command({id:'follow-up-deadline-evidence',kind:'router.external-progress.follow-up',args:{conversationId,taskId,
    taskVersion:[task.requirementRevision,task.controlRevision,task.contextRevision??0],
-   nextStep:{action:'Verify acceptance artifact',owner:'Carol',expectedAt:new Date(nextAt).toISOString(),estimated:false}}})
+   nextStep:{action:'Verify acceptance artifact',owner:'Carol',expectedAt:new Date(nextAt).toISOString(),estimated:false,waitKind:'scheduled'}}})
  await h.service.routerSelfCheck(nextAt);await h.service.whenIdle()
  assert.equal(reviewed,1)
  assert.equal(h.results.filter(row=>row.name==='resident_self_check_review'&&!row.result.isError).length,1)
@@ -344,7 +344,7 @@ for(const mode of ['clear-obsolete','update-real-gap','keep-unconfirmed','close-
  const step={action:'Check the original prerequisite',owner:'Router',expectedAt:new Date(nextAt).toISOString(),estimated:false}
  const deliveryAt=new Date(nextAt+21600000).toISOString()
  replacement={action:'Verify the missing same-version acceptance sample',owner:'Router',expectedAt:new Date(nextAt+3600000).toISOString(),estimated:true,
-  waitKind:'external-progress',waitingFor:'Release owner publishes the acceptance sample linked to the exact candidate version.'}
+  waitKind:'scheduled',waitingFor:'Release owner publishes the acceptance sample linked to the exact candidate version.'}
  await command('router.external-progress.follow-up',{conversationId,taskId,taskVersion:[original.requirementRevision,original.controlRevision,original.contextRevision??0],
   deliveryAt,nextStep:step})
  await h.service.routerSelfCheck(nextAt);await h.service.whenIdle()
@@ -421,7 +421,7 @@ test('one unresolved due receipt cannot hold a sibling or new ordinary source',{
   const task=await h.query('task.get',{taskId})
   await h.store.command({id:'plan:'+taskId,kind:'router.external-progress.follow-up',args:{conversationId,taskId,
    taskVersion:[task.requirementRevision,task.controlRevision,task.contextRevision??0],
-   nextStep:{action:'Verify this distinct artifact',owner:'Router',expectedAt:new Date(nextAt).toISOString(),estimated:false}}})
+   nextStep:{action:'Verify this distinct artifact',owner:'Router',expectedAt:new Date(nextAt).toISOString(),estimated:false,waitKind:'scheduled'}}})
  }
  await h.service.routerSelfCheck(nextAt)
  await first.promise
@@ -490,7 +490,7 @@ test('an admitted reminder superseded before review is consumed alone without a 
     '$.completion',json_object('commandId','fixture-old-result','result',json('{}'))) WHERE id=?`).run(taskId)}finally{db.close()}
   }
   await command('router.external-progress.follow-up',{conversationId,taskId,taskVersion,
-   nextStep:{action:'Read the existing work record',owner:'Router',expectedAt:new Date(nextAt).toISOString(),estimated:false}},'plan:'+taskId)
+   nextStep:{action:'Read the existing work record',owner:'Router',expectedAt:new Date(nextAt).toISOString(),estimated:false,waitKind:'scheduled'}},'plan:'+taskId)
  }
  await h.service.routerSelfCheck(nextAt)
  await h.service.whenIdle()
@@ -1982,7 +1982,7 @@ test('the authenticated historical review applies each decision once, without se
       const task=await h.query('task.get',{taskId:ids.wait})
       return call('resident_progress_follow_up',{operationId:'historical-callback-plan-'+Math.min(callbackPlans,3),selfCheckEventId:event.id,
         taskId:callbackPlans===1?ids.deliver:ids.wait,taskVersion:[task.requirementRevision,task.controlRevision,task.contextRevision??0],
-        nextStep:{action:'Check acceptance record',owner:'Router',expectedAt:callbackPlans===2?'2000-01-01T00:00:00Z':'2099-01-01T00:00:00Z',estimated:true,waitKind:'external-progress'}})
+        nextStep:{action:'Check acceptance record',owner:'Router',expectedAt:callbackPlans===2?'2000-01-01T00:00:00Z':'2099-01-01T00:00:00Z',estimated:true,waitKind:'scheduled'}})
     }
     const {requirementRevision,controlRevision}=await h.query('task.get',{taskId:ids.reopen})
     return call('resident_task_action',{...{taskId:ids.reopen,kind:'reopen',sameGoal:true,selfCheckEventId:event.id},
@@ -2007,7 +2007,7 @@ test('the authenticated historical review applies each decision once, without se
     return call('resident_progress_follow_up',{operationId:'historical-plan-'+planAttempts,selfCheckEventId:event.id,
       taskId:planAttempts===1?'outside-historical-selection':ids.wait,
       taskVersion:[task.requirementRevision+(planAttempts===2?1:0),task.controlRevision,task.contextRevision??0],
-      nextStep:{action:'Check acceptance record',owner:'Router',expectedAt:'2099-01-01T00:00:00Z',estimated:true}})
+      nextStep:{action:'Check acceptance record',owner:'Router',expectedAt:'2099-01-01T00:00:00Z',estimated:true,waitKind:'scheduled'}})
    }
    if(last==='resident_progress_follow_up')return call('resident_self_check_review',{...args,taskIds:[ids.wait,ids.reopen]})
    return settle(input)
@@ -2059,7 +2059,7 @@ test('the authenticated historical review applies each decision once, without se
  const timing=await h.query('router.external-progress.timing',{conversationId:STANDALONE_SELF_CHECK_SCOPE,taskId:ids.wait})
  assert.equal(timing.nextStep.action,'Check acceptance record')
  assert.equal(timing.nextStep.owner,'Router')
- assert.equal(timing.nextStep.waitKind,'external-progress')
+ assert.equal(timing.nextStep.waitKind,'scheduled')
  assert.equal(timing.nextStep.expectedAt,'2099-01-01T00:00:00.000Z')
  assert.ok((await h.query('task.get',{taskId:ids.deliver})).completion.goalDeliveredAt)
  assert.equal((await h.query('task.get',{taskId:ids.close})).status,'closed')
