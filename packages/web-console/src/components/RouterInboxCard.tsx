@@ -5,7 +5,7 @@ import {dateTime, useResource} from '../hooks';
 type Status = 'processing' | 'waiting';
 const statusText: Record<Status,string> = {processing:'处理中', waiting:'排队中'};
 const kinds: Record<string,string> = {'ledger-gap':'账本断点', reminder:'跟进提醒', message:'新消息',
-  'task-result':'执行结果', 'lookup-result':'查询结果', audit:'账本检查', other:'收件箱事项'};
+  'task-result':'执行结果', 'lookup-result':'查询结果', 'review-result':'复查结果', audit:'账本检查', other:'收件箱事项'};
 type InboxItem = {id:string; createdAt:string; status:Status; kind:string; title?:string; taskId?:string};
 type Inbox = {items:InboxItem[]; counts:Record<Status,number>; total:number; nextOffset:number|null};
 

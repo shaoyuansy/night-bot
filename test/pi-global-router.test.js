@@ -198,6 +198,47 @@ test('a due reminder review returns decision evidence guidance without auto-pagi
  assert.equal(h.sent.length,0)
 })
 
+test('Router evidence-page acceptance acknowledges the parent even without a second model action',{timeout:nativeTestTimeout(45000)},async t=>{
+ const taskId='fixture-review-handoff'
+ let summaryEventId,rootEventId,finished=false
+ const h=await residentRouterHost(t,body=>{
+  if(requestText(body).join('\n').includes('NIGHT_ROUTER_SELF_CHECK_REVIEW'))
+   return {text:'{"summary":"Fixture review evidence.","limitations":[]}'}
+  const input=requestEnvelope(body,'Router 请求：'),last=lastCall(body)
+  if(!input||last==='resident_router_settle')return {text:'Done'}
+  const event=input.events[0]
+  if(event.selfCheck?.taskReminder&&event.selfCheck.taskIds.includes(taskId)){
+   rootEventId=event.id
+   if(last!=='resident_self_check_review')return call('resident_self_check_review',{eventId:event.id,taskIds:[taskId],mode:'summary'})
+  }else if(event.kind==='router.self-check.completed'&&event.selfCheck.mode==='summary'){
+   summaryEventId=event.id
+   if(last!=='resident_self_check_review')return call('resident_self_check_review',{eventId:event.id,taskIds:[taskId],mode:'evidence-page'})
+   finished=true
+   return {text:'Handed off to the next page'}
+  }else if(event.kind==='router.self-check.completed'&&event.selfCheck?.mode==='evidence-page')return {text:'No further dispatch'}
+  return settle(input)
+ },{config:{globalRouter:true},strictModelDecisions:true})
+ const a=channelMessage('fixture-review-handoff-source')
+ await h.receive(a);await h.service.whenIdle()
+ const conversationId=h.host.ctx.channels.identity(a).sessionId
+ const origin=(await h.query('source.list')).find(source=>source.messageId===a.messageId)
+ await h.store.command({id:'create-review-handoff',kind:'task.create',args:{taskId,request:'Review fixture evidence',conversationId,groupId:conversationId,
+  ownerActorId:origin.actorId,sourceRefs:[origin.sourceId],metadata:{authorizationSourceId:origin.sourceId}}})
+ retireSyntheticWorkWake(h,taskId)
+ await h.service.routerSelfCheck(Date.now())
+ const {nextAt}=await h.query('router.self-check.clock')
+ await scheduleFixtureReview(h,[taskId],nextAt)
+ const taskBefore=await h.query('task.get',{taskId})
+ await h.service.routerSelfCheck(nextAt);await h.service.whenIdle()
+ assert.equal(finished,true)
+ const rows=await h.query('router.batch-events',{conversationId,eventIds:[rootEventId,summaryEventId]})
+ assert.equal(rows.find(row=>row.id===summaryEventId)?.state,'consumed')
+ assert.equal(rows.find(row=>row.id===summaryEventId)?.followUpDisposition?.decision,'review-accepted')
+ assert.equal(h.results.filter(row=>row.name==='resident_self_check_review'&&!row.result.isError).length,2)
+ assert.deepEqual(await h.query('task.get',{taskId}),taskBefore)
+ assert.equal(h.sent.length,0)
+})
+
 for(const replan of [false,true])test('a due review callback chooses continuation or a new plan: replan='+replan,{timeout:nativeTestTimeout(45000)},async t=>{
  const taskId='callback-recheck',requested=new Set()
  let h,callbackId,reminderId,nextPlan,workRuns=0

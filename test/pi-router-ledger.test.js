@@ -2819,10 +2819,56 @@ test('self-check overlap returns receipt members and preserves Router control of
  const snapshots=[{taskId:'c',status:task.status,requirementRevision:task.requirementRevision,controlRevision:task.controlRevision,contextRevision:task.contextRevision??0,runSequence:task.runSequence??0,leaseEpoch:task.leaseEpoch??0}]
  const complete=async(lookup,extra={})=>(await f.command('router.lookup.complete',{...identity,lookupId:lookup.id,status:'completed',summary:'Ledger or page evidence',limitations:[],snapshots,...extra})).result.event
  const preview=await complete(summary)
+ const taskBefore=await f.query('task.get',{taskId:'c'})
+ const byId=async id=>(await f.query('router.batch-events',{conversationId:f.conversationId,eventIds:[id]}))[0]
+ const inbox=()=>f.query('router.inbox-summary',{status:'queue',offset:0,limit:100,processingEventIds:[preview.id]})
+ assert.equal((await inbox()).items.find(item=>item.id===preview.id)?.kind,'review-result')
+ assert.equal((await inbox()).items.find(item=>item.id===preview.id)?.title,'Verify c')
+ assert.equal((await f.command('router.self-check.settle-delegated',{...identity,eventId:preview.id})).result.settled,false)
+ assert.equal((await byId(preview.id)).state,'pending')
  const unavailable=async lookup=>(await f.command('router.lookup.complete',{...identity,lookupId:lookup.id,status:'failed',
   selfCheckDiagnostics:{timings:{collect:1},stage:'collect',code:'ROUTER_SELF_CHECK_EVIDENCE_UNAVAILABLE'}})).result.event
  const {lookup:page}=await submit(preview,['c'],'page','evidence-page')
  assert.equal(page.cursor,undefined)
+ await f.reopen()
+ assert.equal((await byId(preview.id)).state,'consumed')
+ assert.ok(!(await inbox()).items.some(item=>item.id===preview.id))
+ assert.ok((await f.query('router.lookup.pending')).some(item=>item.id===page.id))
+ assert.equal((await submit(preview,['c'],'page','evidence-page')).lookup.id,page.id)
+ await f.command('router.settle',{...identity,eventIds:[preview.id],operationId:'explicit-after-handoff'})
+ // Simulate the old process exiting after enqueue, before acknowledgment.
+ const db=new DatabaseSync(f.dbPath)
+ try{
+   db.prepare("DELETE FROM dynamic_router_actions WHERE json_extract(body,'$.operationId')=?").run('self-check-evidence-delegated:'+preview.id)
+   db.prepare('UPDATE dynamic_router_inbox SET body=? WHERE id=?').run(JSON.stringify({...preview,sharedHold:{reason:'unverified'}}),preview.id)
+ }finally{db.close()}
+ await f.reopen()
+ assert.equal((await f.command('router.self-check.settle-delegated',{...identity,eventId:preview.id})).result.settled,false)
+ assert.equal((await byId(preview.id)).state,'pending')
+ assert.ok((await byId(preview.id)).sharedHold)
+ const resumedDb=new DatabaseSync(f.dbPath)
+ try{resumedDb.prepare('UPDATE dynamic_router_inbox SET body=? WHERE id=?').run(JSON.stringify(preview),preview.id)}finally{resumedDb.close()}
+ const mutateReceipt=transform=>{
+   const db=new DatabaseSync(f.dbPath)
+   try{
+     const {body}=db.prepare('SELECT body FROM dynamic_router_actions WHERE id=?').get(page.id)
+     const receipt=JSON.parse(body)
+     db.prepare('UPDATE dynamic_router_actions SET body=? WHERE id=?').run(JSON.stringify(transform(receipt)),page.id)
+     return receipt
+   }finally{db.close()}
+ }
+ for(const defect of [{mode:'summary'},{cursor:'wrong-page'},{conversationId:'different-scope'},
+   {taskIds:['different-task']},{state:'failed'},{state:'timed-out'},{state:'completed'},
+   {deadlineAt:new Date(0).toISOString()}]){
+   const original=mutateReceipt(receipt=>({...receipt,result:{...receipt.result,lookup:{...receipt.result.lookup,...defect}}}))
+   assert.equal((await f.command('router.self-check.settle-delegated',{...identity,eventId:preview.id})).result.settled,false,JSON.stringify(defect))
+   assert.equal((await byId(preview.id)).state,'pending')
+   mutateReceipt(()=>original)
+ }
+ assert.equal((await f.command('router.self-check.settle-delegated',{...identity,eventId:preview.id})).result.settled,true)
+ assert.equal((await byId(preview.id)).state,'consumed')
+ assert.deepEqual(await f.query('task.get',{taskId:'c'}),taskBefore)
+ assert.equal((await byId(check.id)).state,'pending')
  const firstFailure=await unavailable(page)
  assert.equal(firstFailure.lookupResult.retryCursor,null)
  const {lookup:retryFirst}=await submit(firstFailure,['c'],'retry-first','evidence-page')
@@ -2839,6 +2885,9 @@ test('self-check overlap returns receipt members and preserves Router control of
  const {lookup:resumed}=await submit(secondFailure,['c'],'retry-second','evidence-page')
  assert.equal(resumed.cursor,cursor)
  const last=await complete(resumed,{nextCursor:null})
+ assert.equal((await byId(firstPage.id)).state,'consumed')
+ assert.equal((await byId(firstFailure.id)).state,'pending')
+ assert.equal((await byId(last.id)).state,'pending')
  await assert.rejects(submit(last,['c'],'past-end','evidence-page'),/ROUTER_SELF_CHECK_SCOPE/)
 })
 
@@ -3022,6 +3071,14 @@ test('Router can start with a scoped ledger summary and selectively request a si
  assert.deepEqual(page.taskIds,['b'])
  assert.equal(page.cursor,undefined)
  assert.equal((await submit(event,['b'],'evidence-page','selected-page')).lookup.id,page.id)
+ const [remaining]=await f.query('router.batch-events',{conversationId:f.conversationId,eventIds:[event.id]})
+ assert.equal(remaining.state,'pending')
+ const {items}=await f.query('router.inbox-summary',{status:'queue',offset:0,limit:100,processingEventIds:[event.id]})
+ const review=items.find(item=>item.id===event.id)
+ assert.ok(review)
+ assert.equal(review.kind,'review-result')
+ assert.equal(review.taskId,undefined)
+ assert.equal(review.title,undefined)
 })
 
 test('two completed siblings cannot borrow each other’s delivery or closure event',async t=>{

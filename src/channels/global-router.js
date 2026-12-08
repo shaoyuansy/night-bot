@@ -299,7 +299,7 @@ export function openGlobalRouterLifecycle({ctx,store,root,models,setupBusiness,o
       if((laterAdmitted||turn.preemptedPacketId===packet.id)&&backgroundBatch(batch)){await parkSelfCheck(row,unresolved,packet);continue}
       let native
       for(const event of unresolved){
-        if(await settleFinishedDependency(row,event)||await recoverAssessedOutcome(row,event,packet.id))continue
+        if(await settleFinishedDependency(row,event)||await settleDelegatedReview(row,event)||await recoverAssessedOutcome(row,event,packet.id))continue
         if(laterAdmitted){
           native??=await persistence.readNative(GLOBAL_ROUTER_SESSION,{requireComplete:true}).catch(()=>false)
           if(native&&noEffectRouterPacket(native,{conversationId:row.id,generation:row.generation,eventId:event.id,packetId:packet.id})===packet.id){
@@ -343,7 +343,7 @@ export function openGlobalRouterLifecycle({ctx,store,root,models,setupBusiness,o
 
   async function parkSelfCheck(row,events,packet){
     const pending=[]
-    for(const event of events)if(event.state==='pending'&&!await retireStaleAdmittedReminder(row,event,packet.id))pending.push(event)
+    for(const event of events)if(event.state==='pending'&&!await settleDelegatedReview(row,event)&&!await retireStaleAdmittedReminder(row,event,packet.id))pending.push(event)
     if(!pending.length)return
     const scope={conversationId:row.id,generation:row.generation,sessionId:GLOBAL_ROUTER_SESSION,packetId:packet.id}
     const native=await persistence.readNative(GLOBAL_ROUTER_SESSION,{requireComplete:true}).catch(()=>null)
@@ -359,6 +359,13 @@ export function openGlobalRouterLifecycle({ctx,store,root,models,setupBusiness,o
       errors.set(row.id,fail('ROUTER_ADMITTED_BATCH_REVIEW_REQUIRED'))
     }
     void schedule(row.id).catch(cause=>errors.set(row.id,cause))
+  }
+
+  async function settleDelegatedReview(row,event){
+    if(event?.kind!=='router.self-check.completed'||event.lookupResult?.state!=='completed'
+      ||event.state!=='pending'||event.sharedHold||event.deliveryHold||event.selfCheck?.historicalReview
+      ||!['summary','evidence-page'].includes(event.selfCheck?.mode)||event.selfCheck.taskIds.length!==1)return false
+    return (await command('router.self-check.settle-delegated',{conversationId:row.id,generation:row.generation,eventId:event.id})).result.settled
   }
 
   async function settleFinishedDependency(row,event){
@@ -399,7 +406,7 @@ export function openGlobalRouterLifecycle({ctx,store,root,models,setupBusiness,o
       }
     }
     if(!batch.length||batch.some(event=>!event||event.reviewedPacketIds?.includes(packet.id)))return false
-    if(batch.length===1&&(await settleFinishedDependency(row,batch[0])||await reconcileAssessedOutcome(row,batch[0])))return true
+    if(batch.length===1&&(await settleFinishedDependency(row,batch[0])||await settleDelegatedReview(row,batch[0])||await reconcileAssessedOutcome(row,batch[0])))return true
     if(batch.some(event=>event.dependencyReviewState==='waiting'))return false
     if(!matchesRouterPacket(owner,routerPacketViews(row,batch),packet))return false
     const background=backgroundBatch(batch)
@@ -590,7 +597,7 @@ export function openGlobalRouterLifecycle({ctx,store,root,models,setupBusiness,o
       if(!admitted.length)return eligible
       const holds=[]
       for(const event of admitted){
-        if(await retireStaleAdmittedReminder(row,event,packetOf.get(event.id))
+        if(await settleDelegatedReview(row,event)||await retireStaleAdmittedReminder(row,event,packetOf.get(event.id))
           ||!pending&&(await recoverAssessedOutcome(row,event,packetOf.get(event.id))
             ||await deferUnreadOutcome(row,event,packetOf.get(event.id)))){handledAdmitted=true;continue}
         holds.push(event.id)
@@ -660,7 +667,7 @@ export function openGlobalRouterLifecycle({ctx,store,root,models,setupBusiness,o
       }
       const ids=[]
       for(const event of unreconciled){
-        if(await settleFinishedDependency(row,event)||await retireStaleAdmittedReminder(row,event,packet.id)
+        if(await settleFinishedDependency(row,event)||await settleDelegatedReview(row,event)||await retireStaleAdmittedReminder(row,event,packet.id)
           ||await recoverAssessedOutcome(row,event,packet.id)
           ||await deferUnreadOutcome(row,event,packet.id,{requireInterrupted:!interruptedOutcomeRead(error)}))continue
         ids.push(event.id)
