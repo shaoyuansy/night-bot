@@ -260,6 +260,63 @@ test('Host sends a fresh audit once after a consumed read-only review did not re
   assert.deepEqual(await f.query('notification.list'),[])
 })
 
+test('same-task continuation accepts a committed historical Web reopen but rejects a source without its receipt',async t=>{
+  const hash=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex')
+  for(const proven of [true,false]){
+    const f=await fixture(t,{channel:'chat-room'})
+    await f.plan({tasks:[{taskId:'a',request:'Verify A',ownerActorId:'alice',groupId:f.conversationId}],dependencies:[]})
+    await f.complete()
+    const task=await f.query('task.get',{taskId:'a'})
+    const groupId='task:a',requestId='operator-reopen'
+    const sourceId='web:'+hash(['operator',groupId,requestId])
+    const operationId='router-operation:'+hash([groupId,requestId])
+    const text='Continue the unfinished original task'
+    const action={kind:'task.reopen',taskId:'a',text,expectedRequirementRevision:task.requirementRevision,expectedControlRevision:task.controlRevision}
+    await f.command('source.record',{sourceId,groupId,messageId:'web:'+requestId,actorId:'operator',text,timestamp:'',channel:'web',
+      requestIdentity:{kind:'task-reopen',request:{requestId},action}})
+    const {kind,text:input,...fields}=action
+    await f.command(kind,{...fields,operationId,sourceRefs:[...task.sourceRefs,sourceId],
+      currentInput:{id:operationId,text:input,sourceId,messageVersion:1}},proven?operationId:'unrelated-operation')
+    await f.complete()
+    const db=new DatabaseSync(f.dbPath)
+    try{
+      const row=JSON.parse(db.prepare('SELECT body FROM dynamic_tasks WHERE id=?').get('a').body)
+      delete row.groupId
+      db.prepare('UPDATE dynamic_tasks SET body=? WHERE id=?').run(JSON.stringify(row),'a')
+    }finally{db.close()}
+    const latest=await f.query('task.get',{taskId:'a'})
+    const now=Date.now(),identity={conversationId:f.conversationId,generation:f.generation}
+    await f.command('router.external-progress.follow-up',{...identity,taskId:'a',taskVersion:[latest.requirementRevision,latest.controlRevision,latest.contextRevision??0],
+      nextStep:{action:'Check evidence',owner:'Work',expectedAt:new Date(now+3600000).toISOString(),estimated:true}})
+    await f.command('router.self-check.tick',{now})
+    let event=(await f.query('router.inbox',identity)).find(row=>row.selfCheck?.taskReminder?.waitBindingGap==='missing-wait-kind')
+    assert.ok(event)
+    if(proven){
+      const pending=async()=> (await f.query('router.inbox',identity)).find(item=>item.state==='pending'&&item.selfCheck?.taskReminder?.waitBindingGap)
+      const settle=(row,operationId,unresolved=false)=>f.command('router.settle',{...identity,eventIds:[row.id],operationId,
+        ...unresolved?{followUpDecisions:[{eventId:row.id,decision:'unresolved',reason:'Still needs a valid continuation'}]}:{}})
+      const {lookup}=(await f.command('router.lookup.submit',{...identity,selfCheckEventId:event.id,taskIds:['a'],operationId:'read-only-first',mode:'summary'})).result
+      await settle(event,'consume-with-review')
+      const {event:review}=(await f.command('router.lookup.complete',{...identity,lookupId:lookup.id,status:'failed',
+        selfCheckDiagnostics:{timings:{collect:1},stage:'collect',code:'ROUTER_SELF_CHECK_EVIDENCE_UNAVAILABLE'}})).result
+      await settle(review,'consume-review',true)
+      await f.command('router.self-check.tick',{now:now+60000})
+      const retry=await pending()
+      assert.ok(retry.eventId.startsWith('wait-binding-gap-recheck:'))
+      await settle(retry,'consume-first-retry',true)
+      await f.command('router.self-check.tick',{now:now+120000})
+      event=await pending()
+      assert.ok(event.eventId.startsWith('wait-binding-gap-source-proof:'))
+    }
+    const reopen=f.command('router.self-check.continue',{...identity,eventId:event.id,taskId:'a',kind:'reopen',sameGoal:true,
+      expectedRequirementRevision:latest.requirementRevision,expectedControlRevision:latest.controlRevision,operationId:'resume-from-audit'})
+    if(!proven){await assert.rejects(reopen,/ROUTER_SELF_CHECK_CONTINUATION_SCOPE/);continue}
+    const result=(await reopen).result.task
+    assert.equal(result.status,'active')
+    assert.equal(result.sessionId,latest.sessionId)
+  }
+})
+
 test('outcome gap observation pages past old and held rows without losing the next valid result',async t=>{
   const f=await fixture(t,{channel:'chat-room'})
   await f.plan()

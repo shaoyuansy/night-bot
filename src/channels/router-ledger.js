@@ -122,7 +122,7 @@ const required = value => typeof value === 'string' && value.length ? value : fa
 const bounded = (value, max = 15) => Number.isSafeInteger(value ?? max) && (value ?? max) > 0 && (value ?? max) <= max ? value ?? max : fail('ROUTER_ARGUMENT_INVALID')
 
 // 仅由任务账本事务调用；不持有第二个数据库或模型历史。
-export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, blockers, taskHumanWait, digest, verifyDependencyArtifact, taskWebInputHistory=()=>[]}) {
+export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, blockers, taskHumanWait, digest, verifyDependencyArtifact, taskWebInputHistory=()=>[], taskWebReopenSources=()=>[]}) {
   const rows = name => all(`dynamic_${name}`)
   const read = (name, id, optional = false) => get(`dynamic_${name}`, id, optional)
   const write = (name, row) => put(`dynamic_${name}`, row)
@@ -1435,7 +1435,12 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       const key=hash([task_id,step.version,planId])
       const firstId='wait-binding-gap:'+key
       const first=inboxByEvent(scope,firstId)
-      const id=first?'wait-binding-gap-recheck:'+key:firstId
+      const retryId='wait-binding-gap-recheck:'+key
+      const retry=first&&inboxByEvent(scope,retryId)
+      const sourceRepair=retry?.state==='consumed'&&retry.followUpDisposition?.decision==='unresolved'
+        &&retry.selfCheck?.taskReminder?.waitBindingGap===reason
+        &&taskWebReopenSources({taskId:task_id,sessionId:task.sessionId}).length>0
+      const id=sourceRepair?'wait-binding-gap-source-proof:'+key:first?retryId:firstId
       if(first&&(first.state!=='consumed'||first.followUpDisposition?.decision!=='review-accepted'
         ||first.selfCheck?.taskReminder?.waitBindingGap!==reason||inboxByEvent(scope,id)
         ||db.prepare(`SELECT 1 FROM dynamic_router_actions WHERE json_extract(body,'$.result.lookup.selfCheckEventId')=?
@@ -2097,7 +2102,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
         // Only the task's bound origin can authorize the continuation.
         const origin=sources.find(source=>source?.sourceId===outcomeOriginId(task))
         const verifiedWebInputs=sources.some(source=>source?.channel==='web'&&source.groupId!==a.conversationId)
-          ?new Set(taskWebInputHistory({taskId:task.taskId,sessionId:task.sessionId}).map(input=>input.sourceId)):new Set()
+          ?new Set([...taskWebInputHistory({taskId:task.taskId,sessionId:task.sessionId}).map(input=>input.sourceId),...taskWebReopenSources({taskId:task.taskId,sessionId:task.sessionId})]):new Set()
         if(!origin||origin.actorId!==task.ownerActorId||!isStandalone&&origin.groupId!==a.conversationId||sources.some(source=>!source
           ||(isStandalone?source.channel!=='web'||source.actorId!==task.ownerActorId
             :source.groupId!==a.conversationId&&!verifiedWebInputs.has(source.sourceId))

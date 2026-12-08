@@ -556,7 +556,7 @@ export async function openDynamicTaskStore({ dbPath, instanceId, initialize = fa
     return { events, nextCursor: events.at(-1)?.sequence ?? after, hasMore: rows.length > limit }
   }
   const topicFacts = topicFactLedger({ db, get: (table, id) => get(table, id, true), put })
-  const routerLedger = createRouterLedger({db,get,put,all,reduce,wake,saveTask,blockers,taskHumanWait,digest,verifyDependencyArtifact,taskWebInputHistory})
+  const routerLedger = createRouterLedger({db,get,put,all,reduce,wake,saveTask,blockers,taskHumanWait,digest,verifyDependencyArtifact,taskWebInputHistory,taskWebReopenSources})
   function annotateAttachmentSize(notification,max,mixed){
     notification.attachmentOriginalPayloadDigest=notification.payloadDigest
     notification.payload.text=attachmentSizeNotice(notification.payload.text,max,mixed)
@@ -659,6 +659,26 @@ export async function openDynamicTaskStore({ dbPath, instanceId, initialize = fa
       return [{inputId,sourceId:ref.sourceId,messageVersion:ref.messageVersion,requestId,
         requirementRevision:row.requirementRevision,contextRevision:row.contextRevision,controlRevision:ref.controlRevision}]
     })
+  }
+  function taskWebReopenSources({taskId,sessionId}) {
+    const task=get('dynamic_tasks',taskId,true)
+    if(!webActorId||!task||task.sessionId!==sessionId)return []
+    const groupId=task.groupId??'task:'+taskId
+    const verified=[]
+    for(const id of task.sourceRefs??[]){
+      const source=get('dynamic_sources',id,true),identity=source?.requestIdentity
+      const requestId=identity?.request?.requestId
+      if(identity?.kind!=='task-reopen'||identity.action?.kind!=='task.reopen'||identity.action.taskId!==taskId
+        ||typeof requestId!=='string'||!/^[A-Za-z0-9][A-Za-z0-9:_-]{0,199}$/.test(requestId)
+        ||source.channel!=='web'||source.actorId!==webActorId||source.groupId!==groupId
+        ||source.sourceId!=='web:'+digest([webActorId,groupId,requestId])||source.messageId!=='web:'+requestId
+        ||source.authorizationRevoked||source.archiveRestoreHold||source.retracted)continue
+      const operationId='router-operation:'+digest([groupId,requestId])
+      const result=JSON.parse(readReceiptRow(db,operationId)?.body??'null')?.result?.task
+      if(result?.taskId===taskId&&result.sessionId===sessionId&&result.currentInput?.id===operationId
+        &&result.currentInput.sourceId===id&&result.currentInput.messageVersion===source.version&&result.sourceRefs?.includes(id))verified.push(id)
+    }
+    return verified
   }
   function reduce(kind, a, commandId, {routerScheduling=false}={}) {
     const routerResult = routerLedger.command(kind,a,commandId)
