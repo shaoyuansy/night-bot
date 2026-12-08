@@ -2549,6 +2549,31 @@ test('mixed self-check receipts expose only their own review transitions',async(
    ['split',undefined],['single','summary'],['summary','evidence-page'],['page','evidence-page'],['unreadable','evidence-page']])
 })
 
+test('a ledger reminder can use the ordinary arrangement tool on its original task',async()=>{
+ const registered=new Map(),tools={register:tool=>registered.set(tool.name,tool),get:()=>null,view:()=>({restrictableNames:new Set()}),restrict(){},guard(){}}
+ const binding={conversationId:'room',sessionId:'router',generation:1,global:true}
+ const event={id:'gap',kind:'router.self-check',state:'pending',taskId:'a',selfCheck:{taskIds:['a'],taskReminder:{waitBindingGap:'unbound-prerequisite'}}}
+ const origin={sourceId:'original-a',groupId:'room',version:1}
+ const changes=[]
+ registerResidentRouterTools({get:key=>({tools,systemPrompt:{section(){},context(){}}})[key]},binding,{
+   query:async kind=>({'router.get':{generation:1,phase:'active'},'router.batch-events':[event],'router.rotations':[],'task.get':{groupId:'room',sourceRefs:[origin.sourceId]},'source.get':origin})[kind],
+   applyTaskAction:async args=>{changes.push(args);return {result:{status:'arranged'}}}
+ })
+ const packet={source:{kind:'conversation-router',conversationId:'room',generation:1,eventIds:[event.id]}}
+ const exec={agent:{id:'router',piSession:{sessionManager:{getBranch:()=>[]}},admission:{current:()=>({messages:[packet]})}}}
+ const args={operationId:'bind',kind:'arrange',taskId:'a',expectedRequirementRevision:1,expectedControlRevision:1,
+   expectedArrangementRevision:1,dependencies:[{prerequisiteTaskId:'b',condition:'Deployable candidate'}]}
+ const run=extra=>registered.get('resident_task_action').execute({...args,...extra},exec)
+ await run({})
+ assert.equal(changes.length,1)
+ assert.equal(changes[0].source,origin)
+ assert.deepEqual(changes[0].dependencies,args.dependencies)
+ await assert.rejects(run({taskId:'other'}),/ROUTER_SELF_CHECK_SCOPE/)
+ event.selfCheck.taskReminder.readOnlyOperatorCheck=true
+ await assert.rejects(run({}),/ROUTER_OPERATOR_FOLLOW_UP_READ_ONLY/)
+ assert.equal(changes.length,1)
+})
+
 test('hourly self-check continuation uses only the receipt chosen by Router',async()=>{
  const registered=new Map(),tools={register:tool=>registered.set(tool.name,tool),get:()=>null,view:()=>({restrictableNames:new Set()}),restrict(){},guard(){}}
  const binding={conversationId:'room',sessionId:'router',generation:1,global:true}

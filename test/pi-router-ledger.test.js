@@ -126,6 +126,15 @@ test('Host sends one internal wait-binding gap to Router before the check time, 
   await tick(now+180000)
   assert.equal((await gaps()).length,2)
   assert.deepEqual(await f.query('notification.list'),[])
+  const cGap=(await gaps()).find(row=>row.taskId==='c')
+  await f.command('router.settle',{conversationId:f.conversationId,generation:f.generation,operationId:'observe-gap-unresolved',eventIds:[cGap.id],
+    followUpDecisions:[{eventId:cGap.id,decision:'unresolved',reason:'No actual prerequisite is bound'}]})
+  await tick(Date.parse(expectedAt))
+  const due=(await gaps()).filter(row=>row.taskId==='c'&&row.state==='pending')
+  assert.equal(due.length,1)
+  assert.notEqual(due[0].id,cGap.id)
+  await tick(Date.parse(expectedAt)+60000)
+  assert.deepEqual((await gaps()).filter(row=>row.taskId==='c'&&row.state==='pending').map(row=>row.id),[due[0].id])
 })
 
 test('outcome gap observation pages past old and held rows without losing the next valid result',async t=>{

@@ -1350,6 +1350,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
   }
   function emitTaskReminders(now){
     const at=new Date(now).toISOString(),conversations=new Set()
+    let gapInFlight=waitBindingGapInFlight()||assistanceGapInFlight()
     // The due index contains only unsent plans. Persist the exact event and
     // remove the plan from this index in the same ledger transaction.
     const candidates=db.prepare(`SELECT f.task_id,f.body AS plan,t.body AS task
@@ -1381,12 +1382,17 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       const originId=outcomeOriginId(task),origin=originId&&read('sources',originId,true)
       const original=origin?.sourceId&&{sourceId:origin.sourceId,messageVersion:origin.version,actorId:origin.actorId}
       const readOnlyOperatorCheck=externalProgress.reminderMetadata(task_id,plan).operatorCheck===true
+      const gap=!readOnlyOperatorCheck&&waitBindingGap(task,follow)
+      if(gap&&gapInFlight)continue
       const checkStep=follow.nextStep.assistanceIntent||follow.nextStep.assistanceReceipt?{...step,assistancePlan:followUpStepId(follow.nextStep)}:step
       const event=enqueue(scope,taskReminderId(task_id,checkStep),{kind:'router.self-check',taskId:task_id,
         ...readOnlyOperatorCheck?{suppressChannelOutcome:true}:{},
-        selfCheck:{occurrenceAt:at,plannedAt:step.expectedAt,taskIds:[task_id],followUpPlanId:followUpStepId(follow.nextStep),taskReminder:{...step,...readOnlyOperatorCheck?{readOnlyOperatorCheck:true}:{},title:evidenceText(task.title,160),...original?{original}:{}}}})
+        selfCheck:{occurrenceAt:at,plannedAt:step.expectedAt,taskIds:[task_id],followUpPlanId:followUpStepId(follow.nextStep),taskReminder:{...step,...readOnlyOperatorCheck?{readOnlyOperatorCheck:true}:{},...gap?{waitBindingGap:gap}:{},title:evidenceText(task.title,160),...original?{original}:{}}}})
       externalProgress.markReminderSent(task_id)
-      if(event.state==='pending')conversations.add(scope)
+      if(event.state==='pending'){
+        conversations.add(scope)
+        if(gap)gapInFlight=true
+      }
     }
     return [...conversations]
   }

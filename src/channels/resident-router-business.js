@@ -275,9 +275,9 @@ export function registerResidentRouterTools(agentCtx,binding,{query,command,resp
     if(events.some(event=>event.selfCheck?.taskReminder?.readOnlyOperatorCheck||event.selfCheck?.taskReminderReview?.readOnlyOperatorCheck))
       return '仅只读核对本轮绑定任务现有结果和交付回执，必要时提交只读查证。用 resident_router_settle.followUpDecisions 记录具体证据，即使查到可行动也不外发、不重放、不续跑、不改原任务。'
     if(events.length===1&&events[0].selfCheck?.taskReminder?.assistanceGap)
-      return '这是待协助发信查账，不是用户的新消息。缺少匹配的发送记录，不是对方未回复。先按 expectedNotificationId 核原发送及目标；有已送达证明就以原回执更新计划。未发且仍有原授权才按现有入口推进；结果未知不重发，原入口不再适用时登记能实际推进的下一步。此事件本身不授予新的发信权限。'+dueDispositionRule
+      return '账本断点：这项任务在等人协助，缺少给指定协助人的成功发送记录。原计划有匹配的成功发送回执，或任务已经续办或改为有据可核的其他跟进，才算补齐。仅收到提醒、发送入队或发送结果未知不算。'
     if(events.length===1&&events[0].selfCheck?.taskReminder?.waitBindingGap)
-      return 'Host查账发现：原待推进计划写了等待条件，但账本没有绑定前置任务，也没有协助记录。不是新交办，不必等到原检查时间。查看原任务即可决定现在续办、补齐真实绑定，或明确登记到点要做的动作。不要把旧备注当成有效依赖，不改原交付时间。'+dueDispositionRule
+      return '账本断点：这条计划有等待说明，但没有实际前置任务绑定，也没有协助成功发送记录。原任务恢复执行，或账本能对应实际前置任务、给协助人的成功发送记录、到指定时间要执行的动作，才算补齐。仅收到提醒或做了核查不算。'
     if(events.length&&events.every(event=>event.selfCheck?.taskReminder))return reminderRule+decisionEvidence+'\n'+existingFollowUpDisposition+'\n'+dueDispositionRule
     if(events.length&&events.every(event=>event.selfCheck?.taskReminderReview))return reminderRule+decisionEvidence+'\n'+existingFollowUpDisposition+'\n'+dueDispositionRule+' 这是核查回执，先结合 lookupResult 的新证据。失败、超时或证据不足不等于没有进展；按需补证或记下次时间。 能立即安全推进就先续办原 Work，不先改原提醒计划：resident_task_action 的 selfCheckEventId 填本条核查回执的入箱 id（不是原提醒或 lookupId），用同一任务的当前修订；活动任务用 resume，已完成未交付用 reopen、sameGoal=true。若决定留待下次核查，登记新计划后只结清本条回执；原计划已变，不再凭旧回执续办，也不结清挂起的原提醒。'
     const check=events.find(selfCheckEvent)
@@ -668,7 +668,10 @@ export function registerResidentRouterTools(agentCtx,binding,{query,command,resp
           ...args.continuation!==undefined?{continuation:args.continuation}:{},operationId:residentOperationId(conversationId,args.operationId)}),{continuation:true})
       }
       if(!inSelfCheck&&args.selfCheckEventId!==undefined)reject('ROUTER_SELF_CHECK_CONTINUATION_SCOPE')
-      if(byReminder||inSelfCheck&&!ordinary||conversationId===STANDALONE_SELF_CHECK_SCOPE&&!ordinary){
+      const taskReminder=admitted.some(event=>!event.deliveryHold&&(event.taskId===args.taskId&&event.selfCheck?.taskReminder&&!event.selfCheck.taskReminderStale
+        ||event.selfCheck?.taskReminderReview&&event.selfCheck.taskIds?.includes(args.taskId)))
+      const needsContinuationReceipt=args.kind==='resume'||args.kind==='reopen'
+      if(byReminder||!ordinary&&(inSelfCheck||conversationId===STANDALONE_SELF_CHECK_SCOPE)&&(!taskReminder||needsContinuationReceipt)){
         if(!continueStandaloneSelfCheck||!(args.kind==='resume'&&args.sameGoal===undefined||inSelfCheck&&args.kind==='reopen'&&args.sameGoal===true)
           ||Object.keys(args).some(key=>!['kind','operationId','taskId','expectedRequirementRevision','expectedControlRevision','expectedContextRevision','sameGoal','selfCheckEventId','continuation'].includes(key)))reject('ROUTER_SELF_CHECK_CONTINUATION_SCOPE')
         await current(exec)
