@@ -4,7 +4,7 @@ import {createExternalProgressLedger,externalProgressSchema,progressGoalKey} fro
 import {LOOKUP_TIMEOUT_MS,LOOKUP_LINK_EVIDENCE_BYTES,lookupTaskReadable} from './router-lookup-constants.js'
 import {GLOBAL_ROUTER_SCOPE,GLOBAL_ROUTER_SESSION} from './router-identity.js'
 import {ROUTER_SELF_CHECK_TIMEOUT_MS,ROUTER_TASK_REMINDER_INTERVAL,ROUTER_SELF_CHECK_BATCH_MS,ROUTER_SELF_CHECK_PAGE_SIZE,ROUTER_SELF_CHECK_CLOCK,selfCheckEvent,canReviewSelfCheckGroup,unavailableSelfCheckPage,selfCheckReviewCandidate,selfCheckIdleCandidate,taskGoalDelivered,selfCheckTaskScope,STANDALONE_SELF_CHECK_SCOPE} from './router-self-check.js'
-import {collaborationKey,peerRoles,peerAvailable,sameCollaboration} from '../tasks/peer-work.js'
+import {collaborationKey,peerRoles,peerAvailable,sameCollaboration,peerMessageKey,peerWaitReceiptId} from '../tasks/peer-work.js'
 import {bindTaskMilestone,taskMilestonePending} from '../tasks/milestone-notification.js'
 import {triageHandoff,routerTriageConclusion} from './triage-conclusion.js'
 import {inspectionHoldsExecution,inspectionIsCurrent,taskWaitIdentity,MIN_WAIT_RECHECK_MS} from '../tasks/inspection.js'
@@ -69,6 +69,7 @@ const scheduleTaskOrigin=(body="body")=>`coalesce(json_extract(${body},'$.metada
 const outcomeGapRows = `${outcomeCandidates} AND json_extract(body,'$.state')='consumed'
  AND json_extract(body,'$.kind')='task.completed' AND json_extract(body,'$.sharedHold') IS NULL
  AND json_extract(body,'$.deliveryHold') IS NULL`
+const peerWaitTaskRows="json_extract(body,'$.status')='active' AND json_extract(body,'$.drained')=1 AND json_extract(body,'$.metadata.work.cooperative')=1"
 const outcomeGapPageSize=32
 export const routerOutcomeInspectionIndex = externalProgressSchema+`CREATE TABLE IF NOT EXISTS dynamic_task_routine_review(
  task_id TEXT PRIMARY KEY, evidence_key TEXT NOT NULL, reviewed_at TEXT NOT NULL
@@ -106,6 +107,7 @@ CREATE INDEX IF NOT EXISTS dynamic_router_lookup_history
 CREATE INDEX IF NOT EXISTS dynamic_router_self_check_accepted
  ON dynamic_router_actions(json_extract(body,'$.result.lookup.selfCheckEventId'));
 DROP INDEX IF EXISTS dynamic_task_self_check_candidate;
+CREATE INDEX IF NOT EXISTS dynamic_task_peer_wait_candidates ON dynamic_tasks(id) WHERE ${peerWaitTaskRows};
 CREATE INDEX IF NOT EXISTS dynamic_task_work_group ON dynamic_tasks(json_extract(body,'$.metadata.work.id'));
 CREATE INDEX IF NOT EXISTS dynamic_router_cross_channel_effect
  ON dynamic_notifications(json_extract(body,'$.payload.crossChannelRequest.effectId')) WHERE json_extract(body,'$.kind')='cross-channel-reply';
@@ -1059,8 +1061,69 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
   function hasOwnedAuditGap(ids=[]){
     return ids.some(id=>{
       const row=read('router_inbox',id,true)
-      return !!(row?.outcomeGapReview||row?.selfCheck?.taskReminder?.waitBindingGap||row?.selfCheck?.taskReminder?.assistanceGap)
+      return !!(row?.outcomeGapReview||row?.selfCheck?.peerWaitGap||row?.selfCheck?.taskReminder?.waitBindingGap||row?.selfCheck?.taskReminder?.assistanceGap)
     })
+  }
+  function currentPeerPark(task){
+    if(!selfCheckIdleCandidate(task)||task.completion||task.metadata?.work?.cooperative!==true)return
+    const wakes=all('dynamic_wakes',"WHERE json_extract(body,'$.taskId')=?",[task.taskId])
+    if(wakes.some(wake=>wake.state!=='acked'))return
+    return wakes.find(wake=>wake.kind==='task.peer.park-permit'&&wake.state==='acked'
+      &&wake.payload.senderLease===task.leaseEpoch
+      &&read('receipts',peerWaitReceiptId(task.taskId,task.leaseEpoch,wake.id),true)?.result?.parked===true)
+  }
+  function peerWaitAudit(task){
+    const permit=currentPeerPark(task)
+    if(!permit)return
+    const scope=selfScope(task),source=read('sources',task.metadata.work.sourceId,true)
+    if(!scope||!source||source.groupId!==scope||source.actorId!==task.ownerActorId
+      ||!latest(source)||source.retracted||source.authorizationRevoked||source.triageHold||source.archiveRestoreHold)return
+    let {eventId,targetTaskId}=permit.payload
+    if(!eventId){
+      const oldMessage=all('dynamic_wakes',"WHERE json_extract(body,'$.kind')='task.peer.message' AND json_extract(body,'$.payload.senderTaskId')=?",[task.taskId])
+        .find(wake=>peerMessageKey(task.taskId,wake.id,String(task.leaseEpoch))===permit.id)
+      if(oldMessage){eventId=oldMessage.id;targetTaskId=oldMessage.taskId}
+      else eventId=all('dynamic_router_inbox',"WHERE json_extract(body,'$.kind')='task.peer.request' AND json_extract(body,'$.taskId')=?",[task.taskId])
+        .find(row=>peerMessageKey(task.taskId,row.taskEventId,String(task.leaseEpoch))===permit.id)?.taskEventId
+    }
+    const result={taskId:task.taskId,permitId:permit.id,leaseEpoch:task.leaseEpoch,at:permit.createdAt,...targetTaskId?{targetTaskId}:{},...eventId?{eventId}:{}}
+    if(!eventId)return {...result,reason:'missing-handoff'}
+    if(targetTaskId){
+      const peer=read('tasks',targetTaskId,true),message=read('wakes',eventId,true)
+      if(message?.kind!=='task.peer.message'||message.taskId!==targetTaskId||message.payload?.senderTaskId!==task.taskId)
+        return {...result,reason:'missing-handoff'}
+      if(!sameCollaboration(task,peer)||!peerAvailable(peer)||message.payload.targetRequirementRevision!==peer.requirementRevision)
+        return {...result,reason:'peer-unavailable'}
+      const peerPark=currentPeerPark(peer)
+      if(peerPark?.payload.targetTaskId===task.taskId)return {...result,reason:'mutual-wait'}
+      return result
+    }
+    const request=inboxByEvent(scope,eventId)
+    if(request?.kind==='task.peer.request'&&request.taskId===task.taskId&&request.state==='pending'&&!request.sharedHold&&!request.deliveryHold)return result
+    return {...result,reason:'missing-peer-decision'}
+  }
+  function peerWaitAudits(){
+    return all('dynamic_tasks','INDEXED BY dynamic_task_peer_wait_candidates WHERE '+peerWaitTaskRows)
+      .map(peerWaitAudit).filter(Boolean).sort((a,b)=>a.at.localeCompare(b.at)||a.taskId.localeCompare(b.taskId))
+  }
+  function peerWaitGapInFlight(){
+    const pending=db.prepare("SELECT body FROM dynamic_router_inbox WHERE "+deliverableQueueRow+" AND json_type(body,'$.selfCheck.peerWaitGap')='object'")
+    for(const {body} of pending.iterate()){
+      const gap=JSON.parse(body).selfCheck.peerWaitGap,actual=peerWaitAudit(read('tasks',gap.taskId,true))
+      if(actual?.permitId===gap.permitId&&actual.reason===gap.reason)return true
+    }
+    return false
+  }
+  function emitPeerWaitGap(now){
+    for(const gap of peerWaitAudits()){
+      if(!gap.reason||Date.parse(gap.at)+ROUTER_TASK_REMINDER_INTERVAL>now)continue
+      const scope=selfScope(read('tasks',gap.taskId,true))
+      const id='peer-wait-gap:'+hash([gap.taskId,gap.permitId,gap.reason])
+      if(inboxByEvent(scope,id))continue
+      enqueue(scope,id,{kind:'router.self-check',taskId:gap.taskId,selfCheck:{occurrenceAt:new Date(now).toISOString(),taskIds:[gap.taskId],peerWaitGap:gap}})
+      return [scope]
+    }
+    return []
   }
   function outcomeGapInFlight(){
     const pending=db.prepare(`SELECT body FROM dynamic_router_inbox WHERE ${deliverableQueueRow}
@@ -1375,7 +1438,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
   }
   function emitTaskReminders(now,ownedGap){
     const at=new Date(now).toISOString(),conversations=new Set()
-    let gapInFlight=ownedGap||waitBindingGapInFlight()||assistanceGapInFlight()||outcomeGapInFlight()
+    let gapInFlight=ownedGap||waitBindingGapInFlight()||assistanceGapInFlight()||outcomeGapInFlight()||peerWaitGapInFlight()
     // The due index contains only unsent plans. Persist the exact event and
     // remove the plan from this index in the same ledger transaction.
     const candidates=db.prepare(`SELECT f.task_id,f.body AS plan,t.body AS task
@@ -1884,17 +1947,18 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       const nextAt=(Math.floor(a.now/ROUTER_TASK_REMINDER_INTERVAL)+1)*ROUTER_TASK_REMINDER_INTERVAL
       const ownedGap=hasOwnedAuditGap(a.processingEventIds)
       const reminders=emitTaskReminders(a.now,ownedGap)
-      const waitGapInFlight=ownedGap||waitBindingGapInFlight()||outcomeGapInFlight()
+      const waitGapInFlight=ownedGap||waitBindingGapInFlight()||outcomeGapInFlight()||peerWaitGapInFlight()
       const assistance=waitGapInFlight?[]:emitAssistanceGap(a.now)
       const waitGaps=waitGapInFlight||assistance.length||assistanceGapInFlight()?[]:emitWaitBindingGap(a.now)
-      const conversations=[...new Set([...reminders,...assistance,...waitGaps])]
+      const peerGaps=waitGapInFlight||assistance.length||waitGaps.length||assistanceGapInFlight()?[]:emitPeerWaitGap(a.now)
+      const conversations=[...new Set([...reminders,...assistance,...waitGaps,...peerGaps])]
       write('router_upgrade_audit',{id:ROUTER_SELF_CHECK_CLOCK,nextAt,intervalMs:ROUTER_TASK_REMINDER_INTERVAL,
         outcomeGapSince:prior?.outcomeGapSince??new Date(a.now).toISOString()})
       return changed({nextAt,conversations})
     }
 
     if(kind==='router.outcome-gap.notify'){
-      if(hasOwnedAuditGap(a.processingEventIds)||outcomeGapInFlight()||waitBindingGapInFlight()||assistanceGapInFlight())return changed({conversationId:null})
+      if(hasOwnedAuditGap(a.processingEventIds)||outcomeGapInFlight()||waitBindingGapInFlight()||assistanceGapInFlight()||peerWaitGapInFlight())return changed({conversationId:null})
       const original=read('router_inbox',required(a.eventId),true)
       const since=selfCheckClock()?.outcomeGapSince
       const event=original?.taskEventId&&readEvent(original.taskEventId)
@@ -2032,6 +2096,10 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
           inspection:incident?.inspectionKey})
         if(receipt.prior)return receipt.prior
         const reviewOrigin=lookup?.selfCheckEventId&&read('router_inbox',event.selfCheck?.round??lookup.selfCheckEventId,true)
+        const peerGap=reviewOrigin?.selfCheck?.peerWaitGap
+        const currentPeerGap=peerGap&&peerWaitAudit(task)
+        const peerGapMatches=currentPeerGap?.permitId===peerGap?.permitId&&!!peerGap?.reason&&currentPeerGap?.reason===peerGap.reason
+        if(peerGap&&!peerGapMatches)fail('ROUTER_SELF_CHECK_CONTINUATION_SCOPE')
         if(reviewOrigin?.selfCheck?.plannedAt&&!currentPlannedReview(reviewOrigin,task,externalProgress.followUp(task,a.conversationId)))
           fail('ROUTER_SELF_CHECK_CONTINUATION_SCOPE')
         if(external&&!evidence.canContinue)fail('ROUTER_PROGRESS_CONTINUATION_SCOPE')
@@ -2045,7 +2113,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
           &&task.control==='active'&&task.drained&&!!task.completion&&!taskGoalDelivered(task)
         if(!(reopening||a.kind==='resume'&&selfCheckIdleCandidate(task))||!dependenciesReady(task)||blockers(task.taskId).operations.length
           ||!incident&&pendingWakes.some(wake=>wake.state!=='acked'||((task.lastDecision?.at??'')<=wake.createdAt
-            &&wake.kind==='task.peer.park-permit'&&wake.payload?.senderLease===task.leaseEpoch))
+            &&wake.kind==='task.peer.park-permit'&&wake.payload?.senderLease===task.leaseEpoch&&!peerGapMatches))
           ||taskMilestonePending(task,id=>read('notifications',id,true)))fail('ROUTER_TASK_RESUME_NOT_QUIESCENT')
         const inspected=incident||inspectionHoldsExecution(task)
         const resumeKey=hash([task.requirementRevision,task.contextRevision??0])
@@ -3690,6 +3758,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       return teamOutcome(task,readEvent(q.eventId??`task-completed:${task.completion.commandId}`))
     }
     if(q.kind==='router.outcome-inspection')return inspectOutcomes(q.overdueBefore)
+    if(q.kind==='router.peer-waits.observe')return peerWaitAudits()
     if(q.kind==='router.outcome-gaps.observe')return observeOutcomeGaps(q.after,q.currentOnly===true)
     if(q.kind==='router.held-review.next'){
       const conversation=conversationOf(q)

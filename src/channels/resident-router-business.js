@@ -274,6 +274,8 @@ export function registerResidentRouterTools(agentCtx,binding,{query,command,resp
     const decisionEvidence='从当前任务结果、约定的下一步和上次核查后新增的实际证据判断；能交办一个可执行的下一步就直接推进。已经核实阻塞仍在时，不用读完整历史。只有能说清还缺哪条事实、它会怎样改变决定时，才定向补查；有 nextCursor 只表示还有旧记录可读，翻页不是进展。补查仍不能改变判断时，保留明确的等待条件或下次复查时间，结清本次提醒，不沿旧日志逐页追下去。'
     if(events.some(event=>event.selfCheck?.taskReminder?.readOnlyOperatorCheck||event.selfCheck?.taskReminderReview?.readOnlyOperatorCheck))
       return '仅只读核对本轮绑定任务现有结果和交付回执，必要时提交只读查证。用 resident_router_settle.followUpDecisions 记录具体证据，即使查到可行动也不外发、不重放、不续跑、不改原任务。'
+    if(events.length===1&&events[0].selfCheck?.peerWaitGap)
+      return '账本断点：原执行会话已让出执行位，但对应的内部交接缺失、协作任务已不可用、双方互等，或协作请求没有可接续的处置。以此事件所带的具体断点为准。同一原任务已恢复执行、已有可核对的内部接续，或已登记有效的其他处置才算解决。仅收到提醒不算；这不是需要向人发出的协助消息。'
     if(events.length===1&&events[0].selfCheck?.taskReminder?.assistanceGap)
       return '账本断点：这项任务在等人协助，缺少给指定协助人的成功发送记录。原计划有匹配的成功发送回执，或任务已经续办或改为有据可核的其他跟进，才算补齐。仅收到提醒、发送入队或发送结果未知不算。'
     if(events.length===1&&events[0].selfCheck?.taskReminder?.waitBindingGap)

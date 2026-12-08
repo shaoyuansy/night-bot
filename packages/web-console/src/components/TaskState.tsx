@@ -13,7 +13,7 @@ export const taskStates = {
   running: {label: '推进中', icon: RiPulseLine},
   completed: {label: '已完成', icon: RiCheckboxCircleLine},
   'follow-up': {label: '待跟进', icon: RiCheckboxCircleLine},
-  'peer-wait': {label: '等待协作', icon: RiGroupLine},
+  'peer-wait': {label: '内部协作', icon: RiGroupLine},
   delivered: {label: '已交付', icon: RiSendPlaneLine},
   closed: {label: '已关闭', icon: ClosedFlag},
 } as const;

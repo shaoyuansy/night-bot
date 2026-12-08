@@ -1114,7 +1114,7 @@ export async function openDynamicTaskStore({ dbPath, instanceId, initialize = fa
         if(!ledgerEvent)fail('TASK_PEER_REQUEST_STALE')
       }
       const receiptId=peerMessageKey(sender.taskId,eventId,String(sender.leaseEpoch))
-      if(!get('dynamic_wakes',receiptId,true))put('dynamic_wakes',{id:receiptId,wakeId:receiptId,taskId:sender.taskId,kind:'task.peer.park-permit',payload:{senderLease:sender.leaseEpoch},state:'acked',leaseEpoch:sender.leaseEpoch,createdAt:stamp,ackedAt:stamp})
+      if(!get('dynamic_wakes',receiptId,true))put('dynamic_wakes',{id:receiptId,wakeId:receiptId,taskId:sender.taskId,kind:'task.peer.park-permit',payload:{senderLease:sender.leaseEpoch,eventId,...target?{targetTaskId:target.taskId}:{}},state:'acked',leaseEpoch:sender.leaseEpoch,createdAt:stamp,ackedAt:stamp})
       return changed({receiptId,messageId:eventId,status:'queued',...target?{targetTaskId:target.taskId,peerWake:get('dynamic_wakes',eventId)}:{conversationId:routerLedger.taskScope(sender)}})
     }
     if(kind==='task.peer.assigned'){

@@ -2007,6 +2007,50 @@ test('上轮已冻结但未确认送达的通知，不能抵本轮已隔离的�
   assert.equal((await f.query('router.batch-events',{conversationId:f.conversationId,eventIds:[event.id]}))[0].state,'pending')
 })
 
+test('peer wait audit uses accepted current parks and reminds Router just once for a lost peer',async t=>{
+ const f=await fixture(t,{channel:'im'}),{command,query,conversationId,generation}=f
+ const role=(taskId,workRole,reportsFinal)=>({taskId,request:'Fixture '+taskId,workRole,reportsFinal})
+ await f.plan({tasks:[role('a','development',true),role('b','verification',false)],dependencies:[]})
+ const claim=(await command('task.claim',{taskId:'a'})).result
+ const send=(await command('task.peer.send',{binding:claim.binding,taskId:'b',messageId:'wait-a',text:'Check the candidate'})).result
+ assert.deepEqual(await query('router.peer-waits.observe',{}),[])
+ const {peerWaitReceiptId}=await import('../src/tasks/peer-work.js')
+ await command('task.peer.wait',{binding:claim.binding,receiptId:send.receiptId},peerWaitReceiptId('a',claim.binding.leaseEpoch,send.receiptId))
+ await command('wake.ack',{binding:claim.binding,wakeIds:claim.wakeIds})
+ await command('task.drained',{binding:claim.binding})
+ await f.reopen()
+ const [waiting]=await query('router.peer-waits.observe',{})
+ assert.equal(waiting.taskId,'a')
+ assert.equal(waiting.targetTaskId,'b')
+ assert.equal(waiting.eventId,send.messageId)
+ assert.equal(waiting.reason,undefined)
+ const now=Date.now()+120000
+ const gaps=async()=>(await query('router.inbox',{conversationId})).filter(x=>x.selfCheck?.peerWaitGap)
+ await command('router.self-check.tick',{now})
+ assert.deepEqual(await gaps(),[])
+ await command('task.control',{taskId:'b',control:'cancelled',expectedControlRevision:1})
+ await command('router.self-check.tick',{now:now+60000})
+ const [gap]=await gaps()
+ assert.equal(gap.selfCheck.peerWaitGap.reason,'peer-unavailable')
+ assert.deepEqual(gap.selfCheck.taskIds,['a'])
+ const task=await query('task.get',{taskId:'a'})
+ const lookup=(await command('router.lookup.submit',{conversationId,generation,selfCheckEventId:gap.id,
+   taskIds:['a'],operationId:'peer-wait-lookup'})).result.lookup
+ const {taskId,status,requirementRevision,controlRevision,leaseEpoch,contextRevision=0,runSequence=0}=task
+ const done=(await command('router.lookup.complete',{conversationId,lookupId:lookup.id,status:'completed',
+   summary:'No peer can continue this check',limitations:[],snapshots:[{taskId,status,requirementRevision,controlRevision,leaseEpoch,contextRevision,runSequence}]})).result.event
+ await command('router.settle',{conversationId,generation,eventIds:[gap.id],operationId:'settle-peer-wait-reminder'})
+ await command('router.self-check.tick',{now:now+120000})
+ assert.equal((await gaps()).length,0)
+ assert.equal((await query('router.peer-waits.observe',{}))[0].reason,'peer-unavailable')
+ assert.equal((await query('task.get',{taskId:'a'})).status,'active')
+ const resumed=(await command('router.self-check.continue',{conversationId,generation,eventId:done.id,taskId:'a',
+   kind:'resume',operationId:'resume-peer-gap',expectedRequirementRevision:requirementRevision,expectedControlRevision:controlRevision})).result
+ assert.equal(resumed.task.sessionId,task.sessionId)
+ assert.ok(resumed.wakeId)
+ assert.deepEqual(await query('router.peer-waits.observe',{}),[])
+})
+
 test('peer queue is durable, idempotent and refuses other work groups',async t=>{
  const f=await fixture(t,{channel:'im'}),{command,query,conversationId,sourceId,generation}=f
  const roleTask=(taskId,workRole,reportsFinal)=>({taskId,request:'Fixture '+taskId,workRole,reportsFinal})
