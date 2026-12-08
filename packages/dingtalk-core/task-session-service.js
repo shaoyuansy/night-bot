@@ -1412,10 +1412,17 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
   function observeOutcomeGaps(){
     if(closed)return
     return outcomeGapFlight??=(async()=>{
-      const page=await query('router.outcome-gaps.observe',{after:outcomeGapAfter})
+      const page=await query('router.outcome-gaps.observe',{after:outcomeGapAfter,currentOnly:true})
       if(closed)return
+      const priorCursor=outcomeGapAfter
       outcomeGapAfter=page.next
       const gaps=page.gaps.filter(gap=>!residentRouter.isProcessingEvent(gap.id))
+      const oldest=gaps[0]
+      if(oldest){
+        const {result}=await command('router.outcome-gap.notify',{eventId:oldest.id,processingEventIds:residentRouter.processingEventIds()})
+        if(result.conversationId&&!closed)void kickGroup(result.conversationId).catch(()=>{})
+        outcomeGapAfter=priorCursor
+      }
       ctx.logger?.debug?.('router outcome gaps observed',{examined:page.examined,gaps:gaps.length,
         inFlight:page.gaps.length-gaps.length,oldestAt:gaps[0]?.at??null,gapEventIds:gaps.map(gap=>gap.id),more:!!page.next})
     })().catch(()=>ctx.logger?.warn?.('ROUTER_OUTCOME_GAP_OBSERVATION_FAILED'))
@@ -1424,7 +1431,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
   function routerSelfCheck(now=Date.now()){
     if(closed||config.globalRouter!==true||now<nextSelfCheckAt)return Promise.resolve()
     return selfCheckFlight??=(async()=>{
-      const result=(await command('router.self-check.tick',{now})).result
+      const result=(await command('router.self-check.tick',{now,processingEventIds:residentRouter.processingEventIds()})).result
       nextSelfCheckAt=result.nextAt??now+ROUTER_TASK_REMINDER_INTERVAL
       for(const id of result.conversations)void kickGroup(id).catch(()=>{})
       void observeOutcomeGaps()

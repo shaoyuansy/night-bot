@@ -1018,12 +1018,19 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
   }
   function isCurrentOutcomeRow(row,event){
     if(!event||row.taskId!==event.taskId||row.kind!==event.kind)return false
+    if(row.outcomeGapReview){
+      const original=read('router_inbox',row.outcomeGapReview,true)
+      return original?.state==='consumed'&&!original.sharedHold&&!original.deliveryHold&&original.conversationId===row.conversationId
+        &&original.taskId===row.taskId&&original.taskEventId===event.id&&row.eventId==='outcome-gap:'+original.id
+        &&original.outcomeGapReviewEventId===row.id&&row.outcomeDisposition?.kind!=='router-review-requested'
+    }
+    if(row.outcomeGapReviewEventId)return false
     if(row.eventId===event.id)return row.outcomeDisposition?.kind!=='router-review-requested'
     if(row.outcomeReviewRequested!==true)return false
     // Review takes over the same completion. Only the original row's exact
     // hand-off can replace it; ordinary retries are not a new outcome.
-    const original=read('router_inbox',`router-event:${hash([row.conversationId,event.id])}`,true)
-    return original?.taskEventId===event.id&&original.taskId===row.taskId&&original.kind===row.kind
+    const original=read('router_inbox',row.outcomeReviewOriginalId??`router-event:${hash([row.conversationId,event.id])}`,true)
+    return original?.taskEventId===event.id&&original.taskId===row.taskId&&original.kind===row.kind&&original.conversationId===row.conversationId
       &&original.state==='consumed'&&original.outcomeDisposition?.kind==='router-review-requested'
       &&original.outcomeDisposition.reviewEventId===row.id&&row.eventId==='outcome-review:'+original.id
   }
@@ -1038,22 +1045,40 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       return [{id:'router-outcome:'+row.id,code,taskEventId:event.id,conversationId:row.conversationId,taskId:row.taskId,at:row.createdAt}]
     })
   }
-  function observeOutcomeGaps(after){
-    const at=after?.at??''
+  function outcomeGap(row,event,{includeNotified=false}={}){
+    if(row?.kind!=='task.completed'||row.state!=='consumed'||!row.trackOutcome||row.suppressChannelOutcome
+      ||row.sharedHold||row.deliveryHold||row.outcomeGapReview&&!includeNotified||!isCurrentOutcomeRow(row,event)
+      ||outcomeDisposition(row,event).kind!=='not-reported')return false
+    const task=read('tasks',row.taskId,true)
+    if(!task?.drained||task.recovering||task.archivedAt||task.status!=='completed'||task.control!=='active'
+      ||taskGoalDelivered(task)||task.completion?.internalSettledAt||task.metadata?.internalReview
+      ||task.metadata?.progressReassessment||task.archiveRestoreHold||task.archiveRestore?.reviewRequired)return false
+    const decision=workRoundDisposition(row,event)
+    return (!decision||decision.kind==='required')&&!reminderStep(task,externalProgress.followUp(task,row.conversationId))
+  }
+  function hasOwnedAuditGap(ids=[]){
+    return ids.some(id=>{
+      const row=read('router_inbox',id,true)
+      return !!(row?.outcomeGapReview||row?.selfCheck?.taskReminder?.waitBindingGap||row?.selfCheck?.taskReminder?.assistanceGap)
+    })
+  }
+  function outcomeGapInFlight(){
+    const pending=db.prepare(`SELECT body FROM dynamic_router_inbox WHERE ${deliverableQueueRow}
+      AND json_type(body,'$.outcomeGapReview')='text' LIMIT 1`).get()
+    return !!pending
+  }
+  function observeOutcomeGaps(after,currentOnly){
+    const since=currentOnly?selfCheckClock()?.outcomeGapSince:null
+    if(currentOnly&&!since)return {examined:0,gaps:[],next:null}
+    const at=after?.at??since??''
     const page=db.prepare(`SELECT id, ${selfCheckCreatedAt} AS at, body FROM dynamic_router_inbox INDEXED BY dynamic_router_outcome_gap_order
       WHERE ${outcomeGapRows} AND ${selfCheckCreatedAt}>=? AND (${selfCheckCreatedAt},id)>(?,?)
-      ORDER BY ${selfCheckCreatedAt},id LIMIT ${outcomeGapPageSize}`).all(at,at,after?.id??'')
+      ORDER BY ${selfCheckCreatedAt},id LIMIT ${outcomeGapPageSize}`).all(since??at,at,after?.id??'')
     const gaps=page.flatMap(({id,at,body})=>{
       const row=JSON.parse(body),event=row.taskEventId&&readEvent(row.taskEventId)
-      if(!isCurrentOutcomeRow(row,event)||outcomeDisposition(row,event).kind!=='not-reported')return []
-      const task=read('tasks',row.taskId,true)
-      if(!task?.drained||task.recovering||task.archivedAt||task.status!=='completed'||task.control!=='active'
-        ||taskGoalDelivered(task)||task.completion?.internalSettledAt||task.metadata?.internalReview
-        ||task.metadata?.progressReassessment||task.archiveRestoreHold||task.archiveRestore?.reviewRequired)return []
-      const decision=workRoundDisposition(row,event)
-      if(decision&&decision.kind!=='required')return []
-      if(reminderStep(task,externalProgress.followUp(task,row.conversationId)))return []
-      return [{id,at,taskId:row.taskId,conversationId:row.conversationId,taskEventId:event.id}]
+      if(!outcomeGap(row,event,{includeNotified:!currentOnly}))return []
+      return [{id,at,taskId:row.taskId,conversationId:row.conversationId,taskEventId:event.id,
+        ...row.outcomeGapReview?{notificationAttempted:true,originalInboxId:row.outcomeGapReview}:{}}]
     })
     const last=page.at(-1)
     return {examined:page.length,gaps,next:page.length===outcomeGapPageSize?{at:last.at,id:last.id}:null}
@@ -1348,9 +1373,9 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
     }
     return []
   }
-  function emitTaskReminders(now){
+  function emitTaskReminders(now,ownedGap){
     const at=new Date(now).toISOString(),conversations=new Set()
-    let gapInFlight=waitBindingGapInFlight()||assistanceGapInFlight()
+    let gapInFlight=ownedGap||waitBindingGapInFlight()||assistanceGapInFlight()||outcomeGapInFlight()
     // The due index contains only unsent plans. Persist the exact event and
     // remove the plan from this index in the same ledger transaction.
     const candidates=db.prepare(`SELECT f.task_id,f.body AS plan,t.body AS task
@@ -1857,13 +1882,28 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       const prior=selfCheckClock()
       if(prior&&a.now<prior.nextAt)return changed({nextAt:prior.nextAt,conversations:[]})
       const nextAt=(Math.floor(a.now/ROUTER_TASK_REMINDER_INTERVAL)+1)*ROUTER_TASK_REMINDER_INTERVAL
-      const reminders=emitTaskReminders(a.now)
-      const waitGapInFlight=waitBindingGapInFlight()
+      const ownedGap=hasOwnedAuditGap(a.processingEventIds)
+      const reminders=emitTaskReminders(a.now,ownedGap)
+      const waitGapInFlight=ownedGap||waitBindingGapInFlight()||outcomeGapInFlight()
       const assistance=waitGapInFlight?[]:emitAssistanceGap(a.now)
       const waitGaps=waitGapInFlight||assistance.length||assistanceGapInFlight()?[]:emitWaitBindingGap(a.now)
       const conversations=[...new Set([...reminders,...assistance,...waitGaps])]
-      write('router_upgrade_audit',{id:ROUTER_SELF_CHECK_CLOCK,nextAt,intervalMs:ROUTER_TASK_REMINDER_INTERVAL})
+      write('router_upgrade_audit',{id:ROUTER_SELF_CHECK_CLOCK,nextAt,intervalMs:ROUTER_TASK_REMINDER_INTERVAL,
+        outcomeGapSince:prior?.outcomeGapSince??new Date(a.now).toISOString()})
       return changed({nextAt,conversations})
+    }
+
+    if(kind==='router.outcome-gap.notify'){
+      if(hasOwnedAuditGap(a.processingEventIds)||outcomeGapInFlight()||waitBindingGapInFlight()||assistanceGapInFlight())return changed({conversationId:null})
+      const original=read('router_inbox',required(a.eventId),true)
+      const since=selfCheckClock()?.outcomeGapSince
+      const event=original?.taskEventId&&readEvent(original.taskEventId)
+      if(!since||!original?.createdAt||original.createdAt<since||!outcomeGap(original,event)||inboxByEvent(original.conversationId,'outcome-gap:'+original.id))return changed({conversationId:null})
+      const review=enqueue(original.conversationId,'outcome-gap:'+original.id,{kind:'task.completed',taskId:original.taskId,
+        taskEventId:event.id,trackOutcome:true,outcomeGapReview:original.id})
+      original.outcomeGapReviewEventId=review.id
+      write('router_inbox',original)
+      return changed({conversationId:original.conversationId})
     }
 
     if(kind==='router.task-delivered'){
@@ -2051,7 +2091,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       if(!row||row.outcomeReviewRequested||row.outcomeAssessment||!assessmentInput(a.conversationId,row.id)
         ||outcomeDisposition(row,readEvent(row.taskEventId)).kind==='notification-frozen')fail('ROUTER_OUTCOME_REVIEW_SCOPE')
       const requested=enqueue(row.conversationId,'outcome-review:'+row.id,{
-        kind:row.kind,taskId:row.taskId,taskEventId:row.taskEventId,trackOutcome:true,outcomeReviewRequested:true,
+        kind:row.kind,taskId:row.taskId,taskEventId:row.taskEventId,trackOutcome:true,outcomeReviewRequested:true,outcomeReviewOriginalId:row.id,
         ...row.assessmentReplacement?{assessmentReplacement:row.assessmentReplacement}:{},
       })
       row.state='consumed';row.processedGeneration=conversation.generation;row.processedCursor=++conversation.cursor
@@ -3650,7 +3690,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       return teamOutcome(task,readEvent(q.eventId??`task-completed:${task.completion.commandId}`))
     }
     if(q.kind==='router.outcome-inspection')return inspectOutcomes(q.overdueBefore)
-    if(q.kind==='router.outcome-gaps.observe')return observeOutcomeGaps(q.after)
+    if(q.kind==='router.outcome-gaps.observe')return observeOutcomeGaps(q.after,q.currentOnly===true)
     if(q.kind==='router.held-review.next'){
       const conversation=conversationOf(q)
       const candidates=q.eventId===undefined?pendingInbox(conversation.id,false):[read('router_inbox',q.eventId,true)]

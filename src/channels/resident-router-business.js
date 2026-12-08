@@ -346,6 +346,8 @@ export function registerResidentRouterTools(agentCtx,binding,{query,command,resp
     }))
     const teamOutcomes=(await mapIndependentReads(outcomes.filter(({event})=>event.kind==='task.completed'&&!isAchievedWorkOutcome(event)),concurrency,
       ({task,event})=>query('router.team-outcome',{conversationId,taskId:task.taskId,eventId:event.id}))).filter(Boolean)
+    if(events.length===1&&events[0].outcomeGapReview)
+      return currentContextPolicy+'\n'+JSON.stringify({...context,...taskOutcomeReplies.length?{taskOutcomeReplies,taskOutcomeQuestions}:{}})
     const outcomesAdmitted=events.filter(event=>event.state==='pending'&&!event.deliveryHold).map(event=>event.taskEvent)
     return (boundScheduleReview?boundScheduleReview+'\n':'')+currentContextPolicy+'\n'+JSON.stringify({...context,...taskOutcomeReplies.length?{taskOutcomeReplies,taskOutcomeQuestions}:{},...peerRequests.length?{peerRequests}:{},...teamOutcomes.length?{teamOutcomes}:{},...reusableOutcomes.length?{reusableOutcomes}:{}})
       +(outcomesAdmitted.some(isAchievedWorkOutcome)?'\n已明确达标的 Work 结果（workConclusion=achieved，action=complete）：采用 Work 的已核验结论，不重新验收、不派审核。按各原提问的有效约定整理结论，用原 sourceId 和对应 outcomeEventId 回复；需附件只确认登记版本、文件和受众。沿用原送达回执防重，确认送达后标记已交付。内部或明确静默的结果只做内部处置，不外发。若目标已被新消息改变，按当前消息处理，不把旧结果当作新结果。\n'+completionDeliveryRule:'')

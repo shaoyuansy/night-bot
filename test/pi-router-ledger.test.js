@@ -92,6 +92,66 @@ test('outcome gap observation sees one consumed current result, never pending wo
   assert.deepEqual((await observe()).gaps,[])
 })
 
+test('automatic result review excludes historical rows while read-only audit still sees them',async t=>{
+  const f=await fixture(t,{channel:'chat-room'})
+  await f.plan()
+  const {event}=await f.complete()
+  const [outcome]=(await f.query('router.inbox',{conversationId:f.conversationId})).filter(row=>row.taskEventId===event.id)
+  await f.command('router.settle',{conversationId:f.conversationId,generation:f.generation,operationId:'old-outcome-fixture',eventIds:[outcome.id]})
+  const now=Date.parse(outcome.createdAt)+1
+  await f.command('router.self-check.tick',{now})
+  assert.deepEqual((await f.query('router.outcome-gaps.observe')).gaps.map(row=>row.id),[outcome.id])
+  assert.deepEqual((await f.query('router.outcome-gaps.observe',{currentOnly:true})).gaps,[])
+  assert.equal((await f.command('router.outcome-gap.notify',{eventId:outcome.id})).result.conversationId,null)
+  await f.reopen()
+  assert.equal((await f.query('router.self-check.clock')).outcomeGapSince,new Date(now).toISOString())
+})
+
+test('confirmed unreviewed results use one scoped native handoff without replay',async t=>{
+  const f=await fixture(t,{channel:'chat-room'})
+  await f.plan({tasks:['a','b','c'].map(taskId=>({taskId,request:'Work '+taskId,ownerActorId:'alice',groupId:f.conversationId}))})
+  await f.command('router.self-check.tick',{now:Date.now()-1000})
+  const originals=[]
+  const scope={conversationId:f.conversationId,generation:f.generation}
+  const inbox=()=>f.query('router.inbox',{conversationId:f.conversationId})
+  const notify=(eventId,processingEventIds=[])=>f.command('router.outcome-gap.notify',{eventId,processingEventIds})
+  const reviews=async()=>(await inbox()).filter(row=>row.outcomeGapReview)
+  for(const taskId of ['a','c']){
+    const {event}=await f.complete(taskId)
+    const original=(await inbox()).find(row=>row.taskEventId===event.id)
+    assert.equal((await notify(original.id)).result.conversationId,null)
+    await f.command('router.settle',{...scope,operationId:'settle-review-'+taskId,eventIds:[original.id]})
+    originals.push(original)
+  }
+  const [a,b]=originals
+  assert.deepEqual((await f.query('router.outcome-gaps.observe')).gaps.map(row=>row.id),[a.id,b.id])
+  assert.equal((await notify(a.id)).result.conversationId,f.conversationId)
+  assert.equal((await notify(b.id)).result.conversationId,null)
+  const [review]=await reviews()
+  assert.equal(review.taskEventId,a.taskEventId)
+  assert.equal(review.outcomeGapReview,a.id)
+  const db=new DatabaseSync(f.dbPath)
+  try{
+    const saved=JSON.parse(db.prepare('select body from dynamic_router_inbox where id=?').get(a.id).body)
+    assert.equal(saved.state,'consumed')
+    assert.equal(saved.outcomeGapReviewEventId,review.id)
+  }finally{db.close()}
+  assert.deepEqual(await f.query('notification.list'),[])
+  await f.reopen()
+  assert.equal((await notify(b.id)).result.conversationId,null)
+  assert.equal((await reviews()).length,1)
+  await f.command('router.settle',{...scope,operationId:'consume-review',eventIds:[review.id]})
+  assert.equal((await notify(b.id,[review.id])).result.conversationId,null)
+  assert.equal((await notify(a.id)).result.conversationId,null)
+  const observed=(await f.query('router.outcome-gaps.observe')).gaps
+  assert.equal(observed.find(row=>row.id===review.id)?.notificationAttempted,true)
+  assert.deepEqual((await f.query('router.outcome-gaps.observe',{currentOnly:true})).gaps.map(row=>row.id),[b.id])
+  assert.deepEqual((await f.query('router.outcome-inspection',{overdueBefore:new Date().toISOString()})).map(row=>row.taskId).sort(),['a','c'])
+  assert.equal((await notify(b.id)).result.conversationId,f.conversationId)
+  assert.deepEqual((await reviews()).map(row=>row.outcomeGapReview),[b.id])
+  assert.deepEqual(await f.query('notification.list'),[])
+})
+
 test('Host sends one internal wait-binding gap to Router before the check time, without a channel message',async t=>{
   const f=await fixture(t,{channel:'chat-room'})
   await f.plan({tasks:['a','b','c'].map(taskId=>({taskId,request:'Work '+taskId,ownerActorId:'alice',groupId:f.conversationId}))})
@@ -129,11 +189,13 @@ test('Host sends one internal wait-binding gap to Router before the check time, 
   const cGap=(await gaps()).find(row=>row.taskId==='c')
   await f.command('router.settle',{conversationId:f.conversationId,generation:f.generation,operationId:'observe-gap-unresolved',eventIds:[cGap.id],
     followUpDecisions:[{eventId:cGap.id,decision:'unresolved',reason:'No actual prerequisite is bound'}]})
-  await tick(Date.parse(expectedAt))
+  await f.command('router.self-check.tick',{now:Date.parse(expectedAt),processingEventIds:[cGap.id]})
+  assert.equal((await gaps()).filter(row=>row.taskId==='c'&&row.state==='pending').length,0)
+  await tick(Date.parse(expectedAt)+60000)
   const due=(await gaps()).filter(row=>row.taskId==='c'&&row.state==='pending')
   assert.equal(due.length,1)
   assert.notEqual(due[0].id,cGap.id)
-  await tick(Date.parse(expectedAt)+60000)
+  await tick(Date.parse(expectedAt)+120000)
   assert.deepEqual((await gaps()).filter(row=>row.taskId==='c'&&row.state==='pending').map(row=>row.id),[due[0].id])
 })
 

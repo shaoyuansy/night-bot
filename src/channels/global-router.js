@@ -884,7 +884,9 @@ export function openGlobalRouterLifecycle({ctx,store,root,models,setupBusiness,o
   })
   const isProcessingEvent=id=>Boolean(current?.packet?.source?.eventIds?.includes(id)
     ||current?.inputs?.some(input=>input.packet.source.eventIds.includes(id)))
-  return {schedule,errors,hasInflight:id=>requests.has(id),isProcessingEvent,inspectRouterBatch,checkRouterBatch,resumeRouterBatch,
+  const processingEventIds=()=>[...new Set([...(current?.packet?.source?.eventIds??[]),
+    ...(current?.inputs??[]).flatMap(input=>input.packet.source.eventIds)])]
+  return {schedule,errors,hasInflight:id=>requests.has(id),isProcessingEvent,processingEventIds,inspectRouterBatch,checkRouterBatch,resumeRouterBatch,
     async whenIdle(){while(runner||operator)await Promise.allSettled([runner,operator].filter(Boolean))},
     async recover({wait=true,restoreIdleRouters=false}={}){
       if(restoreIdleRouters)await open()
