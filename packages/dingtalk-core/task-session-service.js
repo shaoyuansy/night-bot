@@ -1654,6 +1654,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
     if(!bound)return {status:'request-unavailable'}
     const replacement=bound.replacementRecipient
     if(destinationType||destinationBy||replacement){
+      if(!replacement&&replyToMessageId)return {status:'unsupported-recipient-delivery',reason:'目录投递不支持引用。向已接入会话引用回复时保留 replyToMessageId，并省略 destinationType 和 destinationBy。'}
       const selection=replacement?{type:replacement.type,by:'id',target:replacement.id}:{type:destinationType,by:destinationBy,target:destination}
       if(!selection.type||!selection.by||bound.replacementScopeId&&!replacement
         ||replacement&&(!assessmentRef?.replacementId||destinationType&&destinationType!==replacement.type)
