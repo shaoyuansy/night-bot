@@ -92,6 +92,42 @@ test('outcome gap observation sees one consumed current result, never pending wo
   assert.deepEqual((await observe()).gaps,[])
 })
 
+test('Host sends one internal wait-binding gap to Router before the check time, without a channel message',async t=>{
+  const f=await fixture(t,{channel:'chat-room'})
+  await f.plan({tasks:['a','b','c'].map(taskId=>({taskId,request:'Work '+taskId,ownerActorId:'alice',groupId:f.conversationId}))})
+  await f.complete()
+  await f.complete('c')
+  const now=Math.ceil(Date.now()/60000)*60000
+  async function plan(taskId,nextStep){
+    const task=await f.query('task.get',{taskId})
+    await f.command('router.external-progress.follow-up',{conversationId:f.conversationId,taskId,
+      taskVersion:[task.requirementRevision,task.controlRevision,task.contextRevision??0],nextStep})
+  }
+  const expectedAt=new Date(now+3600000).toISOString()
+  await plan('a',{action:'Hand off the candidate',owner:'Integration work',expectedAt,estimated:true,waitingFor:'Source isolation ready'})
+  await plan('c',{action:'Use the final build',owner:'Build work',expectedAt,estimated:true,waitingFor:'Candidate published'})
+  const tick=now=>f.command('router.self-check.tick',{now})
+  const gaps=async()=>(await f.query('router.inbox',{conversationId:f.conversationId})).filter(event=>event.selfCheck?.taskReminder?.waitBindingGap)
+  const first=await tick(now)
+  assert.deepEqual(first.result.conversations,[f.conversationId])
+  const [gap]=await gaps()
+  assert.equal(gap.taskId,'a')
+  assert.equal(gap.kind,'router.self-check')
+  assert.equal(gap.selfCheck.taskReminder.expectedAt,expectedAt)
+  assert.equal(gap.selfCheck.taskReminder.waitBindingGap,'unbound-prerequisite')
+  assert.deepEqual(await f.query('notification.list'),[])
+  await f.reopen()
+  await tick(now+60000)
+  assert.deepEqual((await gaps()).map(row=>row.id),[gap.id])
+  assert.deepEqual(await f.query('notification.list'),[])
+  await plan('a',{action:'Read the report at the agreed time',owner:'Router',expectedAt,estimated:false})
+  await tick(now+120000)
+  assert.deepEqual((await gaps()).map(row=>row.taskId).sort(),['a','c'])
+  await tick(now+180000)
+  assert.equal((await gaps()).length,2)
+  assert.deepEqual(await f.query('notification.list'),[])
+})
+
 test('outcome gap observation pages past old and held rows without losing the next valid result',async t=>{
   const f=await fixture(t,{channel:'chat-room'})
   await f.plan()

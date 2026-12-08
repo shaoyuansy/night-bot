@@ -1214,6 +1214,8 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
     const reminder=event.selfCheck?.taskReminder
     if(reminder){
       const step=reminderStep(task,follow)
+      if(reminder.waitBindingGap&&(!task||waitBindingGap(task,follow)!==reminder.waitBindingGap
+        ||followUpStepId(follow.nextStep)!==event.selfCheck.followUpPlanId))return false
       if(reminder.assistanceGap){
         const intent=follow?.nextStep?.assistanceIntent,binding=intent&&assistanceIntentBinding(task,event.conversationId,intent)
         if(!binding||binding.notificationId!==reminder.assistanceGap.expectedNotificationId||followUpStepId(follow.nextStep)!==event.selfCheck.followUpPlanId)return false
@@ -1267,10 +1269,10 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
     return decision
   }
   const taskReminderId=(taskId,step)=>'task-reminder:'+hash([taskId,step])
+  const assistanceGapInFlight=()=>db.prepare("SELECT 1 FROM dynamic_router_inbox INDEXED BY dynamic_assistance_gap_inbox WHERE json_extract(body,'$.state')='pending' AND json_type(body,'$.selfCheck.taskReminder.assistanceGap')='object' AND json_extract(body,'$.sharedHold') IS NULL AND json_extract(body,'$.deliveryHold') IS NULL LIMIT 1").get()
   function emitAssistanceGap(now){
     const at=new Date(now).toISOString()
-    const active=db.prepare("SELECT 1 FROM dynamic_router_inbox INDEXED BY dynamic_assistance_gap_inbox WHERE json_extract(body,'$.state')='pending' AND json_type(body,'$.selfCheck.taskReminder.assistanceGap')='object' AND json_extract(body,'$.sharedHold') IS NULL AND json_extract(body,'$.deliveryHold') IS NULL LIMIT 1").get()
-    if(active)return []
+    if(assistanceGapInFlight())return []
     const update=db.prepare('UPDATE dynamic_task_progress_followup SET body=? WHERE task_id=?')
     const candidates=db.prepare(`SELECT f.task_id,f.body FROM dynamic_task_progress_followup f INDEXED BY dynamic_assistance_send_due
       LEFT JOIN dynamic_notifications n ON n.id=json_extract(f.body,'$.assistanceExpectedNotificationId')
@@ -1307,6 +1309,42 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
         taskReminder:{...step,title:evidenceText(task.title,160),assistanceGap:gap}}})
       saved.assistanceNoticeId=event.id;update.run(JSON.stringify(saved),task_id)
       return event.state==='pending'?[scope]:[]
+    }
+    return []
+  }
+  function waitBindingGap(task,follow){
+    const step=follow?.nextStep
+    if(task.status!=='completed'||!step?.waitingFor||step.assistanceIntent||step.assistanceReceipt||step.waitKind)return
+    const bound=heldDependencies.all(task.taskId).some(({body})=>{
+      const edge=JSON.parse(body)
+      return !edge.archiveRestoreHold&&edge.prerequisiteTaskId&&edge.requirementRevision===task.requirementRevision
+        &&edge.controlRevision===task.controlRevision&&edge.arrangementRevision===(task.arrangementRevision??1)
+    })
+    if(!bound)return 'unbound-prerequisite'
+  }
+  function waitBindingGapInFlight(){
+    const active=db.prepare(`SELECT body FROM dynamic_router_inbox INDEXED BY dynamic_router_background_self_check_queue_v2
+      WHERE ${deliverableQueueRow} AND ${selfCheckQueueRow} AND json_type(body,'$.selfCheck.taskReminder.waitBindingGap')='text'`)
+    for(const {body} of active.iterate()){
+      const row=JSON.parse(body),task=read('tasks',row.taskId,true)
+      if(currentPlannedReview(row,task,externalProgress.followUp(task,row.conversationId)))return true
+    }
+    return false
+  }
+  function emitWaitBindingGap(now){
+    const candidates=db.prepare("SELECT f.task_id,f.body FROM dynamic_task_progress_followup f JOIN dynamic_tasks t ON t.id=f.task_id WHERE json_type(f.body,'$.nextStep.waitingFor')='text' AND json_type(f.body,'$.nextStep.waitKind') IS NULL AND coalesce(json_extract(f.body,'$.operatorCheck'),0)<>1 AND json_extract(t.body,'$.drained')=1 AND json_extract(t.body,'$.control')='active' AND json_extract(t.body,'$.status')='completed' ORDER BY json_extract(t.body,'$.updatedAt'),f.task_id")
+    for(const {task_id,body} of candidates.iterate()){
+      const task=read('tasks',task_id,true),scope=task&&selfScope(task)
+      if(!scope)continue
+      const follow=externalProgress.followUp(task,scope,body),step=reminderStep(task,follow)
+      const reason=step&&waitBindingGap(task,follow)
+      if(!reason)continue
+      const planId=followUpStepId(follow.nextStep)
+      const id='wait-binding-gap:'+hash([task_id,step.version,planId])
+      if(inboxByEvent(scope,id))continue
+      enqueue(scope,id,{kind:'router.self-check',taskId:task_id,selfCheck:{occurrenceAt:new Date(now).toISOString(),
+        plannedAt:step.expectedAt,taskIds:[task_id],followUpPlanId:planId,taskReminder:{...step,title:evidenceText(task.title,160),waitBindingGap:reason}}})
+      return [scope]
     }
     return []
   }
@@ -1813,7 +1851,11 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       const prior=selfCheckClock()
       if(prior&&a.now<prior.nextAt)return changed({nextAt:prior.nextAt,conversations:[]})
       const nextAt=(Math.floor(a.now/ROUTER_TASK_REMINDER_INTERVAL)+1)*ROUTER_TASK_REMINDER_INTERVAL
-      const conversations=[...new Set([...emitTaskReminders(a.now),...emitAssistanceGap(a.now)])]
+      const reminders=emitTaskReminders(a.now)
+      const waitGapInFlight=waitBindingGapInFlight()
+      const assistance=waitGapInFlight?[]:emitAssistanceGap(a.now)
+      const waitGaps=waitGapInFlight||assistance.length||assistanceGapInFlight()?[]:emitWaitBindingGap(a.now)
+      const conversations=[...new Set([...reminders,...assistance,...waitGaps])]
       write('router_upgrade_audit',{id:ROUTER_SELF_CHECK_CLOCK,nextAt,intervalMs:ROUTER_TASK_REMINDER_INTERVAL})
       return changed({nextAt,conversations})
     }
