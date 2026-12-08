@@ -213,6 +213,15 @@ test('legacy unrecognized wait kind is reported, not inferred as a scheduled act
   await f.command('router.self-check.tick',{now})
   const gap=(await f.query('router.inbox',{conversationId:f.conversationId})).find(row=>row.selfCheck?.taskReminder?.waitBindingGap)
   assert.equal(gap.selfCheck.taskReminder.waitBindingGap,'invalid-wait-kind')
+  assert.equal((await f.query('task.get',{taskId:'a'})).status,'completed')
+  assert.ok(Date.parse(gap.selfCheck.plannedAt)>now)
+  await f.command('router.external-progress.follow-up',{conversationId:f.conversationId,taskId:'a',selfCheckEventId:gap.id,
+    taskVersion:[task.requirementRevision,task.controlRevision,task.contextRevision??0],nextStep:{...nextStep,waitKind:'scheduled'}})
+  await f.command('router.settle',{conversationId:f.conversationId,generation:f.generation,operationId:'fix-before-due',eventIds:[gap.id]})
+  await f.command('router.self-check.tick',{now:now+60000})
+  const inbox=await f.query('router.inbox',{conversationId:f.conversationId})
+  assert.equal((await f.query('router.external-progress.timing',{conversationId:f.conversationId,taskId:'a'})).nextStep.waitKind,'scheduled')
+  assert.equal(inbox.filter(row=>row.state==='pending'&&row.selfCheck?.taskReminder?.waitBindingGap).length,0)
   assert.deepEqual(await f.query('notification.list'),[])
 })
 
