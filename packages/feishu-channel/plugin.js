@@ -3,6 +3,8 @@ import {createHash} from 'node:crypto'
 export const inject=['channels']
 
 const publicFields=new Set(['enabled','channelId','receivePaused','feishu_app_id','feishu_app_secret_env','feishu_bot_open_id','feishu_domain','feishu_listen','feishu_writes_authorized'])
+// 固定版本 SDK 的默认 HTTP 实例没有超时，握手只在显式传入超时后才会放弃；心跳看门狗单位是秒，未设置即不检测静默断线。
+const requestTimeoutMs=15000,handshakeTimeoutMs=15000,pingTimeoutSec=30
 const failure=(code,detail,properties={})=>Object.assign(new Error(detail?`${code}: ${detail}`:code),{code,...properties})
 const identifier=(value,code)=>{if(typeof value!=='string'||!value.trim()||value.length>256)throw failure(code);return value}
 const content=text=>JSON.stringify({text})
@@ -58,6 +60,8 @@ export function apply(ctx,config,dependencies={}){
   const loadSdk=async()=>sdk??=dependencies.sdk??await import('@larksuiteoapi/node-sdk')
   const getClient=()=>clientPromise??=(async()=>{
     const api=await loadSdk()
+    // SDK 默认 HTTP 实例不设超时：取 token 或读 Bot 信息在黑洞连接上会一直挂起，渠道会停在 connecting 且永不进入重建。
+    api.defaultHttpInstance.defaults.timeout=requestTimeoutMs
     return client=new api.Client({appId:options.appId,appSecret:options.appSecret,domain:options.domain==='lark'?api.Domain.Lark:api.Domain.Feishu})
   })()
   const requireSend=()=>{if(closed||!options.writesAuthorized)throw Object.assign(failure('FEISHU_CHANNEL_WRITES_DISABLED'),{knownNotSent:true})}
@@ -101,7 +105,9 @@ export function apply(ctx,config,dependencies={}){
     // 状态只跟随 SDK 生命周期：start() 只发起连接、不等握手，首次握手成功以 onReady 为准。
     // 重连责任：会话内断线由 SDK 自动重连，插件不监听断线自行重连；只有初始化失败，或 SDK
     // 明确终止（onError，此时它的重连循环已经结束）时，插件才按退避重建会话，两者不会同时进行。
-    ws=new api.WSClient({appId:options.appId,appSecret:options.appSecret,domain:options.domain==='lark'?api.Domain.Lark:api.Domain.Feishu,
+    // 握手卡住和心跳丢失同样交给 SDK 的重连循环：handshakeTimeoutMs 到期按可重试失败重试；
+    // pingTimeout 秒内没有任何入站帧就断开并触发 onReconnecting，重试耗尽后才是 onError。
+    ws=new api.WSClient({appId:options.appId,appSecret:options.appSecret,domain:options.domain==='lark'?api.Domain.Lark:api.Domain.Feishu,handshakeTimeoutMs,wsConfig:{pingTimeout:pingTimeoutSec},
       onReady:()=>{if(!closed){reconnectAttempts=0;state='ready';lastError=undefined}},
       onReconnecting:()=>{if(!closed)state='reconnecting'},
       onReconnected:()=>{if(!closed)state='ready'},
