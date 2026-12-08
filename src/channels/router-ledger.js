@@ -3836,21 +3836,23 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       })
     }
     if(q.kind==='router.inbox-summary'){
-      const pending = `WITH pending AS (
+      const pending = `WITH processingEvents AS (SELECT value FROM json_each(?)), pending AS (
         SELECT id, rowid AS seq, body, json_extract(body,'$.createdAt') AS createdAt,
-          CASE WHEN id IN (SELECT value FROM json_each(?)) THEN 'processing'
+          CASE WHEN id IN (SELECT value FROM processingEvents) THEN 'processing'
             WHEN json_extract(body,'$.deliveryHold') IS NOT NULL OR json_extract(body,'$.sharedHold') IS NOT NULL THEN 'held'
             ELSE 'waiting' END AS status
         FROM dynamic_router_inbox WHERE json_extract(body,'$.state')='pending'
+          AND (id IN (SELECT value FROM processingEvents) OR json_extract(body,'$.deliveryHold') IS NOT NULL
+            OR json_extract(body,'$.sharedHold') IS NOT NULL OR ${readySelfCheck})
       )`
-      const processingIds=JSON.stringify(q.processingEventIds??[])
+      const processingIds=JSON.stringify(q.processingEventIds??[]),now=Date.now()
       const counts={processing:0,waiting:0,held:0}
-      for(const {status,count} of db.prepare(pending+' SELECT status,count(*) AS count FROM pending GROUP BY status').all(processingIds))counts[status]=count
+      for(const {status,count} of db.prepare(pending+' SELECT status,count(*) AS count FROM pending GROUP BY status').all(processingIds,now))counts[status]=count
       const total=Object.values(counts).reduce((sum,count)=>sum+count,0)
       const {offset,limit,status}=q
-      const items=db.prepare(pending+` SELECT id,body,createdAt,status FROM pending WHERE (? IS NULL OR status=?)
+      const items=db.prepare(pending+` SELECT id,body,createdAt,status FROM pending WHERE (? IS NULL OR status=? OR (?='queue' AND status<>'held'))
         ORDER BY CASE status WHEN 'processing' THEN 0 WHEN 'waiting' THEN 1 ELSE 2 END,createdAt,seq LIMIT ? OFFSET ?`)
-        .all(processingIds,status??null,status??null,limit,offset).map(({id,body,createdAt,status})=>{
+        .all(processingIds,now,status??null,status??null,status??null,limit,offset).map(({id,body,createdAt,status})=>{
           const event=JSON.parse(body)
           const task=event.taskId?read('tasks',event.taskId,true):undefined
           const source=event.kind==='source.message'&&event.sourceId?read('sources',event.sourceId,true):undefined
@@ -3864,7 +3866,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
             :event.kind==='router.lookup.completed'?'lookup-result':event.selfCheck?'audit':'other'
           return {id,createdAt,status,kind,...title?{title}:{},...task?{taskId:task.taskId}:{}}
         })
-      const matching=status?counts[status]:total
+      const matching=status==='queue'?counts.processing+counts.waiting:status?counts[status]:total
       return {counts,total,items,offset,nextOffset:offset+items.length<matching?offset+items.length:null}
     }
     if(q.kind==='router.inbox-page'){

@@ -669,7 +669,7 @@ export async function createWebConsole({channels, paths, config, getApplication,
       const params=url.searchParams
       if([...params.keys()].some(key=>!['offset','limit','status'].includes(key)||params.getAll(key).length!==1))fail('PAGE_INVALID')
       const status=params.get('status')
-      if(status!==null&&!['processing','waiting','held'].includes(status))fail('PAGE_INVALID')
+      if(status!==null&&!['queue','processing','waiting','held'].includes(status))fail('PAGE_INVALID')
       const tasks=application().tasks
       if(typeof tasks.routerInboxSummary!=='function')fail('ROUTER_INBOX_UNAVAILABLE',503)
       const value=await tasks.routerInboxSummary({...page(params),status})
