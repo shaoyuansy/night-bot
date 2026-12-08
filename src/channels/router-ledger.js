@@ -246,6 +246,40 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
         WHERE json_extract(action.body,'$.result.lookup.selfCheckEventId')=? AND task.value IN (SELECT value FROM json_each(?))
         ORDER BY taskId`).all(eventId,JSON.stringify(taskIds)).map(row=>row.taskId)
   }
+  function settleDelegatedReview(a){
+    const conversation=conversationOf(a),event=read('router_inbox',a.eventId,true)
+    if(event?.kind!=='router.self-check.completed'||event.conversationId!==conversation.id
+      ||event.state!=='pending'||event.sharedHold||event.deliveryHold||event.selfCheck?.historicalReview
+      ||event.lookupResult?.state!=='completed'||!['summary','evidence-page'].includes(event.selfCheck?.mode)
+      ||event.selfCheck.taskIds.length!==1)return changed({settled:false})
+    const [taskId]=event.selfCheck.taskIds,mode=event.selfCheck.mode
+    const cursor=mode==='evidence-page'?event.lookupResult.nextCursor:null
+    if(mode==='evidence-page'&&(typeof cursor!=='string'||!cursor)
+      ||selfScope(read('tasks',taskId,true))!==conversation.id)return changed({settled:false})
+    const receipts=db.prepare(`SELECT id,body FROM dynamic_router_actions
+      WHERE json_extract(body,'$.conversationId')=?
+        AND json_extract(body,'$.result.lookup.conversationId')=?
+        AND json_extract(body,'$.result.lookup.selfCheckEventId')=?
+        AND json_extract(body,'$.result.lookup.mode')='evidence-page'
+        AND json_extract(body,'$.result.lookup.taskIds')=?
+        AND json_extract(body,'$.result.lookup.cursor') IS ? LIMIT 2`)
+      .all(conversation.id,conversation.id,event.id,JSON.stringify([taskId]),cursor)
+    if(receipts.length!==1)return changed({settled:false})
+    const lookup=JSON.parse(receipts[0].body).result.lookup
+    if(lookup.id!==receipts[0].id)return changed({settled:false})
+    if(lookup.state==='completed'){
+      const callback=read('router_inbox','router-event:'+hash([conversation.id,'lookup:'+lookup.id]),true)
+      if(callback?.kind!=='router.self-check.completed'||callback.conversationId!==conversation.id
+        ||!['pending','consumed'].includes(callback.state)||callback.sharedHold||callback.deliveryHold
+        ||callback.selfCheck?.requestEventId!==event.id
+        ||callback.selfCheck.taskIds?.length!==1||callback.selfCheck.taskIds[0]!==taskId
+        ||callback.selfCheck.mode!=='evidence-page'||callback.lookupResult?.lookupId!==lookup.id
+        ||callback.lookupResult.state!=='completed')return changed({settled:false})
+    }else if(lookup.state!=='pending'||!(Date.parse(lookup.deadlineAt)>Date.now()))return changed({settled:false})
+    command('router.settle',{conversationId:conversation.id,generation:conversation.generation,
+      eventIds:[event.id],operationId:'self-check-evidence-delegated:'+event.id})
+    return changed({settled:read('router_inbox',event.id,true)?.state==='consumed'})
+  }
   function selfCheckDeliveryWindow(lookup,now,windowMs,external=false){
     const parent=read('router_inbox',lookup.selfCheckEventId,true)
     const round=parent?.selfCheck?.round??parent?.id??lookup.selfCheckEventId
@@ -2283,10 +2317,11 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       write('router_inbox',row);write('conversations',conversation)
       return changed({retired:true})
     }
+    if(kind==='router.self-check.settle-delegated')return settleDelegatedReview(a)
     if(kind==='router.lookup.submit'){
       if(a.selfCheckEventId!==undefined){
         conversationOf(a)
-        return operation(a,()=>{
+        const accepted=operation(a,()=>{
           const event=read('router_inbox',a.selfCheckEventId,true)
           if(!Array.isArray(a.taskIds)||!a.taskIds.length||new Set(a.taskIds).size!==a.taskIds.length
             ||!canReviewSelfCheckGroup(event,a.taskIds,a.mode)||event.conversationId!==a.conversationId||event.state!=='pending'||event.sharedHold
@@ -2328,6 +2363,9 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
             ...a.mode?{mode:a.mode}:{},...cursor?{cursor}:{},
             createdAt:new Date().toISOString(),deadlineAt:new Date(Date.now()+ROUTER_SELF_CHECK_TIMEOUT_MS).toISOString()}})
         })
+        if(accepted.result.lookup?.mode==='evidence-page')
+          settleDelegatedReview({...a,eventId:a.selfCheckEventId})
+        return accepted
       }
 
       conversationOf(a);const source=sourceOf(a)
@@ -3836,23 +3874,28 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       })
     }
     if(q.kind==='router.inbox-summary'){
-      const pending = `WITH pending AS (
+      const pending = `WITH processingEvents AS (SELECT value FROM json_each(?)), pending AS (
         SELECT id, rowid AS seq, body, json_extract(body,'$.createdAt') AS createdAt,
-          CASE WHEN id IN (SELECT value FROM json_each(?)) THEN 'processing'
+          CASE WHEN id IN (SELECT value FROM processingEvents) THEN 'processing'
             WHEN json_extract(body,'$.deliveryHold') IS NOT NULL OR json_extract(body,'$.sharedHold') IS NOT NULL THEN 'held'
             ELSE 'waiting' END AS status
         FROM dynamic_router_inbox WHERE json_extract(body,'$.state')='pending'
+          AND (id IN (SELECT value FROM processingEvents) OR json_extract(body,'$.deliveryHold') IS NOT NULL
+            OR json_extract(body,'$.sharedHold') IS NOT NULL OR ${readySelfCheck})
       )`
-      const processingIds=JSON.stringify(q.processingEventIds??[])
+      const processingIds=JSON.stringify(q.processingEventIds??[]),now=Date.now()
       const counts={processing:0,waiting:0,held:0}
-      for(const {status,count} of db.prepare(pending+' SELECT status,count(*) AS count FROM pending GROUP BY status').all(processingIds))counts[status]=count
+      for(const {status,count} of db.prepare(pending+' SELECT status,count(*) AS count FROM pending GROUP BY status').all(processingIds,now))counts[status]=count
       const total=Object.values(counts).reduce((sum,count)=>sum+count,0)
       const {offset,limit,status}=q
-      const items=db.prepare(pending+` SELECT id,body,createdAt,status FROM pending WHERE (? IS NULL OR status=?)
+      const items=db.prepare(pending+` SELECT id,body,createdAt,status FROM pending WHERE (? IS NULL OR status=? OR (?='queue' AND status<>'held'))
         ORDER BY CASE status WHEN 'processing' THEN 0 WHEN 'waiting' THEN 1 ELSE 2 END,createdAt,seq LIMIT ? OFFSET ?`)
-        .all(processingIds,status??null,status??null,limit,offset).map(({id,body,createdAt,status})=>{
+        .all(processingIds,now,status??null,status??null,status??null,limit,offset).map(({id,body,createdAt,status})=>{
           const event=JSON.parse(body)
-          const task=event.taskId?read('tasks',event.taskId,true):undefined
+          const review=event.kind==='router.self-check.completed'
+          const reviewTaskId=review&&event.selfCheck?.taskIds?.length===1?event.selfCheck.taskIds[0]:null
+          const reviewTask=reviewTaskId?read('tasks',reviewTaskId,true):undefined
+          const task=event.taskId?read('tasks',event.taskId,true):selfScope(reviewTask)===event.conversationId?reviewTask:undefined
           const source=event.kind==='source.message'&&event.sourceId?read('sources',event.sourceId,true):undefined
           const value=task?.title??(!source?.retracted?source?.text:null)??event.operator?.text
           const title=typeof value==='string'&&!containsSecret(value)?value:''
@@ -3861,10 +3904,10 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
             :event.selfCheck?.taskReminder?'reminder'
             :['source.message','operator.message'].includes(event.kind)?'message'
             :['task.completed','task.blocked'].includes(event.kind)?'task-result'
-            :event.kind==='router.lookup.completed'?'lookup-result':event.selfCheck?'audit':'other'
+            :event.kind==='router.lookup.completed'?'lookup-result':review?'review-result':event.selfCheck?'audit':'other'
           return {id,createdAt,status,kind,...title?{title}:{},...task?{taskId:task.taskId}:{}}
         })
-      const matching=status?counts[status]:total
+      const matching=status==='queue'?counts.processing+counts.waiting:status?counts[status]:total
       return {counts,total,items,offset,nextOffset:offset+items.length<matching?offset+items.length:null}
     }
     if(q.kind==='router.inbox-page'){
