@@ -737,3 +737,27 @@ test('最近对话包含渠道名称，点击后标题和发送人保留显示�
   await expect(page.locator('.channel-chat .transcript')).toContainText('已认证发送人')
   await expect(page.locator('.channel-chat')).not.toContainText('stable-room-id')
 })
+
+test('实际让出协作执行位的任务有状态和总时长，不混入待跟进', async ({page}) => {
+  await login(page)
+  const shape = (task: {taskId:string}) => task.taskId === 'task-history-2' ? {
+    ...task,state:'inactive',lifecycleStage:'peer-wait',pendingFollowUp:false,
+    durations:{observedAt:'2026-12-08T03:37:38.000Z',
+      total:{milliseconds:120000,activeSince:null},execution:{milliseconds:60000,activeSince:null}},
+  } : task
+  await page.route('**/api/tasks?*', async route => {
+    const response=await route.fetch(), body=await response.json()
+    await route.fulfill({response,json:{...body,items:body.items.map(shape)}})
+  })
+  await page.route('**/api/tasks/task-history-2', async route => {
+    const response=await route.fetch()
+    await route.fulfill({response,json:shape(await response.json())})
+  })
+  await page.goto('/#/tasks?state=not-running')
+  const row=page.getByRole('row').filter({hasText:'准备资料目录复核'})
+  await expect(row.locator('.task-lifecycle-detail')).toHaveText('等待协作')
+  await expect(row.locator('td.task-duration').first()).toContainText('2 分')
+  await expect(row.getByRole('group',{name:'跟进计划'})).toHaveCount(0)
+  await row.getByRole('link',{name:'准备资料目录复核',exact:true}).click()
+  await expect(page.locator('.task-summary-status .task-lifecycle-detail')).toHaveText('等待协作')
+})

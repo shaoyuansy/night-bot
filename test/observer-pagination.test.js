@@ -1,3 +1,4 @@
+import {createHash} from 'node:crypto'
 import {responseTiming} from '../packages/web-console/server/response-times.js'
 import {readFile} from 'node:fs/promises'
 import {runInNewContext} from 'node:vm'
@@ -648,4 +649,23 @@ test('channel activity task scope precedes SQL totals, status filters and pagina
  assert.equal(f.page({collection:'tasks',groupId:'plugin:room-a',state:'interrupted',archived:false,offset:0,limit:5}).total,1)
  assert.equal(f.page({collection:'tasks',groupId:'plugin:room-empty',archived:false,offset:0,limit:5}).total,0)
  assert.equal(f.page({collection:'tasks',state:'running',archived:false,offset:0,limit:5}).total,28)
+})
+
+test('a current accepted peer park is visible without becoming follow-up', t=>{
+ const {db,put,page}=fixture(t)
+ db.exec('CREATE TABLE dynamic_receipts(id TEXT PRIMARY KEY,body TEXT)')
+ const base={status:'active',control:'active',drained:true,createdAt:'2026-01-01T00:00:00.000Z',
+  updatedAt:'2026-01-01T00:00:05.000Z',metadata:{work:{cooperative:true}}}
+ const hash=(value)=>createHash('sha256').update(JSON.stringify(value)).digest('hex')
+ for (const [id,current,accepted] of [['parked',true,true],['permit-only',true,false],['old-lease',false,true]]) {
+  put('tasks',id,{...base,taskId:id,leaseEpoch:2})
+  put('wakes','permit:'+id,{taskId:id,kind:'task.peer.park-permit',state:'acked',payload:{senderLease:current?2:1}})
+  if(accepted)put('receipts','task-peer-tool:'+hash(['wait',id,current?2:1,{receiptId:'permit:'+id}]),{result:{parked:true}})
+ }
+ const states=Object.fromEntries(page({collection:'tasks'}).items.map(row=>[row.taskId,[row.state,row.lifecycleStage]]))
+ assert.deepEqual(states,{ 'old-lease':['inactive','attention'],parked:['inactive','peer-wait'],'permit-only':['inactive','attention']})
+ assert.equal(page({collection:'tasks',taskId:'parked',archived:'all'}).items[0].lifecycleStage,'peer-wait')
+ assert.equal(page({collection:'tasks',state:'follow-up'}).total,0)
+ put('wakes','return',{taskId:'parked',kind:'task.peer.message',state:'pending'})
+ assert.equal(page({collection:'tasks',taskId:'parked',archived:'all'}).items[0].lifecycleStage,'queued')
 })

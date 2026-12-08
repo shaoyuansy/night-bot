@@ -1,4 +1,5 @@
 import {projectTaskClosure} from '../../src/tasks/lifecycle-status.js'
+import {peerWaitReceiptId} from '../../src/tasks/peer-work.js'
 import {STANDALONE_SELF_CHECK_SCOPE} from '../../src/channels/router-self-check.js'
 // Observer-only indexes. Historical payloads are fetched only after selecting a page.
 // Existing installations must opt into the offline index migration; GET never runs DDL.
@@ -201,6 +202,20 @@ function pendingTaskFollowUp(db) {
  }
 }
 
+function markPeerWaits(db, tasks) {
+ const candidates=tasks.filter(task=>task.state==='inactive'&&task.status==='active'&&task.drained===true
+   &&task.control==='active'&&!task.archivedAt&&!task.pendingFollowUp&&!task.completion&&task.metadata?.work?.cooperative===true)
+ if (!candidates.length||!tableExists(db,'dynamic_receipts')) return
+ const permits=db.prepare(`SELECT id FROM dynamic_wakes WHERE json_extract(body,'$.taskId')=?
+   AND json_extract(body,'$.kind')='task.peer.park-permit' AND json_extract(body,'$.state')='acked'
+   AND json_extract(body,'$.payload.senderLease')=?`)
+ const parked=db.prepare("SELECT 1 FROM dynamic_receipts WHERE id=? AND json_extract(body,'$.result.parked')=1")
+ for (const task of candidates) {
+  if (permits.all(task.taskId,task.leaseEpoch).some(({id})=>parked.get(peerWaitReceiptId(task.taskId,task.leaseEpoch,id))))
+    task.lifecycleStage='peer-wait'
+ }
+}
+
 export function observerPage(db, q, instance) {
  const { offset = 0, limit = 20, revision } = q
  if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 100) throw error('OBSERVER_PAGE_INVALID')
@@ -286,6 +301,7 @@ export function observerPage(db, q, instance) {
   const value=projectTaskClosure(task)
   return value.state==='cancelled'||value.status==='closed'?{...value,state:'closed'}:value
  }):items
+ if(q.collection==='tasks'&&!q.summary) markPeerWaits(db,taskItems)
  return { items: q.collection === 'tasks' && !q.summary ? pageTaskDurations(db, pageTaskElapsed(taskItems)) : taskItems, total,offset,limit,revision:currentRevision,nextOffset:offset+rows.length<total?offset+rows.length:null }
 }
 

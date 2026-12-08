@@ -1,3 +1,4 @@
+import {peerWaitReceiptId} from '../../src/tasks/peer-work.js'
 import {routerPreexecutionFailure} from '../../src/runtime/router-preexecution-proof.js'
 import {createExternalProgressJobs} from '../../src/channels/router-external-progress.js'
 import {createWorkLearningQueue,workLearningCandidate} from '../../src/memory/work-learning.js'
@@ -1892,7 +1893,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
             if(kind==='list')return {peers:await query('task.peer.list',{taskId:task.taskId,...args})}
             try{
               const receipt=await command('task.peer.'+kind,{...args,binding:current},
-                'task-peer-tool:'+hash([kind,current.taskId,current.leaseEpoch,args]))
+                kind==='wait'?peerWaitReceiptId(current.taskId,current.leaseEpoch,args.receiptId):'task-peer-tool:'+hash([kind,current.taskId,current.leaseEpoch,args]))
               if(kind==='send'&&receipt.result.peerWake){const {peerWake,...result}=receipt.result;dispatchPeer(peerWake);return result}
               else if(kind==='request')void hostScheduler(()=>kickGroup(receipt.result.conversationId)).catch(()=>{})
               return receipt.result

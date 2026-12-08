@@ -84,6 +84,7 @@ export function projectTaskDurations(task, receipts, now = Date.now()) {
     else {
       const endpoint = task.status === 'completed' ? time(task.completion?.at)
         : task.control === 'cancelled' ? time(task.cancelledAt)
+          : task.lifecycleStage === 'peer-wait' ? rounds.get(task.leaseEpoch)?.end ?? null
           : task.state === 'waiting' ? Math.max(time(task.lastDecision?.at) ?? -Infinity, waitingAt ?? -Infinity) : null
       if (endpoint !== null && Number.isFinite(endpoint) && endpoint >= created && endpoint <= now) total = { milliseconds: endpoint - created, activeSince: null }
     }

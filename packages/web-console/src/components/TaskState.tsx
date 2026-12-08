@@ -37,6 +37,7 @@ export function taskPresentation(task: Task): TaskPresentation {
   if (task.lifecycleStage === 'recovering') return {state: 'running', detail: '恢复中'};
   if (task.lifecycleStage === 'executing' || !task.lifecycleStage && task.state === 'running') return {state: 'running'};
   if (task.lifecycleStage === 'queued' || !task.lifecycleStage && task.state === 'queued') return {state: 'running', detail: '排队'};
+  if (task.lifecycleStage === 'peer-wait') return {detail: '等待协作'};
   if (task.state === 'interrupted') return {detail: '已中断'};
   if (task.state === 'recovering') return {state: 'running', detail: '恢复中'};
   if (task.state === 'completed') return {state: 'completed'};
