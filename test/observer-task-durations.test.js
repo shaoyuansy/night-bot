@@ -73,3 +73,11 @@ test('interrupted historical round uses the last committed record, not maintenan
  const running=projectTaskDurations({...original,state:'running',drained:false},[...history.slice(0,-1),{taskId:'t',estimates}],now)
  assert.deepEqual(running.execution,{milliseconds:9000,activeSince:iso(50),estimated:true})
 })
+
+test('peer waiting freezes total at the current lease drain, not the last update',()=>{
+ const parked={...task,state:'inactive',lifecycleStage:'peer-wait',updatedAt:iso(90)}
+ const value=projectTaskDurations(parked,rounds,now)
+ assert.deepEqual(value.total,{milliseconds:60000,activeSince:null})
+ assert.deepEqual(value.execution,{milliseconds:20000,activeSince:null})
+ assert.equal(projectTaskDurations(parked,rounds.slice(0,-1),now).total.milliseconds,null)
+})

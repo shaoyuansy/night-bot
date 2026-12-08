@@ -77,6 +77,17 @@ async function outcomeSourceUpdates(query,conversationId,refs,max){
  }
  return updates
 }
+// Internal review must receive accepted scope updates even if no channel reply is allowed.
+async function reviewRequirementUpdates(query,conversationId,task,event){
+ const refs=outcomeHandoffSources(task,event,outcomeOriginId(task))
+ const recent=refs.slice(-3).reverse()
+ const updates=await outcomeSourceUpdates(query,conversationId,recent,OUTCOME_SOURCE_PREVIEW_BYTES)
+ return updates.map(update=>{
+  const ref=recent.find(item=>item.sourceId===update.sourceId)
+  const handoff=typeof ref.text==='string'?outcomeSourceExcerpt(ref.text):undefined
+  return {...update,requirementRevision:ref.requirementRevision,...handoff?{acceptedHandoff:handoff}:{}}
+ })
+}
 export async function outcomeReplyScope(query,conversationId,task,event,original,{maxPreviewBytes=OUTCOME_SOURCE_PREVIEW_BYTES}={}){
  const refs=outcomeHandoffSources(task,event,original.sourceId),sample=outcomeOverviewRefs(refs)
  const updates=await outcomeSourceUpdates(query,conversationId,sample,maxPreviewBytes)
@@ -103,7 +114,13 @@ export function outcomeContinuationText(task,event){
   ?continuation.text:undefined
 }
 
- // Project only the previous result named by the current same-goal handoff.
+export function reviewReturnStreak(task,event){
+ const count=task.metadata?.routerOutcomeContinuation?.reviewReturnStreak
+ return event.taskId===task.taskId&&!isAchievedWorkOutcome(event)&&outcomeContinuationText(task,event)
+  &&Number.isSafeInteger(count)&&count>0?count:0
+}
+
+// Project only the previous result named by the current same-goal handoff.
  // This is a comparison baseline, not a second task record or authorization.
 export function previousReworkResult(task,current,previous){
  if(!outcomeContinuationText(task,current)||!isTaskOutcome(previous)||previous.taskId!==task.taskId
@@ -131,6 +148,18 @@ export function completionResultView(result){
   detailAvailable:true,omittedFields:Object.keys(value).filter(key=>!['action','summary','evidence','limitations','artifactFiles','artifacts','deliveryFiles','workConclusion','nextStep'].includes(key)),truncated:evidence.truncated||limitations.truncated||JSON.stringify(value.evidence??[]).length>JSON.stringify(refs).length||JSON.stringify(value.limitations??[]).length>JSON.stringify(limitations.items.map(x=>clip(x,512))).length||typeof value.summary==='string'&&value.summary.length>2048,
   artifactCount:Array.isArray(value.artifactFiles)?value.artifactFiles.length:0}
 }
+const retryableOutcomeReadCodes=new Set(['ETIMEDOUT','ECONNRESET','ECONNREFUSED','EAI_AGAIN','SQLITE_BUSY','SQLITE_LOCKED'])
+export const interruptedOutcomeRead=error=>{
+ for(let e=error,i=0;e&&i<4;e=e.cause,i++)if(retryableOutcomeReadCodes.has(e.code))return true
+ return false
+}
+async function readCompletionReply(query,args){
+ try{return await query('router.reply-history',args)}
+ catch(error){
+  if(!interruptedOutcomeRead(error))throw error
+  return query('router.reply-history',args)
+ }
+}
 // Read projections only: current Host commands still recheck source, generation,
 // revisions, dependencies, effects and the original single execution session.
 export async function routerTaskContext(query,conversationId,taskId,{completionEvent}={}){
@@ -148,9 +177,14 @@ export async function routerTaskContext(query,conversationId,taskId,{completionE
    const source=await query('router.source-current',{conversationId,sourceId})
    if(source?.sourceId!==sourceId||source.conversationId!==conversationId||!Number.isSafeInteger(source.version)||source.retracted||source.authorizationRevoked||source.triageHold||source.archiveRestoreHold){sourceViews.push({sourceId,status:'unavailable'});continue}
    const receipts=await query('router.reply-history',{conversationId,sourceId,limit:3})
-   const notificationId=completionReplyId(conversationId,proof.id,sourceId,source.version),completionReply=await query('router.reply-history',{conversationId,notificationId,limit:1})
+   const notificationId=completionReplyId(conversationId,proof.id,sourceId,source.version),completionReply=await readCompletionReply(query,{conversationId,notificationId,limit:1})
    sourceViews.push({sourceId,messageId:source.messageId,messageVersion:source.version,actorId:source.actorId,status:'current',completionReply:{...completionReply,notificationId,replies:completionReply.replies.filter(row=>row.notificationId===notificationId&&row.sourceId===sourceId&&row.messageVersion===source.version&&row.completionEventId===proof.id)},replyHistory:{...receipts,replies:receipts.replies.filter(row=>row.sourceId===sourceId&&row.messageVersion===source.version)}})
   }
+  const origin=sourceViews.find(source=>source.sourceId===outcomeOriginId(task))
+  const originReceipt=origin?.completionReply?.replies[0]
+  const channelDelivery=isAchievedWorkOutcome(proof)?originReceipt
+   ?{status:'receipt-recorded',notificationId:originReceipt.notificationId,receiptState:originReceipt.state}
+   :{status:completionEvent.suppressChannelOutcome||proof.suppressChannelOutcome||suppressChannelOutcome(task)?'suppressed':origin?.status==='current'?'not-queued':'origin-unavailable'}:undefined
   const reviewHandoff=outcomeContinuationText(task,proof)
   let beforeRework
   if(reviewHandoff){
@@ -162,7 +196,9 @@ export async function routerTaskContext(query,conversationId,taskId,{completionE
     }catch(error){if(error.code!=='ROUTER_EVENT_SCOPE')throw error}
    }
   }
-  value.completion={...reviewHandoff?{reviewHandoff:outcomeSourceExcerpt(reviewHandoff)}:{},...beforeRework?{beforeRework}:{},status:'current',eventId:proof.id,commandId:proof.commandId,summary:clip(task.completion.summary),summaryTruncated:typeof task.completion.summary==='string'&&task.completion.summary.length>2048,
+  const requirementUpdates=isAchievedWorkOutcome(proof)?[]:await reviewRequirementUpdates(query,conversationId,task,proof)
+  const returns=reviewReturnStreak(task,proof)
+  value.completion={...channelDelivery?{channelDelivery}:{},...returns?{reviewReturnStreak:returns}:{},...requirementUpdates.length?{requirementUpdates}:{},...reviewHandoff?{reviewHandoff:outcomeSourceExcerpt(reviewHandoff)}:{},...beforeRework?{beforeRework}:{},status:'current',eventId:proof.id,commandId:proof.commandId,summary:clip(task.completion.summary),summaryTruncated:typeof task.completion.summary==='string'&&task.completion.summary.length>2048,
    result:completionResultView(task.completion.result),sources:sourceViews,sourcesTruncated:sources.truncated,at:task.completion.at,
    evidenceStatus:'recorded-task-result-not-independent-verification'}
   value.completion.requiresFullRead=value.completion.summaryTruncated||value.completion.result.truncated||!!value.completion.result.omittedFields.length

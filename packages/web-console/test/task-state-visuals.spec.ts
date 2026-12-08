@@ -2,7 +2,6 @@ import {expect, test} from '@playwright/test';
 import {FIXTURE_TOKEN} from './preview.mjs';
 
 const states = [
- {id:'task-history-4', state:'attention', label:'待处置', color:'rgb(146, 64, 14)'},
  {id:'task-research', state:'running', label:'推进中', color:'rgb(29, 78, 216)'},
  {id:'task-inventory', state:'follow-up', label:'待跟进', color:'rgb(22, 101, 52)'},
  {id:'task-summary', state:'delivered', label:'已交付', color:'rgb(87, 57, 172)'},

@@ -81,3 +81,40 @@ test('completed native memory read does not hold an otherwise untouched Router t
    assert.equal(noEffectRouterPacket(native(...entries),scope),undefined)
  }
 })
+
+test('only the exact stale reminder no-dispatch receipt proves an admitted review had no effect',()=>{
+ const review={...tool('effect','resident_self_check_review'),arguments:{eventId:'event',taskIds:['task']}}
+ const receipt={status:'stale-task-reminder',eventId:'event',taskId:'task',readOnly:true}
+ const toolResult=(value,isError=false)=>entry({...result(review.id,review.name,isError).message,details:{nativeResult:{value}}})
+ const options={staleReminderTaskId:'task'}
+ assert.equal(noEffectRouterPacket(native(ask(review),toolResult(receipt)),scope,options),'packet')
+ assert.equal(noEffectRouterPacket(native(ask(review),toolResult(receipt)),scope),undefined)
+ for(const records of [
+  [ask(review),toolResult({...receipt,status:'pending'})],
+  [ask(review),toolResult({...receipt,eventId:'other'})],
+  [ask(review),toolResult({...receipt,taskId:'other'})],
+  [ask(review),toolResult(receipt,true)],
+  [ask(review),toolResult(receipt),ask(tool('unknown','resident_router_reply'))],
+  [ask(review),toolResult(receipt),{type:'custom',customType:'night.audit',data:{domain:'job'}}],
+ ]){
+  assert.equal(noEffectRouterPacket(native(...records),scope,options),undefined)
+ }
+ const mixed=native(ask(review),toolResult(receipt))
+ mixed.entries[0].details.source.eventIds.push('other')
+ assert.equal(noEffectRouterPacket(mixed,scope,options),undefined)
+})
+
+test('foreground preemption can defer a read-only reminder with an undispatched terminal tool draft',()=>{
+ const read=tool('query','resident_task_lookup_context'),write=tool('planned','resident_task_plan')
+ const reads=[ask(read),result(read.id,read.name)]
+ const aborted=entry({role:'assistant',stopReason:'aborted',content:[write]})
+ assert.equal(noEffectRouterPacket(native(...reads,aborted),scope),'packet')
+ assert.equal(settledSelfCheckPacket(native(...reads,aborted),scope),undefined)
+ const system=entry({role:'system',content:'The foreground turn interrupted this run'})
+ assert.equal(noEffectRouterPacket(native(...reads,aborted,system),scope),'packet')
+ assert.equal(noEffectRouterPacket(native(...reads,ask(write),aborted,system),scope),undefined)
+ for(const entries of [[...reads,ask(write),aborted],[...reads,aborted,result(write.id,write.name)],
+   [...reads,aborted,{type:'custom',customType:'night.audit',data:{domain:'job'}}]]){
+   assert.equal(noEffectRouterPacket(native(...entries),scope),undefined)
+ }
+})

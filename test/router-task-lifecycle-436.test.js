@@ -42,8 +42,8 @@ test('missing concrete next step, owner or time cannot wake Router',async t=>{
  for(const id of ['never','only-date','unknown-owner','paused','closed','delivered'])await f.task(id)
  const follow=(id,extra)=>f.command('router.external-progress.follow-up',{...f.scope,taskId:id,taskVersion:[1,1,0],...extra})
  await follow('only-date',{nextAt:at,deliveryAt:at})
- await follow('unknown-owner',{nextStep:{action:'Check evidence',owner:'待定',expectedAt:at,estimated:true}})
- for(const id of ['paused','closed','delivered'])await follow(id,{nextStep:{action:'Review acceptance',owner:'Router',expectedAt:at,estimated:false}})
+ await follow('unknown-owner',{nextStep:{action:'Check evidence',owner:'待定',expectedAt:at,estimated:true,waitKind:'scheduled'}})
+ for(const id of ['paused','closed','delivered'])await follow(id,{nextStep:{action:'Review acceptance',owner:'Router',expectedAt:at,estimated:false,waitKind:'scheduled'}})
  await f.command('task.control',{taskId:'paused',control:'paused',expectedControlRevision:1})
  await f.command('task.control',{taskId:'closed',control:'cancelled',reason:'Closed fixture',expectedControlRevision:1})
  const db=new DatabaseSync(f.dbPath)
@@ -105,7 +105,7 @@ test('external progress receipt and calendar deadlines do not start an early pat
  const probeAt=now+60_000,reviewAt=now+120_000,stepAt=now+180_000,iso=time=>new Date(time).toISOString()
  await f.task(taskId)
  await f.command('router.external-progress.follow-up',{...f.scope,taskId,taskVersion:[1,1,0],deliveryAt:iso(probeAt),nextAt:iso(reviewAt),
-  nextStep:{action:'Check the release report',owner:'Router',expectedAt:iso(stepAt),estimated:true,waitKind:'external-progress'}})
+  nextStep:{action:'Check the release report',owner:'Router',expectedAt:iso(stepAt),estimated:true,waitKind:'scheduled'}})
  await f.command('router.external-progress.put',{...f.scope,taskId,key:'report',reader:'fixture',target:'release report',
   waitingFor:'Published report',nextAt:iso(probeAt),taskVersion:[1,1,0],expectedRevision:0})
  assert.equal(await f.tick(probeAt),undefined)
@@ -119,7 +119,7 @@ test('a held planned deadline stays on its original review event until explicitl
  const {GLOBAL_ROUTER_SESSION:sessionId}=await import('../src/channels/router-identity.js')
  await f.task(taskId)
  await f.command('router.external-progress.follow-up',{...f.scope,taskId,taskVersion:[1,1,0],
-  nextStep:{action:'Review the given result',owner:'Router',expectedAt:new Date(slot).toISOString(),estimated:true}})
+  nextStep:{action:'Review the given result',owner:'Router',expectedAt:new Date(slot).toISOString(),estimated:true,waitKind:'scheduled'}})
  await f.tick(now)
  const event=await f.tick(slot)
  await f.command('router.shared.adopt',{...f.scope,sessionId,expectedId:'router',expectedGeneration:f.scope.generation,eventIds:[]})
@@ -199,7 +199,7 @@ test('migration consumes the previous clock and old automatic inbox events only'
 test('Router closure is explicit, scoped and versioned; legacy cancellation stays readable without rewriting the record',async t=>{
  const f=await fixture(t),now=Date.now(),hour=3600000
  await f.task('close')
- await f.command('router.external-progress.follow-up',{...f.scope,taskId:'close',taskVersion:[1,1,0],nextStep:{action:'Verify no open work',owner:'Router',expectedAt:new Date(now+hour).toISOString(),estimated:true}})
+ await f.command('router.external-progress.follow-up',{...f.scope,taskId:'close',taskVersion:[1,1,0],nextStep:{action:'Verify no open work',owner:'Router',expectedAt:new Date(now+hour).toISOString(),estimated:true,waitKind:'scheduled'}})
  await f.task('old')
  await f.command('task.control',{taskId:'old',control:'cancelled',reason:'User cancelled',expectedControlRevision:1})
  const db=new DatabaseSync(f.dbPath)
@@ -240,7 +240,7 @@ test('due-task reminders skip running tasks and leaves unclassified completions 
   db.prepare("UPDATE dynamic_tasks SET body=json_set(body,'$.status','completed','$.completion',json_object('commandId','result')) WHERE id='unresolved'").run()
  }finally{db.close()}
  for(const id of ['running','idle'])await f.command('router.external-progress.follow-up',{...f.scope,taskId:id,
-  taskVersion:[1,1,0],nextStep:{action:'Check acceptance',owner:'Router',expectedAt:new Date(now+hour).toISOString(),estimated:true}})
+  taskVersion:[1,1,0],nextStep:{action:'Check acceptance',owner:'Router',expectedAt:new Date(now+hour).toISOString(),estimated:true,waitKind:'scheduled'}})
  await f.tick(now)
  const first=await f.tick(now+hour)
  assert.deepEqual((await f.page(first)).tasks.map(row=>row.taskId),['idle'])
@@ -249,7 +249,7 @@ test('due-task reminders skip running tasks and leaves unclassified completions 
  assert.deepEqual((await f.query('router.historical-review.check',{taskIds:['unresolved']})).counts,{pending:1})
  const due=new Date(now+4*hour).toISOString()
  await f.command('router.external-progress.follow-up',{...f.scope,taskId:'unresolved',taskVersion:[1,1,0],
-  nextStep:{action:'Review recorded acceptance',owner:'Router',expectedAt:due,estimated:true}})
+  nextStep:{action:'Review recorded acceptance',owner:'Router',expectedAt:due,estimated:true,waitKind:'scheduled'}})
  assert.equal(await f.tick(now+3*hour),undefined)
  assert.deepEqual((await f.page(await f.tick(now+4*hour))).tasks.map(row=>row.taskId),['unresolved'])
 })
@@ -317,7 +317,10 @@ test('Router closes an internal investigation with its actual result without clo
  const seed=Date.now()
  await command('tick-seed','router.self-check.tick',{now:seed})
  await command('tick-review','router.self-check.tick',{now:seed+3600000})
- assert.ok(!(await h.query('router.inbox',{conversationId})).some(row=>row.kind==='router.self-check'))
+ const audits=(await h.query('router.inbox',{conversationId})).filter(row=>row.kind==='router.self-check')
+ assert.deepEqual(audits.map(row=>[row.taskId,row.selfCheck.taskStateGap?.reason]),[['explicit','missing-task-disposition']],
+  'a stage reply is not a task disposition; the settled internal check stays out of the audit')
+ await command('settle-parent-audit','router.settle',{conversationId,generation:1,operationId:'settle-parent-audit',eventIds:[audits[0].id]})
  const {digest}=await h.query('router.historical-review.check',{taskIds:['internal']})
  await command('historical-internal','router.historical-review.start',{taskIds:['internal'],digest})
  const round=(await h.query('router.inbox',{conversationId})).find(row=>row.selfCheck?.historicalReview?.digest===digest)
@@ -368,7 +371,7 @@ test('Router fills the person from existing task information and closes a case w
    assert.match(identified.title,/Li Chen/)
    return {tool:'resident_progress_follow_up',args:{operationId:'plan-identified',taskId:identified.taskId,
     taskVersion:[identified.requirementRevision,identified.controlRevision,identified.contextRevision],
-    nextStep:{action:'Check the existing acceptance evidence',owner:'Li Chen',expectedAt:reviewAt,estimated:true}}}
+    nextStep:{action:'Check the existing acceptance evidence',owner:'Li Chen',expectedAt:reviewAt,estimated:true,waitKind:'scheduled'}}}
   }
   return step<=3?settle():{text:'Done'}
  },{config:{globalRouter:true},strictModelDecisions:true})
@@ -387,7 +390,7 @@ test('Router fills the person from existing task information and closes a case w
   assert.equal(task.drained,true)
   await cmd('due-'+taskId,'router.external-progress.follow-up',{
    conversationId,taskId,taskVersion:[task.requirementRevision,task.controlRevision,task.contextRevision??0],
-   nextStep:{action:'Review whether an acceptance owner exists',owner:'Router',expectedAt:new Date(nextAt+(taskId==='identified'?0:60000)).toISOString(),estimated:false}})
+   nextStep:{action:'Review whether an acceptance owner exists',owner:'Router',expectedAt:new Date(nextAt+(taskId==='identified'?0:60000)).toISOString(),estimated:false,waitKind:'scheduled'}})
  }
  // These are existing idle tasks, not new Work for the scheduler to claim.
  const db=new DatabaseSync(join(h.host.ctx.runtimePaths.state,'tasks.sqlite'))
@@ -466,7 +469,8 @@ test('a late reply quoting a delivered question locates and reopens the same clo
  const waiting=await h.query('task.get',{taskId:'late-work'})
  await cmd('plan-late-reply','router.external-progress.follow-up',{...scope,taskId:waiting.taskId,
   taskVersion:[waiting.requirementRevision,waiting.controlRevision,waiting.contextRevision??0],
-  nextStep:{action:'核对验收记录',owner:'Router',waitKind:'reply',waitingFor:'申请人的验收记录',
+  collaborators:[{name:'原提出人',actorId:origin.actorId,responsibility:'补充验收记录'}],
+  nextStep:{assistanceReceipt:{notificationId:notice.notificationId??notice.id,recipientActorId:origin.actorId},action:'核对验收记录',owner:'原提出人',waitKind:'reply',waitingFor:'申请人的验收记录',
    expectedAt:new Date(now+3600000).toISOString(),estimated:true}})
  const quotedMessage={messageId:'visible-1',text:question}
  await h.receive(channelMessage('on-time',{text:'验收记录正在整理。',quotedMessage}));await h.service.whenIdle()
@@ -493,4 +497,176 @@ test('a late reply quoting a delivered question locates and reopens the same clo
  assert.ok(current.sourceRefs.includes(lateSource.sourceId))
  assert.equal((await h.query('source.get',{sourceId:lateSource.sourceId})).text,'验收记录是 R-7。')
  assert.equal(h.sent.length,1)
+})
+
+test('operator attaches precise read-only check without waking Work or replacing live timing; normal clock wakes once after restart',async t=>{
+ const f=await fixture(t),slot=(Math.floor(Date.now()/60000)+2)*60000,at=new Date(slot).toISOString()
+ const versions=new Map()
+ for(const id of ['checks','existing','unrelated']){
+  await f.task(id)
+  const task=await f.query('task.get',{taskId:id})
+  versions.set(id,[task.requirementRevision,task.controlRevision,task.contextRevision??0,task.runSequence??0,task.leaseEpoch??0])
+ }
+ const item=id=>({taskId:id,scope:f.scope.conversationId,version:versions.get(id),expectedAt:at,owner:'Router',action:'Read existing acceptance records'})
+ await f.command('router.external-progress.follow-up',{...f.scope,taskId:'checks',taskVersion:[1,1,0],
+  deliveryAt:new Date(slot+3600000).toISOString(),deliveryAtEstimated:false})
+ await f.command('router.external-progress.follow-up',{...f.scope,taskId:'existing',taskVersion:[1,1,0],
+  nextStep:{action:'Read original plan',owner:'Router',expectedAt:new Date(slot+60000).toISOString(),estimated:true,waitKind:'scheduled'}})
+ const inspect=items=>f.query('router.operator-follow-up.check',{items})
+ const apply=({digest},items)=>f.command('router.operator-follow-up.start',{digest,items})
+ const mixed=[item('checks'),item('existing')]
+ const ineligible=await inspect(mixed)
+ assert.deepEqual(ineligible.counts,{eligible:1,'plan-present':1})
+ await assert.rejects(apply(ineligible,mixed),{code:'ROUTER_OPERATOR_FOLLOW_UP_INELIGIBLE'})
+ assert.equal((await f.query('router.external-progress.timing',{...f.scope,taskId:'checks'})).nextStep,undefined)
+ assert.deepEqual((await inspect([{...item('checks'),scope:'other'}])).counts,{'not-current':1})
+ assert.deepEqual((await inspect([{...item('checks'),version:[...item('checks').version.slice(0,4),item('checks').version[4]+1]}])).counts,{'not-current':1})
+ await assert.rejects(inspect([item('checks'),item('checks')]),{code:'ROUTER_OPERATOR_FOLLOW_UP_ARGUMENT_INVALID'})
+ const items=[item('checks')],preview=await inspect(items)
+ assert.deepEqual(preview.counts,{eligible:1})
+ const taskBefore=await f.query('task.get',{taskId:'checks'})
+ const {result:receipt}=await apply(preview,items)
+ assert.equal(receipt.total,1)
+ assert.deepEqual((await apply(preview,items)).result,receipt)
+ assert.deepEqual(await f.query('task.get',{taskId:'checks'}),taskBefore)
+ assert.equal((await f.query('router.external-progress.timing',{...f.scope,taskId:'checks'})).deliveryAt,new Date(slot+3600000).toISOString())
+ await assert.rejects(apply(preview,[{...items[0],owner:'Another owner'}]),{code:'ROUTER_OPERATOR_FOLLOW_UP_STALE'})
+ assert.equal(await f.tick(slot-1),undefined)
+ await f.reopen()
+ const event=await f.tick(slot)
+ assert.equal(event.taskId,'checks')
+ assert.equal(event.suppressChannelOutcome,true)
+ assert.equal(event.selfCheck.taskReminder.readOnlyOperatorCheck,true)
+ assert.equal(event.selfCheck.taskReminder.expectedAt,at)
+ assert.equal((await f.query('router.operator-follow-up.status',{digest:preview.digest})).total,1)
+ await f.settle(event)
+ await f.tick(slot+120000)
+ assert.equal((await f.query('router.inbox',f.scope)).filter(event=>event.taskId==='checks'&&event.kind==='router.self-check').length,0)
+})
+
+test('operator rejects a newly paused task and preserves a Router plan made between preview and commit',async t=>{
+ const f=await fixture(t),expectedAt=new Date(Date.now()+3600000).toISOString()
+ for(const taskId of ['paused-later','planned-later']){
+  await f.task(taskId)
+  const task=await f.query('task.get',{taskId})
+  const version=[task.requirementRevision,task.controlRevision,task.contextRevision??0,task.runSequence??0,task.leaseEpoch??0]
+  const item={taskId,scope:f.scope.conversationId,version,expectedAt,owner:'Router',action:'Read existing evidence'}
+  const {digest,counts}=await f.query('router.operator-follow-up.check',{items:[item]})
+  assert.deepEqual(counts,{eligible:1})
+  if(item.taskId==='paused-later')await f.command('task.control',{taskId:item.taskId,control:'paused',expectedControlRevision:1})
+  else await f.command('router.external-progress.follow-up',{...f.scope,taskId:item.taskId,taskVersion:[1,1,0],
+   nextStep:{owner:'Reviewer',action:'Check existing owner plan',expectedAt,estimated:false}})
+  await assert.rejects(f.command('router.operator-follow-up.start',{digest,items:[item]}),{code:'ROUTER_OPERATOR_FOLLOW_UP_STALE'})
+ }
+ assert.equal((await f.query('router.external-progress.timing',{...f.scope,taskId:'planned-later'})).nextStep.owner,'Reviewer')
+})
+
+test('operator may replace an exhausted overdue plan but cannot overtake its pending reminder',async t=>{
+ const f=await fixture(t),now=Math.floor(Date.now()/60000)*60000,taskId='overdue-plan'
+ await f.task(taskId)
+ const task=await f.query('task.get',{taskId})
+ const version=[task.requirementRevision,task.controlRevision,task.contextRevision??0,task.runSequence??0,task.leaseEpoch??0]
+ const old={action:'Read old receipt',owner:'Router',expectedAt:new Date(now-60000).toISOString(),estimated:true}
+ const item={...old,action:'Read updated acceptance records',expectedAt:new Date(now+3600000).toISOString(),taskId,scope:f.scope.conversationId,version}
+ delete item.estimated
+ await f.command('router.external-progress.follow-up',{...f.scope,taskId,taskVersion:version.slice(0,3),nextStep:old})
+ const inspect=()=>f.query('router.operator-follow-up.check',{items:[item]})
+ assert.deepEqual((await inspect()).counts,{'plan-present':1},'overdue but still unissued')
+ const event=await f.tick(now)
+ assert.deepEqual((await inspect()).counts,{'plan-present':1},'genuine pending reminder')
+ await f.settle(event)
+ const {digest,counts}=await inspect()
+ assert.deepEqual(counts,{eligible:1},'already handled with no pending successor')
+ await f.command('router.operator-follow-up.start',{digest,items:[item]})
+ assert.equal((await f.query('router.external-progress.timing',{...f.scope,taskId})).nextStep.expectedAt,item.expectedAt)
+})
+
+test('a held lookup callback does not block a new read-only operator check or release the old callback',async t=>{
+ const f=await fixture(t),now=Math.floor(Date.now()/60000)*60000,taskId='held-check'
+ await f.task(taskId)
+ const task=await f.query('task.get',{taskId})
+ const version=[task.requirementRevision,task.controlRevision,task.contextRevision??0,task.runSequence??0,task.leaseEpoch??0]
+ const original={action:'Read original acceptance receipt',owner:'Router',expectedAt:new Date(now-60000).toISOString(),estimated:true}
+ await f.command('router.external-progress.follow-up',{...f.scope,taskId,taskVersion:version.slice(0,3),nextStep:original})
+ const root=await f.tick(now)
+ await f.settle(root)
+ const db=new DatabaseSync(f.dbPath)
+ const row={id:'fixture-held-callback',eventId:'fixture-held-callback',kind:'router.self-check.completed',
+  conversationId:f.scope.conversationId,createdAt:new Date(now).toISOString(),state:'pending',selfCheck:{round:root.id,taskIds:[taskId]}}
+ try{
+  const put=db.prepare('INSERT OR REPLACE INTO dynamic_router_inbox(id,body) VALUES (?,?)')
+  put.run(row.id,JSON.stringify(row))
+  const item={taskId,scope:f.scope.conversationId,version,action:'Review updated acceptance evidence',owner:'Router',expectedAt:new Date(now+600000).toISOString()}
+  const inspect=()=>f.query('router.operator-follow-up.check',{items:[item]})
+  assert.deepEqual((await inspect()).counts,{'plan-present':1},'normal callback remains protected')
+  row.sharedHold={code:'ROUTER_ADMITTED_BATCH_REVIEW_REQUIRED'}
+  put.run(row.id,JSON.stringify(row))
+  const {digest,counts}=await inspect()
+  assert.deepEqual(counts,{eligible:1})
+  await f.command('router.operator-follow-up.start',{digest,items:[item]})
+  assert.deepEqual(JSON.parse(db.prepare('select body from dynamic_router_inbox where id=?').get(row.id).body),row)
+  const next=await f.tick(Date.parse(item.expectedAt))
+  assert.equal(next.selfCheck.taskReminder.readOnlyOperatorCheck,true)
+  assert.equal(next.taskId,taskId)
+ }finally{db.close()}
+})
+
+test('operator follow-up is a read-only native turn and a concurrent normal input stays writable in its own turn',{timeout:90000},async t=>{
+ const {residentRouterHost,channelMessage,eventually,requestEnvelope}=await import('./fixtures/resident-router-host.js')
+ const {GLOBAL_ROUTER_SESSION}=await import('../src/channels/router-identity.js')
+ const entered=Promise.withResolvers(),release=Promise.withResolvers()
+ t.after(()=>release.resolve())
+ let checkStarted=false,normalSeen=false
+ const denied=new Set()
+ const h=await residentRouterHost(t,async body=>{
+  const packet=requestEnvelope(body,'Router \u8bf7\u6c42\uff1a')
+  if(!packet)return {text:'Done'}
+  const event=packet.events[0],last=body.messages.at(-1)
+  if(event.source?.messageId==='operator-check-concurrent'){
+   assert.equal(packet.events.length,1)
+   if(last?.role==='tool')return {text:'Done'}
+   normalSeen=true
+   return {tool:'resident_router_reply',args:{operationId:'fixture-concurrent-reply',sourceId:event.sourceId,messageVersion:event.messageVersion,
+    replyPurpose:'direct-answer',text:'Ordinary input stayed writable.'}}
+  }
+  if(!event.selfCheck?.taskReminder?.readOnlyOperatorCheck)return last?.role==='tool'?{text:'Done'}:
+   {tool:'resident_router_settle',args:{operationId:'seed:'+event.id,eventIds:[event.id],
+    ...event.source?{noTaskDispositions:[{eventId:event.id,outcome:'not-assigned',reason:'Fixture startup, not assigned.',sourceQuote:event.source.text}]}:{}}}
+  if(last?.role==='tool'&&JSON.stringify(last).includes('ROUTER_OPERATOR_FOLLOW_UP_READ_ONLY')){
+   const called=body.messages.findLast(message=>message.role==='assistant')?.tool_calls?.at(-1)?.function?.name
+   denied.add(called)
+  }
+  if(last?.role==='tool'&&body.messages.findLast(message=>message.role==='assistant')?.tool_calls?.at(-1)?.function?.name==='resident_router_settle')
+   return {text:'Read-only check recorded'}
+  if(!checkStarted){checkStarted=true;entered.resolve();await release.promise}
+  if(!denied.has('resident_task_action'))return {tool:'resident_task_action',args:{operationId:'forbidden-resume',taskId:event.taskId,kind:'resume',expectedRequirementRevision:1,expectedControlRevision:1,selfCheckEventId:event.id}}
+  if(!denied.has('resident_router_reply'))return {tool:'resident_router_reply',args:{operationId:'forbidden-reply',sourceId:'irrelevant',messageVersion:1,text:'Do not send this fixture.'}}
+  if(!denied.has('resident_task_close'))return {tool:'resident_task_close',args:{eventId:event.id,taskId:event.taskId,taskVersion:[1,1,0],reason:'Do not close this fixture.'}}
+  return {tool:'resident_router_settle',args:{operationId:'checked-only',eventIds:[event.id],followUpDecisions:[{eventId:event.id,decision:'unresolved',reason:'No terminal receipt in the bound task.'}]}}
+ },{config:{globalRouter:true}})
+ const input=channelMessage('operator-read-only-fixture')
+ await h.receive(input);await h.service.whenIdle()
+ const conversationId=h.host.ctx.channels.identity(input).sessionId,taskId='operator-check-only'
+ const command=(kind,args,id)=>h.store.command({id,kind,args})
+ await command('task.create',{taskId,ownerActorId:'owner',request:'Check fixture evidence',groupId:conversationId,conversationId},'fixture-check-task')
+ // Model an already idle task, not a new assignment. Remove only its synthetic creation wake.
+ const db=new DatabaseSync(join(h.host.ctx.runtimePaths.state,'tasks.sqlite'))
+ try{db.prepare('DELETE FROM dynamic_wakes WHERE id=?').run('wake:fixture-check-task')}finally{db.close()}
+ const task=await h.query('task.get',{taskId}),slot=(Math.floor(Date.now()/60000)+2)*60000
+ const items=[{taskId,scope:conversationId,version:[task.requirementRevision,task.controlRevision,task.contextRevision??0,task.runSequence??0,task.leaseEpoch??0],
+  action:'Read existing receipts',owner:'Router',expectedAt:new Date(slot).toISOString()}]
+ const {digest}=await h.service.operatorTaskFollowUp({action:'check',items})
+ await h.service.operatorTaskFollowUp({action:'start',digest,items})
+ await h.service.routerSelfCheck(slot)
+ await entered.promise
+ await h.receive(channelMessage('operator-check-concurrent'))
+ await eventually(async()=> normalSeen||(await h.query('router.inbox',{conversationId})).some(row=>row.kind==='source.message'),'concurrent input was admitted durably')
+ const router=h.host.ctx.agents.get(GLOBAL_ROUTER_SESSION)?.piSession?.agent
+ assert.equal(router?.hasQueuedMessages(),false,'ordinary input must not enter the read-only native turn as steer')
+ release.resolve()
+ await h.service.whenIdle()
+ assert.deepEqual([...denied].sort(),['resident_router_reply','resident_task_action','resident_task_close'])
+ assert.deepEqual(await h.query('task.get',{taskId}),task)
+ assert.equal(normalSeen,true)
+ assert.deepEqual(h.sent.map(row=>row.text),['Ordinary input stayed writable.'])
 })

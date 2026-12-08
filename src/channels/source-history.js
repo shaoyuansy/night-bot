@@ -233,8 +233,18 @@ export function queryRouterInboxHistory(db,{scopeId,scopes,actorId,accountKey=nu
  if(!scopes){clauses.push(account+" IS ?");values.push(accountKey)}
  if(actorId!==undefined&&!includeReceipts){clauses.push("json_extract(s.body,'$.actorId')=?");values.push(actorId)}
  if(keyword){
-  clauses.push("CASE WHEN json_extract(s.body,'$.retracted')=1 OR json_extract(s.body,'$.authorizationRevoked')=1 OR json_extract(s.body,'$.triageHold')=1 OR json_extract(s.body,'$.archiveRestoreHold')=1 THEN 0 ELSE instr(lower(coalesce(json_extract(s.body,'$.text'),'')),lower(?))>0 END")
-  values.push(keyword)
+  const canSearchLinkedTask=scopes||actorId===undefined?'1':"json_extract(s.body,'$.actorId')=?"
+  const linkedTitle=`EXISTS (SELECT 1 FROM dynamic_source_links l JOIN dynamic_tasks t ON t.id=json_extract(l.body,'$.taskId')
+   WHERE json_extract(l.body,'$.conversationId')=json_extract(s.body,'$.groupId')
+    AND json_extract(l.body,'$.sourceId')=s.id AND json_extract(l.body,'$.messageVersion')=json_extract(s.body,'$.version')
+    AND coalesce(json_extract(t.body,'$.metadata.authorizationSourceId'),json_extract(t.body,'$.sourceRefs[0]'))=s.id
+    AND json_extract(t.body,'$.archivedAt') IS NULL
+    AND coalesce(json_extract(t.body,'$.archiveRestoreHold'),0)=0 AND coalesce(json_extract(t.body,'$.archiveRestore.reviewRequired'),0)=0
+    AND instr(lower(coalesce(json_extract(t.body,'$.title'),'')),lower(?))>0)`
+  clauses.push(`CASE WHEN json_extract(s.body,'$.retracted')=1 OR json_extract(s.body,'$.authorizationRevoked')=1
+   OR json_extract(s.body,'$.triageHold')=1 OR json_extract(s.body,'$.archiveRestoreHold')=1 THEN 0
+   ELSE instr(lower(coalesce(json_extract(s.body,'$.text'),'')),lower(?))>0 OR (${canSearchLinkedTask} AND ${linkedTitle}) END`)
+  values.push(keyword,...(scopes||actorId===undefined?[]:[actorId]),keyword)
  }
  const raw=db.prepare(select(clauses)+' ORDER BY s.rowid DESC LIMIT ?').all(...values,limit+1),page=raw.slice(0,limit)
  return {rows:page.map(({body})=>{const row=JSON.parse(body)

@@ -1,4 +1,5 @@
 import {noEffectRouterPacket,settledSelfCheckPacket} from './router-held-proof.js'
+import {interruptedOutcomeRead} from './router-task-context.js'
 import {createHash} from 'node:crypto'
 import {isDeepStrictEqual} from 'node:util'
 import {sessionWorkspace} from '../../packages/dingtalk-core/session-workspaces.js'
@@ -256,7 +257,9 @@ export function openGlobalRouterLifecycle({ctx,store,root,models,setupBusiness,o
   }
   function bindTurn(owner,row,packet,batch,epoch,observation){
     const turn={row,packet,selfCheck:backgroundBatch(batch),foregroundEpoch:epoch,inference:true,
-      steerable:true,steerEpoch:-1,inputs:[{row,packet,batch,observation,foregroundEpoch:epoch}]}
+      // A read-only operator check must not lend its turn to writable inputs.
+      steerable:!batch.some(event=>event.selfCheck?.taskReminder?.readOnlyOperatorCheck||event.selfCheck?.taskReminderReview?.readOnlyOperatorCheck),
+      steerEpoch:-1,inputs:[{row,packet,batch,observation,foregroundEpoch:epoch}]}
     turn.binding=makeBinding(turn)
     current=turn
     const stop=owner.session.subscribe(event=>{
@@ -285,7 +288,7 @@ export function openGlobalRouterLifecycle({ctx,store,root,models,setupBusiness,o
     }
   }
 
-  async function settleSteered(turn,owner){
+  async function settleSteered(turn,owner,error){
     for(let i=0;i<turn.inputs.length;i++){
       const {row,packet,batch}=turn.inputs[i]
       if(owner.agent.admission.status(packet.id)!=='admitted')continue
@@ -304,6 +307,10 @@ export function openGlobalRouterLifecycle({ctx,store,root,models,setupBusiness,o
             void schedule(row.id).catch(cause=>errors.set(row.id,cause))
             continue
           }
+        }
+        if(await deferUnreadOutcome(row,event,packet.id,{requireInterrupted:!interruptedOutcomeRead(error)})){
+          void schedule(row.id).catch(cause=>errors.set(row.id,cause))
+          continue
         }
         await holdEvents(row.id,packet.id,[event]);errors.set(row.id,fail('ROUTER_ADMITTED_BATCH_REVIEW_REQUIRED'))
       }
@@ -324,8 +331,19 @@ export function openGlobalRouterLifecycle({ctx,store,root,models,setupBusiness,o
     return receipt.replayed!==true&&receipt.result.heldEventIds?.length>0
   }
 
+  async function retireStaleAdmittedReminder(row,event,packetId){
+    if(!event.selfCheck?.taskReminderStale||event.sharedHold||event.deliveryHold||!packetId)return false
+    const native=await persistence.readNative(GLOBAL_ROUTER_SESSION,{requireComplete:true}).catch(()=>null)
+    const scope={conversationId:row.id,generation:row.generation,packetId,eventId:event.id}
+    const admitted=new Set([packetId,...event.reviewedPacketIds??[]])
+    if(!native||[...admitted].some(id=>noEffectRouterPacket(native,{...scope,packetId:id},
+      {staleReminderTaskId:event.taskId})!==id))return false
+    return (await command('router.task-reminder.retire-stale',{...scope})).result.retired===true
+  }
+
   async function parkSelfCheck(row,events,packet){
-    const pending=events.filter(event=>event.state==='pending')
+    const pending=[]
+    for(const event of events)if(event.state==='pending'&&!await retireStaleAdmittedReminder(row,event,packet.id))pending.push(event)
     if(!pending.length)return
     const scope={conversationId:row.id,generation:row.generation,sessionId:GLOBAL_ROUTER_SESSION,packetId:packet.id}
     const native=await persistence.readNative(GLOBAL_ROUTER_SESSION,{requireComplete:true}).catch(()=>null)
@@ -484,6 +502,18 @@ export function openGlobalRouterLifecycle({ctx,store,root,models,setupBusiness,o
     return outcomeAssessment.retryStalePacket(row.id,row.generation,GLOBAL_ROUTER_SESSION,event,packetId)
   }
 
+  async function deferUnreadOutcome(row,event,packetId,{requireInterrupted=false}={}){
+    if(!packetId||!event.trackOutcome||!['task.completed','task.blocked'].includes(event.kind)||
+      event.state!=='pending'||event.deliveryHold||event.sharedHold||event.reviewedPacketIds?.length)return false
+    const native=await persistence.readNative(GLOBAL_ROUTER_SESSION,{requireComplete:true}).catch(()=>null)
+    const scope={conversationId:row.id,generation:row.generation,sessionId:GLOBAL_ROUTER_SESSION,eventId:event.id,packetId}
+    if(!native||noEffectRouterPacket(native,scope,{requireInterrupted})!==packetId)return false
+    // Requeue this result, not the Work or a send. An unknown side effect
+    // and an already recovered packet stay on the existing review path.
+    const receipt=await command('router.shared.defer-steered',scope)
+    return receipt.result.deferred===true
+  }
+
   async function drain(conversationId,acceptFreshBatch){
     check();ctx.get('channels').assertGroupTarget(conversationId)
     const startingForeground=foregroundEpoch
@@ -549,7 +579,7 @@ export function openGlobalRouterLifecycle({ctx,store,root,models,setupBusiness,o
       const eligible=[]
       for(const event of events){
         if(await settleFinishedDependency(row,event)){handledAdmitted=true;continue}
-        if(event.selfCheck?.taskReminderStale&&!packetOf.has(event.id)){
+        if(event.selfCheck?.taskReminderStale&&!packetOf.has(event.id)&&!event.reviewedPacketIds?.length){
           await command('router.settle',{conversationId:row.id,generation:row.generation,
             eventIds:[event.id],operationId:'settle-stale-task-reminder:'+event.id})
           handledAdmitted=true;continue
@@ -560,7 +590,9 @@ export function openGlobalRouterLifecycle({ctx,store,root,models,setupBusiness,o
       if(!admitted.length)return eligible
       const holds=[]
       for(const event of admitted){
-        if(!pending&&await recoverAssessedOutcome(row,event,packetOf.get(event.id))){handledAdmitted=true;continue}
+        if(await retireStaleAdmittedReminder(row,event,packetOf.get(event.id))
+          ||!pending&&(await recoverAssessedOutcome(row,event,packetOf.get(event.id))
+            ||await deferUnreadOutcome(row,event,packetOf.get(event.id)))){handledAdmitted=true;continue}
         holds.push(event.id)
       }
       for(const packetId of new Set(holds.map(id=>packetOf.get(id)))){
@@ -616,7 +648,7 @@ export function openGlobalRouterLifecycle({ctx,store,root,models,setupBusiness,o
     let error
     try{await owner.enqueue(packet);check();await owner.deliver(packet.id);await owner.whenIdle()}catch(cause){error=cause}
     finally{
-      try{await finishOffers(turn,owner);await settleSteered(turn,owner)}finally{unbind()}
+      try{await finishOffers(turn,owner);await settleSteered(turn,owner,error)}finally{unbind()}
     }
     check()
     if(turn.inputs.slice(1).some(input=>owner.agent.admission.status(input.packet.id)==='admitted'))return true
@@ -628,7 +660,9 @@ export function openGlobalRouterLifecycle({ctx,store,root,models,setupBusiness,o
       }
       const ids=[]
       for(const event of unreconciled){
-        if(await settleFinishedDependency(row,event)||await recoverAssessedOutcome(row,event,packet.id))continue
+        if(await settleFinishedDependency(row,event)||await retireStaleAdmittedReminder(row,event,packet.id)
+          ||await recoverAssessedOutcome(row,event,packet.id)
+          ||await deferUnreadOutcome(row,event,packet.id,{requireInterrupted:!interruptedOutcomeRead(error)}))continue
         ids.push(event.id)
       }
       if(!ids.length)return true
@@ -848,7 +882,11 @@ export function openGlobalRouterLifecycle({ctx,store,root,models,setupBusiness,o
       throw error
     }finally{current=undefined}
   })
-  return {schedule,errors,hasInflight:id=>requests.has(id),inspectRouterBatch,checkRouterBatch,resumeRouterBatch,
+  const isProcessingEvent=id=>Boolean(current?.packet?.source?.eventIds?.includes(id)
+    ||current?.inputs?.some(input=>input.packet.source.eventIds.includes(id)))
+  const processingEventIds=()=>[...new Set([...(current?.packet?.source?.eventIds??[]),
+    ...(current?.inputs??[]).flatMap(input=>input.packet.source.eventIds)])]
+  return {schedule,errors,hasInflight:id=>requests.has(id),isProcessingEvent,processingEventIds,inspectRouterBatch,checkRouterBatch,resumeRouterBatch,
     async whenIdle(){while(runner||operator)await Promise.allSettled([runner,operator].filter(Boolean))},
     async recover({wait=true,restoreIdleRouters=false}={}){
       if(restoreIdleRouters)await open()

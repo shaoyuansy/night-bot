@@ -62,18 +62,19 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm check
       - run: node --test test/observer-pagination.test.js
+      - run: node --test test/pi-router-ab-result-recovery.test.js
       - run: node --experimental-test-module-mocks --test test/pi-resource-temperature.test.js test/memory-body-timestamp-repair.test.js
       - run: node --test --test-name-pattern 'task view exposes only the current follow-up fields|task list HTTP defaults to ten rows' packages/web-console/test/server.test.js
       - run: node --test packages/web-console/test/resident-router-tool-activity.test.js packages/web-console/test/resident-activity-presentation.test.js
       - run: pnpm --dir packages/web-console install --frozen-lockfile
       - run: pnpm --dir packages/web-console build
       - run: >-
-          node --test --test-name-pattern 'ordinary lookup reconciles recorded Work|one ordinary lookup covers all requested task IDs|multipage ordinary lookup drops earlier|focused refused lookup|focused same-version archived task|earlier environment receipt verification'
+          node --test --test-name-pattern 'ordinary lookup reconciles recorded Work|one ordinary lookup covers all requested task IDs|multipage ordinary lookup drops earlier|focused refused lookup|focused same-version archived task|earlier environment receipt verification|mixed arrangement query'
           test/pi-router-readonly-lookup.test.js
       - run: >-
           node --test --test-name-pattern 'DWS commits inbound|DWS failed first commit|DWS live pre-buffer|DWS unresolved origin'
           test/pi-channel-plugin.test.js
-      - run: node --test test/router-held-proof.test.js test/router-preexecution-proof.test.js test/work-learning.test.js test/pi-router-memory-write.test.js
+      - run: node --test test/router-task-context.test.js test/router-held-proof.test.js test/router-preexecution-proof.test.js test/work-learning.test.js test/pi-router-memory-write.test.js
       - run: node --experimental-test-module-mocks --test test/pi-native-store.test.js test/pi-session-names.test.js
       - run: >-
           node --test --test-name-pattern 'a task-only correction is retained|one Router memory interface saves preferences'
@@ -85,7 +86,7 @@ jobs:
       - run: node --experimental-test-module-mocks --test test/dependency-artifact.test.js test/pi-router-ledger.test.js test/pi-router-model-input.test.js test/router-task-lifecycle-436.test.js test/router-task-collaborators.test.js test/pi-router-external-progress.test.js test/pi-router-native-steer.test.js
       - run: >-
           node --experimental-test-module-mocks --test
-          --test-name-pattern 'autonomous learning and stop scope|silent Router source can choose|an unsaved verified Work completion|authenticated historical review|minute task reminder in the actual scheduler|a due no-progress reply returns to initiator|a due reminder review returns decision evidence|due review maintains only real pending work|one unresolved due receipt cannot hold a sibling|only delivered standalone work|isolated intake native|intake evidence projection'
+          --test-name-pattern 'autonomous learning and stop scope|silent Router source can choose|an unsaved verified Work completion|authenticated historical review|minute task reminder in the actual scheduler|a due no-progress reply returns to initiator|a due reminder review returns decision evidence|due review maintains only real pending work|one unresolved due receipt cannot hold a sibling|an admitted reminder superseded before review|only delivered standalone work|isolated intake native|intake evidence projection'
           test/pi-global-router.test.js
       - run: >-
           node --experimental-test-module-mocks --test
@@ -93,11 +94,11 @@ jobs:
           test/pi-global-router.test.js test/pi-resident-router.test.js
       - run: >-
           node --experimental-test-module-mocks --test
-          --test-name-pattern 'Router uses review evidence|Router reports a remaining gap|Router checks ordinary Work completion|silent ordinary Work|while self-check inference is waiting'
+          --test-name-pattern 'Router uses review evidence|Router reports a remaining gap|Router checks ordinary Work completion|silent ordinary Work|while self-check inference is waiting|three accepted result returns'
           test/pi-router-outcome-assessment.test.js
       - run: >-
           node --experimental-test-module-mocks --test
-          --test-name-pattern 'explicit immediate text'
+          --test-name-pattern 'explicit immediate text|contextual sends keep private'
           test/pi-router-cross-channel.test.js
       - run: >-
           node --test --test-name-pattern 'A single inbox filter|Router distinguishes a cross-group receipt'

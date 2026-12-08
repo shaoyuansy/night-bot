@@ -3,15 +3,17 @@ import {ApiError} from '../api';
 import { RiArrowRightSLine, RiCheckboxCircleLine, RiLoader4Line } from '@remixicon/react';
 import type { Overview, Page, Task } from '../api';
 import { dateTime, useResource } from '../hooks';
-import { Loading, Notice, TaskStatus } from './Shared';
+import { Loading, Notice } from './Shared';
+import {taskPresentation, TaskLifecycleStatus} from './TaskState';
 import '../styles/activity-panel.css';
 import {ContextWindow,type ContextWindowSnapshot} from './ContextWindow';
+import {RouterInboxCard} from './RouterInboxCard';
 
 function TaskRow({task}: {task: Task}) {
   const title = task.title || task.objective || '未命名任务';
   const updated = task.updatedAt || task.createdAt;
   return <a className="rail-task" href={`#/tasks/${encodeURIComponent(task.taskId)}`} title={title}>
-    <div className="rail-task-copy"><strong>{title}</strong><div className="rail-task-meta"><TaskStatus value={task.state} /><time title={dateTime(updated, false, true)}>{dateTime(updated)}</time></div></div>
+    <div className="rail-task-copy"><strong>{title}</strong><div className="rail-task-meta"><TaskLifecycleStatus presentation={taskPresentation(task)} /><time title={dateTime(updated, false, true)}>{dateTime(updated)}</time></div></div>
     <RiArrowRightSLine className="rail-task-arrow" size={16} aria-hidden="true" />
   </a>;
 }
@@ -41,6 +43,7 @@ export function ActivityPanel({overview}:{overview:ReturnType<typeof useResource
     <div className="rail-heading"><h2>工作动态</h2></div>
     {!!error && <Notice error={error} stale={!!data} onRetry={onRetry}/>}
     {incomplete && !error && <Notice read error={partialError} source={path} message="部分工作动态暂不可读。" onRetry={onRetry}/>}
+    <RouterInboxCard/>
     <ContextWindow snapshot={context.error?undefined:context.data??undefined} loading={context.loading}/>
     {!data && loading ? <Loading/> : <>
       <TaskSection title="正在执行" tasks={data?.running} tone="running" failed={!!data?.sectionErrors?.running}/>

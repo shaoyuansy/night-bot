@@ -665,6 +665,17 @@ export async function createWebConsole({channels, paths, config, getApplication,
       }
       fail('NOT_FOUND',404)
     }
+    if (request.method==='GET'&&path==='/api/router/inbox-summary'){
+      const params=url.searchParams
+      if([...params.keys()].some(key=>!['offset','limit','status'].includes(key)||params.getAll(key).length!==1))fail('PAGE_INVALID')
+      const status=params.get('status')
+      if(status!==null&&!['processing','waiting','held'].includes(status))fail('PAGE_INVALID')
+      const tasks=application().tasks
+      if(typeof tasks.routerInboxSummary!=='function')fail('ROUTER_INBOX_UNAVAILABLE',503)
+      const value=await tasks.routerInboxSummary({...page(params),status})
+      const secrets=await historySecrets()
+      return send(response,200,{...value,items:value.items.map(item=>({...item,...item.title?{title:visibleText(item.title,secrets,{maxLength:100}).text.replace(/\s+/g,' ').trim()}:{}}))})
+    }
     if (request.method==='GET'&&path==='/api/router/context-window'){
       if(url.search)fail('PAGE_INVALID')
       return send(response,200,await globalRouterContextWindow(getAgents()))

@@ -1,3 +1,4 @@
+import {createHash} from 'node:crypto'
 import {responseTiming} from '../packages/web-console/server/response-times.js'
 import {readFile} from 'node:fs/promises'
 import {runInNewContext} from 'node:vm'
@@ -112,18 +113,19 @@ test('page materialization is bounded, ordered and count uses metadata, not hist
  const plan=db.prepare('EXPLAIN QUERY PLAN SELECT count(*) FROM observer_task_index WHERE archived=0 AND state=?').all('inactive')
  assert(plan.some(row=>row.detail.includes('COVERING INDEX')))
 })
-test('follow-up counts and pages only current outstanding Router self-check steps', t => {
+test('follow-up pages only current plans and leaves exceptions visible in all tasks', t => {
  const {db,put,page}=fixture(t,{archives:true})
  db.exec("CREATE TABLE dynamic_task_progress_followup(task_id TEXT PRIMARY KEY,body TEXT); CREATE TABLE dynamic_task_routine_review(task_id TEXT PRIMARY KEY,reviewed_at TEXT); CREATE TABLE dynamic_router_work_routes(id TEXT PRIMARY KEY,body TEXT); CREATE TABLE dynamic_external_progress(id TEXT PRIMARY KEY,scope TEXT,body TEXT)")
  const saved=db.prepare('INSERT INTO dynamic_task_progress_followup VALUES (?,?)')
  const now='2026-12-04T12:00:00.000Z',old='2026-12-03T12:00:00.000Z',future='2026-12-05T12:00:00.000Z'
  const task={groupId:'scope',conversationId:'scope',status:'completed',control:'active',drained:true,requirementRevision:1,controlRevision:2,updatedAt:now}
- const nextStep={action:'核实测试结果',owner:'Router',expectedAt:future,estimated:false}
+ const nextStep={action:'核实测试结果',owner:'Router',expectedAt:future,estimated:false,waitKind:'scheduled'}
  const add=(id,patch={},follow={})=>{
   put('tasks',id,{...task,...patch,taskId:id})
   if(follow!==null)saved.run(id,JSON.stringify({conversationId:'scope',taskVersion:[1,2,0],nextStep,...follow}))
  }
- add('a-past',{}, {nextStep:{...nextStep,expectedAt:old,waitKind:'reply',waitingFor:'等对方回复'}})
+ put('notifications','sent-receipt',{kind:'router-reply',state:'delivered',deliveredAt:old,payload:{conversationId:'scope',completionBinding:{taskId:'a-past',commandId:'done-a'},replyToActorId:'supplier'}})
+ add('a-past',{completion:{commandId:'done-a'}}, {nextStep:{...nextStep,expectedAt:old,waitKind:'reply',assistanceReceipt:{notificationId:'sent-receipt',recipientActorId:'supplier'},waitingFor:'等对方回复'}})
  add('b-current',{ownerActorId:'original-requester'}, {nextStep:{...nextStep,owner:'验收跟进人',estimated:true},deliveryAt:'2027-03-01T00:00:00.000Z',nextAt:'2027-02-01T00:00:00.000Z'})
  add('c-routed',{groupId:'work-group',metadata:{routerOwned:true}}, {})
  put('router_work_routes','c-routed',{conversationId:'scope'})
@@ -135,6 +137,12 @@ test('follow-up counts and pages only current outstanding Router self-check step
   db.prepare('INSERT INTO dynamic_task_routine_review VALUES (?,?)').run(id,now)
   db.prepare('INSERT INTO dynamic_external_progress VALUES (?,?,?)').run(id,'scope',JSON.stringify({taskId:id,conversationId:'scope',actorId:'owner',taskVersion:id==='f-watch'?[1,2,0]:[1,2,1]}))
  }
+ add('x-unsent-assistance',{completion:{commandId:'done-a'}}, {nextStep:{...nextStep,waitKind:'reply',assistanceReceipt:{notificationId:'sent-receipt',recipientActorId:'wrong-recipient'}}})
+ add('x-unbound-prerequisite',{}, {nextStep:{...nextStep,waitKind:'prerequisite'}})
+ put('notifications','intent-receipt',{kind:'cross-channel-reply',state:'delivered',deliveredAt:old,payload:{crossChannelRequest:{conversationId:'scope',effectId:'task-completed:done-f'},channelDestination:{type:'chat'},actorId:'supplier'}})
+ add('g-sent-intent',{completion:{commandId:'done-f'}}, {assistanceExpectedNotificationId:'intent-receipt',nextStep:{...nextStep,waitKind:'reply',assistanceIntent:{recipientActorId:'supplier'}}})
+ put('notifications','file-delivery',{kind:'cross-channel-reply',state:'delivered',deliveredAt:old,payload:{crossChannelRequest:{conversationId:'scope',effectId:'task-completed:done-file'},channelDestination:{type:'chat-room'},recipientActorIds:['supplier'],crossChannelFileSelection:{taskId:'x-file-not-assistance'}}})
+ add('x-file-not-assistance',{completion:{commandId:'done-file'}}, {assistanceExpectedNotificationId:'file-delivery',nextStep:{...nextStep,waitKind:'reply',assistanceIntent:{recipientActorId:'supplier'}}})
  add('x-no-plan',{},null)
  add('x-time-only',{}, {nextStep:undefined,nextAt:future})
  add('x-stale',{}, {taskVersion:[1,2,3]})
@@ -155,20 +163,25 @@ test('follow-up counts and pages only current outstanding Router self-check step
  db.prepare('INSERT INTO dynamic_task_routine_review VALUES (?,?)').run('x-reviewed',now)
  const args={collection:'tasks',state:'follow-up',limit:2}
  const first=page(args), second=page({...args,offset:2,revision:first.revision}), last=page({...args,offset:4})
+ const all=page({...args,limit:100});const attention=page({...args,state:'attention',limit:100})
  assert.equal(first.total,6)
+ assert.equal(all.items.length,6)
+ assert.ok(attention.total>0)
+ const allTasks=page({collection:'tasks',limit:100}).items
+ assert.ok(attention.items.every(item=>allTasks.some(task=>task.taskId===item.taskId)&&!all.items.some(task=>task.taskId===item.taskId)))
  assert.deepEqual(first.items.map(x=>x.taskId),['a-past','b-current'])
  assert.equal(first.nextOffset,2)
  assert.deepEqual(second.items.map(x=>x.taskId),['c-routed','d-future'])
- assert.deepEqual(last.items.map(x=>x.taskId),['e-standalone','f-watch'])
+ assert.deepEqual(last.items.map(x=>x.taskId),['e-standalone','g-sent-intent'])
  assert.equal(last.nextOffset,null)
  for(const item of [...first.items,...second.items,...last.items])assert.equal(item.pendingFollowUp,true)
  assert.equal(first.items[0].state,'completed')
  assert.deepEqual(first.items[0].followUpPlan,{action:nextStep.action,owner:nextStep.owner,expectedAt:old,estimated:false,waitingFor:'等对方回复'})
  assert.deepEqual(first.items[1].followUpPlan,{action:nextStep.action,owner:'验收跟进人',expectedAt:future,estimated:true})
- assert.equal(last.items[1].followUpPlan.expectedAt,old,'a watched task still shows the actual recorded reminder, not a substitute or future timestamp')
+ assert.equal(allTasks.find(task=>task.taskId==='f-watch').pendingFollowUp,undefined)
  assert.deepEqual(page({collection:'tasks',taskId:'b-current',archived:'all',limit:1}).items[0].followUpPlan,first.items[1].followUpPlan)
  assert.equal(page({collection:'tasks',taskId:'a-past',archived:'all',limit:1}).items[0].pendingFollowUp,true)
- for(const taskId of ['x-stale','x-unrelated','x-blank','x-time-only','x-delivered']){
+ for(const taskId of ['x-stale','x-unrelated','x-blank','x-time-only','x-delivered','x-unsent-assistance','x-unbound-prerequisite','x-file-not-assistance']){
   const item=page({collection:'tasks',taskId,archived:'all',limit:1}).items[0]
   assert.ok(item)
   assert.equal(item.followUpPlan,undefined,taskId)
@@ -177,10 +190,10 @@ test('follow-up counts and pages only current outstanding Router self-check step
  assert.equal(plain.state,'completed')
  assert.equal(plain.pendingFollowUp,undefined)
  assert.equal(page({...args,archived:true}).total,0)
- assert.equal(page({...args,groupId:'scope'}).total,4)
+ assert.equal(page({...args,groupId:'scope',limit:100}).items.filter(x=>x.pendingFollowUp).length,4)
  db.prepare('INSERT INTO dynamic_task_routine_review VALUES (?,?)').run('a-past',now)
  assert.throws(()=>page({...args,revision:first.revision}),{code:'OBSERVER_PAGE_STALE'})
- assert.equal(page(args).total,5)
+ assert.equal(page({...args,limit:100}).items.filter(x=>x.pendingFollowUp).length,5)
 })
 test('lifecycle categories page real progress, current plans and exceptions without hiding old dependencies',t=>{
  const {db,put,page}=fixture(t,{archives:true})
@@ -197,14 +210,14 @@ test('lifecycle categories page real progress, current plans and exceptions with
  for(const taskId of ['queued-dependency','with-plan'])put('dependencies','dep:'+taskId,{taskId,state:'pending'})
  const expectedAt='2026-12-01T00:00:00.000Z'
  db.prepare('INSERT INTO dynamic_task_progress_followup VALUES (?,?)').run('with-plan',JSON.stringify({conversationId:'g',taskVersion:[1,1,0],
-  nextStep:{action:'Check original dependency',owner:'Router',expectedAt,estimated:false}}))
+  nextStep:{action:'Check original dependency',owner:'Router',expectedAt,estimated:false,waitKind:'scheduled'}}))
  const progressing=page({collection:'tasks',state:'progressing',limit:2})
  assert.equal(progressing.total,3)
  assert.deepEqual([...progressing.items,...page({collection:'tasks',state:'progressing',limit:2,offset:2,revision:progressing.revision}).items]
   .map(v=>[v.taskId,v.lifecycleStage]),[['executing','executing'],['queue-ready','queued'],['recovery','recovering']])
  const attention=page({collection:'tasks',state:'attention'})
  assert.deepEqual(attention.items.map(v=>[v.taskId,v.lifecycleStage]),[['completed-pencil','attention'],['failed-recovery','attention'],['paused','attention'],['queued-dependency','attention']])
- assert.deepEqual(page({collection:'tasks',state:'follow-up'}).items.map(v=>[v.taskId,v.followUpPlan.expectedAt]),[['with-plan',expectedAt]])
+ assert.deepEqual(page({collection:'tasks',state:'follow-up'}).items.map(v=>[v.taskId,v.followUpPlan?.expectedAt]),[['with-plan',expectedAt]])
  assert.equal(page({collection:'tasks',state:'not-running'}).items.find(v=>v.taskId==='queued-dependency').state,'queued','legacy filter remains compatible')
 })
 
@@ -643,4 +656,23 @@ test('channel activity task scope precedes SQL totals, status filters and pagina
  assert.equal(f.page({collection:'tasks',groupId:'plugin:room-a',state:'interrupted',archived:false,offset:0,limit:5}).total,1)
  assert.equal(f.page({collection:'tasks',groupId:'plugin:room-empty',archived:false,offset:0,limit:5}).total,0)
  assert.equal(f.page({collection:'tasks',state:'running',archived:false,offset:0,limit:5}).total,28)
+})
+
+test('a current accepted peer park is visible without becoming follow-up', t=>{
+ const {db,put,page}=fixture(t)
+ db.exec('CREATE TABLE dynamic_receipts(id TEXT PRIMARY KEY,body TEXT)')
+ const base={status:'active',control:'active',drained:true,createdAt:'2026-01-01T00:00:00.000Z',
+  updatedAt:'2026-01-01T00:00:05.000Z',metadata:{work:{cooperative:true}}}
+ const hash=(value)=>createHash('sha256').update(JSON.stringify(value)).digest('hex')
+ for (const [id,current,accepted] of [['parked',true,true],['permit-only',true,false],['old-lease',false,true]]) {
+  put('tasks',id,{...base,taskId:id,leaseEpoch:2})
+  put('wakes','permit:'+id,{taskId:id,kind:'task.peer.park-permit',state:'acked',payload:{senderLease:current?2:1}})
+  if(accepted)put('receipts','task-peer-tool:'+hash(['wait',id,current?2:1,{receiptId:'permit:'+id}]),{result:{parked:true}})
+ }
+ const states=Object.fromEntries(page({collection:'tasks'}).items.map(row=>[row.taskId,[row.state,row.lifecycleStage]]))
+ assert.deepEqual(states,{ 'old-lease':['inactive','attention'],parked:['inactive','peer-wait'],'permit-only':['inactive','attention']})
+ assert.equal(page({collection:'tasks',taskId:'parked',archived:'all'}).items[0].lifecycleStage,'peer-wait')
+ assert.equal(page({collection:'tasks',state:'follow-up'}).total,0)
+ put('wakes','return',{taskId:'parked',kind:'task.peer.message',state:'pending'})
+ assert.equal(page({collection:'tasks',taskId:'parked',archived:'all'}).items[0].lifecycleStage,'queued')
 })

@@ -22,11 +22,13 @@ export interface TaskBlocker { kind: 'execution' | 'operation' | 'legacy' | 'ses
 export interface TaskDuration { milliseconds: number | null; activeSince: string | null; estimated?: boolean }
 export interface TaskFollowUpPlan { action?: string; owner?: string; expectedAt?: string; estimated?: boolean; waitingFor?: string }
 export interface Task {
-  taskId: string; title?: string; objective?: string; state: string; controlState?: string; archivedAt?: string; waitingReason?: string; lifecycleStage?: 'executing' | 'queued' | 'recovering' | 'attention';
+  pendingReview?: boolean;
+  taskId: string; title?: string; objective?: string; state: string; controlState?: string; archivedAt?: string; waitingReason?: string; lifecycleStage?: 'executing' | 'queued' | 'recovering' | 'attention' | 'peer-wait';
   createdAt?: string; updatedAt?: string; result?: unknown; closeReason?: string; closeKind?: string; closedAt?: string;
   work?: {role:WorkRole; reportsFinal:boolean};
   pendingFollowUp?: boolean;
   followUpPlan?: TaskFollowUpPlan;
+  recoveryCheckAt?: string;
   durations?: { total: TaskDuration; execution: TaskDuration; observedAt: string };
   session?: { sessionId?: string; role?: string; status?: string };
   timeline?: { task?: TimelineTrack; executions?: TimelineTrack[]; human?: TimelineTrack; version?: number }; blockers?: TaskBlocker[];

@@ -120,6 +120,12 @@ test('原任务SUCCESS与精确消息ID证明送达，不再以正文或引用�
   assert.equal(proof.mentionVerification, 'unavailable')
   assert.deepEqual(proof.atOpenDingTalkIds, [])
   const options = { acknowledgedMessageId: 'm', senderActorId: 'bot', sendStatusConfirmed: true }
+  assert.equal(proof.quoteMessageId, 's')
+  for (const quotedMessage of [undefined, {messageId:'wrong',conversationId:'g'}, {messageId:'s',conversationId:'other'}]) {
+    const delivery=verifyTaskNotificationReadback(notification,{...message,quotedMessage},options)
+    assert.equal(delivery.messageId,'m')
+    assert.equal(delivery.quoteMessageId,undefined)
+  }
   for (const change of [{ quotedMessage: undefined }, { quotedMessage: { messageId: 'wrong', conversationId: 'g' } },
     { text: '钉钉重新渲染的正文' }, { senderId: undefined }, { atOpenDingTalkIds: undefined }]) {
     assert.equal(verifyTaskNotificationReadback(notification, { ...message, ...change }, options).messageId, 'm')

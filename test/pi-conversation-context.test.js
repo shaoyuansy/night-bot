@@ -41,6 +41,24 @@ test('reply keyset query reads current state and complete body without tokens or
  assert.throws(()=>queryReplyHistory(db,{conversationId:'a',sourceId:'source',taskId:'task'}),{code:'ROUTER_REPLY_SELECTOR_REQUIRED'})
 })
 
+test('reply keyword searches delivered local text and preserves multiple candidates',t=>{
+ const {db,put}=database(t)
+ for(const [id,state,conversationId,artifact] of [
+  ['original','delivered','a'],['another','delivered','a'],['pending','unknown','a'],
+  ['foreign','delivered','b'],['file','delivered','a',{fileName:'report.txt'}],
+ ])put('notifications',id,{id,kind:'router-reply',state,payload:{conversationId,text:'旧回复：请补 Ecoinvent 3.12。',...artifact?{artifact}:{}}})
+ const read=opts=>queryReplyHistory(db,{conversationId:'a',keyword:'ecoinvent 3.12',limit:1,...opts})
+ const first=read()
+ assert.deepEqual(first.replies.map(r=>r.notificationId),['another'])
+ assert.equal(first.hasMore,true)
+ const second=read({cursor:first.nextCursor})
+ assert.deepEqual(second.replies.map(r=>r.notificationId),['original'])
+ assert.equal(second.hasMore,false)
+ assert.deepEqual(read({keyword:'ecoinvent 3.10'}).replies,[])
+ assert.throws(()=>read({keyword:' '}),{code:'ROUTER_REPLY_KEYWORD_INVALID'})
+ assert.throws(()=>read({notificationId:'original'}),{code:'ROUTER_REPLY_SELECTOR_REQUIRED'})
+})
+
 test('reply history includes requester questions and task status without exposing operator or foreign notices',t=>{
  const {db,put}=database(t)
  for(const [id,kind] of [['question','question'],['status','status']])put('notifications',id,{id,kind,taskId:'task',state:'delivered',deliveredAt:'verified-at',

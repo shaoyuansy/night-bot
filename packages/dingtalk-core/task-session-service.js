@@ -1,3 +1,4 @@
+import {peerWaitReceiptId} from '../../src/tasks/peer-work.js'
 import {routerPreexecutionFailure} from '../../src/runtime/router-preexecution-proof.js'
 import {createExternalProgressJobs} from '../../src/channels/router-external-progress.js'
 import {createWorkLearningQueue,workLearningCandidate} from '../../src/memory/work-learning.js'
@@ -78,7 +79,8 @@ const hash = value => createHash('sha256').update(JSON.stringify(value, (_key, i
 const fail = code => { throw Object.assign(new Error(code), { code }) }
 function channelReplyReceipt(notification){
   const {id,state,attachmentSizeNotice:max}=notification
-  return {id,state,...max?{attachments:{status:'oversized-not-sent',maxBytes:max,
+  const quote=notification.payload?.replyToMessageId
+  return {id,state,...quote&&state==='delivered'?{quoteVerified:notification.receipt?.quoteMessageId===quote}:{},...max?{attachments:{status:'oversized-not-sent',maxBytes:max,
     omittedCount:notification.payload.artifactFiles.filter(file=>file.artifact.size>max).length}}:{}}
 }
 const clean = value => JSON.parse(JSON.stringify(value))
@@ -221,7 +223,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
   const responsibilityFor=()=>''
   const reflection=ctx.get?.('reflection')
   let dailyMaintenanceFlight,dailyTasksReviewFlight
-  let nextSelfCheckAt=0,selfCheckFlight,taskReminderTimer
+  let nextSelfCheckAt=0,selfCheckFlight,taskReminderTimer,outcomeGapFlight,outcomeGapAfter
   const stopReflection=config.globalRouter===true?undefined:reflection?.attachStore(store,{ownerActorId:config.ownerActorId,responsibilityFor,onReview:archives?(taskId,report)=>archives.recordReview(taskId,report):undefined,model:{provider:config.provider,model:config.model,...config.reasoningEffort?{reasoningEffort:config.reasoningEffort}:{}}})
 
   if (residentStore.retireIndependentCoordination)
@@ -675,7 +677,8 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
     const wakes = await query('wake.list', { taskId })
     const lifecycle = await readTaskLifecycle(task, wakes, id => query('receipt.get', { id }))
     const {items:[timing]} = await query('observer.page', {collection: 'tasks', taskId, archived: 'all', limit: 1})
-    return { ...await taskDTO(task), ...currentTaskMilestone(task)?{milestone:await query('task.milestone',{taskId})}:{}, durations: timing?.durations, ...timing?.lifecycleStage?{lifecycleStage:timing.lifecycleStage}:{}, ...timing?.pendingFollowUp?{pendingFollowUp:true,followUpPlan:timing.followUpPlan}:{}, executions: (await taskExecutions(taskId)).executions,
+    const pendingReview = !timing?.pendingFollowUp&&(await query('router.task-review-status',{taskIds:[taskId]})).includes(taskId)
+    return { ...await taskDTO(task), ...currentTaskMilestone(task)?{milestone:await query('task.milestone',{taskId})}:{}, durations: timing?.durations, ...pendingReview?{pendingReview:true}:{}, ...timing?.lifecycleStage?{lifecycleStage:timing.lifecycleStage}:{}, ...timing?.pendingFollowUp?{pendingFollowUp:true,followUpPlan:timing.followUpPlan}:{}, executions: (await taskExecutions(taskId)).executions,
       timeline: projectTaskTimeline(task, await query('execution.list', { taskId }), wakes, lifecycle),
       blockers: await query('task.blockers', { taskId }), notifications: await query('notification.list', { taskId }),
       }
@@ -1407,12 +1410,32 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
       return receipt
     })
   }
+  function observeOutcomeGaps(){
+    if(closed)return
+    return outcomeGapFlight??=(async()=>{
+      const page=await query('router.outcome-gaps.observe',{after:outcomeGapAfter,currentOnly:true})
+      if(closed)return
+      const priorCursor=outcomeGapAfter
+      outcomeGapAfter=page.next
+      const gaps=page.gaps.filter(gap=>!residentRouter.isProcessingEvent(gap.id))
+      const oldest=gaps[0]
+      if(oldest){
+        const {result}=await command('router.outcome-gap.notify',{eventId:oldest.id,processingEventIds:residentRouter.processingEventIds()})
+        if(result.conversationId&&!closed)void kickGroup(result.conversationId).catch(()=>{})
+        outcomeGapAfter=priorCursor
+      }
+      ctx.logger?.debug?.('router outcome gaps observed',{examined:page.examined,gaps:gaps.length,
+        inFlight:page.gaps.length-gaps.length,oldestAt:gaps[0]?.at??null,gapEventIds:gaps.map(gap=>gap.id),more:!!page.next})
+    })().catch(()=>ctx.logger?.warn?.('ROUTER_OUTCOME_GAP_OBSERVATION_FAILED'))
+      .finally(()=>{outcomeGapFlight=undefined})
+  }
   function routerSelfCheck(now=Date.now()){
     if(closed||config.globalRouter!==true||now<nextSelfCheckAt)return Promise.resolve()
     return selfCheckFlight??=(async()=>{
-      const result=(await command('router.self-check.tick',{now})).result
+      const result=(await command('router.self-check.tick',{now,processingEventIds:residentRouter.processingEventIds()})).result
       nextSelfCheckAt=result.nextAt??now+ROUTER_TASK_REMINDER_INTERVAL
       for(const id of result.conversations)void kickGroup(id).catch(()=>{})
+      void observeOutcomeGaps()
     })().finally(()=>{selfCheckFlight=undefined})
   }
   const routerScheduleService=()=>ctx.get('schedule')
@@ -1640,6 +1663,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
     if(!bound)return {status:'request-unavailable'}
     const replacement=bound.replacementRecipient
     if(destinationType||destinationBy||replacement){
+      if(!replacement&&replyToMessageId)return {status:'unsupported-recipient-delivery',reason:'目录投递不支持引用。向已接入会话引用回复时保留 replyToMessageId，并省略 destinationType 和 destinationBy。'}
       const selection=replacement?{type:replacement.type,by:'id',target:replacement.id}:{type:destinationType,by:destinationBy,target:destination}
       if(!selection.type||!selection.by||bound.replacementScopeId&&!replacement
         ||replacement&&(!assessmentRef?.replacementId||destinationType&&destinationType!==replacement.type)
@@ -1877,7 +1901,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
             if(kind==='list')return {peers:await query('task.peer.list',{taskId:task.taskId,...args})}
             try{
               const receipt=await command('task.peer.'+kind,{...args,binding:current},
-                'task-peer-tool:'+hash([kind,current.taskId,current.leaseEpoch,args]))
+                kind==='wait'?peerWaitReceiptId(current.taskId,current.leaseEpoch,args.receiptId):'task-peer-tool:'+hash([kind,current.taskId,current.leaseEpoch,args]))
               if(kind==='send'&&receipt.result.peerWake){const {peerWake,...result}=receipt.result;dispatchPeer(peerWake);return result}
               else if(kind==='request')void hostScheduler(()=>kickGroup(receipt.result.conversationId)).catch(()=>{})
               return receipt.result
@@ -2698,6 +2722,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
   }
   const api = {
     withChannelTargetSwitch,
+    routerInboxSummary(options){return query('router.inbox-summary',{...options,processingEventIds:residentRouter.processingEventIds()})},
     async observeDeferredChannelIngress({conversationId,scope,eventKey,nativeId}){
       if(config.globalRouter!==true)return
       if(closed||hostAgents?.currentInitiator?.()!==undefined)fail('TASK_SESSION_HOST_CONTEXT_REQUIRED')
@@ -2743,6 +2768,16 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
       const {result:{scopes,...status}}=await command('router.historical-review.start',{digest,taskIds})
       for(const scope of scopes)void kickGroup(scope).catch(()=>{})
       return status
+    },
+    async operatorTaskFollowUp({action,digest,items}){
+      if(closed||config.globalRouter!==true)fail('ROUTER_OPERATOR_FOLLOW_UP_UNAVAILABLE')
+      if(hostAgents?.currentInitiator?.()!==undefined)fail('TASK_SESSION_HOST_CONTEXT_REQUIRED')
+      if(action==='check')return query('router.operator-follow-up.check',{items})
+      if(action==='status')return query('router.operator-follow-up.status',{digest})
+      if(action!=='start')fail('ROUTER_OPERATOR_FOLLOW_UP_ARGUMENT_INVALID')
+      // A unique command per request lets the ledger verify payload on a known digest replay.
+      const {result}=await command('router.operator-follow-up.start',{digest,items})
+      return result
     },
     async historicalRouterClose({action,digest,items,reason,operatorStop}){
       if(closed||config.globalRouter!==true)fail('ROUTER_HISTORICAL_CLOSE_UNAVAILABLE')
@@ -2882,7 +2917,9 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
       const page = await query('observer.page', { collection: 'tasks', ...options })
       if (options.summary) return page
       const titles = new Map()
-      return { ...page, items: page.items.map(task => ({ ...task, topicRefs: taskTopicRefs(task, titles), inputVersion: task.requirementRevision,
+      const reviewIds=page.items.filter(task=>!task.archivedAt&&!task.pendingFollowUp&&['completed','interrupted'].includes(task.state)).map(task=>task.taskId)
+      const reviewing=new Set(reviewIds.length?await query('router.task-review-status',{taskIds:reviewIds}):[])
+      return { ...page, items: page.items.map(task => ({ ...task, ...reviewing.has(task.taskId)?{pendingReview:true}:{}, topicRefs: taskTopicRefs(task, titles), inputVersion: task.requirementRevision,
         controlState: task.control, waitingReason: task.sessionFailure?.code === 'TASK_SESSION_DRAIN_FAILED' ? '执行会话排空失败，等待核实未决作业或副作用。' : task.state === 'waiting' ? task.lastDecision?.summary ?? '' : '',
         result: task.completion?.result ?? task.lastDecision ?? null, legacyReadonly: false,
         ...(task.archivedAt ? {} : { session: { sessionId: task.sessionId, sessionBound: task.sessionBound, status: task.sessionFailure?.code === 'TASK_SESSION_DRAIN_FAILED' ? 'failed' : task.drained ? 'idle' : 'running',
@@ -2971,7 +3008,7 @@ export async function openTaskSessionService({ ctx, config, legacy, residentStor
       await attempt(()=>Promise.allSettled(scheduleOriginJobs.values()))
       await attempt(()=>detachRouterSchedule?.())
       await attempt(()=>detachIngress?.())
-      await attempt(()=>Promise.allSettled([dailyMaintenanceFlight,dailyTasksReviewFlight,selfCheckFlight].filter(Boolean)))
+      await attempt(()=>Promise.allSettled([dailyMaintenanceFlight,dailyTasksReviewFlight,selfCheckFlight,outcomeGapFlight].filter(Boolean)))
       await attempt(()=>workLearning.close())
       await attempt(()=>reflection?.whenIdle())
       materialShutdown.abort()

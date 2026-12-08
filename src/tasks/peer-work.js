@@ -8,6 +8,7 @@ export const sameCollaboration=(a,b)=>Boolean(a&&b&&a.taskId!==b.taskId&&a.owner
   &&a.metadata?.work?.id&&a.metadata.work.id===b.metadata?.work?.id&&a.metadata.work.sourceId===b.metadata.work.sourceId)
 export const peerAvailable=task=>Boolean(task&&!task.archivedAt&&!task.archiveRestoreHold&&!task.archiveRestore?.reviewRequired&&task.status==='active'&&task.control==='active')
 export const peerMessageKey=(sender,target,id)=>'peer:'+hash([sender,target,id])
+export const peerWaitReceiptId=(taskId,leaseEpoch,receiptId)=>'task-peer-tool:'+hash(['wait',taskId,leaseEpoch,{receiptId}])
 export const peerProjection=task=>({taskId:task.taskId,title:task.title,role:task.metadata.work.role,
   reportsFinal:task.metadata.work.reportsFinal,state:task.drained?'idle':'running'})
 

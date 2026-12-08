@@ -26,6 +26,9 @@ export function intakeEvidenceSettlementArgs(source,args){
 export function routerModelEvent(event,{compactCompletion=false,fullSelfCheckIds=false}={}){
   const view=pick(event,['id','kind','sourceId','messageVersion','taskId','taskEventId','directRouter','suppressChannelOutcome'])
   if(event.kind==='router.follow-up')view.followUp=pick(event.wake,['occurrenceAt','sourceId','sourceVersion','actorId','instruction'])
+  if(event.outcomeGapReview)view.outcomeGapReview={originalInboxId:event.outcomeGapReview,
+    gap:'执行结果已入账，但尚无对应的复核处置记录。',
+    resolvedWhen:'同一原任务和执行结果有可核对的交付、关闭、打回继续执行或有效待推进记录。'}
   if(event.selfCheck){
     const {historicalReview,plannedKeys,...selfCheck}=event.selfCheck
     if(historicalReview)selfCheck.historicalReview=true

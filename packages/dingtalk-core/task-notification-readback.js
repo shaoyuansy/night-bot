@@ -18,13 +18,15 @@ export function verifyTaskNotificationReadback(notification, observed, { acknowl
   if (!messageId || observed.conversationId !== payload.conversationId) return undefined
   if (acknowledgedMessageId && acknowledgedMessageId !== messageId) return undefined
   const sentTime = messageTimestamp(observed.createTime)
+  const quote = observed.quotedMessage
   // 精确 SUCCESS 回执绑定原发送任务与消息，只确认送达，不推断正文、引用或 @ 核验结果。
   if (sendStatusConfirmed && acknowledgedMessageId === messageId) return {
     messageId, conversationId: payload.conversationId, identity: 'send-receipt',
+    ...(payload.sourceMessageId && quote?.messageId === payload.sourceMessageId && quote.conversationId === payload.conversationId
+      ? { quoteMessageId: quote.messageId } : {}),
     ...(Number.isFinite(sentTime) ? { sentAt: new Date(sentTime).toISOString() } : {}),
     atOpenDingTalkIds: [], mentionVerification: 'unavailable', observedAt: new Date().toISOString(),
   }
-  const quote = observed.quotedMessage
   if (payload.sourceMessageId ? quote?.messageId !== payload.sourceMessageId || quote?.conversationId !== payload.conversationId
     : quote != null) return undefined
   const expected = payload.atOpenDingTalkIds ?? []

@@ -340,8 +340,7 @@ test('native Work checks the selected prerequisite artifact using exactly the by
    const result=JSON.parse(reply.content.find(block=>block.type==='text').text)
    assert.deepEqual(result,replaced?{verified:false}:{verified:true,count:30})
    return {calls:[{name:'task_result',arguments:{decision:replaced
-    ?{action:'blocked',summary:'Exact fingerprint no longer matches',evidence:['Read bytes did not match the selected artifact'],limitations:[],
-      nextStep:{action:'Restore the original artifact',owner:'Fixture',deadline:'2099-01-01T00:00:00Z'}}
+    ?{action:'blocked',summary:'Exact fingerprint no longer matches',evidence:['Read bytes did not match the selected artifact'],limitations:['The selected artifact changed after the prerequisite check']}
     :decision}}]}
   },{effect:async()=>{
    const bytes=await readFile(selected.path)

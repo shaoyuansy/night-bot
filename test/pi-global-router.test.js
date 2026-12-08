@@ -52,8 +52,9 @@ test('minute task reminder in the actual scheduler reaches one Router and yields
  const foreground=Promise.withResolvers(),release=Promise.withResolvers()
  t.after(()=>release.resolve())
  const lookup=Promise.withResolvers(), allowLookup=Promise.withResolvers()
- let blockReminderLookup=false
- t.after(()=>allowLookup.resolve())
+ const observation=Promise.withResolvers(), releaseObservation=Promise.withResolvers()
+ let blockReminderLookup=false,blockObservation=false
+ t.after(()=>{allowLookup.resolve();releaseObservation.resolve()})
  const seen=[]
  const requests=[]
  const h=await residentRouterHost(t,async body=>{
@@ -68,6 +69,9 @@ test('minute task reminder in the actual scheduler reaches one Router and yields
   seen.push(e.source?.messageId??e.kind)
   return settle(input)
  },{config:{globalRouter:true},strictModelDecisions:true,wrapStore:store=>({...store,async query(query){
+   if(blockObservation&&query.kind==='router.outcome-gaps.observe'){
+     observation.resolve();await releaseObservation.promise
+   }
    if(blockReminderLookup&&query.kind==='router.inbox-page'&&query.lane==='self-check'){
      lookup.resolve();await allowLookup.promise
    }
@@ -91,7 +95,9 @@ test('minute task reminder in the actual scheduler reaches one Router and yields
  // Prove priority before the reminder is offered, not after it already
  // entered Pi. An already-offered packet must not be removed or reordered.
  blockReminderLookup=true
+ blockObservation=true
  await h.service.routerSelfCheck(nextAt)
+ await observation.promise
  await lookup.promise
  await h.receive(channelMessage('correction',{conversationId:'reminder-room'}))
  blockReminderLookup=false
@@ -99,6 +105,7 @@ test('minute task reminder in the actual scheduler reaches one Router and yields
  release.resolve()
  await h.service.whenIdle()
  assert.deepEqual(seen.slice(-3),['busy','correction','router.self-check'])
+ releaseObservation.resolve()
  assert.equal(requests.length,1)
  assert.equal(requests[0].expectedAt,new Date(nextAt).toISOString())
  assert.deepEqual(requests[0].original,{sourceId:source.sourceId,messageVersion:source.version,actorId:source.actorId})
@@ -142,7 +149,7 @@ test('a due no-progress reply returns to initiator A after B supplements, not ne
  const {nextAt}=await h.query('router.self-check.clock')
  await act('follow-up-id','router.external-progress.follow-up',{conversationId,taskId,
   taskVersion:[task.requirementRevision,task.controlRevision,task.contextRevision],
-  nextStep:{action:'Verify the acceptance record',owner:'Carol',expectedAt:new Date(nextAt).toISOString(),estimated:false},
+  nextStep:{action:'Verify the acceptance record',owner:'Carol',expectedAt:new Date(nextAt).toISOString(),estimated:false,waitKind:'scheduled'},
   collaborators:[{name:'Bob',actorId:support.actorId,responsibility:'Supply latest acceptance record'}]})
  await h.service.routerSelfCheck(nextAt);await h.service.whenIdle()
  assert.deepEqual(seen?.original,{sourceId:origin.sourceId,messageVersion:1,actorId:origin.actorId})
@@ -184,7 +191,7 @@ test('a due reminder review returns decision evidence guidance without auto-pagi
  const {nextAt}=await h.query('router.self-check.clock')
  await h.store.command({id:'follow-up-deadline-evidence',kind:'router.external-progress.follow-up',args:{conversationId,taskId,
    taskVersion:[task.requirementRevision,task.controlRevision,task.contextRevision??0],
-   nextStep:{action:'Verify acceptance artifact',owner:'Carol',expectedAt:new Date(nextAt).toISOString(),estimated:false}}})
+   nextStep:{action:'Verify acceptance artifact',owner:'Carol',expectedAt:new Date(nextAt).toISOString(),estimated:false,waitKind:'scheduled'}}})
  await h.service.routerSelfCheck(nextAt);await h.service.whenIdle()
  assert.equal(reviewed,1)
  assert.equal(h.results.filter(row=>row.name==='resident_self_check_review'&&!row.result.isError).length,1)
@@ -215,7 +222,13 @@ for(const replan of [false,true])test('a due review callback chooses continuatio
    assert.equal(event.selfCheck.requestEventId,reminderId)
    assert.match(text,/先续办原 Work，不先改原提醒计划.*本条核查回执的入箱 id.*不是原提醒或 lookupId/)
    assert.match(text,/留待下次核查.*只结清本条回执.*不再凭旧回执续办/)
-   if(last==='resident_task_action')return settle(input)
+   if(last==='resident_task_action'){
+    if(replan){
+     assert.match(text,/Not executed: Error: ROUTER_SELF_CHECK_CONTINUATION_SCOPE/)
+     assert.doesNotMatch(text,/Effect unknown: Error: ROUTER_SELF_CHECK_CONTINUATION_SCOPE/)
+    }
+    return settle(input)
+   }
    const snap=event.lookupResult.snapshots.find(row=>row.taskId===taskId)
    const {requirementRevision,controlRevision,contextRevision}=snap
    assert.equal(snap.status,'completed')
@@ -256,7 +269,7 @@ for(const replan of [false,true])test('a due review callback chooses continuatio
  if(replan){
   assert.equal(h.results.find(row=>row.name==='resident_progress_follow_up').result.isError,false)
   assert.equal(actions[0].result.isError,true)
-  assert.match(JSON.stringify(actions[0].result),/ROUTER_SELF_CHECK_CONTINUATION_SCOPE/)
+  assert.match(JSON.stringify(actions[0].result),/ROUTER_SELF_CHECK_CONTINUATION_SCOPE.*续办未执行/)
   assert.deepEqual((await h.query('router.external-progress.timing',{conversationId,taskId})).nextStep,nextPlan)
   assert.equal(after.leaseEpoch,original.leaseEpoch)
   assert.equal(workRuns,0)
@@ -331,7 +344,7 @@ for(const mode of ['clear-obsolete','update-real-gap','keep-unconfirmed','close-
  const step={action:'Check the original prerequisite',owner:'Router',expectedAt:new Date(nextAt).toISOString(),estimated:false}
  const deliveryAt=new Date(nextAt+21600000).toISOString()
  replacement={action:'Verify the missing same-version acceptance sample',owner:'Router',expectedAt:new Date(nextAt+3600000).toISOString(),estimated:true,
-  waitKind:'external-progress',waitingFor:'Release owner publishes the acceptance sample linked to the exact candidate version.'}
+  waitKind:'scheduled',waitingFor:'Release owner publishes the acceptance sample linked to the exact candidate version.'}
  await command('router.external-progress.follow-up',{conversationId,taskId,taskVersion:[original.requirementRevision,original.controlRevision,original.contextRevision??0],
   deliveryAt,nextStep:step})
  await h.service.routerSelfCheck(nextAt);await h.service.whenIdle()
@@ -408,7 +421,7 @@ test('one unresolved due receipt cannot hold a sibling or new ordinary source',{
   const task=await h.query('task.get',{taskId})
   await h.store.command({id:'plan:'+taskId,kind:'router.external-progress.follow-up',args:{conversationId,taskId,
    taskVersion:[task.requirementRevision,task.controlRevision,task.contextRevision??0],
-   nextStep:{action:'Verify this distinct artifact',owner:'Router',expectedAt:new Date(nextAt).toISOString(),estimated:false}}})
+   nextStep:{action:'Verify this distinct artifact',owner:'Router',expectedAt:new Date(nextAt).toISOString(),estimated:false,waitKind:'scheduled'}}})
  }
  await h.service.routerSelfCheck(nextAt)
  await first.promise
@@ -422,6 +435,78 @@ test('one unresolved due receipt cannot hold a sibling or new ordinary source',{
  assert.equal(b.state,'consumed');assert.equal(b.followUpDisposition.decision,'waiting')
  assert.ok(!b.sharedHold)
  assert.ok(h.results.some(row=>row.name==='resident_router_settle'&&row.result.isError))
+ assert.equal(h.sent.length,0)
+})
+
+
+test('an admitted reminder superseded before review is consumed alone without a hold or a lookup',{timeout:nativeTestTimeout(45000)},async t=>{
+ let h,conversationId,changed=false,liveReviewAccepted=false,staleEvent,liveEvent
+ const staleTask='stale-between-admission-and-review',liveTask='same-version-review'
+ const reviewed=new Set()
+ const command=(kind,args,id)=>h.store.command({id,kind,args})
+ h=await residentRouterHost(t,async body=>{
+  const input=requestEnvelope(body,'Router 请求：')
+  if(!input)return {text:'Done'}
+  const event=input.events[0]
+  if(!event.selfCheck?.taskReminder)return lastCall(body)==='resident_router_settle'?{text:'Done'}:settle(input)
+  const isStaleFixture=event.taskId===staleTask
+  if(isStaleFixture){
+   staleEvent=event.id
+   if(!changed){
+    changed=true
+    // The model request already contains the admitted old version.
+    assert.deepEqual(event.selfCheck.taskReminder.version,[18,18,2])
+    await command('task.reopen',{taskId:staleTask,expectedRequirementRevision:18,expectedControlRevision:18,
+     sameGoal:true},'supersede-admitted-due')
+    retireSyntheticWorkWake(h,staleTask)
+   }
+  }else liveEvent=event.id
+  if(!reviewed.has(event.id)){
+   reviewed.add(event.id)
+   return call('resident_self_check_review',{eventId:event.id,taskIds:[event.taskId],mode:'summary'})
+  }
+  if(isStaleFixture)return {text:'Already superseded; no new work.'}
+  const last=body.messages.at(-1)
+  if(last?.role==='tool'&&JSON.stringify(last).includes('acceptedTaskIds'))liveReviewAccepted=true
+  return lastCall(body)==='resident_router_settle'?{text:'Done'}:settle(input)
+ },{config:{globalRouter:true},strictModelDecisions:true})
+ const seed=channelMessage('start-exact-stale-due')
+ await h.receive(seed);await h.service.whenIdle()
+ conversationId=h.host.ctx.channels.identity(seed).sessionId
+ const source=(await h.query('source.list')).find(row=>row.messageId===seed.messageId)
+ await h.service.routerSelfCheck(Date.now())
+ const {nextAt}=await h.query('router.self-check.clock')
+ for(const taskId of [staleTask,liveTask]){
+  await command('task.create',{taskId,ownerActorId:source.actorId,request:'Verify a saved record',
+   groupId:conversationId,conversationId,sourceRefs:[source.sourceId]},'fixture:'+taskId)
+  retireSyntheticWorkWake(h,taskId)
+  // Seed an already finished prior Work run without making an unrelated Work
+  // model call. The superseding change above still uses the real reopen path.
+  const taskVersion=taskId===staleTask?[18,18,2]:[1,1,0]
+  if(taskId===staleTask){
+   const db=new DatabaseSync(join(h.host.ctx.runtimePaths.state,'tasks.sqlite'))
+   try{db.prepare(`UPDATE dynamic_tasks SET body=json_set(body,'$.status','completed',
+    '$.requirementRevision',18,'$.controlRevision',18,'$.contextRevision',2,'$.runSequence',18,
+    '$.completion',json_object('commandId','fixture-old-result','result',json('{}'))) WHERE id=?`).run(taskId)}finally{db.close()}
+  }
+  await command('router.external-progress.follow-up',{conversationId,taskId,taskVersion,
+   nextStep:{action:'Read the existing work record',owner:'Router',expectedAt:new Date(nextAt).toISOString(),estimated:false,waitKind:'scheduled'}},'plan:'+taskId)
+ }
+ await h.service.routerSelfCheck(nextAt)
+ await h.service.whenIdle()
+ await eventually(()=>!!staleEvent&&!!liveEvent&&liveReviewAccepted,'newer stale retirement leaves the current-version review actionable')
+ const [stale,live]=await h.query('router.batch-events',{conversationId,eventIds:[staleEvent,liveEvent]})
+ assert.equal(stale.state,'consumed')
+ assert.equal(stale.followUpDisposition.decision,'plan-no-longer-current')
+ assert.equal(stale.sharedHold,undefined)
+ assert.equal(live.state,'consumed')
+ const checkReceipts=h.results.filter(row=>row.name==='resident_self_check_review'&&!row.result.isError)
+  .map(row=>row.result.value??JSON.parse(row.result.content[0].text))
+ const retiredReceipt=checkReceipts.find(row=>row.eventId===staleEvent)
+ assert.deepEqual(retiredReceipt,{status:'stale-task-reminder',eventId:staleEvent,taskId:staleTask,readOnly:true})
+ assert.ok(checkReceipts.some(row=>row.lookupId&&row.acceptedTaskIds?.includes(liveTask)))
+ const reopened=await h.query('task.get',{taskId:staleTask})
+ assert.deepEqual([reopened.requirementRevision,reopened.controlRevision,reopened.runSequence],[19,19,19])
  assert.equal(h.sent.length,0)
 })
 
@@ -1897,7 +1982,7 @@ test('the authenticated historical review applies each decision once, without se
       const task=await h.query('task.get',{taskId:ids.wait})
       return call('resident_progress_follow_up',{operationId:'historical-callback-plan-'+Math.min(callbackPlans,3),selfCheckEventId:event.id,
         taskId:callbackPlans===1?ids.deliver:ids.wait,taskVersion:[task.requirementRevision,task.controlRevision,task.contextRevision??0],
-        nextStep:{action:'Check acceptance record',owner:'Router',expectedAt:callbackPlans===2?'2000-01-01T00:00:00Z':'2099-01-01T00:00:00Z',estimated:true,waitKind:'external-progress'}})
+        nextStep:{action:'Check acceptance record',owner:'Router',expectedAt:callbackPlans===2?'2000-01-01T00:00:00Z':'2099-01-01T00:00:00Z',estimated:true,waitKind:'scheduled'}})
     }
     const {requirementRevision,controlRevision}=await h.query('task.get',{taskId:ids.reopen})
     return call('resident_task_action',{...{taskId:ids.reopen,kind:'reopen',sameGoal:true,selfCheckEventId:event.id},
@@ -1922,7 +2007,7 @@ test('the authenticated historical review applies each decision once, without se
     return call('resident_progress_follow_up',{operationId:'historical-plan-'+planAttempts,selfCheckEventId:event.id,
       taskId:planAttempts===1?'outside-historical-selection':ids.wait,
       taskVersion:[task.requirementRevision+(planAttempts===2?1:0),task.controlRevision,task.contextRevision??0],
-      nextStep:{action:'Check acceptance record',owner:'Router',expectedAt:'2099-01-01T00:00:00Z',estimated:true}})
+      nextStep:{action:'Check acceptance record',owner:'Router',expectedAt:'2099-01-01T00:00:00Z',estimated:true,waitKind:'scheduled'}})
    }
    if(last==='resident_progress_follow_up')return call('resident_self_check_review',{...args,taskIds:[ids.wait,ids.reopen]})
    return settle(input)
@@ -1974,7 +2059,7 @@ test('the authenticated historical review applies each decision once, without se
  const timing=await h.query('router.external-progress.timing',{conversationId:STANDALONE_SELF_CHECK_SCOPE,taskId:ids.wait})
  assert.equal(timing.nextStep.action,'Check acceptance record')
  assert.equal(timing.nextStep.owner,'Router')
- assert.equal(timing.nextStep.waitKind,'external-progress')
+ assert.equal(timing.nextStep.waitKind,'scheduled')
  assert.equal(timing.nextStep.expectedAt,'2099-01-01T00:00:00.000Z')
  assert.ok((await h.query('task.get',{taskId:ids.deliver})).completion.goalDeliveredAt)
  assert.equal((await h.query('task.get',{taskId:ids.close})).status,'closed')
@@ -2462,6 +2547,41 @@ test('mixed self-check receipts expose only their own review transitions',async(
  for(const id of ['summary','page','unreadable'])await review(id,['e'],'evidence-page')
  assert.deepEqual(launches.map(({selfCheckEventId,mode})=>[selfCheckEventId,mode]),[
    ['split',undefined],['single','summary'],['summary','evidence-page'],['page','evidence-page'],['unreadable','evidence-page']])
+})
+
+test('a ledger reminder can use the ordinary arrangement tool on its original task',async()=>{
+ const registered=new Map(),tools={register:tool=>registered.set(tool.name,tool),get:()=>null,view:()=>({restrictableNames:new Set()}),restrict(){},guard(){}}
+ const binding={conversationId:'room',sessionId:'router',generation:1,global:true}
+ const event={id:'gap',kind:'router.self-check',state:'pending',taskId:'a',selfCheck:{taskIds:['a'],taskReminder:{waitBindingGap:'unbound-prerequisite'}}}
+ const origin={sourceId:'original-a',groupId:'room',version:1}
+ const changes=[];let describeGap
+ registerResidentRouterTools({get:key=>({tools,systemPrompt:{section(){},context(spec){if(spec.name==='conversation-state')describeGap=spec.officialText}}})[key]},binding,{
+   query:async kind=>({'router.get':{generation:1,phase:'active'},'router.batch-events':[event],'router.rotations':[],'task.get':{groupId:'room',sourceRefs:[origin.sourceId]},'source.get':origin})[kind],
+   applyTaskAction:async args=>{changes.push(args);return {result:{status:'arranged'}}}
+ })
+ const packet={source:{kind:'conversation-router',conversationId:'room',generation:1,eventIds:[event.id]}}
+ const exec={agent:{id:'router',piSession:{sessionManager:{getBranch:()=>[]}},admission:{current:()=>({messages:[packet]})}}}
+ const args={operationId:'bind',kind:'arrange',taskId:'a',expectedRequirementRevision:1,expectedControlRevision:1,
+   expectedArrangementRevision:1,dependencies:[{prerequisiteTaskId:'b',condition:'Deployable candidate'}]}
+ for(const [reason,expected] of [
+  ['missing-wait-kind',/没有登记跟进类型/],['invalid-wait-kind',/不属于账本认可的三类/],
+  ['missing-assistance-receipt',/没有给实际协助人的成功发送记录/],['unbound-prerequisite',/没有绑定当前版本实际在等的任务/]
+ ]){
+  event.selfCheck.taskReminder.waitBindingGap=reason
+  const prompt=await describeGap({actor:exec.agent})
+  assert.match(prompt,expected)
+  assert.match(prompt,/不是到期提醒/)
+  assert.match(prompt,/原执行会话实际接手/)
+ }
+ const run=extra=>registered.get('resident_task_action').execute({...args,...extra},exec)
+ await run({})
+ assert.equal(changes.length,1)
+ assert.equal(changes[0].source,origin)
+ assert.deepEqual(changes[0].dependencies,args.dependencies)
+ await assert.rejects(run({taskId:'other'}),/ROUTER_SELF_CHECK_SCOPE/)
+ event.selfCheck.taskReminder.readOnlyOperatorCheck=true
+ await assert.rejects(run({}),/ROUTER_OPERATOR_FOLLOW_UP_READ_ONLY/)
+ assert.equal(changes.length,1)
 })
 
 test('hourly self-check continuation uses only the receipt chosen by Router',async()=>{
@@ -3184,4 +3304,91 @@ test('mixed Router batch selects each explicit continuation receipt instead of t
    await assert.rejects(run(extra),error=>error.code===code&&isRouterPreexecutionFailure(error))
  assert.equal(applied.length,1)
  assert.equal(continued.length,1)
+})
+
+test('mixed Router batch resumes the original Work on new permission evidence before replying',{timeout:nativeTestTimeout(45000)},async t=>{
+ const taskId='original-document-review',serviceGoal='Read the uploaded document',fresh='The document download permission has now been enabled.'
+ let originalSession,runs=0,prior;
+ const h=await residentRouterHost(t,body=>{
+  const work=taskInput(body),last=lastCall(body);
+  if(work){
+   if(last==='task_result')return {text:'Recorded'};
+   assert.equal(work.task.taskId,taskId)
+   originalSession??=work.task.sessionId
+   assert.equal(work.task.sessionId,originalSession)
+   if(++runs===1)return decision('The document was blocked by the old permission.')
+   assert.ok(requestText(body).some(text=>text.includes(fresh)))
+   return decision('The document was read using the updated permission.')
+  }
+  const input=requestEnvelope(body,'Router 请求：')
+  if(!input||last==='resident_router_settle')return {text:'Settled'}
+  const next=input.events.find(row=>row.source)
+  const settleTurn=extra=>call('resident_router_settle',{operationId:'settle-permission-'+input.events[0].id,eventIds:input.events.map(row=>row.id),...extra});
+  if(!next)return settleTurn({noReplyOutcomeEventIds:input.events.filter(row=>row.trackOutcome).map(row=>row.id)});
+  if(next.source.text===serviceGoal){
+   if(last==='resident_task_plan')return settleTurn()
+   return call('resident_task_plan',{operationId:'create-original-document-review',sourceId:next.sourceId,messageVersion:next.messageVersion,
+    dependencies:[],tasks:[{taskId,title:serviceGoal,objective:serviceGoal,requirements:[],handoff:serviceGoal}]})
+  }
+  if(next.source.text===fresh){
+   if(last==='resident_task_action'){
+    assert.equal(Boolean(receipt(body)?.isError),false)
+    return settleTurn()
+   }
+   assert.match(requestText(body).join('\n'),/先取得本次续办回执/)
+   return call('resident_task_action',{operationId:'reopen-on-new-permission',kind:'reopen',taskId,sameGoal:true,
+    sourceId:next.sourceId,messageVersion:next.messageVersion,expectedRequirementRevision:prior.requirementRevision,
+    expectedControlRevision:prior.controlRevision,handoff:fresh+' Verify it and finish the original document review.'})
+  }
+  return settleTurn()
+ },{config:{globalRouter:true},strictModelDecisions:true})
+ await h.receive(channelMessage('orig-doc',{text:serviceGoal}));await h.service.whenIdle()
+ prior=await h.query('task.get',{taskId})
+ assert.equal(runs,1)
+ assert.equal(prior.status,'completed')
+ await h.receive(channelMessage('updated-doc-permission',{text:fresh}));await h.service.whenIdle()
+ const latest=await h.query('task.get',{taskId})
+ assert.equal(runs,2,JSON.stringify(h.results.filter(row=>row.result.isError).slice(-5)))
+ assert.equal(latest.sessionId,originalSession)
+ assert.equal(latest.runSequence,prior.runSequence+1)
+ assert.equal((await h.query('task.list')).length,1)
+})
+
+test('mixed Router batch reads an exact prior task in its original scope without granting channel effects',async()=>{
+ const toolsByName=new Map(),tools={register:t=>toolsByName.set(t.name,t),get:()=>null,view:()=>({restrictableNames:new Set()}),restrict(){},guard(){}}
+ const binding={conversationId:'current-room',sessionId:'router',generation:1,global:true}
+ const task={taskId:'original-task',groupId:null,conversationId:null,status:'completed',requirementRevision:3,request:'Original handoff',metadata:{routerOwned:true}}
+ const message={id:'event',kind:'source.message',state:'pending',directRouter:true,sourceId:'source',messageVersion:1}
+ const source={sourceId:'source',groupId:'current-room',version:1,channel:'im',routed:true}
+ let events=[message,{id:'outcome',kind:'task.completed',state:'pending'}],stale=false
+ const reads=[]
+ registerResidentRouterTools({get:key=>({tools,systemPrompt:{section(){},context(){}}})[key]},binding,{
+  query:async(kind,args)=>{
+   if(kind==='router.get')return {generation:1,phase:'active'}
+   if(kind==='router.batch-events')return events
+   if(kind==='source.get')return {...source,retracted:stale}
+   if(kind==='router.source-latest')return true
+   if(kind==='task.get')return args.taskId===task.taskId?task:null
+   if(kind==='router.work-scope')return 'original-room'
+   if(kind==='router.task-review-status'){assert.deepEqual(args.taskIds,[task.taskId]);return []}
+   if(['router.dependencies','router.team-outcome','task.reported-delivery-files'].includes(kind)){
+    reads.push([kind,args.conversationId]);return []
+   }
+   throw Error(kind)
+  },
+  command:async()=>assert.fail('reading must not issue ledger commands'),
+  applyTaskAction:async()=>assert.fail('reading must not change a task')
+ })
+ const packet={source:{kind:'conversation-router',conversationId:'current-room',generation:1,eventIds:['event','outcome']}}
+ const exec={agent:{id:'router',admission:{current:()=>({messages:[packet]})}}}
+ const read=detail=>toolsByName.get('resident_task_query').execute({taskId:task.taskId,detail},exec)
+ assert.equal((await read('summary')).task.taskId,task.taskId)
+ assert.equal((await read('handoff')).request,task.request)
+ assert.equal((await read('full')).task,task)
+ assert.deepEqual(reads.map(([,scope])=>scope),Array(5).fill('original-room'))
+ events=[{...message,kind:'operator.message'}]
+ await assert.rejects(read('full'),/ROUTER_TASK_FORBIDDEN/)
+ events=[message];stale=true
+ await assert.rejects(read('handoff'),/ROUTER_TASK_FORBIDDEN/)
+ assert.equal(reads.length,5)
 })

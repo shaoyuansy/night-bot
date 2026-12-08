@@ -1826,23 +1826,22 @@ test('Web-created Work searches a different Bot conversation without an initiati
  assert.equal(h.sent.length,0)
 })
 
-test('unmet Work result reaches Router with an actionable follow-up, never a delivery',{timeout:nativeTestTimeout(90000)},async t=>{
- const nextStep={action:'Validate the remaining record in the original task',owner:'Work',deadline:'2026-12-05T10:00:00+08:00',deadlineEstimated:true}
+test('unmet Work reaches Router with evidence and the gap, never a delivery',{timeout:nativeTestTimeout(90000)},async t=>{
  let seen=false,work=0
  const h=await residentRouterHost(t,body=>{
   const tools=requestTools(body),last=body.messages.at(-1)
-  if(tools.includes('task_result')){work++;return {tool:'task_result',args:{decision:{action:'blocked',summary:'One record still needs verification.',evidence:['Verified record A'],limitations:['Record B was unavailable'],nextStep}}}}
+  if(tools.includes('task_result')){work++;return {tool:'task_result',args:{decision:{action:'blocked',summary:'One record still needs verification.',evidence:['Verified record A'],limitations:['Record B was unavailable']}}}}
   const batch=router(body)
   if(!batch)return {text:'No other work'}
   const source=batch.events.find(event=>event.source?.messageId==='partial-target')?.source
   if(source&&last?.role!=='tool')return {tool:'resident_task_plan',args:{operationId:'plan-partial-target',sourceId:source.sourceId,messageVersion:source.version??source.messageVersion,
    tasks:[{taskId:'partial-work',title:'Verify both records',objective:'Verify both records',requirements:['Verify A and B'],handoff:'Verify A and B and report missing evidence.'}],dependencies:[]}}
   const event=batch.events.find(e=>e.taskEvent?.result?.workConclusion==='not-achieved')
-  if(event&&!seen){seen=true;assert.deepEqual(event.taskEvent.result.nextStep,nextStep);assert.match(requestText(body).join('\n'),/不要发交付回复/)}
+  if(event&&!seen){seen=true;assert.equal(event.taskEvent.result.nextStep,undefined);assert.ok(event.taskEvent.result.limitations.includes('Record B was unavailable'));assert.match(requestText(body).join('\n'),/不要发交付回复/)}
   return settle(body,batch)
  },{config:{globalRouter:true},strictModelDecisions:true})
  await h.receive(channelMessage('partial-target',{text:'Verify both records.'}));await h.service.whenIdle()
  const current=await h.query('task.get',{taskId:'partial-work'})
- assert.equal(current?.completion?.result?.workConclusion,'not-achieved');assert.deepEqual(current?.completion?.result?.nextStep,nextStep)
+ assert.equal(current?.completion?.result?.workConclusion,'not-achieved');assert.equal(current?.completion?.result?.nextStep,undefined)
  assert.ok(seen);assert.equal(work,1);assert.deepEqual(h.sent,[])
 })

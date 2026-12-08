@@ -1361,3 +1361,22 @@ test('native Router compaction projects an exact-scope work preview once', {time
  assert.deepEqual(await h.query('task.get',{taskId:'compaction-work-local'}),before)
  assert.equal(h.sent.length,0)
 })
+
+test('mixed arrangement query is rejected before dispatch with a native not-started proof',{timeout:nativeTestTimeout(45000)},async t=>{
+ const name='resident_task_lookup_async',sourceMsg='mixed-arrangement-preflight';let sent=false,returned=false;
+ const h=await residentRouterHost(t,body=>{
+  const event=(input(body)?.events??[]).find(row=>row.source?.messageId===sourceMsg);
+  if(!event||done(body))return {text:'Done'};
+  if(!sent){sent=true;return call(name,{operationId:'invalid-arrangement-mix',sourceId:event.sourceId,messageVersion:event.messageVersion,arrangement:{day:'2026-12-01',through:'2026-12-05'},lookupFocus:'Confirm release progress'});}
+  if(!returned){const result=body.messages.at(-1);assert.equal(result.role,'tool');assert.match(result.content,/ROUTER_LOOKUP_ARGUMENT_INVALID/);assert.doesNotMatch(result.content,/Effect unknown/);returned=true;return call('resident_router_reply',{operationId:'respond-after-rejection',sourceId:event.sourceId,messageVersion:event.messageVersion,replyPurpose:'direct-answer',text:'I can look up the release list separately.'});}
+  return {text:'Done'};
+ },{config:{globalRouter:true}});
+ try{
+  const message=channelMessage(sourceMsg,{text:'How are the items planned for release last week progressing?'});
+  await h.receive(message);await h.service.whenIdle();assert.ok(returned);
+  const conversationId=h.host.ctx.channels.identity(message).sessionId;
+  const router=await h.query('router.get',{conversationId});
+  const journal=await h.host.ctx.sessionPersistence.readNative(router.activeSessionId,{requireComplete:true});
+  assert.equal(journal.audit.filter(x=>x.domain==='router-tool'&&x.kind==='not-started'&&x.payload?.toolName===name).length,1);
+ }finally{await h.close();}
+});

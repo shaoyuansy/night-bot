@@ -1,4 +1,5 @@
 import {projectTaskClosure} from '../../src/tasks/lifecycle-status.js'
+import {peerWaitReceiptId} from '../../src/tasks/peer-work.js'
 import {STANDALONE_SELF_CHECK_SCOPE} from '../../src/channels/router-self-check.js'
 // Observer-only indexes. Historical payloads are fetched only after selecting a page.
 // Existing installations must opt into the offline index migration; GET never runs DDL.
@@ -167,13 +168,26 @@ function pendingTaskFollowUp(db) {
   : 'coalesce('+field('conversationId')+','+field('groupId')+')'
  const standalone="CASE WHEN "+field('conversationId')+" IS NULL AND "+field('groupId')+" IS NULL THEN '"+STANDALONE_SELF_CHECK_SCOPE+"' WHEN "+field('conversationId')+" IS NOT NULL AND "+field('groupId')+" IS NOT NULL THEN "+field('groupId')+" END"
  const reviewed=tableExists(db,'dynamic_task_routine_review')?"coalesce((SELECT reviewed_at FROM dynamic_task_routine_review review WHERE review.task_id=i.id),'')":"''"
- const activeWatch=tableExists(db,'dynamic_external_progress') ? `EXISTS(SELECT 1 FROM dynamic_external_progress w
-   WHERE w.scope=${plan('conversationId')} AND json_extract(w.body,'$.taskId')=t.id
-    AND json_extract(w.body,'$.conversationId')=w.scope AND json_extract(w.body,'$.actorId')=${field('ownerActorId')}
-    AND json_extract(w.body,'$.taskVersion[0]')=${field('requirementRevision')}
-    AND json_extract(w.body,'$.taskVersion[1]')=${field('controlRevision')}
-    AND json_extract(w.body,'$.taskVersion[2]')=coalesce(${field('contextRevision')},0))` : '0'
  const taskState=`i.archived=0 AND i.state IN ('inactive','queued','interrupted','completed')`
+ const dep=name=>"json_extract(dep.body,'$."+name+"')"
+ const boundPrerequisite=tableExists(db,'dynamic_dependencies')?`EXISTS(SELECT 1 FROM dynamic_dependencies dep
+    WHERE ${dep('taskId')}=t.id AND json_type(dep.body,'$.prerequisiteTaskId')='text'
+      AND ${dep('archiveRestoreHold')} IS NOT 1 AND ${dep('requirementRevision')}=${field('requirementRevision')}
+      AND ${dep('controlRevision')}=${field('controlRevision')} AND ${dep('arrangementRevision')}=coalesce(${field('arrangementRevision')},1))`:'0'
+ const notice=name=>"json_extract(n.body,'$."+name+"')"
+ const proof=name=>`CASE WHEN json_type(f.body,'$.nextStep.assistanceReceipt')='object' THEN ${plan('nextStep.assistanceReceipt.'+name)} ELSE ${plan(name==='notificationId'?'assistanceExpectedNotificationId':'nextStep.assistanceIntent.recipientActorId')} END`
+ const listedRecipient=`EXISTS(SELECT 1 FROM json_each(n.body,'$.payload.recipientActorIds') WHERE value=${proof('recipientActorId')})`
+ const recipient=`(${notice('payload.replyToActorId')}=${proof('recipientActorId')} OR ${listedRecipient})`
+ const assisted=`EXISTS(SELECT 1 FROM dynamic_notifications n WHERE n.id=${proof('notificationId')}
+    AND ${notice('state')}='delivered' AND json_type(n.body,'$.deliveredAt')='text' AND ${notice('payload.atAll')} IS NOT 1
+    AND ((${notice('kind')}='router-reply' AND ${notice('payload.conversationId')}=${plan('conversationId')}
+      AND ${notice('payload.completionBinding.taskId')}=t.id
+      AND ${notice('payload.completionBinding.commandId')}=${field('completion.commandId')} AND ${recipient})
+      OR (${notice('kind')}='cross-channel-reply' AND ${notice('payload.crossChannelRequest.conversationId')}=${plan('conversationId')}
+      AND ${notice('payload.crossChannelRequest.effectId')}=('task-completed:'||${field('completion.commandId')})
+      AND coalesce(${notice('payload.artifact')},0)=0 AND coalesce(${notice('payload.crossChannelFileSelection')},0)=0
+      AND (${notice('payload.channelDestination.type')}='chat' AND ${notice('payload.actorId')}=${proof('recipientActorId')}
+        OR ${notice('payload.channelDestination.type')}='chat-room' AND ${listedRecipient}))))`
  const currentPlan=`FROM dynamic_task_progress_followup f JOIN dynamic_tasks t ON t.id=f.task_id
    WHERE f.task_id=i.id AND ${field('control')}='active' AND ${field('drained')}=1 AND ${field('recovering')} IS NOT 1
     AND ${field('archiveRestoreHold')} IS NOT 1 AND ${field('archiveRestore.reviewRequired')} IS NOT 1
@@ -187,17 +201,32 @@ function pendingTaskFollowUp(db) {
     AND json_type(f.body,'$.nextStep.action')='text' AND length(trim(${plan('nextStep.action')})) BETWEEN 1 AND 700
     AND json_type(f.body,'$.nextStep.owner')='text' AND length(trim(${plan('nextStep.owner')})) BETWEEN 1 AND 200
     AND json_type(f.body,'$.nextStep.estimated') IN ('true','false')
-    AND (${plan('nextStep.waitKind')} IS NULL OR ${plan('nextStep.waitKind')} IN ('reply','external-progress'))
+    AND ${plan('nextStep.waitKind')} IN ('reply','prerequisite','scheduled')
+    AND (${plan('nextStep.waitKind')}<>'reply' OR ${assisted})
+    AND (${plan('nextStep.waitKind')}<>'prerequisite' OR ${boundPrerequisite})
     AND json_type(f.body,'$.nextStep.expectedAt')='text' AND julianday(${plan('nextStep.expectedAt')}) IS NOT NULL
     AND (${plan('nextStep.expectedAt')} > ${reviewed} OR
-      (${plan('nextStep.waitKind')} IS NOT 'reply' AND json_type(f.body,'$.nextAt')='text' AND julianday(${plan('nextAt')}) IS NOT NULL AND ${plan('nextAt')} > ${reviewed})
-      OR (${plan('nextStep.waitKind')}='external-progress' AND ${activeWatch}))`
+      (${plan('nextStep.waitKind')} IS NOT 'reply' AND json_type(f.body,'$.nextAt')='text' AND julianday(${plan('nextAt')}) IS NOT NULL AND ${plan('nextAt')} > ${reviewed}))`
  return {
   matches:`(${taskState} AND EXISTS(SELECT 1 ${currentPlan}))`,
   plan:`(SELECT json_patch(json_object('action',trim(${plan('nextStep.action')}),'owner',trim(${plan('nextStep.owner')}),
     'expectedAt',${plan('nextStep.expectedAt')},'estimated',json(CASE WHEN ${plan('nextStep.estimated')}=1 THEN 'true' ELSE 'false' END)),
     json_object('waitingFor',CASE WHEN json_type(f.body,'$.nextStep.waitingFor')='text' THEN nullif(trim(${plan('nextStep.waitingFor')}),'') END))
     ${currentPlan} AND ${taskState})`,
+ }
+}
+
+function markPeerWaits(db, tasks) {
+ const candidates=tasks.filter(task=>task.state==='inactive'&&task.status==='active'&&task.drained===true
+   &&task.control==='active'&&!task.archivedAt&&!task.pendingFollowUp&&!task.completion&&task.metadata?.work?.cooperative===true)
+ if (!candidates.length||!tableExists(db,'dynamic_receipts')) return
+ const permits=db.prepare(`SELECT id FROM dynamic_wakes WHERE json_extract(body,'$.taskId')=?
+   AND json_extract(body,'$.kind')='task.peer.park-permit' AND json_extract(body,'$.state')='acked'
+   AND json_extract(body,'$.payload.senderLease')=?`)
+ const parked=db.prepare("SELECT 1 FROM dynamic_receipts WHERE id=? AND json_extract(body,'$.result.parked')=1")
+ for (const task of candidates) {
+  if (permits.all(task.taskId,task.leaseEpoch).some(({id})=>parked.get(peerWaitReceiptId(task.taskId,task.leaseEpoch,id))))
+    task.lifecycleStage='peer-wait'
  }
 }
 
@@ -244,9 +273,11 @@ export function observerPage(db, q, instance) {
   lifecycleStage=`CASE WHEN i.state='running' AND i.archived=0 THEN 'executing'
     WHEN ${recovering} THEN 'recovering' WHEN ${queued} THEN 'queued'
     WHEN i.state NOT IN ('closed','cancelled','delivered') THEN 'attention' ELSE NULL END`
-  if (q.state === 'follow-up') conditions.push(pendingFollowUp.matches)
+  const nonterminal="i.state NOT IN ('closed','cancelled','delivered')"
+  const attention=`(${nonterminal} AND NOT ${progressing} AND NOT ${pendingFollowUp?.matches??'0'})`
+  if (q.state === 'follow-up') conditions.push('i.archived=0',nonterminal,pendingFollowUp.matches)
   else if (q.state === 'progressing') conditions.push(progressing,`NOT ${pendingFollowUp.matches}`)
-  else if (q.state === 'attention') conditions.push("i.state NOT IN ('closed','cancelled','delivered')",`NOT ${progressing}`,`NOT ${pendingFollowUp.matches}`)
+  else if (q.state === 'attention') conditions.push(attention)
   else if (q.state === 'not-running') conditions.push("i.state IN ('inactive','queued','paused','interrupted')")
   else if (q.state==='closed'||q.state==='cancelled') conditions.push("i.state IN ('closed','cancelled')")
   else if (q.state) { conditions.push('i.state=?'); args.push(q.state) }
@@ -284,6 +315,7 @@ export function observerPage(db, q, instance) {
   const value=projectTaskClosure(task)
   return value.state==='cancelled'||value.status==='closed'?{...value,state:'closed'}:value
  }):items
+ if(q.collection==='tasks'&&!q.summary) markPeerWaits(db,taskItems)
  return { items: q.collection === 'tasks' && !q.summary ? pageTaskDurations(db, pageTaskElapsed(taskItems)) : taskItems, total,offset,limit,revision:currentRevision,nextOffset:offset+rows.length<total?offset+rows.length:null }
 }
 

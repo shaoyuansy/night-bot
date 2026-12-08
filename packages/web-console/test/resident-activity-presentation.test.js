@@ -91,7 +91,9 @@ test('task lookup prioritizes a current outcome and keeps old decisions in detai
  const text=JSON.stringify({task});
  const out=specializedToolPresentation({toolName,phase:'output',status:'completed',text});
  assert.deepEqual(out.taskQuery.tasks[0].outcome,{label:'结论',text:'核对完成'});
- assert.equal(out.taskQuery.tasks[0].state,'已完成');
+ assert.equal(out.taskQuery.tasks[0].state,undefined);
+ const review=specializedToolPresentation({toolName,phase:'output',status:'completed',text:JSON.stringify({task:{...task,pendingReview:true}})});
+ assert.equal(review.taskQuery.tasks[0].state,'待复核');
  assert.deepEqual(out.taskQuery.tasks[0].copy,[{label:'目标',text:'核对版本'},{label:'要求',list:['校验同一版本']}]);
  assert.match(JSON.stringify(out.taskQuery.extra),/旧判断/);
  assert.doesNotMatch(JSON.stringify(out.taskQuery.extra),/校验同一版本/);

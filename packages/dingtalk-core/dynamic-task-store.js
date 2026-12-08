@@ -556,7 +556,7 @@ export async function openDynamicTaskStore({ dbPath, instanceId, initialize = fa
     return { events, nextCursor: events.at(-1)?.sequence ?? after, hasMore: rows.length > limit }
   }
   const topicFacts = topicFactLedger({ db, get: (table, id) => get(table, id, true), put })
-  const routerLedger = createRouterLedger({db,get,put,all,reduce,wake,saveTask,blockers,taskHumanWait,digest,verifyDependencyArtifact})
+  const routerLedger = createRouterLedger({db,get,put,all,reduce,wake,saveTask,blockers,taskHumanWait,digest,verifyDependencyArtifact,taskWebInputHistory,taskWebReopenSources})
   function annotateAttachmentSize(notification,max,mixed){
     notification.attachmentOriginalPayloadDigest=notification.payloadDigest
     notification.payload.text=attachmentSizeNotice(notification.payload.text,max,mixed)
@@ -659,6 +659,26 @@ export async function openDynamicTaskStore({ dbPath, instanceId, initialize = fa
       return [{inputId,sourceId:ref.sourceId,messageVersion:ref.messageVersion,requestId,
         requirementRevision:row.requirementRevision,contextRevision:row.contextRevision,controlRevision:ref.controlRevision}]
     })
+  }
+  function taskWebReopenSources({taskId,sessionId}) {
+    const task=get('dynamic_tasks',taskId,true)
+    if(!webActorId||!task||task.sessionId!==sessionId)return []
+    const groupId=task.groupId??'task:'+taskId
+    const verified=[]
+    for(const id of task.sourceRefs??[]){
+      const source=get('dynamic_sources',id,true),identity=source?.requestIdentity
+      const requestId=identity?.request?.requestId
+      if(identity?.kind!=='task-reopen'||identity.action?.kind!=='task.reopen'||identity.action.taskId!==taskId
+        ||typeof requestId!=='string'||!/^[A-Za-z0-9][A-Za-z0-9:_-]{0,199}$/.test(requestId)
+        ||source.channel!=='web'||source.actorId!==webActorId||source.groupId!==groupId
+        ||source.sourceId!=='web:'+digest([webActorId,groupId,requestId])||source.messageId!=='web:'+requestId
+        ||source.authorizationRevoked||source.archiveRestoreHold||source.retracted)continue
+      const operationId='router-operation:'+digest([groupId,requestId])
+      const result=JSON.parse(readReceiptRow(db,operationId)?.body??'null')?.result?.task
+      if(result?.taskId===taskId&&result.sessionId===sessionId&&result.currentInput?.id===operationId
+        &&result.currentInput.sourceId===id&&result.currentInput.messageVersion===source.version&&result.sourceRefs?.includes(id))verified.push(id)
+    }
+    return verified
   }
   function reduce(kind, a, commandId, {routerScheduling=false}={}) {
     const routerResult = routerLedger.command(kind,a,commandId)
@@ -1114,7 +1134,7 @@ export async function openDynamicTaskStore({ dbPath, instanceId, initialize = fa
         if(!ledgerEvent)fail('TASK_PEER_REQUEST_STALE')
       }
       const receiptId=peerMessageKey(sender.taskId,eventId,String(sender.leaseEpoch))
-      if(!get('dynamic_wakes',receiptId,true))put('dynamic_wakes',{id:receiptId,wakeId:receiptId,taskId:sender.taskId,kind:'task.peer.park-permit',payload:{senderLease:sender.leaseEpoch},state:'acked',leaseEpoch:sender.leaseEpoch,createdAt:stamp,ackedAt:stamp})
+      if(!get('dynamic_wakes',receiptId,true))put('dynamic_wakes',{id:receiptId,wakeId:receiptId,taskId:sender.taskId,kind:'task.peer.park-permit',payload:{senderLease:sender.leaseEpoch,eventId,...target?{targetTaskId:target.taskId}:{}},state:'acked',leaseEpoch:sender.leaseEpoch,createdAt:stamp,ackedAt:stamp})
       return changed({receiptId,messageId:eventId,status:'queued',...target?{targetTaskId:target.taskId,peerWake:get('dynamic_wakes',eventId)}:{conversationId:routerLedger.taskScope(sender)}})
     }
     if(kind==='task.peer.assigned'){
@@ -2762,6 +2782,25 @@ export async function openDynamicTaskStore({ dbPath, instanceId, initialize = fa
       else if (q.kind === 'notification.private-retraction') value = !!db.prepare(
         "SELECT 1 FROM dynamic_sources WHERE json_extract(body,'$.groupId')=? AND json_extract(body,'$.messageId')=? AND json_extract(body,'$.retracted')=1 LIMIT 1")
         .get(text(q.scopeId,'scopeId'),text(q.messageId,'messageId'))
+      else if (q.kind === 'notification.connected-recall-receipts') value = db.prepare(
+        `SELECT n.rowid AS sequence,n.body FROM dynamic_notifications n
+          JOIN dynamic_sources origin ON origin.id=json_extract(n.body,'$.payload.sourceId')
+          WHERE (? IS NULL OR n.rowid<?) AND json_extract(n.body,'$.state')='delivered'
+          AND json_extract(n.body,'$.kind') IN ('router-reply','platform-reply')
+          AND length(json_extract(n.body,'$.receipt.messageId'))>0
+          AND coalesce(json_extract(n.body,'$.payload.audience'),'')<>'operator'
+          AND json_extract(n.body,'$.payload.artifact') IS NULL
+          AND coalesce(json_array_length(n.body,'$.payload.artifactFiles'),0)=0
+          AND json_extract(n.body,'$.payload.taskDelivery') IS NULL
+          AND instr(lower(json_extract(n.body,'$.payload.text')),lower(?))>0
+          AND EXISTS (SELECT 1 FROM json_each(?) s
+            WHERE json_extract(s.value,'$.groupId')=json_extract(n.body,'$.payload.conversationId')
+              AND json_extract(s.value,'$.groupId')=json_extract(origin.body,'$.groupId')
+              AND json_extract(s.value,'$.nativeId')=json_extract(n.body,'$.receipt.conversationId')
+              AND json_extract(origin.body,'$.actorId') IN (SELECT value FROM json_each(s.value,'$.actorIds')))
+          ORDER BY n.rowid DESC LIMIT 11`)
+        .all(q.cursor??null,q.cursor??null,text(q.keyword,'keyword'),JSON.stringify(q.scopes))
+        .map(({sequence,body})=>({sequence,notice:JSON.parse(body)}))
       else if (q.kind === 'notification.directory-direct-receipts') value = all('dynamic_notifications',
         `WHERE json_extract(body,'$.state')='delivered' AND (
           (json_extract(body,'$.kind')='cross-channel-reply'

@@ -1,18 +1,18 @@
 import {taskIsClosed} from '../tasks/lifecycle-status.js'
 import {normalizeHistoricalClose} from './router-operator-close.js'
-import {createExternalProgressLedger,externalProgressSchema,progressGoalKey} from './router-external-progress.js'
+import {createExternalProgressLedger,externalProgressSchema,followUpWaitKinds,progressGoalKey} from './router-external-progress.js'
 import {LOOKUP_TIMEOUT_MS,LOOKUP_LINK_EVIDENCE_BYTES,lookupTaskReadable} from './router-lookup-constants.js'
 import {GLOBAL_ROUTER_SCOPE,GLOBAL_ROUTER_SESSION} from './router-identity.js'
 import {ROUTER_SELF_CHECK_TIMEOUT_MS,ROUTER_TASK_REMINDER_INTERVAL,ROUTER_SELF_CHECK_BATCH_MS,ROUTER_SELF_CHECK_PAGE_SIZE,ROUTER_SELF_CHECK_CLOCK,selfCheckEvent,canReviewSelfCheckGroup,unavailableSelfCheckPage,selfCheckReviewCandidate,selfCheckIdleCandidate,taskGoalDelivered,selfCheckTaskScope,STANDALONE_SELF_CHECK_SCOPE} from './router-self-check.js'
-import {collaborationKey,peerRoles,peerAvailable,sameCollaboration} from '../tasks/peer-work.js'
+import {collaborationKey,peerRoles,peerAvailable,sameCollaboration,peerMessageKey,peerWaitReceiptId} from '../tasks/peer-work.js'
 import {bindTaskMilestone,taskMilestonePending} from '../tasks/milestone-notification.js'
 import {triageHandoff,routerTriageConclusion} from './triage-conclusion.js'
-import {inspectionHoldsExecution,inspectionIsCurrent,taskWaitIdentity,MIN_WAIT_RECHECK_MS} from '../tasks/inspection.js'
+import {inspectionHoldsExecution,inspectionIsCurrent,interruptionIsCurrent,taskWaitIdentity,MIN_WAIT_RECHECK_MS} from '../tasks/inspection.js'
 import {checkArrangementRange,queryArrangementHistory} from './router-arrangement-history.js'
 import {queryTaskIndex,queryReplyHistory} from './conversation-context.js'
 import {createHash} from 'node:crypto'
 import {containsSecret} from '../memory/format.js'
-import {assessmentOperationId,reassessedReplyId,crossChannelReplyId,normalizeDeliveryDestination,blockedReplyId,completionReplyId,completionResultView,currentOutcomeBinding,isOutcomeChannelSource,isTaskOutcome,outcomeHandoffSources,outcomeOverviewRefs,outcomeSourceExcerpt,outcomeContinuationText,previousReworkResult,outcomeOriginId,suppressChannelOutcome,isAchievedWorkOutcome} from './router-task-context.js'
+import {assessmentOperationId,reassessedReplyId,crossChannelReplyId,normalizeDeliveryDestination,blockedReplyId,completionReplyId,completionResultView,currentOutcomeBinding,isOutcomeChannelSource,isTaskOutcome,outcomeHandoffSources,outcomeOverviewRefs,outcomeSourceExcerpt,outcomeContinuationText,previousReworkResult,reviewReturnStreak,outcomeOriginId,suppressChannelOutcome,isAchievedWorkOutcome} from './router-task-context.js'
 import {querySourceHistory,queryCurrentSource,queryWorkCurrentSource,queryWorkSourceHistory,queryRouterInboxHistory,sourceHistorySchema} from './source-history.js'
 import {normalizeRouterHandoff,recordRouterHandoff,ROUTER_HANDOFF_POLICY} from './router-handoff.js'
 import {assertConversationReply,assertNoConversationReplySecrets} from './message-safety.js'
@@ -66,6 +66,11 @@ const selfCheckRecentCandidate=`json_extract(body,'$.state') IN ('pending','cons
 const scheduleSourceId=(body="body")=>`json_extract(${body},'$.requestIdentity.routerSchedule.scheduleId')`
 const scheduleOccurrence=(body="body")=>`julianday(json_extract(${body},'$.requestIdentity.routerSchedule.occurrenceAt'))`
 const scheduleTaskOrigin=(body="body")=>`coalesce(json_extract(${body},'$.metadata.authorizationSourceId'),json_extract(${body},'$.metadata.work.sourceId'),json_extract(${body},'$.sourceRefs[0]'))`
+const outcomeGapRows = `${outcomeCandidates} AND json_extract(body,'$.state')='consumed'
+ AND json_extract(body,'$.kind')='task.completed' AND json_extract(body,'$.sharedHold') IS NULL
+ AND json_extract(body,'$.deliveryHold') IS NULL`
+const peerWaitTaskRows="json_extract(body,'$.status')='active' AND json_extract(body,'$.drained')=1 AND json_extract(body,'$.metadata.work.cooperative')=1"
+const outcomeGapPageSize=32
 export const routerOutcomeInspectionIndex = externalProgressSchema+`CREATE TABLE IF NOT EXISTS dynamic_task_routine_review(
  task_id TEXT PRIMARY KEY, evidence_key TEXT NOT NULL, reviewed_at TEXT NOT NULL
 );
@@ -82,10 +87,16 @@ CREATE INDEX IF NOT EXISTS dynamic_router_schedule_task_origin_v2
  ON dynamic_tasks(${scheduleTaskOrigin()},id);
 CREATE INDEX IF NOT EXISTS dynamic_router_outcome_pending_decision
  ON dynamic_router_inbox(json_extract(body,'$.state'),json_extract(body,'$.createdAt')) WHERE ${outcomeCandidates};
+CREATE INDEX IF NOT EXISTS dynamic_router_outcome_gap_order
+ ON dynamic_router_inbox(${selfCheckCreatedAt},id) WHERE ${outcomeGapRows};
 CREATE INDEX IF NOT EXISTS dynamic_router_self_check_recent
  ON dynamic_router_inbox(${selfCheckCreatedAt},id) WHERE ${selfCheckRecentCandidate};
 CREATE INDEX IF NOT EXISTS dynamic_router_self_check_scope_recent
  ON dynamic_router_inbox(json_extract(body,'$.conversationId'),${selfCheckCreatedAt} DESC,id) WHERE ${selfCheckRecentCandidate};
+CREATE INDEX IF NOT EXISTS dynamic_assistance_gap_inbox ON dynamic_router_inbox(id)
+  WHERE json_extract(body,'$.state')='pending' AND json_type(body,'$.selfCheck.taskReminder.assistanceGap')='object';
+CREATE INDEX IF NOT EXISTS dynamic_assistance_send_due ON dynamic_task_progress_followup(json_extract(body,'$.assistanceRegisteredAt'),task_id)
+  WHERE json_type(body,'$.assistanceRegisteredAt')='text' AND json_type(body,'$.assistanceNoticeId') IS NULL;
 CREATE INDEX IF NOT EXISTS dynamic_task_next_step_due
  ON dynamic_task_progress_followup(json_extract(body,'$.nextStep.expectedAt'),task_id)
  WHERE json_type(body,'$.nextStep.expectedAt')='text' AND json_extract(body,'$.reminderSent') IS NOT 1;
@@ -96,6 +107,7 @@ CREATE INDEX IF NOT EXISTS dynamic_router_lookup_history
 CREATE INDEX IF NOT EXISTS dynamic_router_self_check_accepted
  ON dynamic_router_actions(json_extract(body,'$.result.lookup.selfCheckEventId'));
 DROP INDEX IF EXISTS dynamic_task_self_check_candidate;
+CREATE INDEX IF NOT EXISTS dynamic_task_peer_wait_candidates ON dynamic_tasks(id) WHERE ${peerWaitTaskRows};
 CREATE INDEX IF NOT EXISTS dynamic_task_work_group ON dynamic_tasks(json_extract(body,'$.metadata.work.id'));
 CREATE INDEX IF NOT EXISTS dynamic_router_cross_channel_effect
  ON dynamic_notifications(json_extract(body,'$.payload.crossChannelRequest.effectId')) WHERE json_extract(body,'$.kind')='cross-channel-reply';
@@ -110,7 +122,7 @@ const required = value => typeof value === 'string' && value.length ? value : fa
 const bounded = (value, max = 15) => Number.isSafeInteger(value ?? max) && (value ?? max) > 0 && (value ?? max) <= max ? value ?? max : fail('ROUTER_ARGUMENT_INVALID')
 
 // 仅由任务账本事务调用；不持有第二个数据库或模型历史。
-export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, blockers, taskHumanWait, digest, verifyDependencyArtifact}) {
+export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, blockers, taskHumanWait, digest, verifyDependencyArtifact, taskWebInputHistory=()=>[], taskWebReopenSources=()=>[]}) {
   const rows = name => all(`dynamic_${name}`)
   const read = (name, id, optional = false) => get(`dynamic_${name}`, id, optional)
   const write = (name, row) => put(`dynamic_${name}`, row)
@@ -122,7 +134,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
     if(!source||(scope===STANDALONE_SELF_CHECK_SCOPE?source.channel!=='web':source.groupId!==scope)||source.actorId!==task.ownerActorId||source.retracted||source.authorizationRevoked||source.triageHold||source.archiveRestoreHold||!latest(source))return
     return task
   }
-  const externalProgress=createExternalProgressLedger({db,changed,conversationOf,taskFor:viewExternalTask,viewTask:viewExternalTask,enqueue,reviewEvidenceKey:routineReviewKey,
+  const externalProgress=createExternalProgressLedger({db,changed,conversationOf,taskFor:viewExternalTask,viewTask:viewExternalTask,enqueue,reviewEvidenceKey:routineReviewKey,assistanceReceiptValid,assistanceIntentValid,
     deliveryWindow:(scope,round,now)=>{
       const event=read('router_inbox',round,true),root=dueFollowUpRoot(event)
       return selfCheckDeliveryWindow({conversationId:scope,selfCheckEventId:root?.id??round},now,150,true)
@@ -1008,12 +1020,19 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
   }
   function isCurrentOutcomeRow(row,event){
     if(!event||row.taskId!==event.taskId||row.kind!==event.kind)return false
+    if(row.outcomeGapReview){
+      const original=read('router_inbox',row.outcomeGapReview,true)
+      return original?.state==='consumed'&&!original.sharedHold&&!original.deliveryHold&&original.conversationId===row.conversationId
+        &&original.taskId===row.taskId&&original.taskEventId===event.id&&row.eventId==='outcome-gap:'+original.id
+        &&original.outcomeGapReviewEventId===row.id&&row.outcomeDisposition?.kind!=='router-review-requested'
+    }
+    if(row.outcomeGapReviewEventId)return false
     if(row.eventId===event.id)return row.outcomeDisposition?.kind!=='router-review-requested'
     if(row.outcomeReviewRequested!==true)return false
     // Review takes over the same completion. Only the original row's exact
     // hand-off can replace it; ordinary retries are not a new outcome.
-    const original=read('router_inbox',`router-event:${hash([row.conversationId,event.id])}`,true)
-    return original?.taskEventId===event.id&&original.taskId===row.taskId&&original.kind===row.kind
+    const original=read('router_inbox',row.outcomeReviewOriginalId??`router-event:${hash([row.conversationId,event.id])}`,true)
+    return original?.taskEventId===event.id&&original.taskId===row.taskId&&original.kind===row.kind&&original.conversationId===row.conversationId
       &&original.state==='consumed'&&original.outcomeDisposition?.kind==='router-review-requested'
       &&original.outcomeDisposition.reviewEventId===row.id&&row.eventId==='outcome-review:'+original.id
   }
@@ -1027,6 +1046,105 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       const code=row.deliveryHold?'ROUTER_OUTCOME_HELD':row.state==='consumed'?'ROUTER_OUTCOME_NOT_REPORTED':'ROUTER_OUTCOME_OVERDUE'
       return [{id:'router-outcome:'+row.id,code,taskEventId:event.id,conversationId:row.conversationId,taskId:row.taskId,at:row.createdAt}]
     })
+  }
+  function outcomeGap(row,event,{includeNotified=false}={}){
+    if(row?.kind!=='task.completed'||row.state!=='consumed'||!row.trackOutcome||row.suppressChannelOutcome
+      ||row.sharedHold||row.deliveryHold||row.outcomeGapReview&&!includeNotified||!isCurrentOutcomeRow(row,event)
+      ||outcomeDisposition(row,event).kind!=='not-reported')return false
+    const task=read('tasks',row.taskId,true)
+    if(!task?.drained||task.recovering||task.archivedAt||task.status!=='completed'||task.control!=='active'
+      ||taskGoalDelivered(task)||task.completion?.internalSettledAt||task.metadata?.internalReview
+      ||task.metadata?.progressReassessment||task.archiveRestoreHold||task.archiveRestore?.reviewRequired)return false
+    const decision=workRoundDisposition(row,event)
+    return (!decision||decision.kind==='required')&&!reminderStep(task,externalProgress.followUp(task,row.conversationId))
+  }
+  function hasOwnedAuditGap(ids=[]){
+    return ids.some(id=>{
+      const row=read('router_inbox',id,true)
+      return !!(row?.outcomeGapReview||row?.selfCheck?.peerWaitGap||row?.selfCheck?.taskStateGap||row?.selfCheck?.taskReminder?.waitBindingGap||row?.selfCheck?.taskReminder?.assistanceGap)
+    })
+  }
+  function currentPeerPark(task){
+    if(!selfCheckIdleCandidate(task)||task.completion||task.metadata?.work?.cooperative!==true)return
+    const wakes=all('dynamic_wakes',"WHERE json_extract(body,'$.taskId')=?",[task.taskId])
+    if(wakes.some(wake=>wake.state!=='acked'))return
+    return wakes.find(wake=>wake.kind==='task.peer.park-permit'&&wake.state==='acked'
+      &&wake.payload.senderLease===task.leaseEpoch
+      &&read('receipts',peerWaitReceiptId(task.taskId,task.leaseEpoch,wake.id),true)?.result?.parked===true)
+  }
+  function peerWaitAudit(task){
+    const permit=currentPeerPark(task)
+    if(!permit)return
+    const scope=selfScope(task),source=read('sources',task.metadata.work.sourceId,true)
+    if(!scope||!source||source.groupId!==scope||source.actorId!==task.ownerActorId
+      ||!latest(source)||source.retracted||source.authorizationRevoked||source.triageHold||source.archiveRestoreHold)return
+    let {eventId,targetTaskId}=permit.payload
+    if(!eventId){
+      const oldMessage=all('dynamic_wakes',"WHERE json_extract(body,'$.kind')='task.peer.message' AND json_extract(body,'$.payload.senderTaskId')=?",[task.taskId])
+        .find(wake=>peerMessageKey(task.taskId,wake.id,String(task.leaseEpoch))===permit.id)
+      if(oldMessage){eventId=oldMessage.id;targetTaskId=oldMessage.taskId}
+      else eventId=all('dynamic_router_inbox',"WHERE json_extract(body,'$.kind')='task.peer.request' AND json_extract(body,'$.taskId')=?",[task.taskId])
+        .find(row=>peerMessageKey(task.taskId,row.taskEventId,String(task.leaseEpoch))===permit.id)?.taskEventId
+    }
+    const result={taskId:task.taskId,permitId:permit.id,leaseEpoch:task.leaseEpoch,at:permit.createdAt,...targetTaskId?{targetTaskId}:{},...eventId?{eventId}:{}}
+    if(!eventId)return {...result,reason:'missing-handoff'}
+    if(targetTaskId){
+      const peer=read('tasks',targetTaskId,true),message=read('wakes',eventId,true)
+      if(message?.kind!=='task.peer.message'||message.taskId!==targetTaskId||message.payload?.senderTaskId!==task.taskId)
+        return {...result,reason:'missing-handoff'}
+      if(!sameCollaboration(task,peer)||!peerAvailable(peer)||message.payload.targetRequirementRevision!==peer.requirementRevision)
+        return {...result,reason:'peer-unavailable'}
+      const peerPark=currentPeerPark(peer)
+      if(peerPark?.payload.targetTaskId===task.taskId)return {...result,reason:'mutual-wait'}
+      return result
+    }
+    const request=inboxByEvent(scope,eventId)
+    if(request?.kind==='task.peer.request'&&request.taskId===task.taskId&&request.state==='pending'&&!request.sharedHold&&!request.deliveryHold)return result
+    return {...result,reason:'missing-peer-decision'}
+  }
+  function peerWaitAudits(){
+    return all('dynamic_tasks','INDEXED BY dynamic_task_peer_wait_candidates WHERE '+peerWaitTaskRows)
+      .map(peerWaitAudit).filter(Boolean).sort((a,b)=>a.at.localeCompare(b.at)||a.taskId.localeCompare(b.taskId))
+  }
+  function peerWaitGapInFlight(){
+    const pending=db.prepare("SELECT body FROM dynamic_router_inbox WHERE "+deliverableQueueRow+" AND json_type(body,'$.selfCheck.peerWaitGap')='object'")
+    for(const {body} of pending.iterate()){
+      const gap=JSON.parse(body).selfCheck.peerWaitGap,actual=peerWaitAudit(read('tasks',gap.taskId,true))
+      if(actual?.permitId===gap.permitId&&actual.reason===gap.reason)return true
+    }
+    return false
+  }
+  function emitPeerWaitGap(now){
+    for(const gap of peerWaitAudits()){
+      if(!gap.reason||Date.parse(gap.at)+ROUTER_TASK_REMINDER_INTERVAL>now)continue
+      const scope=selfScope(read('tasks',gap.taskId,true))
+      const id='peer-wait-gap:'+hash([gap.taskId,gap.permitId,gap.reason])
+      if(inboxByEvent(scope,id))continue
+      enqueue(scope,id,{kind:'router.self-check',taskId:gap.taskId,selfCheck:{occurrenceAt:new Date(now).toISOString(),taskIds:[gap.taskId],peerWaitGap:gap}})
+      return [scope]
+    }
+    return []
+  }
+  function outcomeGapInFlight(){
+    const pending=db.prepare(`SELECT body FROM dynamic_router_inbox WHERE ${deliverableQueueRow}
+      AND json_type(body,'$.outcomeGapReview')='text' LIMIT 1`).get()
+    return !!pending
+  }
+  function observeOutcomeGaps(after,currentOnly){
+    const since=currentOnly?selfCheckClock()?.outcomeGapSince:null
+    if(currentOnly&&!since)return {examined:0,gaps:[],next:null}
+    const at=after?.at??since??''
+    const page=db.prepare(`SELECT id, ${selfCheckCreatedAt} AS at, body FROM dynamic_router_inbox INDEXED BY dynamic_router_outcome_gap_order
+      WHERE ${outcomeGapRows} AND ${selfCheckCreatedAt}>=? AND (${selfCheckCreatedAt},id)>(?,?)
+      ORDER BY ${selfCheckCreatedAt},id LIMIT ${outcomeGapPageSize}`).all(since??at,at,after?.id??'')
+    const gaps=page.flatMap(({id,at,body})=>{
+      const row=JSON.parse(body),event=row.taskEventId&&readEvent(row.taskEventId)
+      if(!outcomeGap(row,event,{includeNotified:!currentOnly}))return []
+      return [{id,at,taskId:row.taskId,conversationId:row.conversationId,taskEventId:event.id,
+        ...row.outcomeGapReview?{notificationAttempted:true,originalInboxId:row.outcomeGapReview}:{}}]
+    })
+    const last=page.at(-1)
+    return {examined:page.length,gaps,next:page.length===outcomeGapPageSize?{at:last.at,id:last.id}:null}
   }
   function taskMutation(kind, task, {sameGoal,previousRequirementRevision}={}) {
     const dependencies=rows('dependencies')
@@ -1058,7 +1176,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
   const operationRowId=(scope,id)=>`router-action:${hash([scope,required(id)])}`
   // Only durable source/plan/evidence identities determine this effect.
   // Neither the ingress path nor Router handoff wording names a new action.
-  function continuationReceipt(a,task,{source,evidence,inspection}={}){
+  function continuationReceipt(a,task,{source,evidence,inspection,outcome}={}){
     const goalKey=progressGoalKey(task)
     const origin=read('sources',outcomeOriginId(task)??task.sourceRefs?.[0],true)
     const scope=selfScope(task)
@@ -1077,7 +1195,14 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       :observation?observedBasis(observation):step?['step',step,null]:sourceBasis
     const id=identity(basis),defaultId=identity(step?['step',step,null]:originBasis)
     const marker=read('router_actions',id,true)
-    const prior=marker&&read('router_actions',marker.receiptId)
+    let prior=marker&&read('router_actions',marker.receiptId)
+    if(prior&&step&&!observation&&!distinctSource&&isAchievedWorkOutcome(outcome)
+      &&prior.result.task?.runSequence===task.runSequence&&task.completion?.commandId===outcome.commandId){
+      const previousOutcomeId=prior.result.task.metadata?.routerOutcomeContinuation?.eventId
+      const previousRow=previousOutcomeId&&read('router_inbox',previousOutcomeId,true)
+      const previous=previousRow?.taskEventId&&readEvent(previousRow.taskEventId)
+      if(previousReworkResult(task,outcome,previous)&&!isAchievedWorkOutcome(previous))prior=undefined
+    }
     return {
       prior:prior&&changed({...prior.result,status:'already-continued'}),
       planned:!!step,
@@ -1157,6 +1282,12 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       &&(task.status==='active'||task.status==='completed')
   }
   const reminderVersion=task=>[task.requirementRevision,task.controlRevision,task.contextRevision??0]
+  function taskReminderRevisionChanged(row,task){
+    const prior=row.selfCheck?.taskReminder?.version
+    return row.kind==='router.self-check'&&row.selfCheck?.followUpPlanId&&task?.taskId===row.taskId
+      &&selfScope(task)===row.conversationId&&Array.isArray(prior)&&prior.length===3&&prior.every(Number.isSafeInteger)
+      &&reminderVersion(task).some((part,i)=>part!==prior[i])
+  }
   function reminderStep(task,follow){
     const step=follow?.nextStep
     if(!reminderOpen(task)||!step||typeof step.action!=='string'||!step.action.trim()
@@ -1171,6 +1302,13 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
     const reminder=event.selfCheck?.taskReminder
     if(reminder){
       const step=reminderStep(task,follow)
+      if(reminder.waitBindingGap&&(!task||waitBindingGap(task,follow)!==reminder.waitBindingGap
+        ||followUpStepId(follow.nextStep)!==event.selfCheck.followUpPlanId))return false
+      if(reminder.assistanceGap){
+        const intent=follow?.nextStep?.assistanceIntent,binding=intent&&assistanceIntentBinding(task,event.conversationId,intent)
+        if(!binding||binding.notificationId!==reminder.assistanceGap.expectedNotificationId||followUpStepId(follow.nextStep)!==event.selfCheck.followUpPlanId)return false
+        if(assistanceSendGapReason(task,event.conversationId,intent,binding)!==reminder.assistanceGap.reason)return false
+      }
       return !!step&&step.expectedAt===reminder.expectedAt&&step.action===reminder.action&&step.owner===reminder.owner
         &&step.version.every((part,i)=>part===reminder.version[i])
     }
@@ -1186,7 +1324,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       event.selfCheck?.taskIds?.length===1&&event.selfCheck.taskIds[0]===root.taskId
     return exact?root:null
   }
-  const followUpStepId=step=>digest([step.action,step.owner,step.waitKind??null,step.waitingFor??null])
+  const followUpStepId=step=>digest([step.action,step.owner,step.waitKind??null,step.waitingFor??null,...step.assistanceIntent?[step.assistanceIntent]:[],...step.assistanceReceipt?[step.assistanceReceipt]:[]])
   const dueContinuationId=(event,taskId)=>`router-follow-up-action:${hash([event.id,taskId])}`
   function settleDueFollowUp(event,root,decision){
     const task=read('tasks',root.taskId,true),plan=externalProgress.followUp(task,event.conversationId)
@@ -1199,6 +1337,10 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       return {decision:'continuation-recorded',operationId:continuation.operationId}
     if(event.kind==='router.self-check'&&plan.investigation?.eventId===event.id)return {decision:'investigation-accepted'}
     if(selfCheckAcceptedTasks(event.id,[root.taskId]).length)return {decision:'review-accepted'}
+    if(root.selfCheck.taskReminder.readOnlyOperatorCheck){
+      if(!decision)fail('ROUTER_FOLLOW_UP_DISPOSITION_REQUIRED')
+      return decision
+    }
     const dependencies=heldDependencies.all(task.taskId).map(({body})=>JSON.parse(body))
     if(dependencies.length&&current.expectedAt!==root.selfCheck.taskReminder.expectedAt
       &&current.expectedAt>root.selfCheck.occurrenceAt)return {decision:'follow-up-rescheduled'}
@@ -1214,8 +1356,182 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
     if(!decision)fail('ROUTER_FOLLOW_UP_DISPOSITION_REQUIRED')
     return decision
   }
-  function emitTaskReminders(now){
+  const taskReminderId=(taskId,step)=>'task-reminder:'+hash([taskId,step])
+  const assistanceGapInFlight=()=>db.prepare("SELECT 1 FROM dynamic_router_inbox INDEXED BY dynamic_assistance_gap_inbox WHERE json_extract(body,'$.state')='pending' AND json_type(body,'$.selfCheck.taskReminder.assistanceGap')='object' AND json_extract(body,'$.sharedHold') IS NULL AND json_extract(body,'$.deliveryHold') IS NULL LIMIT 1").get()
+  function emitAssistanceGap(now){
+    const at=new Date(now).toISOString()
+    if(assistanceGapInFlight())return []
+    const update=db.prepare('UPDATE dynamic_task_progress_followup SET body=? WHERE task_id=?')
+    const candidates=db.prepare(`SELECT f.task_id,f.body FROM dynamic_task_progress_followup f INDEXED BY dynamic_assistance_send_due
+      LEFT JOIN dynamic_notifications n ON n.id=json_extract(f.body,'$.assistanceExpectedNotificationId')
+      LEFT JOIN dynamic_router_inbox i ON i.id=json_extract(f.body,'$.nextStep.assistanceIntent.eventId')
+      WHERE json_type(f.body,'$.assistanceRegisteredAt')='text' AND json_type(f.body,'$.assistanceNoticeId') IS NULL
+        AND json_extract(f.body,'$.assistanceRegisteredAt')<=?
+        AND (i.id IS NULL OR json_extract(i.body,'$.state')='consumed')
+        AND (n.id IS NULL OR json_extract(n.body,'$.state')='delivered'
+          OR (json_extract(n.body,'$.state')='failed' AND (
+            (json_type(n.body,'$.deliveryError.knownNotSent')='true' AND json_type(n.body,'$.deliveryError.retryable')='false')
+            OR json_type(f.body,'$.assistanceMissingSeenAt')='text')))
+      ORDER BY json_extract(f.body,'$.assistanceRegisteredAt'),f.task_id LIMIT 32`).all(at)
+    for(const {task_id,body} of candidates){
+      const saved=JSON.parse(body),task=read('tasks',task_id,true),scope=selfScope(task)
+      if(!task||!scope)continue
+      const plan=externalProgress.followUp(task,scope,body),step=reminderStep(task,plan),intent=plan?.nextStep?.assistanceIntent
+      const binding=intent&&assistanceIntentBinding(task,scope,intent)
+      if(binding&&!step)continue
+      const reason=binding&&assistanceSendGapReason(task,scope,intent,binding)
+      if(!binding||binding.row.state!=='consumed'||!reason){
+        if(saved.assistanceMissingSeenAt){delete saved.assistanceMissingSeenAt;update.run(JSON.stringify(saved),task_id)}
+        if(!binding||binding&&assistanceReceiptValid(task,scope,{notificationId:binding.notificationId,recipientActorId:intent.recipientActorId})){
+          saved.assistanceNoticeId=binding?.notificationId??'stale';update.run(JSON.stringify(saved),task_id)
+        }
+        continue
+      }
+      if(!saved.assistanceMissingSeenAt){
+        saved.assistanceMissingSeenAt=at;update.run(JSON.stringify(saved),task_id);continue
+      }
+      if(now-Date.parse(saved.assistanceMissingSeenAt)<ROUTER_TASK_REMINDER_INTERVAL)continue
+      const gap={originalEventId:intent.eventId,recipientActorId:intent.recipientActorId,expectedNotificationId:binding.notificationId,reason}
+      const id='assistance-send-gap:'+hash([task_id,step.version,intent,saved.assistanceRegisteredAt])
+      const event=enqueue(scope,id,{kind:'router.self-check',taskId:task_id,selfCheck:{occurrenceAt:at,plannedAt:step.expectedAt,taskIds:[task_id],followUpPlanId:followUpStepId(plan.nextStep),
+        taskReminder:{...step,title:evidenceText(task.title,160),assistanceGap:gap}}})
+      saved.assistanceNoticeId=event.id;update.run(JSON.stringify(saved),task_id)
+      return event.state==='pending'?[scope]:[]
+    }
+    return []
+  }
+  function waitBindingGap(task,follow,now=Date.now()){
+    const step=follow?.nextStep
+    if(!reminderOpen(task)||!step)return
+    if(task.status==='active'&&!interruptionIsCurrent(task)&&!inspectionHoldsExecution(task))return
+    if(step.waitKind==null)return 'missing-wait-kind'
+    if(!followUpWaitKinds.includes(step.waitKind))return 'invalid-wait-kind'
+    if(step.waitKind==='reply'){
+      const scope=selfScope(task),proof=step.assistanceReceipt
+      if(proof)return assistanceReceiptValid(task,scope,proof)?undefined:'missing-assistance-receipt'
+      const intent=step.assistanceIntent,binding=intent&&assistanceIntentBinding(task,scope,intent)
+      if(!binding)return 'missing-assistance-receipt'
+      if(!assistanceSendGapReason(task,scope,intent,binding))return
+      const audit=follow.assistanceNoticeId&&read('router_inbox',follow.assistanceNoticeId,true)
+      if(!audit||audit.state==='pending'&&!audit.sharedHold&&!audit.deliveryHold
+        ||!(now-Date.parse(audit.createdAt)>=5*ROUTER_TASK_REMINDER_INTERVAL))return
+      return 'missing-assistance-receipt'
+    }
+    if(step.waitKind!=='prerequisite')return
+    const bound=heldDependencies.all(task.taskId).some(({body})=>{
+      const edge=JSON.parse(body)
+      return !edge.archiveRestoreHold&&edge.prerequisiteTaskId&&edge.requirementRevision===task.requirementRevision
+        &&edge.controlRevision===task.controlRevision&&edge.arrangementRevision===(task.arrangementRevision??1)
+    })
+    if(!bound)return 'unbound-prerequisite'
+  }
+  function waitBindingGapInFlight(){
+    const active=db.prepare(`SELECT body FROM dynamic_router_inbox INDEXED BY dynamic_router_background_self_check_queue_v2
+      WHERE ${deliverableQueueRow} AND ${selfCheckQueueRow} AND json_type(body,'$.selfCheck.taskReminder.waitBindingGap')='text'`)
+    for(const {body} of active.iterate()){
+      const row=JSON.parse(body),task=read('tasks',row.taskId,true)
+      if(currentPlannedReview(row,task,externalProgress.followUp(task,row.conversationId)))return true
+    }
+    return false
+  }
+  function emitWaitBindingGap(now){
+    const candidates=db.prepare("SELECT f.task_id,f.body FROM dynamic_task_progress_followup f JOIN dynamic_tasks t ON t.id=f.task_id WHERE json_type(f.body,'$.nextStep')='object' AND coalesce(json_extract(f.body,'$.operatorCheck'),0)<>1 AND json_extract(t.body,'$.drained')=1 AND json_extract(t.body,'$.control')='active' AND json_extract(t.body,'$.status') IN ('active','completed') ORDER BY json_extract(t.body,'$.updatedAt'),f.task_id")
+    for(const {task_id,body} of candidates.iterate()){
+      const task=read('tasks',task_id,true),scope=task&&selfScope(task)
+      if(!scope)continue
+      const follow=externalProgress.followUp(task,scope,body),step=reminderStep(task,follow)
+      const reason=step&&waitBindingGap(task,follow,now)
+      if(!reason)continue
+      const planId=followUpStepId(follow.nextStep)
+      const key=hash([task_id,step.version,planId])
+      const firstId='wait-binding-gap:'+key
+      const first=inboxByEvent(scope,firstId)
+      const retryId='wait-binding-gap-recheck:'+key
+      const retry=first&&inboxByEvent(scope,retryId)
+      const sourceRepair=retry?.state==='consumed'&&retry.followUpDisposition?.decision==='unresolved'
+        &&retry.selfCheck?.taskReminder?.waitBindingGap===reason
+        &&taskWebReopenSources({taskId:task_id,sessionId:task.sessionId}).length>0
+      const id=sourceRepair?'wait-binding-gap-source-proof:'+key:first?retryId:firstId
+      if(first&&(first.state!=='consumed'||first.followUpDisposition?.decision!=='review-accepted'
+        ||first.selfCheck?.taskReminder?.waitBindingGap!==reason||inboxByEvent(scope,id)
+        ||db.prepare(`SELECT 1 FROM dynamic_router_actions WHERE json_extract(body,'$.result.lookup.selfCheckEventId')=?
+          AND json_extract(body,'$.result.lookup.state')='pending' LIMIT 1`).get(first.id)
+        ||db.prepare(`SELECT 1 FROM dynamic_router_inbox WHERE json_extract(body,'$.kind')='router.self-check.completed'
+          AND json_extract(body,'$.selfCheck.round')=? AND json_extract(body,'$.state')='pending' LIMIT 1`).get(first.id)))continue
+      enqueue(scope,id,{kind:'router.self-check',taskId:task_id,selfCheck:{occurrenceAt:new Date(now).toISOString(),
+        plannedAt:step.expectedAt,taskIds:[task_id],followUpPlanId:planId,taskReminder:{...step,title:evidenceText(task.title,160),waitBindingGap:reason}}})
+      return [scope]
+    }
+    return []
+  }
+  function pendingTaskOutcome(task,scope){
+    if(!scope||!task?.taskId)return []
+    return all('dynamic_router_inbox',"WHERE json_extract(body,'$.taskId')=? AND json_extract(body,'$.conversationId')=? AND json_extract(body,'$.state')='pending' AND json_extract(body,'$.kind') IN ('task.completed','task.inspection')",[task.taskId,scope])
+      .filter(row=>{const event=row.taskEventId&&readEvent(row.taskEventId);return event&&outcomeBinding(task,event,scope)})
+  }
+  function taskStateGap(task,now){
+    if(!reminderOpen(task)||task.dependenciesReady===false||task.milestoneDeliveryPending||Date.parse(task.lastDecision?.decision?.until)>now)return
+    const scope=selfScope(task)
+    if(!scope||!outcomeOriginId(task)||!viewExternalTask(task.taskId,scope))return
+    const stopped=task.status==='completed'||interruptionIsCurrent(task)||inspectionHoldsExecution(task)
+    if(!stopped&&!(task.runSequence>0&&task.drained===true))return
+    if(Date.parse(task.updatedAt)+ROUTER_TASK_REMINDER_INTERVAL>now)return
+    if(all('dynamic_wakes',"WHERE json_extract(body,'$.taskId')=? AND json_extract(body,'$.state')<>'acked' LIMIT 1",[task.taskId]).length)return
+    if(currentPeerPark(task)||heldDependencies.all(task.taskId).some(({body})=>{
+      const edge=JSON.parse(body)
+      return !edge.archiveRestoreHold&&edge.prerequisiteTaskId&&edge.requirementRevision===task.requirementRevision
+        &&edge.controlRevision===task.controlRevision&&edge.arrangementRevision===(task.arrangementRevision??1)
+    }))return
+    if(taskMilestonePending(task,id=>read('notifications',id,true)))return
+    const follow=externalProgress.followUp(task,scope)
+    const bindingGap=waitBindingGap(task,follow,now)
+    if(reminderStep(task,follow)&&!bindingGap)return
+    const openResult=pendingTaskOutcome(task,scope)
+    if(openResult.some(row=>!row.sharedHold&&!row.deliveryHold))return
+    const pendingReview=db.prepare(`SELECT 1 FROM dynamic_router_inbox WHERE ${deliverableQueueRow}
+      AND json_extract(body,'$.conversationId')=? AND json_type(body,'$.selfCheck.taskStateGap') IS NULL
+      AND json_extract(body,'$.selfCheck.taskReminderReview')=1
+      AND EXISTS (SELECT 1 FROM json_each(json_extract(body,'$.selfCheck.taskIds')) WHERE value=?) LIMIT 1`)
+    if(pendingReview.get(scope,task.taskId))return
+    const heldResult=openResult.some(row=>row.sharedHold||row.deliveryHold)
+    return {taskId:task.taskId,version:reminderVersion(task),run:task.runSequence??0,lease:task.leaseEpoch??0,
+      reason:heldResult?'held-current-result':follow?.nextStep?'incomplete-follow-up':'missing-task-disposition',...bindingGap?{bindingGap}:{}}
+  }
+  const taskStateGapKey=gap=>'task-state-gap:'+hash([gap.taskId,gap.version,gap.run,gap.lease,gap.reason,...gap.bindingGap?[gap.bindingGap]:[]])
+  function taskStateGapInFlight(now){
+    const pending=db.prepare(`SELECT body FROM dynamic_router_inbox WHERE ${deliverableQueueRow}
+      AND json_type(body,'$.selfCheck.taskStateGap')='object'`)
+    for(const {body} of pending.iterate()){
+      const row=JSON.parse(body),gap=taskStateGap(read('tasks',row.taskId,true),now)
+      if(gap&&taskStateGapKey(gap)===taskStateGapKey(row.selfCheck.taskStateGap))return true
+    }
+    return false
+  }
+  function emitTaskStateGap(now){
+    const candidates=db.prepare(`SELECT body FROM dynamic_tasks WHERE json_extract(body,'$.control')='active'
+      AND json_extract(body,'$.drained')=1 AND json_extract(body,'$.status') IN ('active','completed')
+      AND json_extract(body,'$.archivedAt') IS NULL ORDER BY json_extract(body,'$.updatedAt'),id`)
+    const latestRecheck=db.prepare("SELECT body FROM dynamic_router_inbox WHERE json_extract(body,'$.selfCheck.taskStateGap.rootReminderId')=? ORDER BY rowid DESC LIMIT 1")
+    for(const {body} of candidates.iterate()){
+      const task=JSON.parse(body),gap=taskStateGap(task,now)
+      if(!gap)continue
+      const scope=selfScope(task),key=taskStateGapKey(gap),root=inboxByEvent(scope,key)
+      const found=root&&latestRecheck.get(root.id)
+      const prior=found?JSON.parse(found.body):root
+      const attempt=prior?(prior.selfCheck.taskStateGap.attempt??0)+1:0
+      const delay=Math.min(60,5*2**Math.min(attempt-1,4))*ROUTER_TASK_REMINDER_INTERVAL
+      if(prior&&(prior.state!=='consumed'&&!prior.sharedHold&&!prior.deliveryHold
+        ||!(now-Date.parse(prior.createdAt)>=delay)))continue
+      const id=attempt?key+':recheck:'+attempt:key
+      enqueue(scope,id,{kind:'router.self-check',taskId:task.taskId,selfCheck:{occurrenceAt:new Date(now).toISOString(),
+        taskIds:[task.taskId],taskStateGap:{...gap,...prior?{rootReminderId:root.id,previousReminderId:prior.id,attempt}:{},title:evidenceText(task.title,160)}}})
+      return [scope]
+    }
+    return []
+  }
+  function emitTaskReminders(now,ownedGap){
     const at=new Date(now).toISOString(),conversations=new Set()
+    let gapInFlight=ownedGap||waitBindingGapInFlight()||assistanceGapInFlight()||outcomeGapInFlight()||peerWaitGapInFlight()
     // The due index contains only unsent plans. Persist the exact event and
     // remove the plan from this index in the same ledger transaction.
     const candidates=db.prepare(`SELECT f.task_id,f.body AS plan,t.body AS task
@@ -1239,12 +1555,25 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       if(!scope)continue
       const follow=externalProgress.followUp(task,scope,plan),step=reminderStep(task,follow)
       if(!step||step.expectedAt>at)continue
+      const intent=follow.nextStep.assistanceIntent
+      if(intent){
+        const binding=assistanceIntentBinding(task,scope,intent)
+        if(!binding||!assistanceReceiptValid(task,scope,{notificationId:binding.notificationId,recipientActorId:intent.recipientActorId}))continue
+      }
       const originId=outcomeOriginId(task),origin=originId&&read('sources',originId,true)
       const original=origin?.sourceId&&{sourceId:origin.sourceId,messageVersion:origin.version,actorId:origin.actorId}
-      const event=enqueue(scope,'task-reminder:'+hash([task_id,step]),{kind:'router.self-check',taskId:task_id,
-        selfCheck:{occurrenceAt:at,plannedAt:step.expectedAt,taskIds:[task_id],followUpPlanId:followUpStepId(follow.nextStep),taskReminder:{...step,title:evidenceText(task.title,160),...original?{original}:{}}}})
+      const readOnlyOperatorCheck=externalProgress.reminderMetadata(task_id,plan).operatorCheck===true
+      const gap=!readOnlyOperatorCheck&&waitBindingGap(task,follow)
+      if(gap&&gapInFlight)continue
+      const checkStep=follow.nextStep.assistanceIntent||follow.nextStep.assistanceReceipt?{...step,assistancePlan:followUpStepId(follow.nextStep)}:step
+      const event=enqueue(scope,taskReminderId(task_id,checkStep),{kind:'router.self-check',taskId:task_id,
+        ...readOnlyOperatorCheck?{suppressChannelOutcome:true}:{},
+        selfCheck:{occurrenceAt:at,plannedAt:step.expectedAt,taskIds:[task_id],followUpPlanId:followUpStepId(follow.nextStep),taskReminder:{...step,...readOnlyOperatorCheck?{readOnlyOperatorCheck:true}:{},...gap?{waitBindingGap:gap}:{},title:evidenceText(task.title,160),...original?{original}:{}}}})
       externalProgress.markReminderSent(task_id)
-      if(event.state==='pending')conversations.add(scope)
+      if(event.state==='pending'){
+        conversations.add(scope)
+        if(gap)gapInFlight=true
+      }
     }
     return [...conversations]
   }
@@ -1452,7 +1781,10 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       WHERE json_extract(i.body,'$.state')='pending'
         AND (json_type(i.body,'$.sharedHold')='object' OR json_type(i.body,'$.deliveryHold')='object')
         AND json_extract(i.body,'$.kind') NOT IN ('router.self-check','router.self-check.completed')`).iterate(ids)){
-      if(!operatorStop||!obsoleteStoppedReassessment(JSON.parse(body),taskId))directHolds.add(taskId)
+      const event=JSON.parse(body)
+      const heldInternalReceipt=event.taskId===taskId&&event.sharedHold&&!event.deliveryHold
+        &&['task.completed','task.changed','task.inspection'].includes(event.kind)
+      if(!operatorStop||!heldInternalReceipt&&!obsoleteStoppedReassessment(event,taskId))directHolds.add(taskId)
     }
     for(const {taskId} of db.prepare(`SELECT DISTINCT member.value AS taskId FROM dynamic_router_inbox i
       JOIN json_each(i.body,'$.selfCheck.taskIds') member JOIN json_each(?) selection ON selection.value=member.value
@@ -1494,6 +1826,70 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
     const {id,...result}=row
     return result
   }
+  const followUpId=key=>'router-operator-follow-up:'+key
+  function operatorFollowUpItems(items){
+    const text=(value,limit)=>typeof value==='string'&&value.trim()===value&&value.length>0&&value.length<=limit
+    if(!Array.isArray(items)||!items.length||items.length>20)fail('ROUTER_OPERATOR_FOLLOW_UP_ARGUMENT_INVALID')
+    const normalized=items.map(item=>{
+      if(!item||typeof item!=='object'||Array.isArray(item)||Object.keys(item).length!==6
+        ||!text(item.taskId,256)||!text(item.scope,512)||!text(item.action,700)||!text(item.owner,200)
+        ||!Array.isArray(item.version)||item.version.length!==5||item.version.some(n=>!Number.isSafeInteger(n)||n<0)
+        ||typeof item.expectedAt!=='string'||!Number.isFinite(Date.parse(item.expectedAt))
+        ||new Date(item.expectedAt).toISOString()!==item.expectedAt)fail('ROUTER_OPERATOR_FOLLOW_UP_ARGUMENT_INVALID')
+      assertNoConversationReplySecrets(item.action)
+      assertNoConversationReplySecrets(item.owner)
+      externalProgress.normalizeNextStep({action:item.action,owner:item.owner,expectedAt:item.expectedAt,estimated:true})
+      const {taskId,scope,version,action,owner,expectedAt}=item
+      return {taskId,scope,version,action,owner,expectedAt}
+    }).sort((a,b)=>a.taskId<b.taskId?-1:a.taskId>b.taskId?1:0)
+    if(new Set(normalized.map(item=>item.taskId)).size!==items.length)fail('ROUTER_OPERATOR_FOLLOW_UP_ARGUMENT_INVALID')
+    return normalized
+  }
+  function operatorPlanUsable(task,scope,now){
+    const step=reminderStep(task,externalProgress.followUp(task,scope))
+    if(!step)return false
+    if(step.expectedAt>=now||externalProgress.reminderMetadata(task.taskId).reminderSent!==1)return true
+    const event=read('router_inbox','router-event:'+hash([scope,taskReminderId(task.taskId,step)]),true)
+    if(event?.conversationId!==scope)return false
+    if(event.state==='pending')return true
+    // A consumed root may still have a live, authorized read-only review in flight.
+    return !!db.prepare(`SELECT 1 FROM dynamic_router_actions a
+      WHERE json_extract(a.body,'$.result.lookup.selfCheckEventId')=?
+        AND json_extract(a.body,'$.result.lookup.state')='pending'
+        AND EXISTS(SELECT 1 FROM json_each(a.body,'$.result.lookup.taskIds') WHERE value=?)
+      LIMIT 1`).get(event.id,task.taskId)
+      ||!!db.prepare(`SELECT 1 FROM dynamic_router_inbox i
+        WHERE json_extract(i.body,'$.selfCheck.round')=? AND json_extract(i.body,'$.kind')='router.self-check.completed'
+          AND json_extract(i.body,'$.state')='pending'
+          AND json_extract(i.body,'$.sharedHold') IS NULL AND json_extract(i.body,'$.deliveryHold') IS NULL
+          AND EXISTS(SELECT 1 FROM json_each(i.body,'$.selfCheck.taskIds') WHERE value=?)
+        LIMIT 1`).get(event.id,task.taskId)
+  }
+  function operatorFollowUpPlan({items}){
+    const now=new Date().toISOString()
+    const proposals=operatorFollowUpItems(items).map(item=>{
+      const task=read('tasks',item.taskId,true)
+      let state='eligible'
+      if(!reminderOpen(task)||selfScope(task)!==item.scope||!item.version.every((part,i)=>part===[...reminderVersion(task),task.runSequence??0,task.leaseEpoch??0][i]))state='not-current'
+      else if(item.expectedAt<=now)state='not-future'
+      else if(!reminderStep(task,{nextStep:item}))state='invalid-plan'
+      else if(operatorPlanUsable(task,item.scope,now))state='plan-present'
+      else {
+        const pending=blockers(task.taskId)
+        if(pending.executions.length||pending.operations.length)state='busy'
+      }
+      return {...item,state}
+    })
+    return {digest:digest({operation:'operator-task-follow-up',items:proposals}),total:proposals.length,
+      counts:historicalReviewCounts(proposals),items:proposals}
+  }
+  function operatorFollowUpStatus(key){
+    if(typeof key!=='string'||! /^[a-f0-9]{64}$/.test(key))fail('ROUTER_OPERATOR_FOLLOW_UP_ARGUMENT_INVALID')
+    const row=read('router_upgrade_audit',followUpId(key),true)
+    if(!row)fail('ROUTER_OPERATOR_FOLLOW_UP_NOT_FOUND')
+    const {id,requestIdentity,...result}=row
+    return result
+  }
   const selfCheckClock=()=>read('router_upgrade_audit',ROUTER_SELF_CHECK_CLOCK,true)??null
   function command(kind, a, commandId) {
     if(kind.startsWith('router.external-progress.')){
@@ -1517,6 +1913,25 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
         }
       }
       return externalProgress.command(kind,a,commandId)
+    }
+    if(kind==='router.operator-follow-up.start'){
+      if(typeof a.digest!=='string'||! /^[a-f0-9]{64}$/.test(a.digest))fail('ROUTER_OPERATOR_FOLLOW_UP_ARGUMENT_INVALID')
+      const items=operatorFollowUpItems(a.items),id=followUpId(a.digest),requestIdentity=digest(items)
+      const prior=read('router_upgrade_audit',id,true)
+      if(prior){
+        if(prior.requestIdentity!==requestIdentity)fail('ROUTER_OPERATOR_FOLLOW_UP_STALE')
+        return changed(operatorFollowUpStatus(a.digest))
+      }
+      const preview=operatorFollowUpPlan({items})
+      if(preview.digest!==a.digest)fail('ROUTER_OPERATOR_FOLLOW_UP_STALE')
+      if(preview.counts.eligible!==preview.total)fail('ROUTER_OPERATOR_FOLLOW_UP_INELIGIBLE')
+      const saved=items.map(({taskId,scope,version,action,owner,expectedAt})=>{
+        const nextStep={action,owner,expectedAt,estimated:true}
+        externalProgress.scheduleOperatorCheck(read('tasks',taskId),scope,nextStep)
+        return {taskId,scope,version,nextStep}
+      })
+      write('router_upgrade_audit',{id,digest:a.digest,requestIdentity,savedAt:new Date().toISOString(),total:saved.length,items:saved})
+      return changed(operatorFollowUpStatus(a.digest))
     }
     if(kind==='router.historical-close.start'){
       if(typeof a.digest!=='string'||!(/^[a-f0-9]{64}$/).test(a.digest))fail('ROUTER_HISTORICAL_CLOSE_DIGEST_INVALID')
@@ -1623,9 +2038,30 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       const prior=selfCheckClock()
       if(prior&&a.now<prior.nextAt)return changed({nextAt:prior.nextAt,conversations:[]})
       const nextAt=(Math.floor(a.now/ROUTER_TASK_REMINDER_INTERVAL)+1)*ROUTER_TASK_REMINDER_INTERVAL
-      const conversations=emitTaskReminders(a.now)
-      write('router_upgrade_audit',{id:ROUTER_SELF_CHECK_CLOCK,nextAt,intervalMs:ROUTER_TASK_REMINDER_INTERVAL})
+      const ownedGap=hasOwnedAuditGap(a.processingEventIds)||taskStateGapInFlight(a.now)
+      const reminders=emitTaskReminders(a.now,ownedGap)
+      const waitGapInFlight=ownedGap||waitBindingGapInFlight()||outcomeGapInFlight()||peerWaitGapInFlight()
+      const assistance=waitGapInFlight?[]:emitAssistanceGap(a.now)
+      const waitGaps=waitGapInFlight||assistance.length||assistanceGapInFlight()?[]:emitWaitBindingGap(a.now)
+      const peerGaps=waitGapInFlight||assistance.length||waitGaps.length||assistanceGapInFlight()?[]:emitPeerWaitGap(a.now)
+      const stateGaps=waitGapInFlight||assistance.length||waitGaps.length||peerGaps.length||assistanceGapInFlight()?[]:emitTaskStateGap(a.now)
+      const conversations=[...new Set([...reminders,...assistance,...waitGaps,...peerGaps,...stateGaps])]
+      write('router_upgrade_audit',{id:ROUTER_SELF_CHECK_CLOCK,nextAt,intervalMs:ROUTER_TASK_REMINDER_INTERVAL,
+        outcomeGapSince:prior?.outcomeGapSince??new Date(a.now).toISOString()})
       return changed({nextAt,conversations})
+    }
+
+    if(kind==='router.outcome-gap.notify'){
+      if(hasOwnedAuditGap(a.processingEventIds)||taskStateGapInFlight(Date.now())||outcomeGapInFlight()||waitBindingGapInFlight()||assistanceGapInFlight()||peerWaitGapInFlight())return changed({conversationId:null})
+      const original=read('router_inbox',required(a.eventId),true)
+      const since=selfCheckClock()?.outcomeGapSince
+      const event=original?.taskEventId&&readEvent(original.taskEventId)
+      if(!since||!original?.createdAt||original.createdAt<since||!outcomeGap(original,event)||inboxByEvent(original.conversationId,'outcome-gap:'+original.id))return changed({conversationId:null})
+      const review=enqueue(original.conversationId,'outcome-gap:'+original.id,{kind:'task.completed',taskId:original.taskId,
+        taskEventId:event.id,trackOutcome:true,outcomeGapReview:original.id})
+      original.outcomeGapReviewEventId=review.id
+      write('router_inbox',original)
+      return changed({conversationId:original.conversationId})
     }
 
     if(kind==='router.task-delivered'){
@@ -1727,6 +2163,9 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
           ||task.archiveRestoreHold||task.archiveRestore?.reviewRequired||event?.conversationId!==a.conversationId
           ||event.state!=='pending'||event.sharedHold||event.deliveryHold)fail('ROUTER_SELF_CHECK_CONTINUATION_SCOPE')
         const reminder=event.kind==='router.self-check'&&!!event.selfCheck?.taskReminder
+        const stateGap=event.kind==='router.self-check'&&event.taskId===task.taskId&&event.selfCheck?.taskStateGap
+        if(stateGap&&(reminderVersion(task).some((part,i)=>part!==stateGap.version?.[i])||stateGap.run!==(task.runSequence??0)
+          ||stateGap.lease!==(task.leaseEpoch??0)))fail('DYNAMIC_TASK_REVISION_STALE')
         if(reminder&&(!event.selfCheck.taskIds.includes(task.taskId)||!currentPlannedReview(event,task,externalProgress.followUp(task,a.conversationId))))
           fail('ROUTER_SELF_CHECK_CONTINUATION_SCOPE')
         if(external){
@@ -1734,7 +2173,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
         }else if(incident){
           if(a.conversationId!==STANDALONE_SELF_CHECK_SCOPE||incident.taskId!==task.taskId||incident.sessionId!==task.sessionId||incident.inspectionKey!==task.inspection?.key
             ||!inspectionIsCurrent(task)||!task.inspection?.pending||a.kind!=='resume')fail('ROUTER_SELF_CHECK_CONTINUATION_SCOPE')
-        }else if(!reminder&&(event.kind!=='router.self-check.completed'||lookup?.state!=='completed'||lookup.conversationId!==a.conversationId
+        }else if(!stateGap&&!reminder&&(event.kind!=='router.self-check.completed'||lookup?.state!=='completed'||lookup.conversationId!==a.conversationId
           ||lookup.selfCheckEventId!==event.selfCheck?.requestEventId||!event.selfCheck?.taskIds.includes(a.taskId)
           ||!lookup.taskIds.includes(a.taskId)||!snap))fail('ROUTER_SELF_CHECK_CONTINUATION_SCOPE')
         const sources=(task.sourceRefs??[]).map(id=>read('sources',id,true))
@@ -1742,21 +2181,28 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
         // Channel references can contain supporting material from other members.
         // Only the task's bound origin can authorize the continuation.
         const origin=sources.find(source=>source?.sourceId===outcomeOriginId(task))
-        if(!origin||origin.actorId!==task.ownerActorId||sources.some(source=>!source
-          ||(isStandalone?source.channel!=='web'||source.actorId!==task.ownerActorId:source.groupId!==a.conversationId)
+        const verifiedWebInputs=sources.some(source=>source?.channel==='web'&&source.groupId!==a.conversationId)
+          ?new Set([...taskWebInputHistory({taskId:task.taskId,sessionId:task.sessionId}).map(input=>input.sourceId),...taskWebReopenSources({taskId:task.taskId,sessionId:task.sessionId})]):new Set()
+        if(!origin||origin.actorId!==task.ownerActorId||!isStandalone&&origin.groupId!==a.conversationId||sources.some(source=>!source
+          ||(isStandalone?source.channel!=='web'||source.actorId!==task.ownerActorId
+            :source.groupId!==a.conversationId&&!verifiedWebInputs.has(source.sourceId))
           ||!latest(source)||source.retracted||source.authorizationRevoked
           ||source.triageHold||source.archiveRestoreHold))fail('ROUTER_SELF_CHECK_CONTINUATION_SCOPE')
         if(!(a.kind==='resume'&&a.sameGoal===undefined||a.kind==='reopen'&&a.sameGoal===true))fail('ROUTER_TASK_RESUME_NOT_QUIESCENT')
-        const receipt=continuationReceipt(a,task,{evidence:external?externalProgress.observationIdentity(evidence)??event.id:undefined,
+        const receipt=continuationReceipt(a,task,{evidence:stateGap?taskStateGapKey(stateGap):external?externalProgress.observationIdentity(evidence)??event.id:undefined,
           inspection:incident?.inspectionKey})
         if(receipt.prior)return receipt.prior
         const reviewOrigin=lookup?.selfCheckEventId&&read('router_inbox',event.selfCheck?.round??lookup.selfCheckEventId,true)
+        const peerGap=reviewOrigin?.selfCheck?.peerWaitGap
+        const currentPeerGap=peerGap&&peerWaitAudit(task)
+        const peerGapMatches=currentPeerGap?.permitId===peerGap?.permitId&&!!peerGap?.reason&&currentPeerGap?.reason===peerGap.reason
+        if(peerGap&&!peerGapMatches)fail('ROUTER_SELF_CHECK_CONTINUATION_SCOPE')
         if(reviewOrigin?.selfCheck?.plannedAt&&!currentPlannedReview(reviewOrigin,task,externalProgress.followUp(task,a.conversationId)))
           fail('ROUTER_SELF_CHECK_CONTINUATION_SCOPE')
         if(external&&!evidence.canContinue)fail('ROUTER_PROGRESS_CONTINUATION_SCOPE')
         if(a.expectedRequirementRevision!==task.requirementRevision||a.expectedControlRevision!==task.controlRevision
           ||a.expectedContextRevision!==undefined&&a.expectedContextRevision!==(task.contextRevision??0)
-          ||!incident&&!external&&!reminder&&(snap.requirementRevision!==task.requirementRevision||snap.controlRevision!==task.controlRevision
+          ||!incident&&!external&&!reminder&&!stateGap&&(snap.requirementRevision!==task.requirementRevision||snap.controlRevision!==task.controlRevision
           ||snap.contextRevision!==(task.contextRevision??0)||snap.runSequence!==(task.runSequence??0)
           ||snap.status!==task.status||snap.leaseEpoch!==(task.leaseEpoch??0)))fail('DYNAMIC_TASK_REVISION_STALE')
         const pendingWakes=db.prepare("SELECT body FROM dynamic_wakes WHERE json_extract(body,'$.taskId')=?").all(task.taskId).map(row=>JSON.parse(row.body))
@@ -1764,11 +2210,9 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
           &&task.control==='active'&&task.drained&&!!task.completion&&!taskGoalDelivered(task)
         if(!(reopening||a.kind==='resume'&&selfCheckIdleCandidate(task))||!dependenciesReady(task)||blockers(task.taskId).operations.length
           ||!incident&&pendingWakes.some(wake=>wake.state!=='acked'||((task.lastDecision?.at??'')<=wake.createdAt
-            &&wake.kind==='task.peer.park-permit'&&wake.payload?.senderLease===task.leaseEpoch))
+            &&wake.kind==='task.peer.park-permit'&&wake.payload?.senderLease===task.leaseEpoch&&!peerGapMatches))
           ||taskMilestonePending(task,id=>read('notifications',id,true)))fail('ROUTER_TASK_RESUME_NOT_QUIESCENT')
         const inspected=incident||inspectionHoldsExecution(task)
-        const resumeKey=hash([task.requirementRevision,task.contextRevision??0])
-        if(!inspected&&!external&&!receipt.planned&&task.selfCheckResumeKey===resumeKey)fail('ROUTER_SELF_CHECK_ALREADY_RESUMED')
         if(incident&&a.continuation!==undefined)fail('ROUTER_SELF_CHECK_CONTINUATION_SCOPE')
         const continuation=optionalContinuation(a.continuation,event.id)
         const args={taskId:task.taskId,expectedRequirementRevision:a.expectedRequirementRevision,expectedControlRevision:a.expectedControlRevision,operationId:a.operationId,
@@ -1798,7 +2242,6 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
         const {result:{wakeId}}=reduce('task.wake',{taskId:task.taskId,kind:'router.self-check.resume',
           ...(inspected||continuation?{payload:{...inspected?{inspectionKey:task.inspection.key}:{},
             ...continuation?{routerContinuation:continuation,requirementRevision:task.requirementRevision,controlRevision:task.controlRevision,contextRevision:task.contextRevision??0}:{}}}:{})},commandId)
-        if(!external)task.selfCheckResumeKey=resumeKey
         saveTask(task)
         if(wakeId&&dueFollowUpRoot(event)?.taskId===task.taskId)write('router_actions',{id:dueContinuationId(event,task.taskId),taskId:task.taskId,eventId:event.id,wakeId,operationId:a.operationId})
         return receipt.record(changed({task,wakeId}))
@@ -1810,7 +2253,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       if(!row||row.outcomeReviewRequested||row.outcomeAssessment||!assessmentInput(a.conversationId,row.id)
         ||outcomeDisposition(row,readEvent(row.taskEventId)).kind==='notification-frozen')fail('ROUTER_OUTCOME_REVIEW_SCOPE')
       const requested=enqueue(row.conversationId,'outcome-review:'+row.id,{
-        kind:row.kind,taskId:row.taskId,taskEventId:row.taskEventId,trackOutcome:true,outcomeReviewRequested:true,
+        kind:row.kind,taskId:row.taskId,taskEventId:row.taskEventId,trackOutcome:true,outcomeReviewRequested:true,outcomeReviewOriginalId:row.id,
         ...row.assessmentReplacement?{assessmentReplacement:row.assessmentReplacement}:{},
       })
       row.state='consumed';row.processedGeneration=conversation.generation;row.processedCursor=++conversation.cursor
@@ -1827,6 +2270,19 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       write('router_inbox',row)
       return changed({status:'recorded'})
     }
+    if(kind==='router.task-reminder.retire-stale'){
+      const conversation=conversationOf(a),row=read('router_inbox',required(a.eventId),true)
+      if(!row||row.conversationId!==conversation.id||row.state!=='pending'||row.sharedHold||row.deliveryHold
+        ||!taskReminderRevisionChanged(row,read('tasks',row.taskId,true))
+        ||selfCheckAcceptedTasks(row.id,[row.taskId]).length)return changed({retired:false})
+      // The scheduler has verified the actual admitted packet has no unresolved effects.
+      // Do not run the normal settlement side paths, replay anything, or update the task.
+      row.state='consumed';row.operationId='settle-stale-task-reminder:'+row.id
+      row.processedGeneration=conversation.generation;row.processedCursor=++conversation.cursor
+      row.followUpDisposition={decision:'plan-no-longer-current'}
+      write('router_inbox',row);write('conversations',conversation)
+      return changed({retired:true})
+    }
     if(kind==='router.lookup.submit'){
       if(a.selfCheckEventId!==undefined){
         conversationOf(a)
@@ -1836,6 +2292,11 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
             ||!canReviewSelfCheckGroup(event,a.taskIds,a.mode)||event.conversationId!==a.conversationId||event.state!=='pending'||event.sharedHold
             ||a.taskIds.some(id=>!event.selfCheck.taskIds.includes(id)||selfScope(read('tasks',id,true))!==a.conversationId))fail('ROUTER_SELF_CHECK_SCOPE')
           if(event.selfCheck.historicalReview)for(const id of a.taskIds)historicalReviewItem(event,read('tasks',id,true))
+          // An exact, superseded minute-reminder request is a receipt of no
+          // dispatch, not a lookup acceptance and not a task decision.
+          if(a.taskIds.length===1&&a.taskIds[0]===event.taskId
+            &&taskReminderRevisionChanged(event,read('tasks',event.taskId,true)))
+            return changed({status:'stale-task-reminder',eventId:event.id,taskId:event.taskId})
           const overlappingTaskIds=db.prepare(`SELECT DISTINCT task.value AS taskId FROM dynamic_router_actions action
             JOIN json_each(action.body,'$.result.lookup.taskIds') task
             WHERE json_extract(action.body,'$.result.lookup.selfCheckEventId')=?
@@ -1982,7 +2443,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       const selfCheck=lookup.selfCheckEventId?{taskIds:lookup.taskIds,requestEventId:lookup.selfCheckEventId,
         ...selfCheckDeliveryWindow(lookup,Date.now(),Number.isSafeInteger(a.selfCheckBatchMs)&&a.selfCheckBatchMs>=0&&a.selfCheckBatchMs<=ROUTER_SELF_CHECK_BATCH_MS?a.selfCheckBatchMs:ROUTER_SELF_CHECK_BATCH_MS),...lookup.mode?{mode:lookup.mode}:{},...historicalReview?{historicalReview}:{},...taskReminderReview?{taskReminderReview}:{},...request?.followUpPlanId?{followUpPlanId:request.followUpPlanId}:{}}:undefined
       const pageUnavailable=lookup.mode==='evidence-page'&&lookup.state==='failed'&&lookup.selfCheckDiagnostics?.code==='ROUTER_SELF_CHECK_EVIDENCE_UNAVAILABLE'
-      const event=fresh?enqueue(a.conversationId,'lookup:'+lookup.id,{kind:selfCheck?'router.self-check.completed':'router.lookup.completed',...historicalReview?{suppressChannelOutcome:true}:{},...selfCheck?{selfCheck}:{},lookupResult:{lookupId:lookup.id,...selfCheck?{}:{sourceId:lookup.sourceId,messageVersion:lookup.messageVersion},state:lookup.state,completedAt:lookup.completedAt,...lookup.selfCheckDiagnostics?{selfCheckDiagnostics:lookup.selfCheckDiagnostics}:{},...pageUnavailable?{retryCursor:lookup.cursor??null}:{},...lookup.result??{}}}):undefined
+      const event=fresh?enqueue(a.conversationId,'lookup:'+lookup.id,{kind:selfCheck?'router.self-check.completed':'router.lookup.completed',...(historicalReview||taskReminderReview?.readOnlyOperatorCheck)?{suppressChannelOutcome:true}:{},...selfCheck?{selfCheck}:{},lookupResult:{lookupId:lookup.id,...selfCheck?{}:{sourceId:lookup.sourceId,messageVersion:lookup.messageVersion},state:lookup.state,completedAt:lookup.completedAt,...lookup.selfCheckDiagnostics?{selfCheckDiagnostics:lookup.selfCheckDiagnostics}:{},...pageUnavailable?{retryCursor:lookup.cursor??null}:{},...lookup.result??{}}}):undefined
       return changed({lookup,...event?{event}:{}})
     }
     if(kind==='router.schedule.bind'||kind==='router.schedule.revoke'){
@@ -2518,7 +2979,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       const source=sourceOf({...a,sourceId:a.sourceId??task.sourceRefs[0],messageVersion:a.messageVersion??read('sources',a.sourceId??task.sourceRefs[0]).version},true)
       if(taskScope(task)!==source.groupId)fail('ROUTER_CONVERSATION_SCOPE')
       if(!['task.supplement','task.resume','task.revise','task.reopen','task.control','task.arrange'].includes(a.kind))fail('ROUTER_TASK_ACTION_INVALID')
-      let outcomeContinuation
+      let outcomeContinuation,continuationOutcome
       // The Router tool verifies admission before forwarding a structured note.
       if(a.continuation&&typeof a.continuation==='object'){
         const row=read('router_inbox',required(a.continuation.eventId),true)
@@ -2535,14 +2996,17 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
         sourceOf(a)
         if(a.continuation.expectedContextRevision!==undefined&&a.continuation.expectedContextRevision!==(task.contextRevision??0))
           fail('DYNAMIC_TASK_REVISION_STALE')
+        continuationOutcome=event
         outcomeContinuation=optionalContinuation(a.continuation.text,row.id)
         if(!outcomeContinuation)fail('ROUTER_OUTCOME_CONTINUATION_REQUIRED')
+        if(event.kind==='task.completed'&&!isAchievedWorkOutcome(event))
+          outcomeContinuation.reviewReturnStreak=reviewReturnStreak(task,event)+1
       }
       const sameWork=(a.action.milestone===undefined&&a.kind==='task.reopen'
         &&(a.sameGoal===true||a.handoff===undefined||a.handoff===task.request)
         &&['objective','title','requirements','request'].every(key=>a.action[key]===undefined||digest(a.action[key])===digest(task[key])))
         ||a.kind==='task.resume'&&a.action.humanRequestId===undefined||a.kind==='task.control'&&a.action.control==='active'
-      const receipt=sameWork?continuationReceipt(a,task,{source}):null
+      const receipt=sameWork?continuationReceipt(a,task,{source,outcome:continuationOutcome}):null
       if(receipt?.prior)return receipt.prior
       if(a.action.expectedRequirementRevision!==task.requirementRevision || a.action.expectedControlRevision!==task.controlRevision)fail('DYNAMIC_TASK_REVISION_STALE')
       const milestoneOnly=a.action.milestone!==undefined&&!['objective','title','request','requirements'].some(key=>a.action[key]!==undefined&&digest(a.action[key])!==digest(task[key]))
@@ -3074,6 +3538,8 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
         fail('ROUTER_HISTORICAL_REVIEW_NOT_FOUND')
       return historicalReviewStatus(run)
     }
+    if(q.kind==='router.operator-follow-up.check')return operatorFollowUpPlan(q)
+    if(q.kind==='router.operator-follow-up.status')return operatorFollowUpStatus(q.digest)
     if(q.kind==='router.historical-close.check')return operatorClosePlan(q)
     if(q.kind==='router.historical-close.status')return operatorCloseStatus(q.digest)
     if(q.kind==='router.historical-review.check'){
@@ -3122,7 +3588,7 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
         const follow=externalProgress.followUp(task,q.conversationId)
         if(!currentPlannedReview(check,task,follow)||!waitReviewAvailable(task,follow,check.selfCheck.occurrenceAt))return []
         return [{taskId:id,title:task.title?.slice(0,160),...internalReviewWork(task)&&internalResultProcessed(task,q.conversationId)?{internalResultProcessed:true}:{},...task.internalReviewEvidence?.length?{internalReviewEvidence:task.internalReviewEvidence.slice(-5)}:{},
-          ...follow?.nextStep?{nextStep:follow.nextStep}:{},...task.drained&&task.completion?.commandId?{completionCommandId:task.completion.commandId}:{},deliveryAt:follow?.deliveryAt??null,reassessAt:follow?.nextStep?.waitKind==='external-progress'?check.selfCheck.plannedAt??check.selfCheck.occurrenceAt:follow?.nextAt??null,
+          ...follow?.nextStep?{nextStep:follow.nextStep}:{},...task.drained&&task.completion?.commandId?{completionCommandId:task.completion.commandId}:{},deliveryAt:follow?.deliveryAt??null,reassessAt:['scheduled','external-progress'].includes(follow?.nextStep?.waitKind)?check.selfCheck.plannedAt??check.selfCheck.occurrenceAt:follow?.nextAt??null,
           ...follow?.deliveryAt&&follow.deliveryAtEstimated===true?{deliveryAtEstimated:true}:{},
           reassessmentTaskId:follow?.investigation?.taskId??null,reassessmentFor:follow?.investigation?.deadline??null,
           reassessmentRunning:follow?.investigation?reassessmentInFlight(follow.investigation.taskId):false,status:task.status,control:task.control,running:task.drained===false,
@@ -3358,6 +3824,49 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
         min(CASE WHEN NOT userMessage AND NOT lookupReply AND NOT selfCheck THEN at END) AS internalAt,
           min(CASE WHEN selfCheck THEN at END) AS selfCheckAt FROM eligible GROUP BY id`).all(Date.now(),JSON.stringify(q.conversationIds))
     }
+    if(q.kind==='router.task-review-status'){
+      return q.taskIds.filter(id=>{
+        const task=read('tasks',id,true)
+        if(!task||taskGoalDelivered(task)||taskIsClosed(task)||task.completion?.internalSettledAt)return false
+        if(task.metadata?.progressReassessment){
+          const row=internalReassessmentReceipt(task,selfScope(task))
+          return row?.state==='pending'&&!row.sharedHold&&!row.deliveryHold
+        }
+        return pendingTaskOutcome(task,selfScope(task)).some(row=>!row.sharedHold&&!row.deliveryHold)
+      })
+    }
+    if(q.kind==='router.inbox-summary'){
+      const pending = `WITH pending AS (
+        SELECT id, rowid AS seq, body, json_extract(body,'$.createdAt') AS createdAt,
+          CASE WHEN id IN (SELECT value FROM json_each(?)) THEN 'processing'
+            WHEN json_extract(body,'$.deliveryHold') IS NOT NULL OR json_extract(body,'$.sharedHold') IS NOT NULL THEN 'held'
+            ELSE 'waiting' END AS status
+        FROM dynamic_router_inbox WHERE json_extract(body,'$.state')='pending'
+      )`
+      const processingIds=JSON.stringify(q.processingEventIds??[])
+      const counts={processing:0,waiting:0,held:0}
+      for(const {status,count} of db.prepare(pending+' SELECT status,count(*) AS count FROM pending GROUP BY status').all(processingIds))counts[status]=count
+      const total=Object.values(counts).reduce((sum,count)=>sum+count,0)
+      const {offset,limit,status}=q
+      const items=db.prepare(pending+` SELECT id,body,createdAt,status FROM pending WHERE (? IS NULL OR status=?)
+        ORDER BY CASE status WHEN 'processing' THEN 0 WHEN 'waiting' THEN 1 ELSE 2 END,createdAt,seq LIMIT ? OFFSET ?`)
+        .all(processingIds,status??null,status??null,limit,offset).map(({id,body,createdAt,status})=>{
+          const event=JSON.parse(body)
+          const task=event.taskId?read('tasks',event.taskId,true):undefined
+          const source=event.kind==='source.message'&&event.sourceId?read('sources',event.sourceId,true):undefined
+          const value=task?.title??(!source?.retracted?source?.text:null)??event.operator?.text
+          const title=typeof value==='string'&&!containsSecret(value)?value:''
+          const kind=event.outcomeGapReview||event.selfCheck?.taskStateGap||event.selfCheck?.peerWaitGap||event.selfCheck?.taskReminder?.waitBindingGap
+            ||event.selfCheck?.taskReminder?.assistanceGap?'ledger-gap'
+            :event.selfCheck?.taskReminder?'reminder'
+            :['source.message','operator.message'].includes(event.kind)?'message'
+            :['task.completed','task.blocked'].includes(event.kind)?'task-result'
+            :event.kind==='router.lookup.completed'?'lookup-result':event.selfCheck?'audit':'other'
+          return {id,createdAt,status,kind,...title?{title}:{},...task?{taskId:task.taskId}:{}}
+        })
+      const matching=status?counts[status]:total
+      return {counts,total,items,offset,nextOffset:offset+items.length<matching?offset+items.length:null}
+    }
     if(q.kind==='router.inbox-page'){
       const lane=q.lane==='foreground'?` AND NOT ${selfCheckQueueRow}`:q.lane==='self-check'?` AND ${selfCheckQueueRow}`:''
       const page=db.prepare(`WITH eligible AS (
@@ -3386,6 +3895,8 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       return teamOutcome(task,readEvent(q.eventId??`task-completed:${task.completion.commandId}`))
     }
     if(q.kind==='router.outcome-inspection')return inspectOutcomes(q.overdueBefore)
+    if(q.kind==='router.peer-waits.observe')return peerWaitAudits()
+    if(q.kind==='router.outcome-gaps.observe')return observeOutcomeGaps(q.after,q.currentOnly===true)
     if(q.kind==='router.held-review.next'){
       const conversation=conversationOf(q)
       const candidates=q.eventId===undefined?pendingInbox(conversation.id,false):[read('router_inbox',q.eventId,true)]
@@ -3538,7 +4049,8 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
     const handoff=workHandoff?outcomeSourceExcerpt(workHandoff,4096):null
     const prior=rework?read('router_inbox',task.metadata.routerOutcomeContinuation.eventId,true):null
     const beforeRework=prior?.conversationId===conversationId&&prior.taskEventId?previousReworkResult(task,event,readEvent(prior.taskEventId)):undefined
-    const evidence={...beforeRework?{beforeRework}:{},...handoff?{workHandoff:handoff.text,...handoff.textTruncated?{workHandoffTruncated:true}:{}}:{},eventId:event.id,kind:event.kind,taskId:task.taskId,title:task.title,objective:task.objective,
+    const returns=reviewReturnStreak(task,event)
+    const evidence={...returns?{reviewReturnStreak:returns}:{},...beforeRework?{beforeRework}:{},...handoff?{workHandoff:handoff.text,...handoff.textTruncated?{workHandoffTruncated:true}:{}}:{},eventId:event.id,kind:event.kind,taskId:task.taskId,title:task.title,objective:task.objective,
       requirements:task.requirements??[],original:{sourceId:original.sourceId,version:original.version,...outcomeSourceExcerpt(original.text)},updates,
       ...sample.length<refs.length?{sourceHistory:{totalRefs:refs.length,nextOffset:0}}:{},
       ...event.scheduleOccurrences?.length?{scheduleOccurrences:event.scheduleOccurrences}:{},
@@ -3599,6 +4111,42 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
     const context=read('sources',destinationSourceId,true)
     if(!isCrossChannelDestinationContext(context,source,conversationId))return null
     return {request:{...request,destinationSourceId,destinationSourceVersion:context.version},source,destinationSource:context,...target}
+  }
+  function assistanceIntentBinding(task,scope,intent){
+    if(!task||intent.destinationScopeId===scope||!read('conversations',intent.destinationScopeId,true)||!viewExternalTask(task.taskId,scope))return
+    const row=read('router_inbox',intent.eventId,true),event=row?.taskEventId&&readEvent(row.taskEventId)
+    if(!row?.trackOutcome||row.taskId!==task.taskId||row.conversationId!==scope||row.sharedHold||row.deliveryHold
+      ||!event||event.suppressChannelOutcome||(event.contextRevision??0)!==(task.contextRevision??0)
+      ||!outcomeBinding(task,event,scope))return
+    return {notificationId:crossChannelReplyId(event.id,intent.destinationScopeId),row}
+  }
+  function assistanceSendGapReason(task,scope,intent,binding){
+    const notice=read('notifications',binding.notificationId,true)
+    if(!notice)return 'not-recorded'
+    if(notice.state==='delivered'&&!assistanceReceiptValid(task,scope,{notificationId:binding.notificationId,recipientActorId:intent.recipientActorId}))return 'recipient-or-request-mismatch'
+    if(notice.state==='failed'&&notice.deliveryError?.knownNotSent===true&&notice.deliveryError.retryable===false)return 'known-not-sent'
+  }
+  function assistanceIntentValid(task,scope,intent){
+    return crossChannelRequest(scope,intent.eventId)&&assistanceIntentBinding(task,scope,intent)?.notificationId
+  }
+  function assistanceReceiptValid(task,scope,{notificationId,recipientActorId}){
+    const notice=read('notifications',notificationId,true),p=notice?.payload,request=p?.crossChannelRequest
+    if(notice?.kind==='router-reply'){
+      const binding=p?.completionBinding,event=binding?.eventId&&readEvent(binding.eventId)
+      return notice.state==='delivered'&&!!notice.deliveredAt&&p.conversationId===scope&&!p.atAll
+        &&binding?.taskId===task.taskId&&binding.commandId===task.completion?.commandId
+        &&!!event&&(event.contextRevision??0)===(task.contextRevision??0)&&outcomeBinding(task,event,scope)
+        &&(p.recipientActorIds?.includes(recipientActorId)||p.replyToActorId===recipientActorId)
+    }
+    if(notice?.kind!=='cross-channel-reply'||notice.state!=='delivered'||!notice.deliveredAt
+      ||request?.conversationId!==scope||!request.eventId||!crossChannelSourceCurrent(request)
+      ||p.artifact||p.crossChannelFileSelection||p.atAll)return false
+    const row=read('router_inbox',request.eventId,true),event=row?.taskEventId&&readEvent(row.taskEventId)
+    return !!(row?.trackOutcome&&row.taskId===task.taskId&&row.conversationId===scope
+      &&event&&event.id===request.effectId&&(event.contextRevision??0)===(task.contextRevision??0)
+      &&outcomeBinding(task,event,scope)
+      &&(p.channelDestination?.type==='chat'?p.actorId===recipientActorId
+        :p.channelDestination?.type==='chat-room'&&p.recipientActorIds?.includes(recipientActorId)))
   }
   function assertCrossChannelReply(id,p,generation,assessmentDelivery){
     const request=p.crossChannelRequest,d=p.channelDestination

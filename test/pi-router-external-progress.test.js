@@ -186,7 +186,7 @@ test('Router registers a generic reader, checks it in the background, and contin
     source=row.source
     return call('resident_task_plan',{operationId:'prepare',sourceId:source.sourceId,messageVersion:source.version,dependencies:[],
       tasks:tasks.map(taskId=>({taskId,title:taskId,objective:'Verify '+taskId,requirements:[],handoff:'Check only the authorized fixture.',deliveryAt:fixtureDelivery,followUpAt:fixtureReview,
-        ...taskId===tasks[0]?{nextStep:{action:'Check agreed external candidate',owner:'Router',expectedAt:new Date(Date.now()-1000).toISOString(),estimated:false}}:{}}))})
+        ...taskId===tasks[0]?{nextStep:{action:'Check agreed external candidate',owner:'Router',expectedAt:new Date(Date.now()-1000).toISOString(),estimated:false,waitKind:'scheduled'}}:{}}))})
   }
   if(row.kind==='source.message'&&row.source.messageId==='another-user-message'){
     if(last==='resident_router_reply')return settle()
@@ -329,10 +329,10 @@ for(const [recurring,restartOnly] of [[false,false],[true,false],[false,true]])t
   }
   if(row.kind==='source.message'&&!last){originalSource=row;return call('resident_task_plan',{operationId:'assign',sourceId:row.sourceId,messageVersion:row.messageVersion,
    dependencies:[],tasks:[{taskId:parent,title:'Deliver today',objective:'Deliver the verified candidate',requirements:['Verify the actual candidate'],
-    handoff:'Verify the latest candidate and deliver it.',deliveryAt:fixtureDelivery,nextStep:{action:'Verify the candidate',owner:'Work',expectedAt:fixtureDelivery,estimated:false}}]})}
+    handoff:'Verify the latest candidate and deliver it.',deliveryAt:fixtureDelivery,nextStep:{action:'Verify the candidate',owner:'Work',expectedAt:fixtureDelivery,estimated:false,waitKind:'scheduled'}}]})}
   if(row.kind==='task.completed'&&row.taskId===parent&&row.taskEvent.result.action==='blocked'){
    originalFinished=true
-   if(!last)return call('resident_progress_follow_up',{operationId:'set-review-time',taskId:parent,taskVersion:[1,1,0],...recurring?{}:{nextAt:fixtureReview},nextStep:{action:'Find replacement evidence',owner:'Router',expectedAt:fixtureReview,estimated:true,waitingFor:'The original candidate stopped',...recurring?{waitKind:'external-progress'}:{}}})
+   if(!last)return call('resident_progress_follow_up',{operationId:'set-review-time',taskId:parent,taskVersion:[1,1,0],...recurring?{}:{nextAt:fixtureReview},nextStep:{action:'Find replacement evidence',owner:'Router',expectedAt:fixtureReview,estimated:true,waitingFor:'The original candidate stopped',waitKind:'scheduled'}})
    return settle()
   }
   if(row.kind==='router.self-check'){

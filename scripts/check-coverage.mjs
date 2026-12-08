@@ -12,6 +12,7 @@ adapted.add('observer-pagination.js')
 adapted.add('task-execution-timeline.js')
 adapted.add('observer-alert-pages.js')
 adapted.add('notification-delivery.js')
+adapted.add('task-notification-readback.js')
 adapted.add('task-input-contract.js')
 adapted.add('task-group-file-delivery.js')
 const retiredCount = retiredDrivers.size

@@ -31,10 +31,12 @@ test('Router distinguishes a cross-group receipt from body access and resolves n
    return call('resident_task_plan',{operationId:'create',sourceId:source.sourceId,messageVersion:source.version,tasks:[
     {taskId:'release-review',title:'核对发布',objective:'核对 PROJ-41 和 PROJ-42 的进展',requirements:['逐项核对'],handoff:'核对 PROJ-41 和 PROJ-42。'}, {taskId:'second-release-review',title:'核对第二项',objective:'验证第二项进展',requirements:[],handoff:'核对 PROJ-42。'}],dependencies:[]})
   }
-  if(!['question','foreign','foreign-org','group-b','group-no-grant','withdrawn','withdrawn-keyword','missing','ambiguous','unavailable','search-broad','context-has-list'].includes(id))return settle(batch)
+  if(!['question','status-second','foreign','foreign-org','group-b','group-no-grant','withdrawn','withdrawn-keyword','missing','ambiguous','unavailable','search-broad','context-has-list'].includes(id))return settle(batch)
   const asks={requestSourceId:source.sourceId,requestMessageVersion:source.version}
   if(!last){
    assert.ok(tools.includes('resident_inbox_query'),JSON.stringify({id,tools}))
+   assert.ok(requestText(body).some(value=>value.includes('「已完成」「已中断」是执行轮次的事实，不是任务状态')))
+   assert.ok(requestText(body).some(value=>value.includes('权限变化、补文件或让重新查看同一交付物，是原任务的进展')))
    assert.ok(requestText(body).some(value=>value.includes('有就直接用，不重新搜')))
    assert.ok(requestText(body).some(value=>value.includes('本会话找不到就用已获准的 resident_inbox_query')))
    assert.ok(requestText(body).some(value=>value.includes('明确点名别人负责的下一步，不当成 Bot 获得执行授权')))
@@ -45,16 +47,36 @@ test('Router distinguishes a cross-group receipt from body access and resolves n
     contextOnly=true
     return settle(batch)
    }
+   if(id==='status-second'){
+    assert.ok(requestText(body).some(value=>value.includes('必须先查再追问')))
+    assert.ok(requestText(body).some(value=>value.includes('本会话索引为空不是结束条件')))
+    assert.ok(requestText(body).some(value=>value.includes('不把别处的记录带给无权受众')))
+    return call('resident_task_lookup_context',{kind:'search',keywords:['发布']})
+   }
    if(id==='search-broad')return call('resident_inbox_query',{...asks,author:'李甲',keyword:'发布清单',limit:1})
    return call('resident_inbox_query',{...asks,...filters,...id.startsWith('foreign')?{keyword:'PRIVATE_RELEASE_MARKER'}:{},
     ...id==='withdrawn-keyword'?{keyword:'unrelated-keyword'}:{},
     ...id==='missing'?{after:'2026-12-02T00:00:00+08:00',before:'2026-12-03T00:00:00+08:00'}:{},
     ...id==='unavailable'?{sourceId:knownRef.sourceId,messageVersion:knownRef.messageVersion}:{} })
   }
+  if(last==='resident_task_lookup_context'&&id==='status-second'){
+   assert.deepEqual(JSON.parse(body.messages.at(-1).content).tasks,[])
+   return call('resident_inbox_query',{...asks,author:'李甲',keyword:'发布清单',limit:3})
+  }
+  if(last==='resident_router_reply'&&id==='status-second')return settle(batch)
   if(last==='resident_router_reply'&&id==='group-b'){groupReceipt=true;return settle(batch)}
   if(last==='resident_inbox_query'){
    assert.ok(body.messages.at(-1).content.startsWith('{'),body.messages.at(-1).content)
    const result=JSON.parse(body.messages.at(-1).content)
+   if(id==='status-second'){
+    const origin=result.source??result.sources?.find(item=>item.taskIds?.includes('second-release-review'))
+    if(!origin&&result.nextCursor!=null)return call('resident_inbox_query',{...asks,author:'李甲',keyword:'发布清单',limit:3,cursor:result.nextCursor})
+    if(origin&&!result.source)return call('resident_inbox_query',{...asks,conversation:origin.conversation.scopeId,sourceId:origin.sourceId,messageVersion:origin.messageVersion})
+    assert.ok(origin && origin.bodyAvailable!==false,JSON.stringify(result))
+    assert.match(origin.text,/PROJ-41、PROJ-42/u)
+    return call('resident_inbox_link_task',{operationId:'status-second-ref',sourceId:source.sourceId,messageVersion:source.version,
+     originalSourceId:origin.sourceId,originalMessageVersion:origin.messageVersion,taskId:'second-release-review',relation:'reference'})
+   }
    if(id.startsWith('foreign')){
     assert.equal(result.status,id==='foreign-org'?'conversation-not-found':'not-found')
     assert.deepEqual(result.sources??[],[])
@@ -102,6 +124,11 @@ test('Router distinguishes a cross-group receipt from body access and resolves n
   if(last==='resident_inbox_link_task'){
    const receipt=JSON.parse(body.messages.at(-1).content)
    assert.equal(receipt.status,'linked')
+   if(id==='status-second'){
+    assert.equal(receipt.taskId,'second-release-review')
+    assert.match(receipt.summary,/PROJ-42 仍待验收/u)
+    return call('resident_router_reply',{operationId:'status-second-answer',sourceId:source.sourceId,messageVersion:source.version,text:'还没通过。发布清单第二项 PROJ-42 仍待验收。'})
+   }
    if(!linked){
     linked=receipt
     return call('resident_inbox_link_task',{operationId:'link-second',sourceId:source.sourceId,messageVersion:source.version,
@@ -155,6 +182,12 @@ test('Router distinguishes a cross-group receipt from body access and resolves n
  assert.equal(h.sent[1].text,'PROJ-41 已验证；PROJ-42 仍待验收。')
  assert.equal(h.sent[1].conversationId,'direct-b')
  assert.notEqual(first.sourceId,second.sourceId)
+ const priorTask=await h.query('task.get',{taskId:'second-release-review'})
+ await send('status-second',{...b,text:'发布清单的第二项，现在通过验收了吗？'})
+ assert.equal(h.sent.at(-1).text,'还没通过。发布清单第二项 PROJ-42 仍待验收。')
+ assert.equal(h.sent.at(-1).conversationId,'direct-b')
+ assert.equal(workRuns,2)
+ assert.deepEqual(await h.query('task.get',{taskId:'second-release-review'}),priorTask)
  await send('checklist',{...a,messageVersion:2,text:'消息已撤回',platformFlags:{retracted:true}})
  await send('unavailable',{...b,text:'按旧版再找原文'})
  await send('withdrawn',{...b,text:'查当前版本'})
@@ -165,7 +198,7 @@ test('Router distinguishes a cross-group receipt from body access and resolves n
  await send('other-list',{...a,conversationId:'namesake-group',text:'另一份清单'})
  await send('ambiguous',{...b,text:'再查发布群'})
  assert.equal(ambiguity,true)
- assert.equal(h.sent.length,2)
+ assert.equal(h.sent.length,3)
 })
 
 for(const mode of ['stopped','running','closed'])test('same-author supplement advances original Work: '+mode, {timeout:nativeTestTimeout(65000)},async t=>{
@@ -283,6 +316,32 @@ test('unattributed legacy receipts recover only on exact authenticated replay',{
  await h.service.whenIdle()
  assert.equal(oldProcessed,1)
  assert.equal(h.sent.length,0)
+})
+
+
+test('inbox keyword finds a current readable original by its linked task title, not a foreign or archived one',async()=>{
+ const {queryRouterInboxHistory,sourceHistorySchema}=await import('../src/channels/source-history.js')
+ const db=new DatabaseSync(':memory:')
+ try{
+  for(const table of ['dynamic_sources','dynamic_source_links','dynamic_tasks','dynamic_reuse_audiences'])
+   db.exec(`CREATE TABLE ${table}(id TEXT PRIMARY KEY,body TEXT NOT NULL)`)
+  db.exec(sourceHistorySchema)
+  const put=(table,id,body)=>db.prepare(`INSERT OR REPLACE INTO ${table}(id,body) VALUES (?,?)`).run(id,JSON.stringify(body))
+  const source={sourceId:'original',groupId:'origin-group',messageId:'original',actorId:'alice',version:1,channel:'chat-room',inboxAccountKey:'account',routed:true,text:'都学习一下'}
+  const task={title:'学习矩阵计算讲解',status:'completed',sourceRefs:['original']}
+  put('dynamic_sources','original',source)
+  put('dynamic_source_links','original-link',{conversationId:'origin-group',sourceId:'original',messageVersion:1,taskId:'matrix-original'})
+  put('dynamic_tasks','matrix-original',task)
+  const find=(options={})=>queryRouterInboxHistory(db,{scopeId:'origin-group',actorId:'alice',accountKey:'account',keyword:'矩阵计算讲解',...options}).rows
+  assert.deepEqual(find().map(row=>[row.sourceId,row.taskIds]),[['original',['matrix-original']]])
+  assert.deepEqual(find({actorId:'bob',includeReceipts:true}),[])
+  assert.deepEqual(find({accountKey:'another-bot'}),[])
+  put('dynamic_tasks','matrix-original',{...task,archivedAt:'2026-12-08T04:00:00Z'})
+  assert.deepEqual(find(),[])
+  put('dynamic_tasks','matrix-original',task)
+  put('dynamic_sources','original-v2',{...source,sourceId:'original-v2',version:2,retracted:true})
+  assert.deepEqual(find(),[])
+ }finally{db.close()}
 })
 
 test('shareable progress filters before paging, even after twenty private items',async()=>{

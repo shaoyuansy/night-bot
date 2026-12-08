@@ -38,10 +38,15 @@ export function queryTaskIndex(db,{conversationId,sourceIds=[],taskIds=[],includ
  }),total,hasMore:offset+rows.length<total,nextOffset:offset+rows.length}
 }
 
-export function queryReplyHistory(db,{conversationId,sourceId,taskId,notificationId,cursor,limit=10}){
- if([sourceId,taskId,notificationId].filter(value=>value!==undefined).length!==1)fail('ROUTER_REPLY_SELECTOR_REQUIRED')
+export function queryReplyHistory(db,{conversationId,sourceId,taskId,notificationId,keyword,cursor,limit=10}){
+ if([sourceId,taskId,notificationId,keyword].filter(value=>value!==undefined).length!==1)fail('ROUTER_REPLY_SELECTOR_REQUIRED')
  if(!Number.isSafeInteger(limit)||limit<1||limit>100||cursor!==undefined&&(!Number.isSafeInteger(cursor)||cursor<1))fail('ROUTER_CONTEXT_PAGE_INVALID')
  const clauses=["json_extract(n.body,'$.payload.conversationId')=?","json_extract(n.body,'$.kind') IN ('triage-reply','router-reply','schedule-reply','cross-channel-reply','platform-reply','fixed-topic-reply','question','status')"],args=[conversationId]
+ if(keyword!==undefined){
+  if(typeof keyword!=='string'||!keyword.trim()||keyword.length>160)fail('ROUTER_REPLY_KEYWORD_INVALID')
+  clauses.push("json_extract(n.body,'$.state')='delivered' AND json_type(n.body,'$.payload.text')='text' AND json_type(n.body,'$.payload.artifact') IS NULL AND instr(lower(json_extract(n.body,'$.payload.text')),lower(?))>0")
+  args.push(keyword.trim())
+ }
  if(sourceId!==undefined){clauses.push("json_extract(n.body,'$.payload.sourceId')=?");args.push(sourceId)}
  if(taskId!==undefined){clauses.push("(json_extract(n.body,'$.taskId')=? OR json_extract(n.body,'$.payload.completionBinding.taskId')=? OR json_extract(n.body,'$.payload.blockedBinding.taskId')=? OR EXISTS (SELECT 1 FROM json_each(n.body,'$.payload.taskIds') WHERE value=?))");args.push(taskId,taskId,taskId,taskId)}
  if(notificationId!==undefined){
@@ -56,12 +61,14 @@ export function queryReplyHistory(db,{conversationId,sourceId,taskId,notificatio
   const n=JSON.parse(row.body),p=n.payload??{},text=p.text??''
   const fields={notificationId:n.notificationId??n.id,kind:n.kind,...p.completionBinding?{completionEventId:p.completionBinding.eventId}:{},replyPurpose:p.replyPurpose,sourceId:p.sourceId,messageVersion:p.sourceVersion??p.sourceRef?.messageVersion,taskId:n.taskId??p.completionBinding?.taskId??p.blockedBinding?.taskId??p.taskIds?.[0],state:n.state,createdAt:n.createdAt,updatedAt:n.updatedAt,deliveredAt:n.deliveredAt}
   const {recipientActorIds,atAll}=notificationAudience(p)
+  const crossChannelRecipients=notificationId&&n.kind==='cross-channel-reply'&&p.crossChannelRequest?.conversationId===conversationId
+   ?(p.channelDestination?.type==='chat'?(p.actorId?[p.actorId]:[]):recipientActorIds??[]):undefined
   const delivery=p.taskDelivery?{
    deliveryId:p.deliveryId??n.id,
    ...p.artifact?{file:{name:p.artifact.fileName,id:p.artifact.artifactId,...p.artifact.producer?.outputRef?.startsWith('reported:')?{path:p.artifact.producer.outputRef.slice('reported:'.length)}:{}}}:{},
    recipientActorIds:recipientActorIds??[],...atAll===true?{atAll:true}:{},
   }:undefined
-  return {...Object.fromEntries(Object.entries(fields).filter(([,value])=>value!==undefined)),...delivery?{delivery}:{},...notificationId?{text}:{textPreview:text.slice(0,400),truncated:text.length>400}}
+  return {...Object.fromEntries(Object.entries(fields).filter(([,value])=>value!==undefined)),...delivery?{delivery}:{},...crossChannelRecipients?{recipientActorIds:crossChannelRecipients}:{},...notificationId?{text}:{textPreview:text.slice(0,400),truncated:text.length>400}}
  })
  return {asOf:new Date().toISOString(),replies,hasMore:rows.length>limit,nextCursor:rows.length>limit?selected.at(-1).sequence:null}
 }
