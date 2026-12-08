@@ -39,9 +39,9 @@ do not select a target by assuming a first-instance service alias.
 
 ## 钉钉专用 CLI 与离线配置
 
-`node bin/night-bot-dingtalk.js CONFIG` 提供 `list`、`add --channel-id ID --json CONFIG_JSON [--enabled true|false]`、`set --channel-id ID --json PATCH_JSON`、`enable`、`disable` 及显式 `env` 导入。`add/set` 的 JSON 只含公开 `dingtalk_*` 配置；`channelId/enabled` 属于实例外层。名称与 Prompt 通过 `dingtalk_name/dingtalk_prompt` 设置，不接受旧的 `groups[].responsibility`、`config.responsibility`、`accountMode`、`listen`、`writesAuthorized` 或任意扩展字段。
+`node bin/night-bot-dingtalk.js CONFIG` 提供 `list`、`add --channel-id ID --json CONFIG_JSON [--enabled true|false]`、`set --channel-id ID --json PATCH_JSON`、`enable`、`disable` 及显式 `env` 导入。`add/set` 的 JSON 只含公开 `dingtalk_*` 配置；`channelId/enabled` 属于实例外层。名称通过 `dingtalk_name` 设置。旧 `dingtalk_prompt` 仅为兼容配置保留，不参与 Router 提示词；不要在新配置中使用。CLI不接受旧的 `groups[].responsibility`、`config.responsibility`、`accountMode`、`listen`、`writesAuthorized` 或任意扩展字段。
 
-所有修改先加 `--check`：只校验拟改配置和 ingress 检查点，不创建锁、不落盘、不调用 DWS 或验证登录。去掉 `--check` 后，CLI 必须取得离线 Host 锁，再保存每渠道暂停/补拉检查点和配置；Host 运行时拒绝写入，不提供在线热更新。返回 `changed`、`checkOnly`、`restartRequired`、`liveApplied:false`；配置未变化但检查点变化也会要求重启。`list` 只显示实例标识、启用、名称、会话类型和是否配 Prompt，不输出绑定、账号登录资料或 Prompt 正文。
+所有修改先加 `--check`：只校验拟改配置和 ingress 检查点，不创建锁、不落盘、不调用 DWS 或验证登录。去掉 `--check` 后，CLI 必须取得离线 Host 锁，再保存每渠道暂停/补拉检查点和配置；Host 运行时拒绝写入，不提供在线热更新。返回 `changed`、`checkOnly`、`restartRequired`、`liveApplied:false`；配置未变化但检查点变化也会要求重启。`list` 只显示实例标识、启用、名称和会话类型，不输出绑定或账号登录资料。
 
 `env` 只消费本次显式传入环境的 `DINGTALK_*`：单实例用 `DINGTALK_CHANNEL_ID`、`DINGTALK_ENABLED` 和对应公开字段的大写名称；布尔值只接受 `true/false`。多实例用 `DINGTALK_CHANNELS_JSON` 的完整实例数组，不能同时提供其它非空 `DINGTALK_*`。普通 `add/set` 参数不与环境字段混用；环境中没有相关字段时 `env` 不改配置。首次准备保持实例禁用、监听/发送为 false，不依赖默认值阻止连接。
 
@@ -63,7 +63,7 @@ node bin/night-bot-settings.js CONFIG channel-ingress --channel-id ID --paused f
 
 `VERSION` 取最新 `channel-list --live` 对应行的 `version`；恢复使用暂停后重新读取的版本。此命令必须连接正在运行的本地 Host，不支持离线写入或 `--check`。返回 `liveApplied:false` 不能当作已暂停/已恢复；先读取实际 `ingress` 状态，核对已保存意图，再用最新版本显式重试。网络结果未知时禁止自动重发。`recovering` 只表示已启动补拉，只有 `receiving` 才表示该轮补拉完成并继续接收。失败保留恢复下界并显示错误，不能删除水位来“修复”。
 
-实例外层可选 `receivePaused:boolean` 是 Host 保留字段，缺省为 false，不属于插件的 `config` 表单。Host 在配置锁和行版本 CAS 内先保存意图，再由适配器关闭新业务入站并等待在途持久处理；暂停成功响应后才保证暂停完成。重启、名称/Prompt 编辑和停用后再启用必须保留该意图。仅支持该合同的已启用实例可操作。暂停不撤销既有发送授权、不取消任务，也不暂停独立 operator 审批控制通道。
+实例外层可选 `receivePaused:boolean` 是 Host 保留字段，缺省为 false，不属于插件的 `config` 表单。Host 在配置锁和行版本 CAS 内先保存意图，再由适配器关闭新业务入站并等待在途持久处理；暂停成功响应后才保证暂停完成。重启、名称编辑和停用后再启用必须保留该意图。仅支持该合同的已启用实例可操作。暂停不撤销既有发送授权、不取消任务，也不暂停独立 operator 审批控制通道。
 
 自定义插件需同时导出 `channelIngressControl=1` 并在 `registerPlugin` 对象上提供：
 
@@ -217,7 +217,7 @@ on the Windows channel. Disabled plugins still do nothing.
 {"channelPlugins":[{"type":"dingtalk-dws","channelId":"dingtalk-room","enabled":false,"config":{
   "dingtalk_account_mode":"system","dingtalk_profile":"YOUR_PROFILE",
   "dingtalk_conversation_type":"chat-room","dingtalk_group_id":"YOUR_ROOM_ID",
-  "dingtalk_name":"指定群助手","dingtalk_prompt":"仅处理本会话明确授权的请求。",
+  "dingtalk_name":"指定群助手",
   "dingtalk_listen":false,"dingtalk_writes_authorized":false
 }}]}
 ```

@@ -170,10 +170,11 @@ DINGTALK_ACCOUNT_MODE=system
 DINGTALK_CONVERSATION_TYPE=chat-room
 DINGTALK_GROUP_NAME=YOUR_EXACT_GROUP_NAME
 DINGTALK_NAME=YOUR_CHANNEL_NAME
-DINGTALK_PROMPT=YOUR_CHANNEL_RESPONSIBILITY
 DINGTALK_LISTEN=true
 DINGTALK_WRITES_AUTHORIZED=false
 ```
+
+所有渠道共用同一套 [Router 工作原则](../../README.md)；在「设置 → 工作原则 → Router 工作原则」修改。旧 `DINGTALK_PROMPT` 仅为兼容导入保留，不影响 Router。
 
 示例 `DINGTALK_WRITES_AUTHORIZED=false` 保持不外发；需要 Bot 回复时，由有权操作者在启动参数中明确设为 `true`，登录本身不授予外发权限。
 
