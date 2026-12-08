@@ -278,8 +278,18 @@ export function registerResidentRouterTools(agentCtx,binding,{query,command,resp
       return '账本断点：原执行会话已让出执行位，但对应的内部交接缺失、协作任务已不可用、双方互等，或协作请求没有可接续的处置。以此事件所带的具体断点为准。同一原任务已恢复执行、已有可核对的内部接续，或已登记有效的其他处置才算解决。仅收到提醒不算；这不是需要向人发出的协助消息。'
     if(events.length===1&&events[0].selfCheck?.taskReminder?.assistanceGap)
       return '账本断点：这项任务在等人协助，缺少给指定协助人的成功发送记录。原计划有匹配的成功发送回执，或任务已经续办或改为有据可核的其他跟进，才算补齐。仅收到提醒、发送入队或发送结果未知不算。'
-    if(events.length===1&&events[0].selfCheck?.taskReminder?.waitBindingGap)
-      return '账本断点，不是到期提醒：事件所报的跟进类型或凭证现在就不符合。plannedAt 是旧计划的检查时间，不是处理断点的门槛；progressReassessment 只用于到期复查。先读原任务目标、当前结果和计划，由 Router 自己判断并处理能做的一步。可继续就接续原任务；确实要等，就用实际前置任务、给协助人的成功发送记录或到约定时间要做的动作对齐原计划。Bot 自己的执行角色不是协助人。仅结清提醒、提交被拒或完成只读核查，不等于补齐。'
+    const waitGaps=events.filter(event=>event.selfCheck?.taskReminder?.waitBindingGap)
+    if(waitGaps.length){
+      const reasons={
+        'missing-wait-kind':'原计划没有登记跟进类型。若仍要等待，账本要有实际对应的等人协助、等前置任务或等到指定时间及其凭证。',
+        'invalid-wait-kind':'原计划的跟进类型不属于账本认可的三类。若仍要等待，改记与事实相符的类型及凭证，不能只换文字。',
+        'missing-assistance-receipt':'计划登记的是等人协助，没有给实际协助人的成功发送记录。若仍等该人，账本需能核对指定人、对应请求和成功回执；待发送或结果未知不算。',
+        'unbound-prerequisite':'计划登记的是等前置任务，但没有绑定当前版本实际在等的任务。若仍需等，账本要能核对实际前置任务及绑定，不是只在描述里写任务名。'
+      }
+      const notices=waitGaps.map(({id,taskId,selfCheck:{taskReminder:{waitBindingGap}}})=>({eventId:id,taskId,reason:reasons[waitBindingGap]??'原跟进计划缺少对应账本凭证。'}))
+      return '以下是账本断点，不是到期提醒。旧检查时间不是处置门槛，progressReassessment 只用于到期复查。Router 自己决定怎么处理。原执行会话实际接手、原任务有有效终态，或账本能核对实际等待条件，才算解决。仅结清提醒、提交被拒或完成只读核查都不算。Bot 自己的执行角色不是协助人。到指定时间一类要有明确时间和要执行的动作。断点：'+JSON.stringify(notices)
+        +(events.some(event=>event.selfCheck?.taskReminder&&!event.selfCheck.taskReminder.waitBindingGap)?'\n其余到期提醒按原流程处理。'+reminderRule+decisionEvidence+'\n'+existingFollowUpDisposition+'\n'+dueDispositionRule:'')
+    }
     if(events.length&&events.every(event=>event.selfCheck?.taskReminder))return reminderRule+decisionEvidence+'\n'+existingFollowUpDisposition+'\n'+dueDispositionRule
     if(events.length&&events.every(event=>event.selfCheck?.taskReminderReview))return reminderRule+decisionEvidence+'\n'+existingFollowUpDisposition+'\n'+dueDispositionRule+' 这是核查回执，先结合 lookupResult 的新证据。失败、超时或证据不足不等于没有进展；按需补证或记下次时间。 能立即安全推进就先续办原 Work，不先改原提醒计划：resident_task_action 的 selfCheckEventId 填本条核查回执的入箱 id（不是原提醒或 lookupId），用同一任务的当前修订；活动任务用 resume，已完成未交付用 reopen、sameGoal=true。若决定留待下次核查，登记新计划后只结清本条回执；原计划已变，不再凭旧回执续办，也不结清挂起的原提醒。'
     const check=events.find(selfCheckEvent)

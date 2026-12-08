@@ -2554,8 +2554,8 @@ test('a ledger reminder can use the ordinary arrangement tool on its original ta
  const binding={conversationId:'room',sessionId:'router',generation:1,global:true}
  const event={id:'gap',kind:'router.self-check',state:'pending',taskId:'a',selfCheck:{taskIds:['a'],taskReminder:{waitBindingGap:'unbound-prerequisite'}}}
  const origin={sourceId:'original-a',groupId:'room',version:1}
- const changes=[]
- registerResidentRouterTools({get:key=>({tools,systemPrompt:{section(){},context(){}}})[key]},binding,{
+ const changes=[];let describeGap
+ registerResidentRouterTools({get:key=>({tools,systemPrompt:{section(){},context(spec){if(spec.name==='conversation-state')describeGap=spec.officialText}}})[key]},binding,{
    query:async kind=>({'router.get':{generation:1,phase:'active'},'router.batch-events':[event],'router.rotations':[],'task.get':{groupId:'room',sourceRefs:[origin.sourceId]},'source.get':origin})[kind],
    applyTaskAction:async args=>{changes.push(args);return {result:{status:'arranged'}}}
  })
@@ -2563,6 +2563,16 @@ test('a ledger reminder can use the ordinary arrangement tool on its original ta
  const exec={agent:{id:'router',piSession:{sessionManager:{getBranch:()=>[]}},admission:{current:()=>({messages:[packet]})}}}
  const args={operationId:'bind',kind:'arrange',taskId:'a',expectedRequirementRevision:1,expectedControlRevision:1,
    expectedArrangementRevision:1,dependencies:[{prerequisiteTaskId:'b',condition:'Deployable candidate'}]}
+ for(const [reason,expected] of [
+  ['missing-wait-kind',/没有登记跟进类型/],['invalid-wait-kind',/不属于账本认可的三类/],
+  ['missing-assistance-receipt',/没有给实际协助人的成功发送记录/],['unbound-prerequisite',/没有绑定当前版本实际在等的任务/]
+ ]){
+  event.selfCheck.taskReminder.waitBindingGap=reason
+  const prompt=await describeGap({actor:exec.agent})
+  assert.match(prompt,expected)
+  assert.match(prompt,/不是到期提醒/)
+  assert.match(prompt,/原执行会话实际接手/)
+ }
  const run=extra=>registered.get('resident_task_action').execute({...args,...extra},exec)
  await run({})
  assert.equal(changes.length,1)

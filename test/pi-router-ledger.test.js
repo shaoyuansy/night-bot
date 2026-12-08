@@ -225,6 +225,41 @@ test('legacy unrecognized wait kind is reported, not inferred as a scheduled act
   assert.deepEqual(await f.query('notification.list'),[])
 })
 
+test('Host sends a fresh audit once after a consumed read-only review did not resolve the same wait gap',async t=>{
+  const f=await fixture(t,{channel:'chat-room'})
+  await f.plan()
+  await f.complete()
+  const task=await f.query('task.get',{taskId:'a'})
+  const identity={conversationId:f.conversationId,generation:f.generation}
+  const now=Date.now(),expectedAt=new Date(now+3600000).toISOString()
+  const tick=now=>f.command('router.self-check.tick',{now})
+  const inbox=()=>f.query('router.inbox',identity)
+  const gaps=async()=>(await inbox()).filter(row=>row.state==='pending'&&row.selfCheck?.taskReminder?.waitBindingGap)
+  const settle=(event,operationId,disposition={})=>f.command('router.settle',{...identity,operationId,eventIds:[event.id],...disposition})
+  await f.command('router.external-progress.follow-up',{...identity,taskId:'a',taskVersion:[task.requirementRevision,task.controlRevision,task.contextRevision??0],
+    nextStep:{action:'Check evidence',owner:'Work',expectedAt,estimated:true,waitKind:'external-progress'}})
+  await tick(now)
+  const [first]=await gaps()
+  const {lookup}=(await f.command('router.lookup.submit',{...identity,selfCheckEventId:first.id,taskIds:['a'],operationId:'read-without-fix',mode:'summary'})).result
+  await settle(first,'settle-while-reviewing')
+  await tick(now+60000)
+  assert.deepEqual(await gaps(),[])
+  const {event:review}=(await f.command('router.lookup.complete',{...identity,lookupId:lookup.id,status:'failed',
+    selfCheckDiagnostics:{timings:{collect:1},stage:'collect',code:'ROUTER_SELF_CHECK_EVIDENCE_UNAVAILABLE'}})).result
+  await tick(now+120000)
+  assert.deepEqual(await gaps(),[])
+  await settle(review,'settle-failed-review',{followUpDecisions:[{eventId:review.id,decision:'unresolved',reason:'No current result'}]})
+  await tick(now+180000)
+  const [retry]=await gaps()
+  assert.notEqual(retry.id,first.id)
+  assert.equal(retry.selfCheck.taskReminder.waitBindingGap,'invalid-wait-kind')
+  assert.equal(retry.selfCheck.taskReminder.expectedAt,expectedAt)
+  await settle(retry,'settle-retry',{followUpDecisions:[{eventId:retry.id,decision:'unresolved',reason:'No current result'}]})
+  await tick(now+240000)
+  assert.deepEqual(await gaps(),[])
+  assert.deepEqual(await f.query('notification.list'),[])
+})
+
 test('outcome gap observation pages past old and held rows without losing the next valid result',async t=>{
   const f=await fixture(t,{channel:'chat-room'})
   await f.plan()

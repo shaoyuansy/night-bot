@@ -1432,8 +1432,16 @@ export function createRouterLedger({db, get, put, all, reduce, wake, saveTask, b
       const reason=step&&waitBindingGap(task,follow)
       if(!reason)continue
       const planId=followUpStepId(follow.nextStep)
-      const id='wait-binding-gap:'+hash([task_id,step.version,planId])
-      if(inboxByEvent(scope,id))continue
+      const key=hash([task_id,step.version,planId])
+      const firstId='wait-binding-gap:'+key
+      const first=inboxByEvent(scope,firstId)
+      const id=first?'wait-binding-gap-recheck:'+key:firstId
+      if(first&&(first.state!=='consumed'||first.followUpDisposition?.decision!=='review-accepted'
+        ||first.selfCheck?.taskReminder?.waitBindingGap!==reason||inboxByEvent(scope,id)
+        ||db.prepare(`SELECT 1 FROM dynamic_router_actions WHERE json_extract(body,'$.result.lookup.selfCheckEventId')=?
+          AND json_extract(body,'$.result.lookup.state')='pending' LIMIT 1`).get(first.id)
+        ||db.prepare(`SELECT 1 FROM dynamic_router_inbox WHERE json_extract(body,'$.kind')='router.self-check.completed'
+          AND json_extract(body,'$.selfCheck.round')=? AND json_extract(body,'$.state')='pending' LIMIT 1`).get(first.id)))continue
       enqueue(scope,id,{kind:'router.self-check',taskId:task_id,selfCheck:{occurrenceAt:new Date(now).toISOString(),
         plannedAt:step.expectedAt,taskIds:[task_id],followUpPlanId:planId,taskReminder:{...step,title:evidenceText(task.title,160),waitBindingGap:reason}}})
       return [scope]
