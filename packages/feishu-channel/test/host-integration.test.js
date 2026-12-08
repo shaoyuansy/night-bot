@@ -25,7 +25,7 @@ function fakeSdk(){
     async start(options){this.options=options;state.sockets.push(this)}
     async close(options){this.closeOptions=options}
   }
-  return {state,sdk:{Client,EventDispatcher,WSClient,Domain:{Feishu:0,Lark:1}}}
+  return {state,sdk:{Client,EventDispatcher,WSClient,Domain:{Feishu:0,Lark:1},defaultHttpInstance:{defaults:{}}}}
 }
 
 async function mount(host){

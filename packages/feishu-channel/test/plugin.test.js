@@ -10,8 +10,15 @@ const messageEvent=(overrides={})=>({
   ...overrides.sender?{sender:overrides.sender}:{}
 })
 
+// SDK 重连间隔用固定值代替随机 nonce；ping 周期取 WSConfig 的默认值
+const pingIntervalMs=120000,retryDelayMs=1000
+
+// 假 SDK 只复刻插件依赖的锁定版本契约：start() 不等握手就返回；握手卡住时只有传入 handshakeTimeoutMs
+// 才会放弃并按 SDK 自己的间隔重试；连上后立即 ping，pingTimeout（秒）内没有任何入站帧就断开，先
+// onReconnecting 再重试，成功后 onReconnected；入站帧清掉看门狗，下一次 ping 再武装；HTTP 实例默认无超时。
 function fakeSdk(){
-  const state={clients:[],sockets:[],dispatchers:[],createCalls:[],replyCalls:[],getCalls:[],infoCalls:0,messages:new Map()}
+  const state={clients:[],sockets:[],dispatchers:[],createCalls:[],replyCalls:[],getCalls:[],infoCalls:0,messages:new Map(),handshakes:[],attempts:0,hungInfo:0}
+  const http={defaults:{}}
   const save=(payload,messageId,chatId)=>{
     state.messages.set(messageId,{message_id:messageId,chat_id:chatId,msg_type:'text',body:{content:payload.data.content},create_time:'1767225600000',sender:{id:'ou_bot',id_type:'open_id',sender_type:'app'},...payload.path?.message_id?{parent_id:payload.path.message_id}:{}})
     return {code:0,msg:'success',data:state.messages.get(messageId)}
@@ -22,7 +29,13 @@ function fakeSdk(){
       reply:async payload=>{state.replyCalls.push(payload);return save(payload,'om_reply','oc_room')},
       get:async payload=>{state.getCalls.push(payload);const item=state.messages.get(payload.path.message_id);return {code:0,data:{items:item?[item]:[]}}}
     }}}
-    async request(payload){state.infoCalls++;state.infoPayload=payload;return {code:0,bot:{open_id:'ou_bot'}}}
+    async request(payload){
+      state.infoCalls++;state.infoPayload=payload
+      if(state.hungInfo===0)return {code:0,bot:{open_id:'ou_bot'}}
+      state.hungInfo--
+      const timeout=http.defaults.timeout
+      return timeout>0?new Promise((resolve,reject)=>{setTimeout(()=>reject(Object.assign(new Error(`timeout of ${timeout}ms exceeded`),{code:'ECONNABORTED'})),timeout)}):new Promise(()=>{})
+    }
   }
   class EventDispatcher{
     constructor(options){this.options=options;this.handlers={};state.dispatchers.push(this)}
@@ -30,14 +43,32 @@ function fakeSdk(){
   }
   class WSClient{
     constructor(options){this.options=options;state.sockets.push(this)}
-    async start(options){this.startOptions=options}
-    async close(options){this.closeOptions=options}
+    async start(options){this.startOptions=options;this.connect()}
+    // 每次尝试消费一个脚本结果：stall 表示握手一直不返回，open 表示握手成功，缺省等待测试调用 state.open()
+    connect=()=>{
+      state.attempts++;const outcome=state.handshakes.shift()??'pending',timeoutMs=this.options.handshakeTimeoutMs
+      if(outcome==='open')queueMicrotask(()=>this.open())
+      if(outcome!=='stall'||!(timeoutMs>0))return
+      this.handshake=setTimeout(()=>{this.handshake=undefined;this.retry=setTimeout(()=>{this.retry=undefined;this.connect()},retryDelayMs)},timeoutMs)
+    }
+    open(){const reconnected=this.connected;this.connected=true;reconnected?this.options.onReconnected?.():this.options.onReady?.();this.ping()}
+    ping=()=>{
+      this.pingTimer=setTimeout(this.ping,pingIntervalMs)
+      const seconds=this.options.wsConfig?.pingTimeout
+      if(!(seconds>0))return
+      this.liveness=setTimeout(()=>{
+        this.liveness=undefined;this.connected=false;this.options.onReconnecting?.()
+        this.retry=setTimeout(()=>{this.retry=undefined;this.connect()},retryDelayMs)
+      },seconds*1000)
+    }
+    inbound(){clearTimeout(this.liveness);this.liveness=undefined}
+    async close(options){this.closeOptions=options;for(const timer of [this.handshake,this.pingTimer,this.liveness,this.retry])clearTimeout(timer)}
   }
-  state.emit=data=>state.dispatchers.at(-1).handlers.im_message_receive_v1?.(data) ?? state.dispatchers.at(-1).handlers['im.message.receive_v1'](data)
+  state.emit=data=>{state.sockets.at(-1).inbound();return state.dispatchers.at(-1).handlers.im_message_receive_v1?.(data) ?? state.dispatchers.at(-1).handlers['im.message.receive_v1'](data)}
   const lifecycle=()=>state.sockets.at(-1).options
-  state.open=()=>lifecycle().onReady();state.reconnecting=()=>lifecycle().onReconnecting();state.reconnected=()=>lifecycle().onReconnected()
+  state.open=()=>state.sockets.at(-1).open();state.reconnecting=()=>lifecycle().onReconnecting();state.reconnected=()=>lifecycle().onReconnected()
   state.handshakeFailed=message=>lifecycle().onError(new Error(message))
-  return {state,sdk:{Client,EventDispatcher,WSClient,Domain:{Feishu:0,Lark:1}}}
+  return {state,sdk:{Client,EventDispatcher,WSClient,Domain:{Feishu:0,Lark:1},defaultHttpInstance:http}}
 }
 
 function harness(receive=async()=>({ok:true})){
@@ -121,6 +152,85 @@ test('a terminal handshake failure after start() returns reports error instead o
   t.mock.timers.tick(600000);assert.equal(state.sockets.length,2);assert.equal(warnings.length,1)
   await h.emit('night/stopping');await h.dispose()
   assert.deepEqual(state.sockets[1].closeOptions,{force:true});assert.equal(h.transports.size,0)
+})
+
+test('a handshake that never returns is abandoned by the SDK timeout and recovered by its own retry',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']})
+  const {state,sdk}=fakeSdk(),received=[],warnings=[],h=harness(async input=>{received.push(input);return {ok:true}})
+  h.ctx.logger={warn:message=>warnings.push(message)}
+  state.handshakes.push('stall','open')
+  apply(h.ctx,{...config,feishu_listen:true},{sdk,env})
+  await h.emit('night/ready');await new Promise(resolve=>setImmediate(resolve))
+  const transport=h.transports.get('feishu-test')
+  // SDK 只有显式传入 handshakeTimeoutMs 才会放弃无响应的握手；超时前既不报 ready 也不报 error
+  assert.equal(state.sockets.length,1);assert.equal(state.sockets[0].options.handshakeTimeoutMs,15000);assert.equal(state.attempts,1)
+  assert.deepEqual(transport.status(),{state:'connecting',lastError:undefined})
+  t.mock.timers.tick(14999);await new Promise(resolve=>setImmediate(resolve))
+  assert.equal(state.attempts,1);assert.deepEqual(transport.status(),{state:'connecting',lastError:undefined})
+  // 到期后由 SDK 按自己的间隔重试，插件不另起定时器重建会话；第二次握手成功才记 ready
+  t.mock.timers.tick(1);await new Promise(resolve=>setImmediate(resolve))
+  assert.equal(state.attempts,1);assert.deepEqual(transport.status(),{state:'connecting',lastError:undefined})
+  t.mock.timers.tick(1000);await new Promise(resolve=>setImmediate(resolve))
+  assert.equal(state.attempts,2);assert.deepEqual(transport.status(),{state:'ready',lastError:undefined})
+  assert.equal(state.sockets.length,1);assert.equal(warnings.length,0)
+  await state.emit(messageEvent())
+  assert.equal(received.length,1);assert.equal(received[0].messageId,'om_input')
+  await h.emit('night/stopping');await h.dispose()
+  assert.deepEqual(state.sockets[0].closeOptions,{force:true});assert.equal(h.transports.size,0)
+})
+
+test('a ready session that stops receiving frames is reconnected by the SDK heartbeat watchdog and keeps receiving',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']})
+  const {state,sdk}=fakeSdk(),received=[],warnings=[],h=harness(async input=>{received.push(input);return {ok:true}})
+  h.ctx.logger={warn:message=>warnings.push(message)}
+  state.handshakes.push('open','open')
+  apply(h.ctx,{...config,feishu_listen:true},{sdk,env})
+  await h.emit('night/ready');await new Promise(resolve=>setImmediate(resolve))
+  const transport=h.transports.get('feishu-test')
+  // 看门狗单位是秒，未设置时 SDK 不检测静默断线：连上后报 ready 却再也收不到消息
+  assert.equal(state.sockets[0].options.wsConfig.pingTimeout,30);assert.deepEqual(transport.status(),{state:'ready',lastError:undefined})
+  t.mock.timers.tick(29999);await new Promise(resolve=>setImmediate(resolve))
+  assert.deepEqual(transport.status(),{state:'ready',lastError:undefined})
+  // 到期后 SDK 断开并重连，插件只跟随 reconnecting/ready，不重建会话
+  t.mock.timers.tick(1);await new Promise(resolve=>setImmediate(resolve))
+  assert.deepEqual(transport.status(),{state:'reconnecting',lastError:undefined})
+  t.mock.timers.tick(1000);await new Promise(resolve=>setImmediate(resolve))
+  assert.equal(state.attempts,2);assert.deepEqual(transport.status(),{state:'ready',lastError:undefined})
+  assert.equal(state.sockets.length,1);assert.equal(warnings.length,0)
+  // 恢复后继续收消息；入站帧清掉看门狗，下一次 ping 才重新武装
+  await state.emit(messageEvent({message:{message_id:'om_after'}}))
+  assert.equal(received.length,1);assert.equal(received[0].messageId,'om_after')
+  t.mock.timers.tick(29999);await new Promise(resolve=>setImmediate(resolve))
+  assert.deepEqual(transport.status(),{state:'ready',lastError:undefined})
+  t.mock.timers.tick(90001);await new Promise(resolve=>setImmediate(resolve))
+  assert.deepEqual(transport.status(),{state:'ready',lastError:undefined})
+  t.mock.timers.tick(30000);await new Promise(resolve=>setImmediate(resolve))
+  assert.deepEqual(transport.status(),{state:'reconnecting',lastError:undefined})
+  assert.equal(state.sockets.length,1);assert.equal(warnings.length,0)
+  await h.emit('night/stopping');await h.dispose()
+  assert.deepEqual(state.sockets[0].closeOptions,{force:true});assert.equal(h.transports.size,0)
+})
+
+test('a hung bot info request is bounded by the SDK http timeout and recovers with backoff',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']})
+  const {state,sdk}=fakeSdk(),warnings=[],h=harness()
+  h.ctx.logger={warn:message=>warnings.push(message)}
+  state.hungInfo=1
+  apply(h.ctx,{...config,feishu_bot_open_id:undefined,feishu_listen:true},{sdk,env})
+  await h.emit('night/ready');await new Promise(resolve=>setImmediate(resolve))
+  const transport=h.transports.get('feishu-test'),lastError={code:'ECONNABORTED',message:'timeout of 15000ms exceeded'}
+  // SDK 默认 HTTP 实例没有超时，黑洞连接会让渠道无限停在 connecting；插件统一设 15 秒
+  assert.equal(sdk.defaultHttpInstance.defaults.timeout,15000)
+  t.mock.timers.tick(14999);await new Promise(resolve=>setImmediate(resolve))
+  assert.equal(state.infoCalls,1);assert.deepEqual(transport.status(),{state:'connecting',lastError:undefined});assert.equal(warnings.length,0)
+  t.mock.timers.tick(1);await new Promise(resolve=>setImmediate(resolve))
+  assert.deepEqual(transport.status(),{state:'error',lastError});assert.equal(state.sockets.length,0)
+  assert.equal(warnings.length,1);assert.match(warnings[0],/feishu-test unavailable: timeout of 15000ms exceeded; re-establishing in 5000ms/u)
+  t.mock.timers.tick(5000);await new Promise(resolve=>setImmediate(resolve))
+  assert.equal(state.infoCalls,2);assert.equal(state.sockets.length,1);assert.deepEqual(transport.status(),{state:'connecting',lastError})
+  state.open();assert.deepEqual(transport.status(),{state:'ready',lastError:undefined})
+  await h.emit('night/stopping');await h.dispose()
+  assert.deepEqual(state.sockets[0].closeOptions,{force:true});assert.equal(h.transports.size,0)
 })
 
 test('explicit platform rejections carry bound not-sent evidence while unknown outcomes stay unknown',async()=>{
