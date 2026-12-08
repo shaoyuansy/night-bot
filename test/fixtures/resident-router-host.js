@@ -101,6 +101,6 @@ export async function scheduleFixtureReview(h,taskIds,at) {
   const conversationId=await h.query('router.work-scope',{taskId})??t.groupId??STANDALONE_SELF_CHECK_SCOPE
   await h.store.command({id:'ensure-fixture-review:'+conversationId,kind:'router.ensure',args:{conversationId,sessionId:GLOBAL_ROUTER_SESSION}})
   await h.store.command({id:'fixture-review:'+taskId+':'+nextAt,kind:'router.external-progress.follow-up',
-   args:{conversationId,taskId,taskVersion:[t.requirementRevision,t.controlRevision,t.contextRevision??0],nextStep:{action:'Check fixture acceptance',owner:'Router',expectedAt:nextAt,estimated:false}}})
+   args:{conversationId,taskId,taskVersion:[t.requirementRevision,t.controlRevision,t.contextRevision??0],nextStep:{action:'Check fixture acceptance',owner:'Router',waitKind:'scheduled',expectedAt:nextAt,estimated:false}}})
  }
 }

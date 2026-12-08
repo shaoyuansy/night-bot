@@ -67,6 +67,91 @@ async function fixture(t,{channel}={}) {
     async reopen(){await store.close();store=await openDynamicTaskStore({...config,initialize:false})}}
 }
 
+
+test('Host 查账为无去向的已结束执行保留单条断点，不覆盖正在审核或真实等待',async t=>{
+ const f=await fixture(t,{channel:'chat-room'})
+ const scope={conversationId:f.conversationId,generation:f.generation}
+ await f.plan()
+ const {event}=await f.complete()
+ const inbox=()=>f.query('router.inbox',{conversationId:f.conversationId})
+ const gaps=async()=>(await inbox()).filter(row=>row.selfCheck?.taskStateGap)
+ const [outcome]=(await inbox()).filter(row=>row.taskEventId===event.id)
+ const now=Date.now()+120000
+ const tick=offset=>f.command('router.self-check.tick',{now:now+offset})
+ await tick(0)
+ assert.deepEqual(await gaps(),[])
+ await f.command('router.settle',{...scope,eventIds:[outcome.id],operationId:'finish-with-no-task-disposition'})
+ await tick(60000)
+ const [gap]=await gaps()
+ assert.equal(gap.taskId,'a')
+ assert.equal(gap.selfCheck.taskStateGap.reason,'missing-task-disposition')
+ const before=await f.query('task.get',{taskId:'a'})
+ assert.equal(before.status,'completed')
+ await f.reopen()
+ await tick(120000)
+ assert.deepEqual((await gaps()).map(row=>row.id),[gap.id])
+ await f.command('router.external-progress.follow-up',{...scope,taskId:'a',
+  taskVersion:[before.requirementRevision,before.controlRevision,before.contextRevision??0],
+  nextStep:{action:'Perform the agreed verification',owner:'Router',waitKind:'scheduled',expectedAt:'2099-01-01T00:00:00.000Z',estimated:false}})
+ await f.command('router.settle',{...scope,eventIds:[gap.id],operationId:'finish-real-disposition'})
+ await tick(180000)
+ assert.deepEqual(await gaps(),[])
+ assert.deepEqual(await f.query('notification.list'),[])
+ assert.equal((await f.query('task.get',{taskId:'a'})).sessionId,before.sessionId)
+})
+
+test('Host 查账为已中断且没有跟进的原任务发断点，不重放旧结果',async t=>{
+ const f=await fixture(t,{channel:'chat-room'})
+ await f.plan()
+ const {binding,wakeIds}=(await f.command('task.claim',{taskId:'a'})).result
+ await f.command('task.interrupted',{binding,summary:'Provider disconnected',technicalFailure:{code:'TASK_PI_PROVIDER_ERROR',phase:'decision'}})
+ await f.command('wake.ack',{binding,wakeIds})
+ await f.command('task.drained',{binding})
+ const route={conversationId:f.conversationId,generation:f.generation}
+ const inbox=()=>f.query('router.inbox',{conversationId:f.conversationId})
+ for(const row of (await inbox()).filter(row=>row.kind==='task.inspection'&&row.state==='pending')){
+  await f.command('router.settle',{...route,eventIds:[row.id],operationId:'inspection-ended-without-disposition'})
+ }
+ await f.command('router.self-check.tick',{now:Date.now()+120000})
+ const gaps=(await inbox()).filter(row=>row.selfCheck?.taskStateGap)
+ assert.equal(gaps.length,1)
+ assert.equal(gaps[0].taskId,'a')
+ assert.equal(gaps[0].selfCheck.taskStateGap.reason,'missing-task-disposition')
+ const t0=await f.query('task.get',{taskId:'a'})
+ await f.command('router.external-progress.follow-up',{conversationId:f.conversationId,taskId:'a',
+  taskVersion:[t0.requirementRevision,t0.controlRevision,t0.contextRevision??0],
+  nextStep:{action:'Verify the real UAT evidence',owner:'Router',expectedAt:'2099-01-01T00:00:00.000Z',estimated:false}})
+ await f.command('router.self-check.tick',{now:Date.now()+240000})
+ const planGap=(await inbox()).find(row=>row.selfCheck?.taskReminder?.waitBindingGap)
+ assert.equal(planGap?.taskId,'a')
+ assert.equal(planGap?.selfCheck.taskReminder.waitBindingGap,'missing-wait-kind')
+ assert.deepEqual(await f.query('notification.list'),[])
+})
+
+
+test('Host 提醒当前结果挂起，保留原挂起记录和通知',async t=>{
+ const f=await fixture(t,{channel:'chat-room'})
+ await f.plan()
+ const {event}=await f.complete()
+ const scope={conversationId:f.conversationId}
+ const [result]=(await f.query('router.inbox',scope)).filter(row=>row.taskEventId===event.id)
+ const db=new DatabaseSync(f.dbPath)
+ try{
+  const row=JSON.parse(db.prepare('SELECT body FROM dynamic_router_inbox WHERE id=?').get(result.id).body)
+  db.prepare('UPDATE dynamic_router_inbox SET body=? WHERE id=?').run(JSON.stringify({...row,sharedHold:{code:'ROUTER_SHARED_EFFECT_UNKNOWN'}}),row.id)
+ }finally{db.close()}
+ await f.command('router.self-check.tick',{now:Date.now()+120000})
+ const inbox=await f.query('router.inbox',scope)
+ assert.equal(inbox.find(row=>row.selfCheck?.taskStateGap)?.selfCheck.taskStateGap.reason,'held-current-result')
+ const check=new DatabaseSync(f.dbPath,{readOnly:true})
+ try{
+  const row=JSON.parse(check.prepare('SELECT body FROM dynamic_router_inbox WHERE id=?').get(result.id).body)
+  assert.equal(row.state,'pending')
+  assert.equal(row.sharedHold.code,'ROUTER_SHARED_EFFECT_UNKNOWN')
+ }finally{check.close()}
+ assert.deepEqual(await f.query('notification.list'),[])
+})
+
 test('outcome gap observation sees one consumed current result, never pending work or a valid follow-up',async t=>{
   const f=await fixture(t,{channel:'chat-room'})
   await f.plan()
@@ -2647,7 +2732,7 @@ test('self-check overlap returns receipt members and preserves Router control of
  await assert.rejects(submit(last,['c'],'past-end','evidence-page'),/ROUTER_SELF_CHECK_SCOPE/)
 })
 
-test('an old Work wait does not manufacture a Router reminder',async t=>{
+test('an old Work wait does not create an early reminder; after its time the missing ledger disposition is audited',async t=>{
  const f=await fixture(t,{channel:'im'}),scope={conversationId:f.conversationId,generation:f.generation}
  await f.plan({dependencies:[]})
  const claim=(await f.command('task.claim',{taskId:'a'})).result
@@ -2657,9 +2742,10 @@ test('an old Work wait does not manufacture a Router reminder',async t=>{
  await f.command('task.drained',{binding:claim.binding})
  await f.command('router.self-check.tick',{now})
  assert.deepEqual((await f.command('router.self-check.tick',{now:now+3600000})).result.conversations,[])
- assert.deepEqual((await f.command('router.self-check.tick',{now:due})).result.conversations,[])
+ assert.deepEqual((await f.command('router.self-check.tick',{now:due})).result.conversations,[f.conversationId])
  const [check]=(await f.query('router.inbox',scope)).filter(row=>row.kind==='router.self-check')
- assert.equal(check,undefined)
+ assert.equal(check.selfCheck.taskReminder,undefined)
+ assert.equal(check.selfCheck.taskStateGap.reason,'missing-task-disposition')
 })
 
 test('routine clock selects due plans without importing an unplanned historical backlog',async t=>{

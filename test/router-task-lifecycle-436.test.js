@@ -317,7 +317,10 @@ test('Router closes an internal investigation with its actual result without clo
  const seed=Date.now()
  await command('tick-seed','router.self-check.tick',{now:seed})
  await command('tick-review','router.self-check.tick',{now:seed+3600000})
- assert.ok(!(await h.query('router.inbox',{conversationId})).some(row=>row.kind==='router.self-check'))
+ const audits=(await h.query('router.inbox',{conversationId})).filter(row=>row.kind==='router.self-check')
+ assert.deepEqual(audits.map(row=>[row.taskId,row.selfCheck.taskStateGap?.reason]),[['explicit','missing-task-disposition']],
+  'a stage reply is not a task disposition; the settled internal check stays out of the audit')
+ await command('settle-parent-audit','router.settle',{conversationId,generation:1,operationId:'settle-parent-audit',eventIds:[audits[0].id]})
  const {digest}=await h.query('router.historical-review.check',{taskIds:['internal']})
  await command('historical-internal','router.historical-review.start',{taskIds:['internal'],digest})
  const round=(await h.query('router.inbox',{conversationId})).find(row=>row.selfCheck?.historicalReview?.digest===digest)
