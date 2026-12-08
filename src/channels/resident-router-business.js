@@ -478,7 +478,7 @@ export function registerResidentRouterTools(agentCtx,binding,{query,command,resp
       await learningSource(args,exec);if(!args.arrangement&&!args.taskIds?.length)fail('ROUTER_LOOKUP_TASK_IDS_REQUIRED')
       return startLookup({...args,conversationId,generation,operationId:residentOperationId(conversationId,args.operationId)})
     }},
-    {name:'resident_task_query',isConcurrencySafe:()=>true,description:'用于安排、接续、核对依赖和交付。渠道进度追问由 Router 先确认目标，再用 resident_task_lookup_async 查进度；认证 Web 操作者批次只能用本会话内允许的只读工具，可用此工具回答当前任务状态，不启动业务任务或向渠道外发。detail=handoff按taskId读取原要求及依赖；detail=index读取任务索引；定时跟进时每页最多25项，使用nextOffset续查且只返回原发起人可跟进的任务；detail=full按taskId查完整单项；前置任务有待评估依赖时，dependencyCompletion 返回当前完成事件及可原样提交的证据引用。detail=outcome-sources 用当前结果的 outcomeEventId 分页查看同目标补充的原文预览和引用；自检时改传本轮 selfCheckEventId 和 taskId，不填 outcomeEventId；第一页含原交办 original。页内可见的完整原文用 resident_source_get。',parameters:{type:'object',additionalProperties:false,properties:{taskId:string,outcomeEventId:string,selfCheckEventId:string,detail:{enum:['summary','full','index','handoff','outcome-sources']},offset:{type:'integer',minimum:0},limit:{type:'integer',minimum:1,maximum:100}}},execute:async(args,exec)=>{
+    {name:'resident_task_query',isConcurrencySafe:()=>true,description:'用于安排、接续、核对依赖和交付。普通渠道交办已确定 taskId 时，常驻 Router 可按原任务跨会话内部读取，不改变执行、回复和发送权限。渠道进度追问由 Router 先确认目标，再用 resident_task_lookup_async 查进度；认证 Web 操作者批次只能用本会话内允许的只读工具，可用此工具回答当前任务状态，不启动业务任务或向渠道外发。detail=handoff按taskId读取原要求及依赖；detail=index读取任务索引；定时跟进时每页最多25项，使用nextOffset续查且只返回原发起人可跟进的任务；detail=full按taskId查完整单项；前置任务有待评估依赖时，dependencyCompletion 返回当前完成事件及可原样提交的证据引用。detail=outcome-sources 用当前结果的 outcomeEventId 分页查看同目标补充的原文预览和引用；自检时改传本轮 selfCheckEventId 和 taskId，不填 outcomeEventId；第一页含原交办 original。页内可见的完整原文用 resident_source_get。',parameters:{type:'object',additionalProperties:false,properties:{taskId:string,outcomeEventId:string,selfCheckEventId:string,detail:{enum:['summary','full','index','handoff','outcome-sources']},offset:{type:'integer',minimum:0},limit:{type:'integer',minimum:1,maximum:100}}},execute:async(args,exec)=>{
       if(args.detail==='progress'||args.sourceId!==undefined||args.messageVersion!==undefined||args.cursor!==undefined)fail('ROUTER_PROGRESS_DELEGATE_REQUIRED')
       if(args.detail==='outcome-sources'){
         const events=await currentEvents(exec.agent)
@@ -502,16 +502,22 @@ export function registerResidentRouterTools(agentCtx,binding,{query,command,resp
       }
       if(args.detail==='index'){const events=await currentEvents(exec.agent),result=await query('router.task-index',{conversationId,sourceIds:(await currentSources(exec.agent,events)).map(source=>source.sourceId),taskIds:events.map(event=>event.taskId).filter(Boolean),offset:args.offset,limit:args.limit});await current(exec);return result}
       if(args.taskId){
-        if(args.detail==='handoff'){const result=await routerTaskContext(query,conversationId,args.taskId);await current(exec);if(result.status!=='ready')fail('ROUTER_TASK_FORBIDDEN');return result}
         const task=await query('task.get',{taskId:args.taskId});await current(exec)
-        if(!task||await workScope(task)!==conversationId)fail('ROUTER_TASK_FORBIDDEN')
-        const dependencyRead=await query('router.dependencies',{conversationId,taskId:args.taskId,...args.detail==='full'?{includeCompletionEvidence:true}:{}})
+        const targetScope=task&&await workScope(task)
+        if(!targetScope)fail('ROUTER_TASK_FORBIDDEN')
+        if(targetScope!==conversationId){
+          const events=binding.global?(await currentEvents(exec.agent)).filter(event=>event.kind==='source.message'&&event.directRouter):[]
+          if(!events.length
+            ||!(await currentSources(exec.agent,events)).some(original=>isOutcomeChannelSource(original,conversationId)&&!original.retracted))fail('ROUTER_TASK_FORBIDDEN')
+        }
+        if(args.detail==='handoff'){const result=await routerTaskContext(query,targetScope,args.taskId);await current(exec);if(result.status!=='ready')fail('ROUTER_TASK_FORBIDDEN');return result}
+        const dependencyRead=await query('router.dependencies',{conversationId:targetScope,taskId:args.taskId,...args.detail==='full'?{includeCompletionEvidence:true}:{}})
         const dependencies=Array.isArray(dependencyRead)?dependencyRead:dependencyRead.dependencies
-        const timing=externalProgress?await query('router.external-progress.timing',{conversationId,taskId:args.taskId}):undefined
-        const internalWorkReceipt=task.metadata?.progressReassessment?await query('router.internal-work.receipt',{conversationId,taskId:task.taskId}):undefined
+        const timing=externalProgress?await query('router.external-progress.timing',{conversationId:targetScope,taskId:args.taskId}):undefined
+        const internalWorkReceipt=task.metadata?.progressReassessment?await query('router.internal-work.receipt',{conversationId:targetScope,taskId:task.taskId}):undefined
         if(args.detail!=='full'){await current(exec);return {task:routerTaskSummary(task),dependencies,...timing?{timing}:{},...internalWorkReceipt?{internalWorkReceipt}:{}}}
-        const team=await query('router.team-outcome',{conversationId,taskId:task.taskId})
-        const reportedFiles=await query('task.reported-delivery-files',{taskId:task.taskId,conversationId,requirementRevision:task.requirementRevision})
+        const team=await query('router.team-outcome',{conversationId:targetScope,taskId:task.taskId})
+        const reportedFiles=await query('task.reported-delivery-files',{taskId:task.taskId,conversationId:targetScope,requirementRevision:task.requirementRevision})
         const reportedFileHistory=reportedFiles.filter(file=>file.requirementRevision<task.requirementRevision)
         await current(exec)
         return {task,dependencies,...dependencyRead.dependencyCompletion?{dependencyCompletion:dependencyRead.dependencyCompletion}:{},...timing?{timing}:{},...internalWorkReceipt?{internalWorkReceipt}:{},...team?{team}:{},...reportedFileHistory.length?{reportedFileHistory}:{}}

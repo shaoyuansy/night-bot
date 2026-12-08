@@ -3270,3 +3270,41 @@ test('mixed Router batch selects each explicit continuation receipt instead of t
  assert.equal(applied.length,1)
  assert.equal(continued.length,1)
 })
+
+test('mixed Router batch reads an exact prior task in its original scope without granting channel effects',async()=>{
+ const toolsByName=new Map(),tools={register:t=>toolsByName.set(t.name,t),get:()=>null,view:()=>({restrictableNames:new Set()}),restrict(){},guard(){}}
+ const binding={conversationId:'current-room',sessionId:'router',generation:1,global:true}
+ const task={taskId:'original-task',groupId:null,conversationId:null,status:'completed',requirementRevision:3,request:'Original handoff',metadata:{routerOwned:true}}
+ const message={id:'event',kind:'source.message',state:'pending',directRouter:true,sourceId:'source',messageVersion:1}
+ const source={sourceId:'source',groupId:'current-room',version:1,channel:'im',routed:true}
+ let events=[message,{id:'outcome',kind:'task.completed',state:'pending'}],stale=false
+ const reads=[]
+ registerResidentRouterTools({get:key=>({tools,systemPrompt:{section(){},context(){}}})[key]},binding,{
+  query:async(kind,args)=>{
+   if(kind==='router.get')return {generation:1,phase:'active'}
+   if(kind==='router.batch-events')return events
+   if(kind==='source.get')return {...source,retracted:stale}
+   if(kind==='router.source-latest')return true
+   if(kind==='task.get')return args.taskId===task.taskId?task:null
+   if(kind==='router.work-scope')return 'original-room'
+   if(['router.dependencies','router.team-outcome','task.reported-delivery-files'].includes(kind)){
+    reads.push([kind,args.conversationId]);return []
+   }
+   throw Error(kind)
+  },
+  command:async()=>assert.fail('reading must not issue ledger commands'),
+  applyTaskAction:async()=>assert.fail('reading must not change a task')
+ })
+ const packet={source:{kind:'conversation-router',conversationId:'current-room',generation:1,eventIds:['event','outcome']}}
+ const exec={agent:{id:'router',admission:{current:()=>({messages:[packet]})}}}
+ const read=detail=>toolsByName.get('resident_task_query').execute({taskId:task.taskId,detail},exec)
+ assert.equal((await read('summary')).task.taskId,task.taskId)
+ assert.equal((await read('handoff')).request,task.request)
+ assert.equal((await read('full')).task,task)
+ assert.deepEqual(reads.map(([,scope])=>scope),Array(5).fill('original-room'))
+ events=[{...message,kind:'operator.message'}]
+ await assert.rejects(read('full'),/ROUTER_TASK_FORBIDDEN/)
+ events=[message];stale=true
+ await assert.rejects(read('handoff'),/ROUTER_TASK_FORBIDDEN/)
+ assert.equal(reads.length,5)
+})
