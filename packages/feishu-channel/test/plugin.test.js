@@ -17,7 +17,7 @@ const pingIntervalMs=120000,retryDelayMs=1000
 // 才会放弃并按 SDK 自己的间隔重试；连上后立即 ping，pingTimeout（秒）内没有任何入站帧就断开，先
 // onReconnecting 再重试，成功后 onReconnected；入站帧清掉看门狗，下一次 ping 再武装；HTTP 实例默认无超时。
 function fakeSdk(){
-  const state={clients:[],sockets:[],dispatchers:[],createCalls:[],replyCalls:[],getCalls:[],infoCalls:0,messages:new Map(),handshakes:[],attempts:0,hungInfo:0}
+  const state={clients:[],sockets:[],dispatchers:[],createCalls:[],replyCalls:[],getCalls:[],chatCalls:[],userCalls:[],chatResponse:{code:0,data:{name:'测试群'}},userResponse:{code:0,data:{user:{name:'张三'}}},infoCalls:0,messages:new Map(),handshakes:[],attempts:0,hungInfo:0}
   const http={defaults:{}}
   const save=(payload,messageId,chatId)=>{
     state.messages.set(messageId,{message_id:messageId,chat_id:chatId,msg_type:'text',body:{content:payload.data.content},create_time:'1767225600000',sender:{id:'ou_bot',id_type:'open_id',sender_type:'app'},...payload.path?.message_id?{parent_id:payload.path.message_id}:{}})
@@ -28,7 +28,9 @@ function fakeSdk(){
       create:async payload=>{state.createCalls.push(payload);return save(payload,'om_created',payload.data.receive_id)},
       reply:async payload=>{state.replyCalls.push(payload);return save(payload,'om_reply','oc_room')},
       get:async payload=>{state.getCalls.push(payload);const item=state.messages.get(payload.path.message_id);return {code:0,data:{items:item?[item]:[]}}}
-    }}}
+    },chat:{get:async payload=>{state.chatCalls.push(payload);return state.chatResponse}}}
+    this.contact={v3:{user:{get:async payload=>{state.userCalls.push(payload);return state.userResponse}}}}
+  }
     async request(payload){
       state.infoCalls++;state.infoPayload=payload
       if(state.hungInfo===0)return {code:0,bot:{open_id:'ou_bot'}}
@@ -130,6 +132,61 @@ test('websocket ingress authenticates text messages and leaves room replies to t
   assert.ok(!logs.some(message=>message.includes('hello')))
   await h.emit('night/stopping');await h.dispose()
   assert.deepEqual(state.sockets[0].closeOptions,{force:true});assert.equal(h.transports.size,0)
+})
+
+test('conversation names resolve in the background and pausing drops new events after admitted work drains',async t=>{
+  const {state,sdk}=fakeSdk(),received=[],logs=[],release={}
+  state.chatResponse={code:0,data:{name:'  夜班群  '}}
+  // 通讯录权限未开时平台以业务码拒绝：名称保持未命名，接收不受影响
+  state.userResponse={code:99991672,msg:'no permission'}
+  const h=harness(async input=>{received.push(input);return input.messageId==='om_held'?new Promise(resolve=>{release.receive=()=>resolve({ok:true})}):{ok:true}})
+  h.ctx.logger={info:message=>logs.push(message),warn:()=>{},error:()=>{}}
+  const lines=code=>logs.filter(message=>message.startsWith(`FEISHU_${code} `)).length
+  apply(h.ctx,{...config,feishu_bot_open_id:undefined,feishu_listen:true},{sdk,env})
+  await h.emit('night/ready');await new Promise(resolve=>setImmediate(resolve));state.open()
+  const plugin=h.plugins.get('feishu-test'),control=plugin.ingressControl
+  assert.equal(control.version,1);assert.equal(control.backfill,'none');assert.equal(control.available,true)
+  assert.deepEqual(control.getStatus(),{state:'receiving',errorCode:null})
+  assert.equal(plugin.conversationDisplayName({conversationId:'oc_chat'}),undefined)
+  await state.emit(messageEvent());await new Promise(resolve=>setImmediate(resolve))
+  assert.deepEqual(state.userCalls,[{path:{user_id:'ou_sender'},params:{user_id_type:'open_id'}}])
+  assert.equal(plugin.conversationDisplayName({conversationId:'oc_chat'}),undefined)
+  await state.emit(messageEvent({message:{chat_type:'group',chat_id:'oc_room'}}));await new Promise(resolve=>setImmediate(resolve))
+  assert.deepEqual(state.chatCalls,[{path:{chat_id:'oc_room'}}])
+  assert.equal(plugin.conversationDisplayName({conversationId:'oc_room'}),'夜班群');assert.equal(plugin.conversationDisplayName({conversationId:'oc_unknown'}),undefined)
+  // 同一会话在缓存有效期内不重复查询
+  await state.emit(messageEvent({message:{chat_type:'group',chat_id:'oc_room',message_id:'om_again'}}));await new Promise(resolve=>setImmediate(resolve))
+  assert.equal(state.chatCalls.length,1);assert.equal(state.userCalls.length,1)
+  assert.equal(received.length,3)
+  // 暂停要等已接纳的接收跑完；期间新事件被丢弃且留痕
+  const held=state.emit(messageEvent({message:{message_id:'om_held'}}))
+  await new Promise(resolve=>setImmediate(resolve))
+  let settled=false;const pausing=control.setPaused(true).then(value=>{settled=true;return value})
+  await new Promise(resolve=>setImmediate(resolve));assert.equal(settled,false)
+  release.receive();await held;assert.deepEqual(await pausing,{state:'paused',errorCode:null})
+  assert.deepEqual(plugin.health,{healthy:true,state:'ready',listening:true})
+  await state.emit(messageEvent({message:{message_id:'om_paused'}}))
+  assert.equal(received.length,4);assert.equal(lines('EVENT_PAUSED'),1);assert.equal(lines('EVENT_RECEIVED'),4)
+  assert.deepEqual(await control.setPaused(false),{state:'receiving',errorCode:null})
+  await state.emit(messageEvent({message:{message_id:'om_resumed'}}));assert.equal(received.length,5)
+  state.reconnecting();assert.deepEqual(control.getStatus(),{state:'recovering',errorCode:null});state.reconnected()
+  await assert.rejects(control.setPaused('yes'),{code:'FEISHU_CONFIG_INVALID'})
+  await h.emit('night/stopping');await h.dispose()
+  assert.deepEqual(control.getStatus(),{state:'unavailable',errorCode:'CHANNEL_PLUGIN_NOT_READY'})
+})
+
+test('a paused configuration holds before the first event and a non-listening channel reports ingress unavailable',async()=>{
+  const {state,sdk}=fakeSdk(),received=[],h=harness(async input=>{received.push(input);return {ok:true}})
+  apply(h.ctx,{...config,feishu_bot_open_id:undefined,feishu_listen:true,receivePaused:true},{sdk,env})
+  await h.emit('night/ready');await new Promise(resolve=>setImmediate(resolve));state.open()
+  assert.deepEqual(h.plugins.get('feishu-test').ingressControl.getStatus(),{state:'paused',errorCode:null})
+  await state.emit(messageEvent());assert.equal(received.length,0)
+  await h.emit('night/stopping');await h.dispose()
+  const quiet=harness()
+  apply(quiet.ctx,{...config,feishu_listen:false},{sdk,env})
+  const control=quiet.plugins.get('feishu-test').ingressControl
+  assert.equal(control.available,false);assert.deepEqual(control.getStatus(),{state:'unavailable',errorCode:'CHANNEL_INGRESS_LISTEN_DISABLED'})
+  await assert.rejects(control.setPaused(true),{code:'CHANNEL_INGRESS_CONTROL_UNAVAILABLE'})
 })
 
 test('a receive failure is logged with its platform ids and still reported to the SDK',async()=>{

@@ -1,6 +1,7 @@
 import {createHash} from 'node:crypto'
 
 export const inject=['channels']
+export const channelIngressControl=1
 
 const publicFields=new Set(['enabled','channelId','receivePaused','feishu_app_id','feishu_app_secret_env','feishu_bot_open_id','feishu_domain','feishu_listen','feishu_writes_authorized'])
 // 固定版本 SDK 的默认 HTTP 实例没有超时，握手只在显式传入超时后才会放弃；心跳看门狗单位是秒，未设置即不检测静默断线。
@@ -43,20 +44,19 @@ function settings(config,env){
   const secretEnv=config.feishu_app_secret_env??'FEISHU_APP_SECRET'
   if(!/^[A-Z_][A-Z0-9_]*$/.test(secretEnv))throw failure('FEISHU_CONFIG_INVALID','feishu_app_secret_env')
   if(config.receivePaused!==undefined&&typeof config.receivePaused!=='boolean'||config.feishu_listen!==undefined&&typeof config.feishu_listen!=='boolean'||config.feishu_writes_authorized!==undefined&&typeof config.feishu_writes_authorized!=='boolean')throw failure('FEISHU_CONFIG_INVALID')
-  if(config.receivePaused===true)throw failure('FEISHU_INGRESS_CONTROL_UNSUPPORTED')
   if(!['feishu','lark'].includes(config.feishu_domain??'feishu'))throw failure('FEISHU_CONFIG_INVALID','feishu_domain')
   const appSecret=env[secretEnv]
   if(typeof appSecret!=='string'||!appSecret)throw failure('FEISHU_CREDENTIALS_REQUIRED',secretEnv)
   // SDK 对格式不符的 appId 只打日志并直接返回，不触发任何连接回调，因此在配置阶段拒绝。
   const appId=identifier(config.feishu_app_id,'FEISHU_APP_ID_REQUIRED')
   if(!/^cli_[0-9a-fA-F]{16}$/.test(appId))throw failure('FEISHU_APP_ID_INVALID')
-  return {channelId:identifier(config.channelId,'FEISHU_CHANNEL_ID_INVALID'),appId,appSecret,botOpenId:config.feishu_bot_open_id===undefined?undefined:identifier(config.feishu_bot_open_id,'FEISHU_BOT_OPEN_ID_INVALID'),domain:config.feishu_domain??'feishu',listen:config.feishu_listen===true,writesAuthorized:config.feishu_writes_authorized===true}
+  return {channelId:identifier(config.channelId,'FEISHU_CHANNEL_ID_INVALID'),appId,appSecret,botOpenId:config.feishu_bot_open_id===undefined?undefined:identifier(config.feishu_bot_open_id,'FEISHU_BOT_OPEN_ID_INVALID'),domain:config.feishu_domain??'feishu',listen:config.feishu_listen===true,writesAuthorized:config.feishu_writes_authorized===true,receivePaused:config.receivePaused===true}
 }
 
 export function apply(ctx,config,dependencies={}){
   if(config.enabled!==true)return
   const options=settings(config,dependencies.env??process.env),pending=new Set()
-  let sdk,client,ws,botOpenId=options.botOpenId,closed=false,stopPromise,clientPromise,state='idle',lastError,reconnectTimer,reconnectAttempts=0
+  let sdk,client,ws,botOpenId=options.botOpenId,closed=false,paused=options.receivePaused,stopPromise,clientPromise,state='idle',lastError,reconnectTimer,reconnectAttempts=0
   const loadSdk=async()=>sdk??=dependencies.sdk??await import('@larksuiteoapi/node-sdk')
   const getClient=()=>clientPromise??=(async()=>{
     const api=await loadSdk()
@@ -82,8 +82,25 @@ export function apply(ctx,config,dependencies={}){
   const log=(level,code,fields={})=>ctx.logger?.[level]?.(`FEISHU_${code} ${JSON.stringify({channelId:options.channelId,...fields})}`)
   const eventFacts=data=>{const message=data?.message;return {messageType:message?.message_type,chatType:message?.chat_type,senderType:data?.sender?.sender_type,...message?.message_id?{messageId:message.message_id}:{}}}
   const outcome=result=>Object.fromEntries(['ok','duplicate','accepted','processing','reason'].filter(key=>result?.[key]!==undefined).map(key=>[key,result[key]]))
+  // 会话名称只用于展示和按名称定位：群名读群信息，单聊读对方名字。后台查询，不阻塞接收；
+  // 无权限或查不到就保持未命名。结果缓存一小时，同一会话的并发查询合并为一次。
+  const names=new Map(),nameLookups=new Map(),nameTtlMs=3600*1000
+  const resolveName=(conversationId,type,openId)=>{
+    const cached=names.get(conversationId)
+    if((cached&&Date.now()-cached.at<nameTtlMs)||nameLookups.has(conversationId))return
+    const work=(async()=>{
+      let name
+      try{
+        const api=await getClient(),response=type==='chat-room'?await api.im.chat.get({path:{chat_id:conversationId}}):await api.contact.v3.user.get({path:{user_id:openId},params:{user_id_type:'open_id'}})
+        if(response?.code===0)name=type==='chat-room'?response.data?.name:response.data?.user?.name
+      }catch{/* 名称查不到不影响接收 */}
+      names.set(conversationId,{name:typeof name==='string'&&name.trim()?name.trim().slice(0,128):undefined,at:Date.now()})
+    })().finally(()=>nameLookups.delete(conversationId))
+    nameLookups.set(conversationId,work)
+  }
   const receiveEvent=async data=>{
     if(closed)throw failure('FEISHU_CHANNEL_CLOSED')
+    if(paused){log('info','EVENT_PAUSED',{...eventFacts(data)});return}
     const message=data?.message,sender=data?.sender
     if(message?.message_type!=='text'||!['p2p','group'].includes(message.chat_type)||sender?.sender_type!=='user'){log('info','EVENT_SKIPPED',{reason:'unsupported',...eventFacts(data)});return}
     const type=message.chat_type==='p2p'?'chat':'chat-room',mentions=(message.mentions??[]).map(mention=>mention.id?.open_id).filter(id=>typeof id==='string'&&id),mentionedAgent=botOpenId!==undefined&&mentions.includes(botOpenId)
@@ -92,6 +109,7 @@ export function apply(ctx,config,dependencies={}){
     // 群文本不按 @ 过滤：是否关联任务或回复由 Router 结合 mentionedAgent 判断。
     const input={type,channelId:options.channelId,conversationId:identifier(message.chat_id,'FEISHU_CONVERSATION_ID_INVALID'),senderId:identifier(sender.sender_id?.open_id,'FEISHU_SENDER_ID_INVALID'),messageId:identifier(message.message_id,'FEISHU_MESSAGE_ID_INVALID'),text,...sentAt(message.create_time)?{sentAt:sentAt(message.create_time)}:{},...message.parent_id?{quotedMessage:{messageId:message.parent_id}}:{},...(type==='chat-room'||mentions.length)?{mentions,mentionedAgent}:{}}
     const facts={type,conversationId:input.conversationId,messageId:input.messageId,senderId:input.senderId}
+    resolveName(input.conversationId,type,input.senderId)
     let result
     try{result=await ctx.channels.receive(input)}
     catch(error){log('warn','EVENT_FAILED',{...facts,code:error?.code??error?.name});throw error}
@@ -173,6 +191,22 @@ export function apply(ctx,config,dependencies={}){
     },
     readMessage
   })
+  const ingressControl={
+    version:1,backfill:'none',
+    get available(){return !closed&&options.listen},
+    getStatus(){
+      if(closed||!options.listen)return {state:'unavailable',errorCode:closed?'CHANNEL_PLUGIN_NOT_READY':'CHANNEL_INGRESS_LISTEN_DISABLED'}
+      return {state:paused?'paused':state==='ready'?'receiving':'recovering',errorCode:null}
+    },
+    // 暂停只拦新事件，已接纳的接收继续跑完；长连接保持不断，恢复后只收后续消息（无法补拉）。
+    async setPaused(value){
+      if(typeof value!=='boolean')throw failure('FEISHU_CONFIG_INVALID')
+      if(!ingressControl.available)throw failure('CHANNEL_INGRESS_CONTROL_UNAVAILABLE')
+      paused=value
+      if(paused)await Promise.allSettled([...pending])
+      return ingressControl.getStatus()
+    }
+  }
   // "已应用"与健康只认 channels.plugins 里的登记（设置端口、Web 卡片与 CLI 同源）：只注册 transport 会被判为配置未应用、健康未报告。
   // healthy 只凭 SDK 的 onReady 置位；未开监听时没有连接，按已就绪但未监听报告。
   const unregisterPlugin=ctx.channels.registerPlugin(options.channelId,{get health(){
@@ -181,7 +215,7 @@ export function apply(ctx,config,dependencies={}){
     if(state==='error')return {healthy:false,state:'error',listening:false,...lastError?.code?{lastError:lastError.code}:{}}
     if(!options.listen)return {healthy:false,state:'ready',listening:false}
     return {healthy:false,state:state==='reconnecting'?'recovering':'starting',listening:false}
-  }})
+  },conversationDisplayName:context=>names.get(context.conversationId)?.name,ingressControl})
   const stop=()=>stopPromise??=(async()=>{
     closed=true;clearTimeout(reconnectTimer);reconnectTimer=undefined
     const socket=ws;ws=undefined

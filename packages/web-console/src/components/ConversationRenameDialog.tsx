@@ -1,17 +1,26 @@
 import {useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent} from 'react';
 import {RiCloseLine} from '@remixicon/react';
 import {api, ApiError, type Conversation} from '../api';
+import {BoardSelect} from './BoardSelect';
 import {Button, IconButton} from './BoardPrimitives';
 
-export function ConversationRenameDialog({item, trigger, onClose, onSaved}: {
-  item: Pick<Conversation, 'id' | 'name' | 'customName'>;
+type RenameTarget=Pick<Conversation,'id'|'name'|'customName'>;
+const typeLabel=(type?:string|null)=>type==='chat-room'?'群聊':type==='chat'?'单聊':'';
+
+export function ConversationRenameDialog({item, choices, title='编辑设置', trigger, onClose, onSaved}: {
+  item: RenameTarget;
+  // 一个渠道下有多个会话（如飞书的单聊与群聊）时先选会话；只有一个会话时不显示选择。
+  choices?: (RenameTarget & Pick<Conversation,'type'>)[];
+  title?: string;
   trigger: HTMLButtonElement;
   onClose: () => void;
   onSaved: () => void;
 }) {
-  const titleId=useId(), fieldId=useId();
+  const titleId=useId(), fieldId=useId(), selectId=useId();
   const dialog=useRef<HTMLDialogElement>(null), input=useRef<HTMLInputElement>(null);
   const working=useRef(false), composing=useRef(false), mounted=useRef(false);
+  const [selectedId,setSelectedId]=useState(item.id);
+  const selected=choices?.find(choice=>choice.id===selectedId)??item;
   const [name,setName]=useState(item.name), [busy,setBusy]=useState(false), [error,setError]=useState(''), [stale,setStale]=useState(false);
   useEffect(()=>{mounted.current=true;return()=>{mounted.current=false}},[]);
   useLayoutEffect(()=>{
@@ -28,11 +37,11 @@ export function ConversationRenameDialog({item, trigger, onClose, onSaved}: {
     if(working.current||composing.current||stale)return;
     const value=name.trim();
     if(!value||value.length>80){setError('请输入 1 至 80 个字符的会话名称。');input.current?.focus();return}
-    if(value===item.name){onClose();return}
+    if(value===selected.name){onClose();return}
     working.current=true;setBusy(true);setError('');
     try{
-      const result=await api<{id:string;name:string}>(`/conversations/${encodeURIComponent(item.id)}/name`,{method:'PATCH',body:{name:value,expectedName:item.customName??null}});
-      if(result.id!==item.id||result.name!==value)throw new Error('INVALID_RESPONSE');
+      const result=await api<{id:string;name:string}>(`/conversations/${encodeURIComponent(selected.id)}/name`,{method:'PATCH',body:{name:value,expectedName:selected.customName??null}});
+      if(result.id!==selected.id||result.name!==value)throw new Error('INVALID_RESPONSE');
       if(mounted.current)onSaved();
     }catch(problem){
       if(!mounted.current)return;
@@ -43,12 +52,18 @@ export function ConversationRenameDialog({item, trigger, onClose, onSaved}: {
   };
   return <dialog ref={dialog} className="channel-create-dialog conversation-rename-dialog" aria-labelledby={titleId}
     onCancel={event=>{event.preventDefault();if(!working.current)onClose()}}>
-    <header className="channel-create-heading"><h2 id={titleId}>编辑设置</h2>
-      <IconButton label="关闭编辑设置" disabled={busy} onClick={onClose}><RiCloseLine size={19}/></IconButton>
+    <header className="channel-create-heading"><h2 id={titleId}>{title}</h2>
+      <IconButton label={`关闭${title}`} disabled={busy} onClick={onClose}><RiCloseLine size={19}/></IconButton>
     </header>
     <form className="channel-create-body" onSubmit={submit}
       onCompositionStart={()=>{composing.current=true}} onCompositionEnd={()=>{composing.current=false}}
       onKeyDown={event=>{if(event.key==='Enter'&&(composing.current||event.nativeEvent.isComposing||event.nativeEvent.keyCode===229))event.preventDefault()}}>
+      {choices&&<div className="channel-create-field">
+        <label htmlFor={selectId}>会话</label>
+        <BoardSelect id={selectId} value={selected.id} disabled={busy} onChange={event=>{const next=choices.find(choice=>choice.id===event.target.value);if(!next)return;setSelectedId(next.id);setName(next.name);setStale(false);setError('')}}>
+          {choices.map(choice=><option key={choice.id} value={choice.id}>{`${choice.name||'未命名会话'}${typeLabel(choice.type)?` · ${typeLabel(choice.type)}`:''}`}</option>)}
+        </BoardSelect>
+      </div>}
       <div className="channel-create-field">
         <label htmlFor={fieldId}>会话名称</label>
         <input ref={input} id={fieldId} value={name} maxLength={80} autoFocus disabled={busy} autoComplete="off"
