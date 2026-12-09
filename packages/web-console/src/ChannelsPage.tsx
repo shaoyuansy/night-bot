@@ -326,7 +326,7 @@ export default function ChannelsPage({ id, onConversationRenamed }: { id?: strin
   const conversations = useResource<{ items: Conversation[] }>('/conversations', 5000);
   const currentWeb = useResource<CurrentWebConversation>(id ? null : '/chat-current');
   const [search, setSearch] = useState('');
-  const [rename,setRename]=useState<{item:Pick<Conversation, 'id' | 'name' | 'customName'>;trigger:HTMLButtonElement}|null>(null);
+  const [rename,setRename]=useState<{item:Pick<Conversation, 'id' | 'name' | 'customName'>;choices?:(Pick<Conversation, 'id' | 'name' | 'customName'> & Pick<Conversation, 'type'>)[];trigger:HTMLButtonElement}|null>(null);
   const [channel, setChannel] = useState('');
   const addChannelTrigger = useRef<HTMLButtonElement>(null);
   const [removalRequest, setRemovalRequest] = useState<ChannelRemovalRequest | null>(null), [channelFeedback, setChannelFeedback] = useState<ActionFeedback | null>(null);
@@ -340,7 +340,7 @@ export default function ChannelsPage({ id, onConversationRenamed }: { id?: strin
     {query.loading && !query.data ? <Loading /> : !query.data && query.error ? null : <ConversationMessages endpoint={endpoint} accessError={query.error} accessUpdatedAt={query.updatedAt} onRefresh={query.refresh} key={id} older={query.older} messages={query.data?.items || []} userLabel="渠道成员" empty={<EmptyState title="暂无消息" />} />}
   </ConversationFrame>;
   return <div className="page-content channels-page">
-    {rename&&<ConversationRenameDialog item={rename.item} trigger={rename.trigger}
+    {rename&&<ConversationRenameDialog item={rename.item} choices={rename.choices} title={rename.choices?'编辑会话名称':'编辑设置'} trigger={rename.trigger}
       onClose={()=>{setRename(null);currentWeb.refresh()}}
       onSaved={()=>{setRename(null);currentWeb.refresh();conversations.refresh();onConversationRenamed()}}/>}
     {channelFeedback && <ActionNotification feedback={channelFeedback} onDismiss={() => setChannelFeedback(null)} />}
@@ -353,6 +353,8 @@ export default function ChannelsPage({ id, onConversationRenamed }: { id?: strin
       const isWeb = item.type === 'web-console', current = currentWeb.data;
       const webTarget = isWeb && current?.channelId === item.channelId ? current : undefined;
       const name = webTarget?.customName || item.name || item.channelId;
+      // 插件渠道（如飞书）一个渠道下有多个会话：改名入口放卡片操作菜单，会话列表仍只负责导航。
+      const own = (conversations.data?.items ?? []).filter(conversation => conversation.channelId === item.channelId);
       return <div className={`channel-card${channel === item.channelId ? ' selected' : ''}`} key={item.channelId}>
       <button type="button" className="channel-card-select" aria-pressed={channel === item.channelId} onClick={() => setChannel(channel === item.channelId ? '' : item.channelId)}>
         <span className="sr-only">查看渠道会话：</span>
@@ -372,6 +374,7 @@ export default function ChannelsPage({ id, onConversationRenamed }: { id?: strin
         ? <ChannelConfiguration channelId={item.channelId} channelStatus={item} onSaved={channels.refresh} onDelete={trigger => setRemovalRequest({ item, trigger })} onIngress={trigger => setIngressRequest({ item, trigger })} ingressPending={pendingIngress.has(item.channelId)} />
         : <ActionMenu label={`渠道操作：${item.channelId}`} actions={[
           { label: pendingIngress.has(item.channelId) ? '核对接收状态' : ingressAction(item), disabled: !pendingIngress.has(item.channelId) && !!ingressUnavailable(item), description: pendingIngress.has(item.channelId) ? '上次操作结果未确认，只读核对后才能继续。' : ingressUnavailable(item), onSelect: trigger => setIngressRequest({ item, trigger }) },
+          { label: '编辑会话名称', disabled: !own.length, description: !conversations.data ? '会话列表暂不可用。' : !own.length ? '该渠道暂无会话。' : undefined, onSelect: trigger => { if (trigger && own.length) setRename({ item: own[0], choices: own.length > 1 ? own : undefined, trigger }); } },
           { label: '删除渠道', danger: true, onSelect: trigger => setRemovalRequest({ item, trigger }) }]} />}</div>}
     </div>;})}<ChannelConfiguration addTriggerRef={addChannelTrigger} onSaved={channels.refresh} /></div>
     <div className="section-heading"><div><h2>渠道会话 <span>{!conversations.data ? '—' : items.length}</span></h2>{channel && <Badge>{channel}</Badge>}</div><Search value={search} onChange={setSearch} label="搜索会话" /></div>

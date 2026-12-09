@@ -64,7 +64,7 @@ App Secret 只从 `feishu_app_secret_env` 指定的环境变量读取，缺省�
 
 当前阶段仅接纳文本：`p2p` 映射为 `chat`，`group` 映射为 `chat-room`，群文本不按 @ 过滤，其他消息类型和非用户发送者不进入 Router。入站消息附带平台认证的 `mentions` 与 `mentionedAgent`，是否关联任务或回复由 Router 判断，不需要为此扩大飞书订阅范围。发送和引用回复使用由 `channelId + deliveryKey` 派生的固定 UUID；平台返回 message ID 后可回读原消息，缺少原回执时不换键重发。平台以业务错误码或 4xx 明确拒绝发送时，插件上报与本次发送参数绑定的未发送证据，通知记为 `failed`，不回读、不自动重发；超时、断线、5xx 等效果不明的情况保持 `unknown`，只回查原消息。`feishu_writes_authorized:true` 只开放已授权传输能力，仍由 Router 决定回复对象和内容。SDK 对已处理的事件不打日志，渠道按事件留痕（info 级别，只含 `channelId`、会话与消息标识、处理结果，不含正文）：`FEISHU_CHANNEL_READY` / `FEISHU_CHANNEL_RECONNECTING` / `FEISHU_CHANNEL_RECONNECTED` 标出长连接状态，`FEISHU_EVENT_RECEIVED` 表示已交给 Host 并带上其结论（如 `duplicate`、`processing`、`reason`），`FEISHU_EVENT_SKIPPED` 表示按消息类型、会话类型或发送者类型被跳过，`FEISHU_EVENT_FAILED` 表示 Host 接收失败并带错误码。排查"发了没反应"时先看 service.log 有无 `FEISHU_EVENT_RECEIVED`：没有则事件未送达或被跳过，有则继续看任务账本和 Router 处理。
 
-本阶段不声明附件、在线暂停或历史补拉能力；持久配置 `receivePaused:true` 会拒绝启动，不能把它当作已暂停。Docker 镜像包含该插件及其工作区依赖，可使用 `channelPluginDirs:["packages"]`，Secret 通过容器环境单独注入。包内测试使用假 SDK、脚本模型和隔离目录；默认发现、持久去重或本地回读通过均不等于真实飞书订阅、权限、@、送达和回读已现场验收。
+本阶段不声明附件或历史补拉能力。插件声明 `channelIngressControl`，Web 卡片和 CLI 可在线暂停/恢复接收：暂停只拦截新到的 `im.message.receive_v1` 事件（记 `FEISHU_EVENT_PAUSED`，不交给 Host），已接纳的接收继续跑完，长连接保持不断；恢复后只接收后续消息，`backfill:'none'` 在界面明示不能补拉。暂停意图持久化在 `receivePaused`，重启后在首个事件前生效；未开监听（`feishu_listen:false`）时接入不可操作。会话显示名称在后台解析：群聊读 `im.chat.get`，单聊读通讯录 `contact.v3.user.get`，需要应用开通 `im:chat:readonly` 与通讯录只读权限；查不到或无权限时会话保持未命名，不影响接收，可在 Web 卡片操作菜单"编辑会话名称"手动命名。Docker 镜像包含该插件及其工作区依赖，可使用 `channelPluginDirs:["packages"]`，Secret 通过容器环境单独注入。包内测试使用假 SDK、脚本模型和隔离目录；默认发现、持久去重或本地回读通过均不等于真实飞书订阅、权限、@、送达和回读已现场验收。
 
 ## 钉钉专用 CLI 与离线配置
 
