@@ -78,15 +78,24 @@ export function apply(ctx,config,dependencies={}){
     if(message.conversationId!==source.conversationId)throw failure('FEISHU_MESSAGE_SCOPE_MISMATCH')
     return message
   }
+  // SDK 对已处理的事件不打日志：每条事件在这里留痕，否则"已收到并处理"与"平台未推送"在日志里无法区分。只记标识与处理结果，不记消息正文。
+  const log=(level,code,fields={})=>ctx.logger?.[level]?.(`FEISHU_${code} ${JSON.stringify({channelId:options.channelId,...fields})}`)
+  const eventFacts=data=>{const message=data?.message;return {messageType:message?.message_type,chatType:message?.chat_type,senderType:data?.sender?.sender_type,...message?.message_id?{messageId:message.message_id}:{}}}
+  const outcome=result=>Object.fromEntries(['ok','duplicate','accepted','processing','reason'].filter(key=>result?.[key]!==undefined).map(key=>[key,result[key]]))
   const receiveEvent=async data=>{
     if(closed)throw failure('FEISHU_CHANNEL_CLOSED')
     const message=data?.message,sender=data?.sender
-    if(message?.message_type!=='text'||!['p2p','group'].includes(message.chat_type)||sender?.sender_type!=='user')return
+    if(message?.message_type!=='text'||!['p2p','group'].includes(message.chat_type)||sender?.sender_type!=='user'){log('info','EVENT_SKIPPED',{reason:'unsupported',...eventFacts(data)});return}
     const type=message.chat_type==='p2p'?'chat':'chat-room',mentions=(message.mentions??[]).map(mention=>mention.id?.open_id).filter(id=>typeof id==='string'&&id),mentionedAgent=botOpenId!==undefined&&mentions.includes(botOpenId)
     const text=parseText(message.content,'FEISHU_MESSAGE_CONTENT_INVALID')
-    if(!text.trim())return
+    if(!text.trim()){log('info','EVENT_SKIPPED',{reason:'empty',...eventFacts(data)});return}
     // 群文本不按 @ 过滤：是否关联任务或回复由 Router 结合 mentionedAgent 判断。
-    await ctx.channels.receive({type,channelId:options.channelId,conversationId:identifier(message.chat_id,'FEISHU_CONVERSATION_ID_INVALID'),senderId:identifier(sender.sender_id?.open_id,'FEISHU_SENDER_ID_INVALID'),messageId:identifier(message.message_id,'FEISHU_MESSAGE_ID_INVALID'),text,...sentAt(message.create_time)?{sentAt:sentAt(message.create_time)}:{},...message.parent_id?{quotedMessage:{messageId:message.parent_id}}:{},...(type==='chat-room'||mentions.length)?{mentions,mentionedAgent}:{}})
+    const input={type,channelId:options.channelId,conversationId:identifier(message.chat_id,'FEISHU_CONVERSATION_ID_INVALID'),senderId:identifier(sender.sender_id?.open_id,'FEISHU_SENDER_ID_INVALID'),messageId:identifier(message.message_id,'FEISHU_MESSAGE_ID_INVALID'),text,...sentAt(message.create_time)?{sentAt:sentAt(message.create_time)}:{},...message.parent_id?{quotedMessage:{messageId:message.parent_id}}:{},...(type==='chat-room'||mentions.length)?{mentions,mentionedAgent}:{}}
+    const facts={type,conversationId:input.conversationId,messageId:input.messageId,senderId:input.senderId}
+    let result
+    try{result=await ctx.channels.receive(input)}
+    catch(error){log('warn','EVENT_FAILED',{...facts,code:error?.code??error?.name});throw error}
+    log('info','EVENT_RECEIVED',{...facts,...outcome(result)})
   }
   const onEvent=data=>{
     const work=receiveEvent(data);pending.add(work)
@@ -108,9 +117,9 @@ export function apply(ctx,config,dependencies={}){
     // 握手卡住和心跳丢失同样交给 SDK 的重连循环：handshakeTimeoutMs 到期按可重试失败重试；
     // pingTimeout 秒内没有任何入站帧就断开并触发 onReconnecting，重试耗尽后才是 onError。
     ws=new api.WSClient({appId:options.appId,appSecret:options.appSecret,domain:options.domain==='lark'?api.Domain.Lark:api.Domain.Feishu,handshakeTimeoutMs,wsConfig:{pingTimeout:pingTimeoutSec},
-      onReady:()=>{if(!closed){reconnectAttempts=0;state='ready';lastError=undefined}},
-      onReconnecting:()=>{if(!closed)state='reconnecting'},
-      onReconnected:()=>{if(!closed)state='ready'},
+      onReady:()=>{if(!closed){reconnectAttempts=0;state='ready';lastError=undefined;log('info','CHANNEL_READY')}},
+      onReconnecting:()=>{if(!closed){state='reconnecting';log('info','CHANNEL_RECONNECTING')}},
+      onReconnected:()=>{if(!closed){state='ready';log('info','CHANNEL_RECONNECTED')}},
       onError:error=>{if(!closed)rebuild('long connection stopped','FEISHU_WS_FAILED',String(error?.message??error))}})
     await ws.start({eventDispatcher})
     if(closed)await ws.close({force:true})
