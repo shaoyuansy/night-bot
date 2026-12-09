@@ -86,12 +86,15 @@ test('disabled instances do not read credentials or touch the Host',()=>{
 })
 
 test('websocket ingress authenticates text messages and leaves room replies to the Router',async()=>{
-  const {state,sdk}=fakeSdk(),received=[],h=harness(async input=>{received.push(input);return {ok:true}})
+  const {state,sdk}=fakeSdk(),received=[],logs=[],h=harness(async input=>{received.push(input);return input.messageId==='om_ignored'?{ok:false,accepted:false,processing:'ignored',reason:'own-notification'}:{ok:true}})
+  h.ctx.logger={info:message=>logs.push(message),warn:message=>logs.push(message),error:message=>logs.push(message)}
+  const lines=code=>logs.filter(message=>message.startsWith(`FEISHU_${code} `)).map(message=>JSON.parse(message.slice(`FEISHU_${code} `.length)))
   apply(h.ctx,{...config,feishu_bot_open_id:undefined,feishu_listen:true},{sdk,env})
   await h.emit('night/ready');await new Promise(resolve=>setImmediate(resolve))
   assert.equal(state.infoCalls,1);assert.deepEqual(state.infoPayload,{method:'GET',url:'/open-apis/bot/v3/info'})
   assert.equal(state.sockets.length,1);assert.ok(state.sockets[0].startOptions.eventDispatcher)
   assert.equal(h.transports.get('feishu-test').status().state,'connecting');state.open();assert.equal(h.transports.get('feishu-test').status().state,'ready')
+  assert.deepEqual(lines('CHANNEL_READY'),[{channelId:'feishu-test'}])
   await state.emit(messageEvent())
   assert.equal(received.length,1);assert.equal(received[0].type,'chat');assert.equal(received[0].conversationId,'oc_chat');assert.equal(received[0].senderId,'ou_sender');assert.equal(received[0].text,'hello');assert.equal(received[0].sentAt,'2026-01-01T00:00:00.000Z')
   await state.emit(messageEvent({message:{chat_type:'group',message_id:'om_unmentioned'}}))
@@ -102,11 +105,41 @@ test('websocket ingress authenticates text messages and leaves room replies to t
   await state.emit(messageEvent({message:{message_type:'post',message_id:'om_post'}}))
   await state.emit(messageEvent({sender:{sender_id:{open_id:'ou_other_bot'},sender_type:'app'},message:{message_id:'om_bot'}}))
   assert.equal(received.length,3)
+  assert.deepEqual(lines('EVENT_SKIPPED'),[
+    {channelId:'feishu-test',reason:'unsupported',messageType:'post',chatType:'p2p',senderType:'user',messageId:'om_post'},
+    {channelId:'feishu-test',reason:'unsupported',messageType:'text',chatType:'p2p',senderType:'app',messageId:'om_bot'},
+  ])
   await state.emit(messageEvent({message:{chat_type:'group',message_id:'om_room',parent_id:'om_parent',mentions:[{id:{open_id:'ou_bot'}},{id:{open_id:'ou_other'}}]}}))
   assert.equal(received.length,4)
   assert.deepEqual(received[3],{type:'chat-room',channelId:'feishu-test',conversationId:'oc_chat',senderId:'ou_sender',messageId:'om_room',text:'hello',sentAt:'2026-01-01T00:00:00.000Z',quotedMessage:{messageId:'om_parent'},mentions:['ou_bot','ou_other'],mentionedAgent:true})
+  await state.emit(messageEvent({message:{message_id:'om_ignored'}}))
+  assert.equal(received.length,5)
+  // 事件留痕只含标识与处理结果：正文不进日志，Host 的忽略结论原样可见。
+  assert.deepEqual(lines('EVENT_RECEIVED'),[
+    {channelId:'feishu-test',type:'chat',conversationId:'oc_chat',messageId:'om_input',senderId:'ou_sender',ok:true},
+    {channelId:'feishu-test',type:'chat-room',conversationId:'oc_chat',messageId:'om_unmentioned',senderId:'ou_sender',ok:true},
+    {channelId:'feishu-test',type:'chat-room',conversationId:'oc_chat',messageId:'om_other',senderId:'ou_sender',ok:true},
+    {channelId:'feishu-test',type:'chat-room',conversationId:'oc_chat',messageId:'om_room',senderId:'ou_sender',ok:true},
+    {channelId:'feishu-test',type:'chat',conversationId:'oc_chat',messageId:'om_ignored',senderId:'ou_sender',ok:false,accepted:false,processing:'ignored',reason:'own-notification'},
+  ])
+  await state.emit(messageEvent({message:{content:JSON.stringify({text:'   '})}}))
+  assert.deepEqual(lines('EVENT_SKIPPED').at(-1),{channelId:'feishu-test',reason:'empty',messageType:'text',chatType:'p2p',senderType:'user',messageId:'om_input'})
+  assert.ok(!logs.some(message=>message.includes('hello')))
   await h.emit('night/stopping');await h.dispose()
   assert.deepEqual(state.sockets[0].closeOptions,{force:true});assert.equal(h.transports.size,0)
+})
+
+test('a receive failure is logged with its platform ids and still reported to the SDK',async()=>{
+  const {state,sdk}=fakeSdk(),logs=[],h=harness(async()=>{throw Object.assign(new Error('router down'),{code:'CHANNEL_CLOSED'})})
+  h.ctx.logger={info:message=>logs.push(message),warn:message=>logs.push(message),error:message=>logs.push(message)}
+  apply(h.ctx,{...config,feishu_listen:true},{sdk,env})
+  await h.emit('night/ready');await new Promise(resolve=>setImmediate(resolve))
+  state.open()
+  await assert.rejects(state.emit(messageEvent()),{code:'CHANNEL_CLOSED'})
+  assert.deepEqual(logs.filter(message=>message.startsWith('FEISHU_EVENT_FAILED ')).map(message=>JSON.parse(message.slice('FEISHU_EVENT_FAILED '.length))),[
+    {channelId:'feishu-test',type:'chat',conversationId:'oc_chat',messageId:'om_input',senderId:'ou_sender',code:'CHANNEL_CLOSED'},
+  ])
+  await h.emit('night/stopping');await h.dispose()
 })
 
 test('setup failure stays in channel state, never blocks startup and is retried with backoff',async t=>{
