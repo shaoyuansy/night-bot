@@ -173,10 +173,19 @@ export function apply(ctx,config,dependencies={}){
     },
     readMessage
   })
+  // "已应用"与健康只认 channels.plugins 里的登记（设置端口、Web 卡片与 CLI 同源）：只注册 transport 会被判为配置未应用、健康未报告。
+  // healthy 只凭 SDK 的 onReady 置位；未开监听时没有连接，按已就绪但未监听报告。
+  const unregisterPlugin=ctx.channels.registerPlugin(options.channelId,{get health(){
+    if(closed)return {healthy:false,state:'stopped',listening:false}
+    if(state==='ready')return {healthy:true,state:'ready',listening:true}
+    if(state==='error')return {healthy:false,state:'error',listening:false,...lastError?.code?{lastError:lastError.code}:{}}
+    if(!options.listen)return {healthy:false,state:'ready',listening:false}
+    return {healthy:false,state:state==='reconnecting'?'recovering':'starting',listening:false}
+  }})
   const stop=()=>stopPromise??=(async()=>{
     closed=true;clearTimeout(reconnectTimer);reconnectTimer=undefined
     const socket=ws;ws=undefined
-    const results=await Promise.allSettled([...socket?[socket.close({force:true})]:[],...pending]);unregister()
+    const results=await Promise.allSettled([...socket?[socket.close({force:true})]:[],...pending]);unregister();unregisterPlugin()
     const errors=results.filter(result=>result.status==='rejected').map(result=>result.reason)
     if(errors.length)throw new AggregateError(errors,'Feishu channel drain failed')
   })()

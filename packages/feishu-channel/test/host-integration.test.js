@@ -63,6 +63,8 @@ test('default discovery loads the real plugin with listening disabled and no net
     const transport=channels.transports.get('feishu-discovery')
     assert.ok(transport);assert.equal(transport.canSend(),false)
     assert.deepEqual(transport.capabilities.conversationTypes,['chat','chat-room'])
+    // 默认接线下 Host 的已应用/健康只认 channels.plugins：未开监听时报已就绪、未监听、不健康
+    assert.deepEqual(channels.plugins.get('feishu-discovery').health,{healthy:false,state:'ready',listening:false})
     const definitions=await discoverChannelPlugins({channelPluginDirs:[fileURLToPath(new URL('../../',import.meta.url))]},f.config)
     assert.deepEqual(definitions.get('feishu').webConfig.fields.map(field=>[field.name,field.type]),[
       ['feishu_app_id','string'],['feishu_app_secret_env','credential-ref'],['feishu_bot_open_id','string'],
@@ -70,5 +72,5 @@ test('default discovery loads the real plugin with listening disabled and no net
     ])
     await host.ctx.parallel('night/ready',{config:{resident:{taskSessions:{ingressEpoch:'2026-01-01T00:00:00Z'}}},runtime:{},tasks:{isOwnNotification:()=>false}})
   }finally{await host.close()}
-  assert.equal(channels.transports.size,0)
+  assert.equal(channels.transports.size,0);assert.equal(channels.plugins.has('feishu-discovery'),false)
 })
