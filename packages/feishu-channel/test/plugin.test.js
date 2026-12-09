@@ -72,9 +72,9 @@ function fakeSdk(){
 }
 
 function harness(receive=async()=>({ok:true})){
-  const listeners=new Map(),effects=[],transports=new Map()
-  const ctx={channels:{receive,registerTransport(id,transport){transports.set(id,transport);return()=>{if(transports.get(id)===transport)transports.delete(id)}}},on(event,listener){const list=listeners.get(event)??[];list.push(listener);listeners.set(event,list)},effect(disposer){effects.push(disposer)}}
-  return {ctx,transports,effects,async emit(event){for(const listener of listeners.get(event)??[])await listener()},async dispose(){for(const effect of effects)await effect()()}}
+  const listeners=new Map(),effects=[],transports=new Map(),plugins=new Map()
+  const ctx={channels:{receive,registerTransport(id,transport){transports.set(id,transport);return()=>{if(transports.get(id)===transport)transports.delete(id)}},registerPlugin(id,plugin){plugins.set(id,plugin);return()=>plugins.delete(id)}},on(event,listener){const list=listeners.get(event)??[];list.push(listener);listeners.set(event,list)},effect(disposer){effects.push(disposer)}}
+  return {ctx,transports,plugins,effects,async emit(event){for(const listener of listeners.get(event)??[])await listener()},async dispose(){for(const effect of effects)await effect()()}}
 }
 
 test('disabled instances do not read credentials or touch the Host',()=>{
@@ -93,7 +93,10 @@ test('websocket ingress authenticates text messages and leaves room replies to t
   await h.emit('night/ready');await new Promise(resolve=>setImmediate(resolve))
   assert.equal(state.infoCalls,1);assert.deepEqual(state.infoPayload,{method:'GET',url:'/open-apis/bot/v3/info'})
   assert.equal(state.sockets.length,1);assert.ok(state.sockets[0].startOptions.eventDispatcher)
-  assert.equal(h.transports.get('feishu-test').status().state,'connecting');state.open();assert.equal(h.transports.get('feishu-test').status().state,'ready')
+  assert.equal(h.transports.get('feishu-test').status().state,'connecting')
+  // 已应用与健康发布在 channels.plugins：握手成功前不算健康，onReady 后才是 ready
+  assert.deepEqual(h.plugins.get('feishu-test').health,{healthy:false,state:'starting',listening:false})
+  state.open();assert.equal(h.transports.get('feishu-test').status().state,'ready');assert.deepEqual(h.plugins.get('feishu-test').health,{healthy:true,state:'ready',listening:true})
   assert.deepEqual(lines('CHANNEL_READY'),[{channelId:'feishu-test'}])
   await state.emit(messageEvent())
   assert.equal(received.length,1);assert.equal(received[0].type,'chat');assert.equal(received[0].conversationId,'oc_chat');assert.equal(received[0].senderId,'ou_sender');assert.equal(received[0].text,'hello');assert.equal(received[0].sentAt,'2026-01-01T00:00:00.000Z')
@@ -152,6 +155,7 @@ test('setup failure stays in channel state, never blocks startup and is retried 
   const transport=h.transports.get('feishu-test'),lastError={code:'FEISHU_API_ERROR',message:'FEISHU_API_ERROR: read bot info (99991663: tenant access token missing)'}
   assert.equal(state.sockets.length,0);assert.equal(h.transports.size,1)
   assert.deepEqual(transport.status(),{state:'error',lastError})
+  assert.deepEqual(h.plugins.get('feishu-test').health,{healthy:false,state:'error',listening:false,lastError:'FEISHU_API_ERROR'})
   assert.equal(warnings.length,1);assert.match(warnings[0],/feishu-test unavailable: FEISHU_API_ERROR: read bot info \(99991663: tenant access token missing\); re-establishing in 5000ms/u)
   t.mock.timers.tick(5000);await new Promise(resolve=>setImmediate(resolve))
   assert.equal(state.infoCalls,2);assert.equal(state.sockets.length,1)
@@ -180,11 +184,11 @@ test('a terminal handshake failure after start() returns reports error instead o
   assert.equal(state.sockets.length,2);assert.deepEqual(transport.status(),{state:'connecting',lastError})
   state.open();assert.deepEqual(transport.status(),{state:'ready',lastError:undefined})
   // 会话存活期间的断线重连由 SDK 负责，插件只跟随状态，不再重建会话
-  state.reconnecting();assert.deepEqual(transport.status(),{state:'reconnecting',lastError:undefined})
-  state.reconnected();assert.deepEqual(transport.status(),{state:'ready',lastError:undefined})
+  state.reconnecting();assert.deepEqual(transport.status(),{state:'reconnecting',lastError:undefined});assert.deepEqual(h.plugins.get('feishu-test').health,{healthy:false,state:'recovering',listening:false})
+  state.reconnected();assert.deepEqual(transport.status(),{state:'ready',lastError:undefined});assert.deepEqual(h.plugins.get('feishu-test').health,{healthy:true,state:'ready',listening:true})
   t.mock.timers.tick(600000);assert.equal(state.sockets.length,2);assert.equal(warnings.length,1)
   await h.emit('night/stopping');await h.dispose()
-  assert.deepEqual(state.sockets[1].closeOptions,{force:true});assert.equal(h.transports.size,0)
+  assert.deepEqual(state.sockets[1].closeOptions,{force:true});assert.equal(h.transports.size,0);assert.equal(h.plugins.size,0);assert.deepEqual(h.plugins.get('feishu-test'),undefined)
 })
 
 test('a handshake that never returns is abandoned by the SDK timeout and recovered by its own retry',async t=>{
