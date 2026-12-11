@@ -1,6 +1,8 @@
 import {createHash} from 'node:crypto'
+import {join} from 'node:path'
+import {atomicWrite,readRegular} from '../../src/runtime/files.js'
 
-export const inject=['channels']
+export const inject=['channels','runtimePaths']
 export const channelIngressControl=1
 
 const publicFields=new Set(['enabled','channelId','receivePaused','feishu_app_id','feishu_app_secret_env','feishu_bot_open_id','feishu_domain','feishu_listen','feishu_writes_authorized'])
@@ -57,6 +59,26 @@ export function apply(ctx,config,dependencies={}){
   if(config.enabled!==true)return
   const options=settings(config,dependencies.env??process.env),pending=new Set()
   let sdk,client,ws,botOpenId=options.botOpenId,closed=false,paused=options.receivePaused,stopPromise,clientPromise,state='idle',lastError,reconnectTimer,reconnectAttempts=0
+  const cursorKey=createHash('sha256').update(JSON.stringify([options.channelId,options.domain,options.appId])).digest('hex')
+  const cursorFile=ctx.runtimePaths?.state&&join(ctx.runtimePaths.state,'channels','feishu',cursorKey+'.json')
+  const cursors=new Map(),unresolved=new Set()
+  let cursorLoad,cursorWrites=Promise.resolve(),recovery,needsRecovery=true,recoveryError,recoveryEpoch=0
+  const loadCursors=()=>cursorLoad??=(async()=>{
+    const saved=cursorFile?await readRegular(cursorFile):undefined
+    for(const [id,type,at]of saved===undefined?[]:JSON.parse(saved))cursors.set(id,{type,at})
+  })()
+  const advanceCursor=(id,type,at,onlyNew=false)=>{
+    if(!Number.isSafeInteger(at)||at<=0)return Promise.resolve()
+    const operation=cursorWrites.then(async()=>{
+      const prior=cursors.get(id)
+      if(prior&&(onlyNew||prior.at>=at))return
+      const next=new Map(cursors).set(id,{type,at})
+      if(cursorFile)await atomicWrite(cursorFile,JSON.stringify([...next].map(([key,row])=>[key,row.type,row.at]))+'\n')
+      cursors.set(id,{type,at})
+    })
+    cursorWrites=operation.catch(error=>log('warn','CURSOR_FAILED',{code:error?.code??error?.name}))
+    return operation
+  }
   const loadSdk=async()=>sdk??=dependencies.sdk??await import('@larksuiteoapi/node-sdk')
   const getClient=()=>clientPromise??=(async()=>{
     const api=await loadSdk()
@@ -98,9 +120,8 @@ export function apply(ctx,config,dependencies={}){
     })().finally(()=>nameLookups.delete(conversationId))
     nameLookups.set(conversationId,work)
   }
-  const receiveEvent=async data=>{
+  const receiveEvent=async(data,{history=false}={})=>{
     if(closed)throw failure('FEISHU_CHANNEL_CLOSED')
-    if(paused){log('info','EVENT_PAUSED',{...eventFacts(data)});return}
     const message=data?.message,sender=data?.sender
     if(message?.message_type!=='text'||!['p2p','group'].includes(message.chat_type)||sender?.sender_type!=='user'){log('info','EVENT_SKIPPED',{reason:'unsupported',...eventFacts(data)});return}
     const type=message.chat_type==='p2p'?'chat':'chat-room',mentions=(message.mentions??[]).map(mention=>mention.id?.open_id).filter(id=>typeof id==='string'&&id),mentionedAgent=botOpenId!==undefined&&mentions.includes(botOpenId)
@@ -109,19 +130,75 @@ export function apply(ctx,config,dependencies={}){
     // 群文本不按 @ 过滤：是否关联任务或回复由 Router 结合 mentionedAgent 判断。
     const input={type,channelId:options.channelId,conversationId:identifier(message.chat_id,'FEISHU_CONVERSATION_ID_INVALID'),senderId:identifier(sender.sender_id?.open_id,'FEISHU_SENDER_ID_INVALID'),messageId:identifier(message.message_id,'FEISHU_MESSAGE_ID_INVALID'),text,...sentAt(message.create_time)?{sentAt:sentAt(message.create_time)}:{},...message.parent_id?{quotedMessage:{messageId:message.parent_id}}:{},...(type==='chat-room'||mentions.length)?{mentions,mentionedAgent}:{}}
     const facts={type,conversationId:input.conversationId,messageId:input.messageId,senderId:input.senderId}
+    const at=Date.parse(input.sentAt)
+    if(!history&&!cursors.has(input.conversationId))await advanceCursor(input.conversationId,message.chat_type,at,true)
+    if(paused){if(!history)log('info','EVENT_PAUSED',{...eventFacts(data)});return}
     resolveName(input.conversationId,type,input.senderId)
     let result
     try{result=await ctx.channels.receive(input)}
-    catch(error){log('warn','EVENT_FAILED',{...facts,code:error?.code??error?.name});throw error}
-    log('info','EVENT_RECEIVED',{...facts,...outcome(result)})
+    catch(error){
+      if(history&&error?.code==='CHANNEL_MESSAGE_ID_CONFLICT')return
+      log('warn','EVENT_FAILED',{...facts,code:error?.code??error?.name});throw error
+    }
+    if(!history&&result?.ok===true&&!needsRecovery&&!recovery&&!unresolved.has(input.conversationId))
+      advanceCursor(input.conversationId,message.chat_type,at).catch(()=>{})
+    log('info','EVENT_RECEIVED',{...facts,...outcome(result),ingress:history?'backfill':'live'})
+    return result
   }
   const onEvent=data=>{
     const work=receiveEvent(data);pending.add(work)
     work.finally(()=>pending.delete(work)).catch(()=>{})
     return work
   }
+  const restoreMessages=()=>{
+    if(closed||paused||state!=='ready'||recovery)return recovery
+    if(!cursors.size){needsRecovery=false;return}
+    needsRecovery=true
+    const epoch=recoveryEpoch
+    const interrupted=()=>closed||paused||state!=='ready'||epoch!==recoveryEpoch
+    recovery=(async()=>{
+      await cursorWrites
+      const through=Date.now()
+      for(const [conversationId,{type,at}]of [...cursors]){
+        if(interrupted())return
+        try{
+          const api=await getClient()
+          let token
+          for(;;){
+            const response=await api.im.message.list({params:{container_id_type:'chat',container_id:conversationId,
+              start_time:String(Math.max(0,Math.floor(at/1000)-1)),end_time:String(Math.floor(through/1000)),sort_type:'ByCreateTimeAsc',
+              page_size:50,...token?{page_token:token}:{}}})
+            const page=assertApi(response,'list missed messages')
+            for(const item of page.items??[]){
+              if(interrupted())return
+              if(item.chat_id!==conversationId||item.deleted||item.sender?.sender_type!=='user'||item.sender.id_type!=='open_id')continue
+              const result=await receiveEvent({sender:{sender_type:'user',sender_id:{open_id:item.sender.id}},
+                message:{message_id:item.message_id,chat_id:conversationId,chat_type:type,message_type:item.msg_type,
+                  content:item.body?.content,create_time:item.create_time,parent_id:item.parent_id,
+                  mentions:(item.mentions??[]).map(entry=>({id:{open_id:entry.id}}))}},{history:true})
+              if(result?.ok===false&&result.processing!=='ignored')throw failure('FEISHU_HISTORY_INGRESS_FAILED')
+            }
+            if(!page.has_more)break
+            if(!page.page_token||page.page_token===token)throw failure('FEISHU_HISTORY_CURSOR_INVALID')
+            token=page.page_token
+          }
+          if(interrupted())return
+          await advanceCursor(conversationId,type,through)
+          unresolved.delete(conversationId)
+        }catch(error){
+          unresolved.add(conversationId)
+          log('warn','HISTORY_RECOVERY_FAILED',{conversationId,code:error?.code??error?.name})
+        }
+      }
+      recoveryError=unresolved.size?'FEISHU_HISTORY_RECOVERY_FAILED':undefined
+      needsRecovery=false
+    })().catch(error=>{recoveryError='FEISHU_HISTORY_RECOVERY_FAILED';log('warn','HISTORY_RECOVERY_FAILED',{code:error?.code??error?.name})})
+      .finally(()=>{recovery=undefined;if(epoch!==recoveryEpoch)restoreMessages()})
+    return recovery
+  }
   const start=async()=>{
     if(!options.listen||closed)return
+    await loadCursors()
     const api=await loadSdk(),instance=await getClient()
     if(botOpenId===undefined){
       const response=await instance.request({method:'GET',url:'/open-apis/bot/v3/info'}),data=assertApi(response,'read bot info')
@@ -135,16 +212,16 @@ export function apply(ctx,config,dependencies={}){
     // 握手卡住和心跳丢失同样交给 SDK 的重连循环：handshakeTimeoutMs 到期按可重试失败重试；
     // pingTimeout 秒内没有任何入站帧就断开并触发 onReconnecting，重试耗尽后才是 onError。
     ws=new api.WSClient({appId:options.appId,appSecret:options.appSecret,domain:options.domain==='lark'?api.Domain.Lark:api.Domain.Feishu,handshakeTimeoutMs,wsConfig:{pingTimeout:pingTimeoutSec},
-      onReady:()=>{if(!closed){reconnectAttempts=0;state='ready';lastError=undefined;log('info','CHANNEL_READY')}},
-      onReconnecting:()=>{if(!closed){state='reconnecting';log('info','CHANNEL_RECONNECTING')}},
-      onReconnected:()=>{if(!closed){state='ready';log('info','CHANNEL_RECONNECTED')}},
+      onReady:()=>{if(!closed){reconnectAttempts=0;state='ready';lastError=undefined;log('info','CHANNEL_READY');restoreMessages()}},
+      onReconnecting:()=>{if(!closed){state='reconnecting';needsRecovery=true;recoveryEpoch++;log('info','CHANNEL_RECONNECTING')}},
+      onReconnected:()=>{if(!closed){state='ready';log('info','CHANNEL_RECONNECTED');restoreMessages()}},
       onError:error=>{if(!closed)rebuild('long connection stopped','FEISHU_WS_FAILED',String(error?.message??error))}})
     await ws.start({eventDispatcher})
     if(closed)await ws.close({force:true})
   }
   const rebuild=(subject,code,detail)=>{
     const socket=ws;ws=undefined;socket?.close({force:true})
-    state='error';lastError={code,message:detail.slice(0,300)}
+    state='error';needsRecovery=true;recoveryEpoch++;lastError={code,message:detail.slice(0,300)}
     if(closed)return
     const delay=Math.min(60000,5000*2**Math.min(4,reconnectAttempts++))
     ctx.logger?.warn?.(`Feishu channel ${options.channelId} ${subject}: ${lastError.message}; re-establishing in ${delay}ms`)
@@ -192,18 +269,21 @@ export function apply(ctx,config,dependencies={}){
     readMessage
   })
   const ingressControl={
-    version:1,backfill:'none',
+    version:1,backfill:'history',
     get available(){return !closed&&options.listen},
     getStatus(){
       if(closed||!options.listen)return {state:'unavailable',errorCode:closed?'CHANNEL_PLUGIN_NOT_READY':'CHANNEL_INGRESS_LISTEN_DISABLED'}
-      return {state:paused?'paused':state==='ready'?'receiving':'recovering',errorCode:null}
+      if(paused)return {state:'paused',errorCode:null}
+      if(recoveryError&&!recovery)return {state:'error',errorCode:recoveryError}
+      return {state:state==='ready'&&!recovery?'receiving':'recovering',errorCode:null}
     },
     // 暂停只拦新事件，已接纳的接收继续跑完；长连接保持不断，恢复后只收后续消息（无法补拉）。
     async setPaused(value){
       if(typeof value!=='boolean')throw failure('FEISHU_CONFIG_INVALID')
       if(!ingressControl.available)throw failure('CHANNEL_INGRESS_CONTROL_UNAVAILABLE')
       paused=value
-      if(paused)await Promise.allSettled([...pending])
+      if(paused){needsRecovery=true;recoveryEpoch++;await Promise.allSettled([...pending])}
+      else restoreMessages()
       return ingressControl.getStatus()
     }
   }
@@ -219,7 +299,7 @@ export function apply(ctx,config,dependencies={}){
   const stop=()=>stopPromise??=(async()=>{
     closed=true;clearTimeout(reconnectTimer);reconnectTimer=undefined
     const socket=ws;ws=undefined
-    const results=await Promise.allSettled([...socket?[socket.close({force:true})]:[],...pending]);unregister();unregisterPlugin()
+    const results=await Promise.allSettled([...socket?[socket.close({force:true})]:[],...pending,...recovery?[recovery]:[]]);await cursorWrites;unregister();unregisterPlugin()
     const errors=results.filter(result=>result.status==='rejected').map(result=>result.reason)
     if(errors.length)throw new AggregateError(errors,'Feishu channel drain failed')
   })()

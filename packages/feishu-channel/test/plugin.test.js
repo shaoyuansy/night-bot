@@ -17,7 +17,7 @@ const pingIntervalMs=120000,retryDelayMs=1000
 // 才会放弃并按 SDK 自己的间隔重试；连上后立即 ping，pingTimeout（秒）内没有任何入站帧就断开，先
 // onReconnecting 再重试，成功后 onReconnected；入站帧清掉看门狗，下一次 ping 再武装；HTTP 实例默认无超时。
 function fakeSdk(){
-  const state={clients:[],sockets:[],dispatchers:[],createCalls:[],replyCalls:[],getCalls:[],chatCalls:[],userCalls:[],chatResponse:{code:0,data:{name:'测试群'}},userResponse:{code:0,data:{user:{name:'张三'}}},infoCalls:0,messages:new Map(),handshakes:[],attempts:0,hungInfo:0}
+  const state={clients:[],sockets:[],dispatchers:[],createCalls:[],replyCalls:[],getCalls:[],listCalls:[],history:[],chatCalls:[],userCalls:[],chatResponse:{code:0,data:{name:'测试群'}},userResponse:{code:0,data:{user:{name:'张三'}}},infoCalls:0,messages:new Map(),handshakes:[],attempts:0,hungInfo:0}
   const http={defaults:{}}
   const save=(payload,messageId,chatId)=>{
     state.messages.set(messageId,{message_id:messageId,chat_id:chatId,msg_type:'text',body:{content:payload.data.content},create_time:'1767225600000',sender:{id:'ou_bot',id_type:'open_id',sender_type:'app'},...payload.path?.message_id?{parent_id:payload.path.message_id}:{}})
@@ -27,6 +27,7 @@ function fakeSdk(){
     constructor(options){this.options=options;state.clients.push(this);this.im={message:{
       create:async payload=>{state.createCalls.push(payload);return save(payload,'om_created',payload.data.receive_id)},
       reply:async payload=>{state.replyCalls.push(payload);return save(payload,'om_reply','oc_room')},
+      list:async payload=>{state.listCalls.push(payload);return {code:0,data:{items:state.history.filter(item=>item.chat_id===payload.params.container_id)}}},
       get:async payload=>{state.getCalls.push(payload);const item=state.messages.get(payload.path.message_id);return {code:0,data:{items:item?[item]:[]}}}
     },chat:{get:async payload=>{state.chatCalls.push(payload);return state.chatResponse}}}
     this.contact={v3:{user:{get:async payload=>{state.userCalls.push(payload);return state.userResponse}}}}
@@ -120,7 +121,7 @@ test('websocket ingress authenticates text messages and leaves room replies to t
   await state.emit(messageEvent({message:{message_id:'om_ignored'}}))
   assert.equal(received.length,5)
   // 事件留痕只含标识与处理结果：正文不进日志，Host 的忽略结论原样可见。
-  assert.deepEqual(lines('EVENT_RECEIVED'),[
+  assert.deepEqual(lines('EVENT_RECEIVED').map(({ingress,...row})=>{assert.equal(ingress,'live');return row}),[
     {channelId:'feishu-test',type:'chat',conversationId:'oc_chat',messageId:'om_input',senderId:'ou_sender',ok:true},
     {channelId:'feishu-test',type:'chat-room',conversationId:'oc_chat',messageId:'om_unmentioned',senderId:'ou_sender',ok:true},
     {channelId:'feishu-test',type:'chat-room',conversationId:'oc_chat',messageId:'om_other',senderId:'ou_sender',ok:true},
@@ -134,7 +135,7 @@ test('websocket ingress authenticates text messages and leaves room replies to t
   assert.deepEqual(state.sockets[0].closeOptions,{force:true});assert.equal(h.transports.size,0)
 })
 
-test('conversation names resolve in the background and pausing drops new events after admitted work drains',async t=>{
+test('conversation names resolve in the background and pausing drains admitted work and restores missed incoming text',async t=>{
   const {state,sdk}=fakeSdk(),received=[],logs=[],release={}
   state.chatResponse={code:0,data:{name:'  夜班群  '}}
   // 通讯录权限未开时平台以业务码拒绝：名称保持未命名，接收不受影响
@@ -145,7 +146,7 @@ test('conversation names resolve in the background and pausing drops new events 
   apply(h.ctx,{...config,feishu_bot_open_id:undefined,feishu_listen:true},{sdk,env})
   await h.emit('night/ready');await new Promise(resolve=>setImmediate(resolve));state.open()
   const plugin=h.plugins.get('feishu-test'),control=plugin.ingressControl
-  assert.equal(control.version,1);assert.equal(control.backfill,'none');assert.equal(control.available,true)
+  assert.equal(control.version,1);assert.equal(control.backfill,'history');assert.equal(control.available,true)
   assert.deepEqual(control.getStatus(),{state:'receiving',errorCode:null})
   assert.equal(plugin.conversationDisplayName({conversationId:'oc_chat'}),undefined)
   await state.emit(messageEvent());await new Promise(resolve=>setImmediate(resolve))
@@ -158,7 +159,7 @@ test('conversation names resolve in the background and pausing drops new events 
   await state.emit(messageEvent({message:{chat_type:'group',chat_id:'oc_room',message_id:'om_again'}}));await new Promise(resolve=>setImmediate(resolve))
   assert.equal(state.chatCalls.length,1);assert.equal(state.userCalls.length,1)
   assert.equal(received.length,3)
-  // 暂停要等已接纳的接收跑完；期间新事件被丢弃且留痕
+  // 暂停等已接纳的接收跑完；新事件暂不投递。
   const held=state.emit(messageEvent({message:{message_id:'om_held'}}))
   await new Promise(resolve=>setImmediate(resolve))
   let settled=false;const pausing=control.setPaused(true).then(value=>{settled=true;return value})
@@ -167,8 +168,13 @@ test('conversation names resolve in the background and pausing drops new events 
   assert.deepEqual(plugin.health,{healthy:true,state:'ready',listening:true})
   await state.emit(messageEvent({message:{message_id:'om_paused'}}))
   assert.equal(received.length,4);assert.equal(lines('EVENT_PAUSED'),1);assert.equal(lines('EVENT_RECEIVED'),4)
-  assert.deepEqual(await control.setPaused(false),{state:'receiving',errorCode:null})
-  await state.emit(messageEvent({message:{message_id:'om_resumed'}}));assert.equal(received.length,5)
+  state.history=[{message_id:'om_paused',chat_id:'oc_chat',msg_type:'text',body:{content:JSON.stringify({text:'hello'})},create_time:'1767225600000',sender:{id:'ou_sender',id_type:'open_id',sender_type:'user'}}]
+  assert.deepEqual(await control.setPaused(false),{state:'recovering',errorCode:null})
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.deepEqual(control.getStatus(),{state:'receiving',errorCode:null})
+  assert.equal(received.at(-1).messageId,'om_paused');assert.equal(state.listCalls.length,2)
+  await state.emit(messageEvent({message:{message_id:'om_resumed'}}));assert.equal(received.length,6)
+  state.history=[]
   state.reconnecting();assert.deepEqual(control.getStatus(),{state:'recovering',errorCode:null});state.reconnected()
   await assert.rejects(control.setPaused('yes'),{code:'FEISHU_CONFIG_INVALID'})
   await h.emit('night/stopping');await h.dispose()

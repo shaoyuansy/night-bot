@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import {fileURLToPath} from 'node:url'
 import {tmpdir} from 'node:os'
 import {realpath} from 'node:fs/promises'
-import {apply} from '../plugin.js'
+import {apply,inject} from '../plugin.js'
 import {memoryHost} from '../../../test/fixtures/memory-host.js'
 import {createHost} from '../../../src/host.js'
 import {discoverChannelPlugins} from '../../../src/channels/loader.js'
@@ -15,14 +15,16 @@ const env={FEISHU_APP_SECRET:'test-secret'}
 const event={sender:{sender_id:{open_id:'ou_sender'},sender_type:'user',tenant_key:'tenant'},message:{message_id:'om_persistent',chat_id:'oc_private',chat_type:'p2p',message_type:'text',content:JSON.stringify({text:'persist exactly once'}),create_time:'1767225600000'}}
 
 function fakeSdk(){
-  const state={dispatchers:[],sockets:[]}
+  let ready
+  const started=new Promise(resolve=>{ready=resolve})
+  const state={dispatchers:[],sockets:[],started}
   class Client{}
   class EventDispatcher{
     constructor(){this.handlers={};state.dispatchers.push(this)}
     register(handlers){Object.assign(this.handlers,handlers);return this}
   }
   class WSClient{
-    async start(options){this.options=options;state.sockets.push(this)}
+    async start(options){this.options=options;state.sockets.push(this);ready()}
     async close(options){this.closeOptions=options}
   }
   return {state,sdk:{Client,EventDispatcher,WSClient,Domain:{Feishu:0,Lark:1},defaultHttpInstance:{defaults:{}}}}
@@ -30,8 +32,9 @@ function fakeSdk(){
 
 async function mount(host){
   const fake=fakeSdk()
-  await host.ctx.plugin({inject:['channels'],apply:ctx=>apply(ctx,channelConfig,{sdk:fake.sdk,env})})
+  await host.ctx.plugin({inject,apply:ctx=>apply(ctx,channelConfig,{sdk:fake.sdk,env})})
   await host.ctx.parallel('night/ready',{config:{resident:{taskSessions:{ingressEpoch:'2026-01-01T00:00:00Z'}}},runtime:{},tasks:{isOwnNotification:()=>false}})
+  await fake.state.started
   return fake
 }
 
