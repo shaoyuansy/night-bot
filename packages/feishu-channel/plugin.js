@@ -61,20 +61,29 @@ export function apply(ctx,config,dependencies={}){
   let sdk,client,ws,botOpenId=options.botOpenId,closed=false,paused=options.receivePaused,stopPromise,clientPromise,state='idle',lastError,reconnectTimer,reconnectAttempts=0
   const cursorKey=createHash('sha256').update(JSON.stringify([options.channelId,options.domain,options.appId])).digest('hex')
   const cursorFile=ctx.runtimePaths?.state&&join(ctx.runtimePaths.state,'channels','feishu',cursorKey+'.json')
-  const cursors=new Map(),unresolved=new Set()
-  let cursorLoad,cursorWrites=Promise.resolve(),recovery,needsRecovery=true,recoveryError,recoveryEpoch=0
+  const cursors=new Map(),unresolved=new Set(),admissions=new Set()
+  let cursorLoad,cursorWrites=Promise.resolve(),cursorDirty=false,recovery,needsRecovery=true,recoveryError,recoveryEpoch=0
   const loadCursors=()=>cursorLoad??=(async()=>{
     const saved=cursorFile?await readRegular(cursorFile):undefined
-    for(const [id,type,at]of saved===undefined?[]:JSON.parse(saved))cursors.set(id,{type,at})
+    for(const [id,type,at,gaps]of saved===undefined?[]:JSON.parse(saved))cursors.set(id,{type,at,gaps:new Map(gaps)})
   })()
-  const advanceCursor=(id,type,at,onlyNew=false)=>{
+  const advanceCursor=(id,type,at,{onlyNew=false,failed,accepted,advance=true}={})=>{
     if(!Number.isSafeInteger(at)||at<=0)return Promise.resolve()
     const operation=cursorWrites.then(async()=>{
       const prior=cursors.get(id)
-      if(prior&&(onlyNew||prior.at>=at))return
-      const next=new Map(cursors).set(id,{type,at})
-      if(cursorFile)await atomicWrite(cursorFile,JSON.stringify([...next].map(([key,row])=>[key,row.type,row.at]))+'\n')
-      cursors.set(id,{type,at})
+      if(prior&&onlyNew&&!cursorDirty)return
+      const gaps=new Map(prior?.gaps)
+      const changed=failed!==undefined?gaps.get(failed)!==at:accepted!==undefined&&gaps.has(accepted)
+      if(failed!==undefined)gaps.set(failed,at)
+      else if(accepted!==undefined)gaps.delete(accepted)
+      let through=Math.max(prior?.at??at,advance?at:0)
+      for(const missingAt of gaps.values())through=Math.min(through,missingAt)
+      for(const item of admissions)if(item.conversationId===id)through=Math.min(through,item.at)
+      if(prior?.at===through&&!changed&&!cursorDirty)return
+      cursors.set(id,{type,at:through,gaps})
+      cursorDirty=true
+      if(cursorFile)await atomicWrite(cursorFile,JSON.stringify([...cursors].map(([key,row])=>[key,row.type,row.at,...row.gaps.size?[[...row.gaps]]:[]]))+'\n')
+      cursorDirty=false
     })
     cursorWrites=operation.catch(error=>log('warn','CURSOR_FAILED',{code:error?.code??error?.name}))
     return operation
@@ -130,18 +139,33 @@ export function apply(ctx,config,dependencies={}){
     // 群文本不按 @ 过滤：是否关联任务或回复由 Router 结合 mentionedAgent 判断。
     const input={type,channelId:options.channelId,conversationId:identifier(message.chat_id,'FEISHU_CONVERSATION_ID_INVALID'),senderId:identifier(sender.sender_id?.open_id,'FEISHU_SENDER_ID_INVALID'),messageId:identifier(message.message_id,'FEISHU_MESSAGE_ID_INVALID'),text,...sentAt(message.create_time)?{sentAt:sentAt(message.create_time)}:{},...message.parent_id?{quotedMessage:{messageId:message.parent_id}}:{},...(type==='chat-room'||mentions.length)?{mentions,mentionedAgent}:{}}
     const facts={type,conversationId:input.conversationId,messageId:input.messageId,senderId:input.senderId}
-    const at=Date.parse(input.sentAt)
-    if(!history&&!cursors.has(input.conversationId))await advanceCursor(input.conversationId,message.chat_type,at,true)
-    if(paused){if(!history)log('info','EVENT_PAUSED',{...eventFacts(data)});return}
-    resolveName(input.conversationId,type,input.senderId)
+    const {conversationId,messageId}=input,at=Date.parse(input.sentAt)
+    const admission=!history&&Number.isFinite(at)?{conversationId,at}:undefined
+    if(admission)admissions.add(admission)
+    const checkpoint=fields=>advanceCursor(conversationId,message.chat_type,at,fields)
     let result
-    try{result=await ctx.channels.receive(input)}
-    catch(error){
-      if(history&&error?.code==='CHANNEL_MESSAGE_ID_CONFLICT')return
-      log('warn','EVENT_FAILED',{...facts,code:error?.code??error?.name});throw error
+    try{
+      if(!history&&!cursors.has(conversationId))await checkpoint({onlyNew:true})
+      if(paused){if(!history)log('info','EVENT_PAUSED',{...eventFacts(data)});return}
+      resolveName(conversationId,type,input.senderId)
+      try{result=await ctx.channels.receive(input)}
+      catch(error){
+        if(error?.code!=='CHANNEL_MESSAGE_ID_CONFLICT'){
+          if(!history)await checkpoint({failed:messageId,advance:false})
+          log('warn','EVENT_FAILED',{...facts,code:error?.code??error?.name});throw error
+        }
+        await checkpoint({accepted:messageId,advance:false})
+        if(!history)throw error
+        return
+      }
+      if(!history&&result?.ok===false&&result.processing!=='ignored')
+        await checkpoint({failed:messageId,advance:false})
+    }finally{if(admission)admissions.delete(admission)}
+    if(result?.ok===true||result?.processing==='ignored'){
+      const advance=!history&&!needsRecovery&&!recovery&&!unresolved.has(conversationId)
+      const write=checkpoint({accepted:messageId,advance})
+      if(history)await write;else write.catch(()=>{})
     }
-    if(!history&&result?.ok===true&&!needsRecovery&&!recovery&&!unresolved.has(input.conversationId))
-      advanceCursor(input.conversationId,message.chat_type,at).catch(()=>{})
     log('info','EVENT_RECEIVED',{...facts,...outcome(result),ingress:history?'backfill':'live'})
     return result
   }
@@ -275,6 +299,7 @@ export function apply(ctx,config,dependencies={}){
       if(closed||!options.listen)return {state:'unavailable',errorCode:closed?'CHANNEL_PLUGIN_NOT_READY':'CHANNEL_INGRESS_LISTEN_DISABLED'}
       if(paused)return {state:'paused',errorCode:null}
       if(recoveryError&&!recovery)return {state:'error',errorCode:recoveryError}
+      if(!recovery&&[...cursors.values()].some(row=>row.gaps.size))return {state:'error',errorCode:'FEISHU_HISTORY_INGRESS_GAP'}
       return {state:state==='ready'&&!recovery?'receiving':'recovering',errorCode:null}
     },
     // 暂停只拦新事件，已接纳的接收继续跑完；长连接保持不断，恢复后只收后续消息（无法补拉）。
